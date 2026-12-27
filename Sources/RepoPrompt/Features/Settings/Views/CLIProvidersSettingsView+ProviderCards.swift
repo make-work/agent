@@ -5,6 +5,7 @@ import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptCodexProvider
 import RepoPromptDesignSystem
+import RepoPromptDomainRuntime
 import RepoPromptProcess
 import RepoPromptShared
 import SwiftUI
@@ -609,7 +610,7 @@ extension CLIProvidersSettingsView {
             isExpanded: $isOpenCodeExpanded
         ) {
             VStack(alignment: .leading, spacing: 12) {
-                if viewModel.isOpenCodeConnected {
+                if viewModel.directConnectedCLIProviders.contains(.openCode) {
                     HStack(spacing: 8) {
                         Button(action: { testOpenCodeConnection() }) {
                             if isLoadingOpenCode {
@@ -625,8 +626,8 @@ extension CLIProvidersSettingsView {
 
                         Spacer()
 
-                        Button(action: { signOutFromOpenCode() }) {
-                            Text("Sign Out")
+                        Button(action: { disconnectOpenCode() }) {
+                            Text("Disconnect")
                                 .foregroundColor(.secondary)
                         }
                         .buttonStyle(CustomButtonStyle())
@@ -662,6 +663,9 @@ extension CLIProvidersSettingsView {
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
+                    }
+                    if viewModel.isOn(.openCode), !isLoadingOpenCode {
+                        Button("Turn Off") { viewModel.turnOffCLI(.openCode) }
                     }
                 }
             }
@@ -812,6 +816,23 @@ extension CLIProvidersSettingsView {
                     }
 
                     directProviderPermissionsSummaryRow(for: .devin)
+                } else {
+                    Button("Connect") {
+                        isLoadingDevin = true
+                        Task {
+                            defer { isLoadingDevin = false }
+                            do {
+                                try await viewModel.connectDevin()
+                            } catch {
+                                alertMessage = error.asFriendlyString()
+                                showAlert = true
+                            }
+                        }
+                    }
+                    .disabled(isLoadingDevin)
+                }
+                if viewModel.isOn(.devin) {
+                    Button(isInstalled ? "Disconnect" : "Turn Off") { viewModel.turnOffCLI(.devin) }
                 }
             }
         }
@@ -833,7 +854,7 @@ extension CLIProvidersSettingsView {
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                if viewModel.isGrokBuildConnected {
+                if viewModel.directConnectedCLIProviders.contains(.grokBuild) {
                     HStack(spacing: 8) {
                         Button(action: { testGrokBuildConnection() }) {
                             if isLoadingGrokBuild {
@@ -849,8 +870,8 @@ extension CLIProvidersSettingsView {
 
                         Spacer()
 
-                        Button(action: { signOutFromGrokBuild() }) {
-                            Text("Sign Out")
+                        Button(action: { disconnectGrokBuild() }) {
+                            Text("Disconnect")
                                 .foregroundColor(.secondary)
                         }
                         .buttonStyle(CustomButtonStyle())
@@ -887,6 +908,9 @@ extension CLIProvidersSettingsView {
                                 .foregroundColor(.secondary)
                         }
                     }
+                    if viewModel.isOn(.grokBuild), !isLoadingGrokBuild {
+                        Button("Turn Off") { viewModel.turnOffCLI(.grokBuild) }
+                    }
                 }
             }
         }
@@ -912,7 +936,7 @@ extension CLIProvidersSettingsView {
             isExpanded: $isCursorExpanded
         ) {
             VStack(alignment: .leading, spacing: 12) {
-                if viewModel.isCursorConnected {
+                if viewModel.directConnectedCLIProviders.contains(.cursor) {
                     HStack(spacing: 8) {
                         Button(action: { testCursorConnection() }) {
                             if isLoadingCursor {
@@ -928,8 +952,8 @@ extension CLIProvidersSettingsView {
 
                         Spacer()
 
-                        Button(action: { signOutFromCursor() }) {
-                            Text("Sign Out")
+                        Button(action: { disconnectCursor() }) {
+                            Text("Disconnect")
                                 .foregroundColor(.secondary)
                         }
                         .buttonStyle(CustomButtonStyle())
@@ -985,6 +1009,9 @@ extension CLIProvidersSettingsView {
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
+                    }
+                    if viewModel.isOn(.cursor), !isLoadingCursor {
+                        Button("Turn Off") { viewModel.turnOffCLI(.cursor) }
                     }
                 }
             }

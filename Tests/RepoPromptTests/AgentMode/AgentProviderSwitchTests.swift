@@ -3,6 +3,7 @@ import RepoPromptAgentRuntime
     import Combine
     import Darwin
     import Foundation
+    import os
     import RepoPromptACPProviders
     import RepoPromptAgentProviderContracts
     import RepoPromptAIContracts
@@ -16,6 +17,76 @@ import RepoPromptAgentRuntime
         private typealias Handover = AgentProviderHandover
         private let date = Date(timeIntervalSince1970: 1_700_000_000)
         private let sessionID = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
+
+        @AgentSessionActor
+        func testAttachedRefreshSkipsPromptWorkAcrossWindows() async throws {
+            var windows: [AgentComposerTestFixture] = []
+            defer { windows.forEach { $0.cleanUp() } }
+            for index in 0 ..< 35 {
+                let window = try await AgentComposerTestFixture(windowID: index + 1)
+                windows.append(window)
+                let vm = window.viewModel
+                window.session.selectedAgent = .codexExec
+                for _ in 1 ..< (index < 20 ? 9 : 8) {
+                    let session = AgentTabSession(tabID: UUID())
+                    session.selectedAgent = .codexExec
+                    vm.test_runtimeScope.installSession(session)
+                }
+                await vm.synchronizeRunPresentationAttachmentsAsync(previous: [:])
+            }
+            let observer = try XCTUnwrap(windows.first)
+            try observer.installPersistentWriter()
+            let vm = observer.viewModel
+            let session = observer.session
+            let links = vm.test_linkExecution
+            let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: session.tabID))
+            links.agentSessionLinkPublishPromptInventory(
+                AgentSessionLinkAutoWakeTests.inventory(observerSessionID: endpoint.sessionID, revision: 1, targetCount: 10),
+                to: endpoint
+            )
+            XCTAssertEqual(links.agentSessionLinkPromptContext(for: session)?.inventory.items.count, 10)
+
+            // Count only synchronous work under the actual presentation sink, never unrelated tasks.
+            let passes = OSAllocatedUnfairLock(initialState: [Int]())
+            await AgentModePrompts.Fragments.testQualifiedPrompt.withValue({ count in
+                passes.withLock { $0.append(count) }
+            }) {
+                var installed = 0
+                for window in windows {
+                    installed += window.viewModel.test_runtimeHost.w25_refreshAllSnapshotCaches().count
+                }
+                XCTAssertEqual(installed, 300)
+                XCTAssertEqual(passes.withLock { $0.count }, 0, "Full snapshot creation")
+                for window in windows {
+                    let host = window.viewModel.test_runtimeHost
+                    let scope = window.viewModel.test_runtimeScope
+                    for chat in scope.sessions.values {
+                        XCTAssertNotNil(scope.presentation.currentAttachment(for: chat))
+                        scope.presentation.setAgentRunActive(chat, isActive: true)
+                        XCTAssertNotNil(host.w25_cachedTabSnapshot(for: chat.tabID)?.activeAgentRunStartedAt)
+                        scope.presentation.requestUIRefresh(for: chat)
+                        scope.presentation.setAgentRunActive(chat, isActive: false)
+                    }
+                }
+                XCTAssertEqual(passes.withLock { $0.count }, 0, "Activity and refresh callbacks")
+
+                let host = vm.test_runtimeHost
+                host.w25_setOpenProviderSwitchPreviewTargetSync((session.tabID, .codexExec))
+                vm.test_runtimeScope.presentation.requestUIRefresh(for: session)
+                XCTAssertEqual(passes.withLock { $0 }, [MCPIntegrationHelper.repoPromptToolNames.union(["RepoPrompt__read_file"]).count])
+                host.w25_setOpenProviderSwitchPreviewTargetSync(nil)
+                vm.test_runtimeScope.presentation.requestUIRefresh(for: session)
+                XCTAssertEqual(passes.withLock { $0.count }, 1)
+                XCTAssertNil(host.w25_cachedProviderSwitchTab(for: session.tabID)?.instructionsForPreviewDestination)
+
+                let replacement = AgentTabSession(tabID: session.tabID)
+                replacement.selectedAgent = .codexExec
+                _ = host.w25_installSessionSync(replacement)
+                vm.test_runtimeScope.presentation.requestUIRefresh(for: session)
+                XCTAssertEqual(host.w25_cachedProviderSwitchTab(for: session.tabID)?.sessionObjectID, ObjectIdentifier(replacement))
+                XCTAssertEqual(passes.withLock { $0.count }, 1, "Neither replacement nor a late callback renders instructions")
+            }
+        }
 
         @AgentSessionActor
         func testNewChatInheritsQueuedPickEvenIfBindingsRefreshBeforeItLands() async throws {

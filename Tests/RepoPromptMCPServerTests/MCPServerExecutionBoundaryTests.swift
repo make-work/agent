@@ -26,6 +26,40 @@ final class MCPServerExecutionBoundaryTests: XCTestCase {
         }
     }
 
+    #if DEBUG
+        func testCancellationWhileWaitingForProviderEntryPreventsLateWrite() async throws {
+            let fixture = try await ServerExecutionFixture.make(tool: "prompt")
+            let host = fixture.runtime.domainHost
+            let barrier = ServerPublicationBarrier()
+            let parked = expectation(description: "host suspended before provider entry")
+            await host.debugSetBeforeProviderActivationForTesting { _, _, _ in
+                parked.fulfill()
+                await barrier.hold()
+            }
+            let request = Task { try await fixture.invoke() }
+            await fulfillment(of: [parked], timeout: 2)
+            request.cancel()
+            do {
+                _ = try await request.value
+                XCTFail("Cancelled request returned a result")
+            } catch {
+                XCTAssertTrue(error is CancellationError, "\(error)")
+            }
+            let active = await fixture.limiters.hasInFlightCalls()
+            XCTAssertFalse(active)
+            let snapshot = await host.snapshot()
+            XCTAssertEqual(snapshot.activeResourceAdmissionLeaseCount, 0)
+            XCTAssertEqual(snapshot.activeInvocationCount, 1)
+            await barrier.release()
+            let drained = await host.drain(timeout: .seconds(2))
+            XCTAssertFalse(drained.deadlineExpired)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.effectURL.path))
+            let events = await fixture.checks.snapshot()
+            XCTAssertFalse(events.contains("notify"))
+            await fixture.cleanup()
+        }
+    #endif
+
     func testCancellationWhileFormattingAbortsDeferredPublicationBeforeUnwind() async throws {
         let fixture = try await ServerExecutionFixture.make(tool: "read_file")
         let handoff = MCPToolPublicationHandoff()
@@ -299,6 +333,7 @@ private final class ServerExecutionFixture: @unchecked Sendable {
                 ),
                 effects: .init(),
                 codeStructureSettlementRegistry: .init(),
+                withdrawalBudget: .init(),
                 executionWatchdogEnvironment: .continuous(),
                 executionSink: NoopMCPToolExecutionEventSink(),
                 handlerPhaseRecorder: NoopMCPToolExecutionHandlerPhaseRecorderFactory().make(origin: .zero, now: { .zero }),

@@ -598,6 +598,7 @@ actor DomainWorkspaceContextAuthority {
         if let bootstrapTask {
             task = bootstrapTask
         } else {
+            metrics.record(.init(phase: .catalog, name: DomainRuntimeMetric.workspaceBootstrapBegin, dimensions: [:]))
             let persistence = persistence
             #if DEBUG
                 let beforePersistence = testBeforeBootstrapPersistence
@@ -664,6 +665,7 @@ actor DomainWorkspaceContextAuthority {
             revisions: nil,
             diagnostic: health.acceptsMutations ? nil : "runtime_bootstrap_degraded"
         )
+        metrics.record(.init(phase: .catalog, name: DomainRuntimeMetric.workspaceBootstrapEnd, dimensions: [:]))
     }
 
     /// Only pre-catalog folders may supply historical sidecars. A missing

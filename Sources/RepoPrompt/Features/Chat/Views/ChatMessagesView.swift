@@ -298,13 +298,37 @@ struct ChatMessagesView: View {
                         viewModel: viewModel,
                         isLatestMessage: message.id == latestMessageID,
                         actionPolicy: actionPolicy,
-                        oracleElapsedSeconds: oracleResult?.completedElapsedSeconds(for: message)
+                        oracleElapsedSeconds: oracleResult?.completedElapsedSeconds(for: message),
+                        editor: viewModel.editor(for: message.id, in: renderedSessionID)
                     )
                     .id(message.id)
                 }
             }
+            if actionPolicy.allowsMutatingActions, let renderedSessionID {
+                if renderedSessionID == (viewModel.sessionOperationErrorID ?? viewModel.currentSessionID), let error = viewModel.sessionOperationError {
+                    HStack {
+                        Text(verbatim: error)
+                        Button("Dismiss") { viewModel.setSessionOperationError(nil) }
+                    }
+                }
+                ForEach(viewModel.unmatchedEditors(in: renderedSessionID, rows: messages)) { editor in
+                    UnsentEdit(editor: editor)
+                }
+            }
             bottomTarget
             versionedBottomSentinel
+        }
+    }
+
+    private struct UnsentEdit: View {
+        @ObservedObject var editor: OracleViewModel.Editor
+
+        var body: some View {
+            if editor.isEditing, editor.submission == nil {
+                Text("Recovered text · Missing from the saved chat").font(.caption)
+                Text(verbatim: editor.text).textSelection(.enabled)
+                Button("Discard recovered text", action: editor.cancel)
+            }
         }
     }
 

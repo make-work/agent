@@ -10,6 +10,7 @@ import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptDomainRuntime
 @testable import RepoPromptMCPServer
+import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import RepoPromptShared
 import SwiftUI
@@ -526,9 +527,9 @@ extension AgentComposerSubmissionAttemptTests {
     }
 
     private func runningComposerWithReleasedClaim(
-        _ agent: AgentProviderKind
+        _ agent: AgentProviderKind, prompt: PromptViewModel? = nil
     ) async throws -> (AgentModeViewModel, AgentModeViewModel.TabSession, AgentComposerView) {
-        let vm = try await makeSendingViewModel()
+        let vm = try await makeSendingViewModel(prompt: prompt)
         let tabID = UUID()
         vm.test_setCurrentTabIDOverride(tabID)
         let session = await vm.session(for: tabID)
@@ -570,39 +571,103 @@ extension AgentComposerSubmissionAttemptTests {
     }
 
     func testHostedReturnSubmitsOnceDespiteReleasedClaimAndPreservesPendingDraft() async throws {
-        let (vm, session, composer) = try await runningComposerWithReleasedClaim(.claudeCode)
+        let start = ContinuousClock.now
+        var phase = "setup"
+        print("HOSTED_RETURN phase=\(phase)")
+        // XCTest runs teardown blocks in reverse registration order.
+        addTeardownBlock { print("HOSTED_RETURN fixture-teardown-end") }
+        do {
+            try await exerciseHostedReturn { step in
+                phase = step
+                print("HOSTED_RETURN phase=\(step) elapsed=\(start.duration(to: .now))")
+            }
+            print("HOSTED_RETURN body-complete")
+        } catch {
+            print("HOSTED_RETURN failed=\(phase) type=\(String(describing: type(of: error)))")
+            throw error
+        }
+    }
+
+    private func exerciseHostedReturn(_ mark: (String) -> Void) async throws {
+        // Without a prompt manager, the composer probes the machine for installed runtimes.
+        let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+        let settings = APISettingsViewModel(
+            aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false,
+            antigravityRuntimeInstalledProvider: { false }, antigravityCLIInstalledProvider: { false },
+            devinRuntimeInstalledProvider: { false }
+        )
+        settings.isClaudeCodeConnected = true
+        let prompt = PromptViewModel(
+            fileManager: WorkspaceFilesViewModel(), apiSettingsViewModel: settings, windowID: -1934,
+            settingsManager: WindowSettingsManager(windowID: -1934), refreshAvailableModelsOnInit: false
+        )
+        // The view model holds its prompt manager weakly.
+        addTeardownBlock { @MainActor in
+            prompt.cancelInitialModelRefreshForWindowClose()
+            settings.prepareForWindowClose()
+        }
+        mark("composer-setup")
+        let (vm, session, composer) = try await runningComposerWithReleasedClaim(.claudeCode, prompt: prompt)
+        addTeardownBlock { print("HOSTED_RETURN fixture-teardown-start") }
         let tabID = session.tabID
+        mark("editor-setup")
         let editor = try ResizableTextFieldHostingFixture(
             initialText: "", onReturn: composer.sendMessage,
             nativeEditor: composer.nativeComposerEditor, nativeEditorIdentity: tabID
         )
-        defer { editor.tearDown() }
+        defer {
+            let inFlight = session.liveProjectionMirror()?.isComposerSubmissionInFlight
+            print("HOSTED_RETURN editor-teardown-start pending=\(vm.ui.composer.pendingSubmissions.count) inFlight=\(String(describing: inFlight))")
+            editor.tearDown()
+            print("HOSTED_RETURN editor-teardown-end")
+        }
+        mark("first-input")
         editor.insertNativeText("Follow-up")
         XCTAssertTrue(editor.undoManager.canUndo)
         XCTAssertNotNil(vm.w25_tabSessionSnapshotsByTabID[tabID]?.activeComposerSubmitAttemptID)
+        mark("released-return")
         try editor.sendReturn()
         XCTAssertEqual(editor.textView.string, "")
         XCTAssertFalse(editor.undoManager.canUndo)
         XCTAssertEqual(vm.ui.composer.pendingSubmissions.values.map(\.text), ["Follow-up"])
 
         // A second Return before the first handoff settles must leave new typing alone.
+        mark("next-input")
         editor.insertNativeText("Next draft")
+        mark("pending-return")
         try editor.sendReturn()
         XCTAssertEqual(editor.textView.string, "Next draft")
         XCTAssertTrue(editor.undoManager.canUndo)
         XCTAssertEqual(vm.ui.composer.pendingSubmissions.count, 1)
-        try await AsyncTestWait.waitUntil("follow-up handed off") {
-            vm.ui.composer.pendingSubmissions.isEmpty && session.liveProjectionMirror()?.isComposerSubmissionInFlight == false
+
+        // Observe the real handoff without running the draft queue on the test's behalf.
+        let handedOff = expectation(description: "Pending submission cleared")
+        let observation = vm.ui.composer.$pendingSubmissions.first(where: \.isEmpty).sink { _ in handedOff.fulfill() }
+        defer { observation.cancel() }
+        mark("handoff-admission")
+        let sent = ContinuousClock.now
+        let (entered, retained) = await AgentSessionActor.run {
+            (ContinuousClock.now, vm.test_runtimeScope.messageDelivery.hasPending(for: ObjectIdentifier(session)))
         }
+        let resumed = ContinuousClock.now
+        mark("handoff-producer toSession=\(sent.duration(to: entered)) backToMain=\(entered.duration(to: resumed)) retained=\(retained)")
+        await fulfillment(of: [handedOff], timeout: 3)
+        mark("handoff-check")
+        XCTAssertTrue(vm.ui.composer.pendingSubmissions.isEmpty)
+        XCTAssertEqual(session.liveProjectionMirror()?.isComposerSubmissionInFlight, false)
         let steers = await AgentSessionActor.run { session.pendingClaudeSteeringInstructions.map(\.draftText) }
         XCTAssertEqual(steers, ["Follow-up"])
 
+        mark("session-refresh")
         _ = await vm.session(for: tabID)
+        mark("live-claim")
         let next = try await composerClaim(viewModel: vm, session: session, text: "Next draft")
         XCTAssertTrue(composer.isSubmissionPending)
+        mark("live-return")
         try editor.sendReturn()
         XCTAssertEqual(editor.textView.string, "Next draft")
         XCTAssertTrue(vm.ui.composer.pendingSubmissions.isEmpty)
+        mark("release-claim")
         _ = await vm.releaseComposerSubmitClaim(next)
     }
 
@@ -728,7 +793,9 @@ extension AgentComposerSubmissionAttemptTests {
         )
     }
 
-    private func makeSendingViewModel(codexController: (any CodexSessionControlling)? = nil) async throws -> AgentModeViewModel {
+    private func makeSendingViewModel(
+        codexController: (any CodexSessionControlling)? = nil, prompt: PromptViewModel? = nil
+    ) async throws -> AgentModeViewModel {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let viewModel = AgentModeViewModel(
@@ -737,7 +804,8 @@ extension AgentComposerSubmissionAttemptTests {
                 if let codexController { return codexController }
                 preconditionFailure("This test must not start Codex")
             },
-            headlessProviderFactory: { _, _ in UnsupportedHeadlessAgentProvider(reason: "test terminal") }
+            headlessProviderFactory: { _, _ in UnsupportedHeadlessAgentProvider(reason: "test terminal") },
+            testPromptManager: prompt
         )
         await viewModel.test_ensureRuntimeBootstrapped()
         addTeardownBlock {

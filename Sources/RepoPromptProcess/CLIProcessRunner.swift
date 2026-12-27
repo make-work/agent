@@ -275,6 +275,7 @@ package final class CLIProcessRunner: Sendable {
         additionalRemovedKeys: Set<String> = [],
         environmentFilter: CLIProcessConfiguration.EnvironmentFilter? = nil,
         cancelChildOnTaskCancellation: Bool = false,
+        validateBeforeSpawn: (@Sendable () throws -> Void)? = nil,
         onProcessStarted: (@Sendable (pid_t) async -> Void)? = nil,
         onProcessExited: (@Sendable (pid_t) async -> Void)? = nil
     ) async throws -> Result {
@@ -360,6 +361,8 @@ package final class CLIProcessRunner: Sendable {
             } else {
                 log("Launching \(resolvedCommand)")
             }
+            // Environment and executable resolution can suspend after the caller's check.
+            try validateBeforeSpawn?()
             let spawned: SpawnedProcess
             do {
                 spawned = try ProcessLauncher.spawn(

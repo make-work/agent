@@ -1355,8 +1355,7 @@ final class AgentModeRunService {
         restoreAllQueuedClaudeSteeringDrafts(tabID: tabID, session: session, strategy: .prependAlways)
         session.pendingClaudeSteeringInstructions.removeAll()
         let allUnwrittenACP = unwrittenInFlightACP + session.pendingACPSteeringInstructions
-        restoreLocalACPSteeringDrafts(allUnwrittenACP, tabID: tabID, session: session)
-        withdrawManagedACPSteering(allUnwrittenACP, session: session)
+        withdrawUnwrittenACPSteering(allUnwrittenACP, session: session)
         session.pendingACPSteeringInstructions.removeAll()
 
         let scheduled = takeScheduledACPFollowUps(session)

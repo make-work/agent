@@ -804,8 +804,14 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     vm.storeDraftText(for: session.tabID, "draft edited after detach")
                     vm.cancelProviderSwitchPreview()
                     XCTAssertTrue(vm.providerSwitchIsCompletingInBackground(session))
-                    await AgentSessionActor.run {
+                    try await AgentSessionActor.run {
                         XCTAssertNotNil(session.activeComposerSubmitAttempt)
+                        let host = vm.test_runtimeHost
+                        host.w25_refreshSnapshotCache(for: session)
+                        let cache = try XCTUnwrap(host.w25_cachedProviderSwitchTab(for: session.tabID))
+                        XCTAssertNil(cache.previewDestinationForInstructions)
+                        XCTAssertFalse(cache.instructionsForCurrentAgent.isEmpty)
+                        XCTAssertFalse(cache.provenanceForCurrentAgent.isEmpty)
                     }
                     if expires {
                         deadline.open()
@@ -3789,6 +3795,63 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     XCTAssertEqual(box.notices.snapshot.entries.count, 1, "Refitting must not acknowledge newly owed content")
                     XCTAssertNil(session.pendingHandoff.payload)
                 }
+            }
+        }
+
+        func testSameProviderPreviewRetainsOpeningProofOnAugmentationTimeout() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel
+                let session = fixture.sourceSession
+                // The augmentation gate runs only for ACP destinations.
+                await AgentSessionActor.run {
+                    session.selectedAgent = .openCode
+                    session.selectedModelRaw = "unknown-window"
+                }
+                let augmentation = SwitchGate()
+                let deadline = SwitchGate()
+                vm.test_afterProviderInputAugmentation = { await augmentation.wait() }
+                vm.test_providerSwitchDeadlineGates[.previewAugmentation] = { await deadline.wait() }
+                defer {
+                    augmentation.open()
+                    deadline.open()
+                    vm.test_afterProviderInputAugmentation = nil
+                }
+                let build = Task { await vm.openProviderSwitchPreview(agent: .openCode, model: "unknown-window", tabID: session.tabID) }
+                try await AsyncTestWait.waitUntil("same-provider augmentation suspended") { augmentation.entered }
+                let opening = try XCTUnwrap(vm.providerSwitchPreview)
+                XCTAssertTrue(opening.building)
+                XCTAssertNotEqual(vm.providerSwitchPreviewBlocker(opening), AgentSessionLinkSendFailure.providerHandoverNeedsReview.message)
+                deadline.open()
+                _ = await build.value
+                let expired = try XCTUnwrap(vm.providerSwitchPreview)
+                XCTAssertEqual(vm.providerSwitchPreviewBlocker(expired), AgentSessionLinkSendFailure.targetNotIdle.message)
+            }
+        }
+
+        func testSameProviderPreviewRejectsChangedLinkInstructionsAndMissingProof() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel
+                let session = fixture.sourceSession
+                let (agent, model) = await AgentSessionActor.run { (session.selectedAgent, session.selectedModelRaw) }
+                await vm.openProviderSwitchPreview(agent: agent, model: model, tabID: session.tabID)
+                let preview = try XCTUnwrap(vm.providerSwitchPreview)
+                let needsReview = AgentSessionLinkSendFailure.providerHandoverNeedsReview.message
+                XCTAssertNotEqual(vm.providerSwitchPreviewBlocker(preview), needsReview)
+                let host = vm.runtimeHost
+                XCTAssertEqual(host.w25_cachedProviderSwitchTab(for: session.tabID)?.instructionsForPreviewDestination, preview.instructions)
+
+                _ = try await summaryMonitorContext(fixture)
+                await host.w25_refreshSnapshotCache(for: session)
+                let changed = try XCTUnwrap(host.w25_cachedProviderSwitchTab(for: session.tabID)?.instructionsForPreviewDestination)
+                XCTAssertNotEqual(changed, preview.instructions)
+                XCTAssertEqual(vm.providerSwitchPreviewBlocker(preview), needsReview)
+
+                vm.cancelProviderSwitchPreview()
+                await host.w25_refreshSnapshotCache(for: session)
+                let closed = try XCTUnwrap(host.w25_cachedProviderSwitchTab(for: session.tabID))
+                XCTAssertNil(closed.instructionsForPreviewDestination)
+                XCTAssertTrue(closed.instructionsForCurrentAgent.isEmpty)
+                XCTAssertEqual(vm.providerSwitchPreviewBlocker(preview), needsReview)
             }
         }
 
@@ -8400,6 +8463,11 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 XCTAssertEqual(reloaded.activeAgentSessionID, sessionID)
                 XCTAssertEqual(reloaded.pendingHandoff.providerSwitchDelivery, .sending)
                 XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(reloaded))
+                reopenedHost.w25_refreshSnapshotCache(for: reloaded)
+                let cache = reopenedHost.w25_cachedProviderSwitchTab(for: reloaded.tabID)
+                XCTAssertEqual(cache?.sessionObjectID, ObjectIdentifier(reloaded))
+                XCTAssertEqual(cache?.instructionsForCurrentAgent.isEmpty, false)
+                XCTAssertEqual(cache?.provenanceForCurrentAgent.isEmpty, false)
 
                 // 1. Silent replay is blocked.
                 guard case .failure(.providerSwitchUnconfirmed) = await links.providerSwitchSendAdmission(

@@ -679,16 +679,31 @@ extension AgentSessionRuntimeHost {
         )
     }
 
-    func w25_makeProviderSwitchTabCache(_ session: AgentTabSession) -> W25ProviderSwitchTabCache {
+    func w25_makeProviderSwitchTabCache(_ session: AgentTabSession, openingInstructions: [String]? = nil) -> W25ProviderSwitchTabCache {
         let hasPendingDelivery = session.pendingHandoff.providerSwitchDelivery != nil
         let sessionSnapshot = scope.handoff.captureProviderSwitchSessionSnapshot(for: session)
-        let instructions = scope.linkExecution?.providerSwitchInstructionStrings(session, destination: session.selectedAgent) ?? []
-        let provenance = scope.linkExecution?.providerSwitchInstructionStrings(session, destination: session.selectedAgent, includeOwedContent: false) ?? []
         let (ownerProbe, previewTarget) = w25SnapshotCache.withLock {
             ($0.providerSwitchExactOwnerProbe, $0.openProviderSwitchPreviewTarget)
         }
         let isExactOwner = hasPendingDelivery && (ownerProbe?(session) == true)
         let previewDestination = previewTarget?.tabID == session.tabID ? previewTarget?.destination : nil
+        // A delivery or mutation can outlive its sheet. Ordinary presentation events need
+        // only metadata, and a visible preview already renders its own destination below.
+        let mutation = scope.handoff.providerSwitchMutation
+        let needsCurrent = hasPendingDelivery || (
+            mutation?.tabID == session.tabID
+                && mutation?.sessionObjectID == ObjectIdentifier(session)
+                && mutation?.binding == session.currentRestorationBindingToken
+        )
+        let links = scope.linkExecution
+        var instructions = openingInstructions ?? []
+        var provenance: [String] = []
+        if needsCurrent, let links {
+            instructions = links.providerSwitchInstructionStrings(session, destination: session.selectedAgent)
+            provenance = links.providerSwitchInstructionStrings(session, destination: session.selectedAgent, includeOwedContent: false)
+        } else if previewDestination == nil, openingInstructions == nil {
+            links?.refreshProviderSwitchNoticeBaseline(session)
+        }
         let instructionsForPreview = previewDestination.flatMap { dest in
             scope.linkExecution?.providerSwitchInstructionStrings(session, destination: dest)
         }
@@ -729,14 +744,14 @@ extension AgentSessionRuntimeHost {
         )
     }
 
-    func w25_refreshSnapshotCache(for session: AgentTabSession) {
+    func w25_refreshSnapshotCache(for session: AgentTabSession, openingInstructions: [String]? = nil) {
         let tabID = session.tabID
         // A queued refresh can outlive its session. Only scope changes remove cached membership.
         guard scope.sessions[tabID] === session else { return }
         let snapshot = w25_makeTabSessionSnapshot(session)
         let interaction = w25_makeTabInteractionSnapshot(session)
         let payloads = session.ephemeralToolResultPayloadByItemID
-        let providerSwitch = w25_makeProviderSwitchTabCache(session)
+        let providerSwitch = w25_makeProviderSwitchTabCache(session, openingInstructions: openingInstructions)
         let routeToolSupport = effectiveWorkflowRouteToolSupport
         let pending = w25PendingUpdatesSync(for: session)
         w25SnapshotCache.withLock { cache in

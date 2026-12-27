@@ -210,12 +210,14 @@ package struct AgentACPSteeringManagedContext {
     package let attributedItemID: UUID
     package let endpoint: DomainAgentSessionLinkEndpointIdentity
     package let attribution: AgentCrossSessionAttribution?
+    package let externalInputOrigin: AgentExternalInputMetadata.Origin?
 
     package init(
         sink: AgentSessionLinkManagedSteerSink,
         attributedItemID: UUID,
         endpoint: DomainAgentSessionLinkEndpointIdentity,
         attribution: AgentCrossSessionAttribution?,
+        externalInputOrigin: AgentExternalInputMetadata.Origin? = nil,
         liveness: AgentSessionLinkSendLivenessProbe? = nil
     ) {
         self.sink = sink
@@ -223,6 +225,7 @@ package struct AgentACPSteeringManagedContext {
         self.attributedItemID = attributedItemID
         self.endpoint = endpoint
         self.attribution = attribution
+        self.externalInputOrigin = externalInputOrigin
     }
 
     package init(

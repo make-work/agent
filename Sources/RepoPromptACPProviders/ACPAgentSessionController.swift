@@ -27,8 +27,10 @@ package actor ACPAgentSessionController {
         }
 
         private let state: OSAllocatedUnfairLock<ReceiptState>
+        let requiresNoPendingPermission: Bool
 
-        package init(onWritten: (@Sendable () -> Void)? = nil) {
+        package init(requiresNoPendingPermission: Bool = false, onWritten: (@Sendable () -> Void)? = nil) {
+            self.requiresNoPendingPermission = requiresNoPendingPermission
             state = OSAllocatedUnfairLock(initialState: ReceiptState(onWritten: onWritten))
         }
 
@@ -53,6 +55,11 @@ package actor ACPAgentSessionController {
                 current.admission = .admitted
                 return true
             }
+        }
+
+        /// Once admitted, the controller can write independently of a concurrent save.
+        package var hasWriteAdmission: Bool {
+            state.withLock { $0.admission == .admitted }
         }
 
         package var isRevokedBeforeWrite: Bool {

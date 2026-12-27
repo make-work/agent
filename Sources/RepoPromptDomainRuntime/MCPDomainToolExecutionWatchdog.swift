@@ -41,6 +41,7 @@ package enum MCPToolExecutionWatchdogError: Error, Equatable, Sendable {
     case admissionEnvelopeExpired
     case executionTimedOut(settlement: MCPToolExecutionSettlement)
     case executionDetached
+    case executionNotStarted
     case cleanupUnresponsive
 }
 
@@ -83,6 +84,70 @@ package struct MCPToolExecutionWatchdogEnvironment: Sendable {
                 try await Task.sleep(for: duration)
             }
         )
+    }
+}
+
+/// Only calls that have never entered their binding can safely lose their permit
+/// while the host is still unwinding. The budget lock serializes these short
+/// transitions with reservation and release, never the operation itself.
+package final class MCPToolProviderAdmission: @unchecked Sendable {
+    package final class Budget: @unchecked Sendable {
+        fileprivate let lock = NSLock()
+        fileprivate var counts: [UUID: Int] = [:]
+
+        package init() {}
+
+        package func count(for connectionID: UUID) -> Int {
+            lock.withLock { counts[connectionID] ?? 0 }
+        }
+    }
+
+    private enum State {
+        case pending, entered, revoked, withdrawn
+    }
+    private let budget: Budget
+    private let connectionID: UUID
+    private var state = State.pending
+    private var returned = false
+
+    package init(budget: Budget, connectionID: UUID) {
+        self.budget = budget
+        self.connectionID = connectionID
+    }
+
+    package func claim() throws {
+        try budget.lock.withLock {
+            guard state == .pending, !returned, !Task.isCancelled else { throw CancellationError() }
+            state = .entered
+        }
+    }
+
+    func revoke() {
+        budget.lock.withLock {
+            if state == .pending { state = .revoked }
+        }
+    }
+
+    func withdraw() -> Bool {
+        budget.lock.withLock {
+            guard state == .revoked else { return false }
+            // Completion may have raced the grace timer. OperationState owns delivery.
+            if returned { return true }
+            let count = budget.counts[connectionID] ?? 0
+            guard count < 4 else { return false }
+            budget.counts[connectionID] = count + 1
+            state = .withdrawn
+            return true
+        }
+    }
+
+    func operationReturned() {
+        budget.lock.withLock {
+            guard !returned else { return }
+            returned = true
+            guard state == .withdrawn, let count = budget.counts[connectionID] else { return }
+            budget.counts[connectionID] = count > 1 ? count - 1 : nil
+        }
     }
 }
 
@@ -255,6 +320,7 @@ package enum MCPToolExecutionWatchdog {
         cleanupNotAfter: Duration? = nil,
         cleanupDisposition: MCPToolExecutionCleanupDisposition = .forceDisconnect,
         settlementSlot: MCPCodeStructureSettlementRegistry.Slot? = nil,
+        providerAdmission: MCPToolProviderAdmission? = nil,
         environment: MCPToolExecutionWatchdogEnvironment = .continuous(),
         onEvent: @escaping @Sendable (MCPToolExecutionWatchdogEvent) async -> Void = { _ in },
         onSynchronousSettlement: @escaping @Sendable (MCPToolExecutionSettlement) async -> Void = { _ in },
@@ -294,6 +360,7 @@ package enum MCPToolExecutionWatchdog {
             // A caller may begin work before watchdog installation; its recorded completion
             // instant remains authoritative even when Task.value is observed later.
             let completionTime = operationCompletionInstant() ?? environment.now()
+            providerAdmission?.operationReturned()
             let box = ResultBox(result: result, completionTime: completionTime)
             if let settlementSlot {
                 let operationSettlement = settlement(for: box)
@@ -418,6 +485,7 @@ package enum MCPToolExecutionWatchdog {
                     }
                     guard !deadlineDidExpire else { continue }
                     deadlineDidExpire = true
+                    providerAdmission?.revoke()
                     operationTask.cancel()
                     await environment.beforeCleanupGraceTaskRegistration()
                     let cancellationStart = environment.now()
@@ -496,7 +564,8 @@ package enum MCPToolExecutionWatchdog {
                         }
                     }
 
-                    switch cleanupDisposition {
+                    let withdrawn = providerAdmission?.withdraw() == true
+                    switch withdrawn ? .detachAndSettle : cleanupDisposition {
                     case .forceDisconnect:
                         let completed = operationState?.forceDisconnect()
                         tasks.cancelAll()
@@ -521,6 +590,7 @@ package enum MCPToolExecutionWatchdog {
                                 operationSettlement,
                                 cancellationRequested: true
                             ))
+                            if withdrawn { throw MCPToolExecutionWatchdogError.executionNotStarted }
                             throw MCPToolExecutionWatchdogError.executionTimedOut(
                                 settlement: operationSettlement
                             )
@@ -533,7 +603,9 @@ package enum MCPToolExecutionWatchdog {
                             }
                             tasks.cancelAll()
                             continuation.finish()
-                            throw MCPToolExecutionWatchdogError.executionDetached
+                            throw withdrawn
+                                ? MCPToolExecutionWatchdogError.executionNotStarted
+                                : MCPToolExecutionWatchdogError.executionDetached
                         }
                     }
                 }
@@ -542,6 +614,7 @@ package enum MCPToolExecutionWatchdog {
             tasks.cancelAll()
             throw CancellationError()
         } onCancel: {
+            providerAdmission?.revoke()
             Task {
                 await onEvent(.cancellationRequested(origin: .requestCancellation))
             }

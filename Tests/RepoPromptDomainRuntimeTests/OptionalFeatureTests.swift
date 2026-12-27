@@ -29,19 +29,26 @@ final class OptionalFeatureTests: XCTestCase {
     }
 
     func testRefusalNamesTheFeatureAndWhereToTurnItOn() throws {
-        let snapshot = OptionalFeatureSnapshot(stored: [.history: false, .openRouter: false])
+        let snapshot = OptionalFeatureSnapshot(stored: [.history: false])
         XCTAssertNil(snapshot.refusal(for: .cursor))
         XCTAssertEqual(
             snapshot.refusal(for: .history),
             "Session history is turned off. Turn it on in Settings → Experimental."
         )
 
-        let refusal = try XCTUnwrap(snapshot.refusal(for: .openRouter))
-        XCTAssertEqual(
-            refusal,
-            "OpenRouter is turned off. Turn it on in Settings → Experimental, or choose another model."
-        )
-        XCTAssertEqual(AIProviderError.providerDisabled(detail: refusal).localizedDescription, refusal)
+        let destinations: [OptionalFeature: String] = [
+            .openCode: "CLI Providers", .cursor: "CLI Providers", .devin: "CLI Providers", .grokBuild: "CLI Providers",
+            .compatibleBackends: "CLI Providers → Claude Code–Compatible Backends",
+            .openRouter: "OpenRouter", .customEndpoint: "Custom API", .azure: "API Providers",
+            .otherHTTP: "API Providers → Other API providers"
+        ]
+        XCTAssertEqual(Set(destinations.keys), Set(OptionalFeature.allCases.filter(\.isProvider)))
+        for (feature, page) in destinations {
+            let disabled = OptionalFeatureSnapshot(stored: [feature: false])
+            let refusal = try XCTUnwrap(disabled.refusal(for: feature))
+            XCTAssertEqual(refusal, "\(feature.name) is turned off. Enable it in Settings → \(page) or choose another model.")
+            XCTAssertEqual(AIProviderError.providerDisabled(detail: refusal).localizedDescription, refusal)
+        }
     }
 
     func testAgentsAndModelProvidersShareOneSwitchPerProvider() {
@@ -51,6 +58,9 @@ final class OptionalFeatureTests: XCTestCase {
         ]
         for (agent, provider) in pairs {
             XCTAssertEqual(agent.optionalFeature, provider.optionalFeature, agent.rawValue)
+        }
+        for provider in [AIProviderType.ollama, .deepseek, .fireworks, .grok, .groq, .zAI] {
+            XCTAssertEqual(provider.optionalFeature, .otherHTTP)
         }
         // The Grok HTTP API and the Grok Build agent are separate switches.
         XCTAssertNotEqual(AIProviderType.grok.optionalFeature, AIProviderType.grokBuild.optionalFeature)

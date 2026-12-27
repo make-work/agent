@@ -7,7 +7,10 @@ final class StartupPhaseLogTests: XCTestCase {
         private let lock = NSLock()
         private let ticks: [TimeInterval]
         private var tickIndex = 0
-        private(set) var emissions: [String] = []
+        private var recorded: [String] = []
+        var emissions: [String] {
+            lock.withLock { recorded }
+        }
 
         init(ticks: [TimeInterval]) {
             self.ticks = ticks
@@ -30,7 +33,7 @@ final class StartupPhaseLogTests: XCTestCase {
         func events(_ field: String, phase: String = "windowLifecycle") -> [[String: Int]] {
             lock.lock()
             defer { lock.unlock() }
-            return emissions.compactMap { line in
+            return recorded.compactMap { line in
                 guard line.hasPrefix("phase=\(phase) ") else { return nil }
                 var fields: [String: Int] = [:]
                 for part in line.split(separator: " ") {
@@ -50,7 +53,7 @@ final class StartupPhaseLogTests: XCTestCase {
 
         func emit(_ message: String) {
             lock.lock()
-            emissions.append(message)
+            recorded.append(message)
             lock.unlock()
         }
     }
@@ -340,6 +343,25 @@ final class StartupPhaseLogTests: XCTestCase {
                 "phase=appInit boundary=end elapsed_ms=31000 span_ms=1600"
             ]
         )
+    }
+
+    func testOnceKeepsTheCallTimeAndEmitsEachBoundaryOnceOffMain() {
+        let recorder = Recorder(ticks: [2, 5, 9])
+        StartupPhaseLog.installForTesting(.init(uptime: { recorder.uptime() }, processStartUptime: 0, emit: {
+            XCTAssertFalse(Thread.isMainThread)
+            recorder.emit($0)
+        }))
+        XCTAssertTrue(StartupPhaseLog.once(.bridgeSubscribe, .begin, window: 3))
+        XCTAssertFalse(StartupPhaseLog.once(.bridgeSubscribe, .begin, window: 4))
+        XCTAssertTrue(StartupPhaseLog.once(.bridgeSubscribe, .end, window: 3))
+        XCTAssertTrue(StartupPhaseLog.once(.firstComposerAppear, window: 4))
+        XCTAssertFalse(StartupPhaseLog.once(.firstComposerAppear, window: 3))
+        StartupPhaseLog.drainOnceForTesting()
+        XCTAssertEqual(recorder.emissions, [
+            "phase=bridgeSubscribe boundary=begin window=3 elapsed_ms=2000",
+            "phase=bridgeSubscribe boundary=end window=3 elapsed_ms=5000 span_ms=3000",
+            "phase=firstComposerAppear boundary=event window=4 elapsed_ms=9000"
+        ])
     }
 
     /// Phase names are fixed enum raw values -- letters only -- so no call site can

@@ -1,5 +1,7 @@
 import AppKit
 import QuartzCore
+import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 @testable import RepoPromptApp
 import SwiftUI
 import XCTest
@@ -222,6 +224,23 @@ final class AgentRowActivityArcVisibilityTests: XCTestCase {
 /// indeterminate progress indicator while nothing is running.
 @MainActor
 final class AgentReservedIndicatorSlotTests: XCTestCase {
+    func testAntigravityReplyDoesNotImplyThinkingOrCompletion() {
+        var run = AgentRunInteractionUISnapshot.empty
+        run.currentTabID = UUID()
+        run.runState = .running
+        run.selectedAgent = .antigravity
+        run.runningStatusText = "Thinking…"
+        let reply = AgentTranscriptPresentationSnapshot(tabID: run.currentTabID, workingRows: [.assistant("Answer", isStreaming: true)])
+        XCTAssertEqual(run.runningIndicatorText(in: reply), "Antigravity turn still open")
+        XCTAssertEqual(run.runningIndicatorText(in: .empty), "Thinking…")
+        run.runningStatusText = "Connecting…"
+        XCTAssertEqual(run.runningIndicatorText(in: reply), "Connecting…")
+        run.runningStatusText = nil
+        XCTAssertEqual(run.runningIndicatorText(in: reply), "Antigravity turn still open")
+        run.selectedAgent = .claudeCode
+        XCTAssertEqual(run.runningIndicatorText(in: reply), "Thinking…")
+    }
+
     func testHiddenSlotBuildsNoProgressIndicatorAndKeepsItsReservedHeight() {
         let hidden = hostSlot(isShown: false)
         let shown = hostSlot(isShown: true)

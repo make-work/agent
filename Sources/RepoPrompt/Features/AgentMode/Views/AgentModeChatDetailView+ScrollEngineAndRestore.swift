@@ -72,7 +72,7 @@ extension AgentTranscriptPaneView {
     var runningIndicator: some View {
         HStack(spacing: 6) {
             AgentRowActivityArc()
-            Text(runInteractionSnapshot.runningStatusText ?? "Thinking…")
+            Text(runInteractionSnapshot.runningIndicatorText(in: transcriptPresentation))
                 .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
                 .foregroundColor(.secondary)
                 .lineLimit(1)

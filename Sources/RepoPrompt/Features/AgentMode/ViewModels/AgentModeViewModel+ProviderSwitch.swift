@@ -514,7 +514,7 @@ extension AgentModeViewModel {
         {
             cachedInstructions == preview.instructions
         } else if cache.sessionSnapshot.sourceAgent == preview.destination {
-            cache.instructionsForCurrentAgent == preview.instructions
+            !cache.instructionsForCurrentAgent.isEmpty && cache.instructionsForCurrentAgent == preview.instructions
         } else {
             true
         }

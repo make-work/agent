@@ -141,13 +141,10 @@ extension CLIProvidersSettingsView {
     }
 
     func testCompatibleBackend(_ backendID: ClaudeCodeCompatibleBackendID) {
-        guard !testingCompatibleBackends.contains(backendID) else { return }
-        testingCompatibleBackends.insert(backendID)
-        Task {
+        guard testingCompatibleBackends[backendID] == nil else { return }
+        testingCompatibleBackends[backendID] = Task {
+            defer { testingCompatibleBackends[backendID] = nil }
             _ = await viewModel.testCompatibleBackendConnection(backendID)
-            await MainActor.run {
-                testingCompatibleBackends.remove(backendID)
-            }
         }
     }
 
@@ -414,9 +411,9 @@ extension CLIProvidersSettingsView {
         showAlert = true
     }
 
-    func signOutFromOpenCode() {
+    func disconnectOpenCode() {
         viewModel.disconnectOpenCode()
-        alertMessage = "Signed out from OpenCode CLI"
+        alertMessage = "Disconnected from OpenCode CLI"
         showOpenCodeTraceDump = false
         showAlert = true
         onAPIKeyUpdated?()
@@ -466,9 +463,9 @@ extension CLIProvidersSettingsView {
         showAlert = true
     }
 
-    func signOutFromCursor() {
+    func disconnectCursor() {
         viewModel.disconnectCursor()
-        alertMessage = "Signed out from Cursor CLI"
+        alertMessage = "Disconnected from Cursor CLI"
         showCursorTraceDump = false
         showAlert = true
         onAPIKeyUpdated?()
@@ -499,9 +496,9 @@ extension CLIProvidersSettingsView {
         }
     }
 
-    func signOutFromGrokBuild() {
+    func disconnectGrokBuild() {
         viewModel.disconnectGrokBuild()
-        alertMessage = "Signed out from Grok Build"
+        alertMessage = "Disconnected from Grok Build"
         showGrokBuildTraceDump = false
         showAlert = true
         onAPIKeyUpdated?()

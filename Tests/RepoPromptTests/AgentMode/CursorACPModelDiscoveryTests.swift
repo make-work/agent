@@ -165,6 +165,8 @@ final class CursorACPModelDiscoveryTests: XCTestCase {
         XCTAssertFalse(viewModel.isDiscoveringCursorModels)
         XCTAssertEqual(viewModel.cursorModelDiscoveryMessage, "1 models advertised.")
         viewModel.refreshCursorModels()
+        let wasOn = viewModel.isOn(.cursor)
+        defer { viewModel.featureSettings.setFeatures([.cursor: wasOn]) }
         viewModel.disconnectCursor()
         XCTAssertFalse(viewModel.isDiscoveringCursorModels)
         XCTAssertNil(viewModel.cursorModelDiscoveryMessage)

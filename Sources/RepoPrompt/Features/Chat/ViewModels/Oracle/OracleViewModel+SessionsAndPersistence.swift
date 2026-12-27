@@ -50,6 +50,8 @@ extension OracleViewModel {
         do {
             var target = session.fileURL
             if target == nil, let id = session.workspaceID, let workspace = workspaceManager.workspace(withID: id) {
+                // A first save that claimed publication before close may still be writing its file.
+                await ChatDataService.drainFileSaveQueue()
                 target = try await chatData.oracleSession(id: session.id, workspace: workspace)?.fileURL
             }
             if let target, invalidateDeletedSnapshot.isCurrent() {
@@ -154,11 +156,10 @@ extension OracleViewModel {
     }
 
     @MainActor
-    func handleActiveComposeTabChanged(tabID: UUID?) async {
+    func handleActiveComposeTabChanged(tabID: UUID?, userInitiated: Bool = false) async {
         refreshSessionLists()
-        guard !isSwitchingTabsForSession else { return }
-        guard tabID != nil else { return }
-        _ = await ensureActiveSessionForCurrentTab(createIfMissing: true, fromPresentation: true)
+        guard !isSwitchingTabsForSession, let tabID, tabID == promptViewModel.activeComposeTabID else { return }
+        _ = await ensureActiveSessionForCurrentTab(createIfMissing: true, fromPresentation: !userInitiated)
     }
 
     @MainActor
@@ -169,8 +170,9 @@ extension OracleViewModel {
         if let activeID = workspaceManager.activeChatSessionID(forTabID: tabID),
            sessions.contains(where: { $0.id == activeID })
         {
+            if fromPresentation, activeID == currentSessionID { return activeID }
             await switchToSession(activeID, setActiveForTab: false)
-            return activeID
+            return currentSessionID == activeID ? activeID : nil
         }
 
         if let candidate = sessions(forTabID: tabID)
@@ -178,6 +180,7 @@ extension OracleViewModel {
             .first
         {
             workspaceManager.setActiveChatSessionID(candidate.id, forTabID: tabID)
+            if fromPresentation, candidate.id == currentSessionID { return candidate.id }
             await switchToSession(candidate.id, setActiveForTab: false)
             return candidate.id
         }
@@ -231,51 +234,54 @@ extension OracleViewModel {
             return tabID
         }
 
-        guard let newTab = await promptViewModel.createBackgroundComposeTab(
-            strategy: .blank,
-            name: session.name
-        ) else { return nil }
-
-        // The tab already exists: link it even if the lane expired meanwhile, rather than leave an
-        // unlinked tab behind. Callers re-check the lane before any further work.
-        var updatedTab = newTab
-        updatedTab.selection = StoredSelection(
-            selectedPaths: session.selectedFilePaths,
-            slices: [:],
-            codemapAutoEnabled: true
-        )
-        // Note: Chat session prompt IDs are managed separately from compose tab meta prompts.
-        // Don't write session.selectedPromptIDs into tab.selectedMetaPromptIDs as they are
-        // different concepts (chat prompts vs copy/clipboard meta prompts).
-        updatedTab.activeSubView = nil
-        workspaceManager.updateComposeTabStoredOnly(updatedTab)
-
-        if let idx = sessions.firstIndex(where: { $0.id == session.id }) {
-            sessions[idx].composeTabID = updatedTab.id
-            refreshSessionLists()
-            let sessionToSave = sessions[idx]
-            scheduleTrackedAutosave(for: sessionToSave) { [weak self] in
-                guard let self else { return }
-                _ = try? await autosaveSession(sessionToSave)
-            }
+        guard let workspaceID = workspaceManager.activeWorkspaceID,
+              session.workspaceID == nil || session.workspaceID == workspaceID else { return nil }
+        // An in-flight reply needs a registered destination for the writer to attest the move.
+        // Otherwise a failed assignment can veto creation before the tab appears.
+        let registerFirst = OracleHistoryAdmission.shared.activeTurn(for: session.id) != nil
+        func link(_ tab: ComposeTabState) async -> Bool {
+            guard let current = sessions.first(where: { $0.id == session.id }),
+                  current.composeTabID == session.composeTabID, current.workspaceID == session.workspaceID else { return false }
+            return await assignSession(session.id, toTabID: tab.id, setActiveForTab: false)
         }
+        guard let newTab = await promptViewModel.createBackgroundComposeTab(
+            strategy: .blank, name: session.name, onCreated: registerFirst ? nil : link
+        ) else { return nil }
+        if registerFirst, await !link(newTab) { return nil }
 
-        return updatedTab.id
+        // A registered tab may have been edited or claimed while the assignment was saving.
+        guard workspaceManager.activeWorkspaceID == workspaceID,
+              var tab = workspaceManager.composeTab(for: .init(workspaceID: workspaceID, tabID: newTab.id)),
+              tab.activeAgentSessionID == newTab.activeAgentSessionID,
+              tab.activeChatSessionID == nil || tab.activeChatSessionID == session.id else { return nil }
+        if tab.selection == newTab.selection {
+            tab.selection = StoredSelection(selectedPaths: session.selectedFilePaths, slices: [:], codemapAutoEnabled: true)
+            guard workspaceManager.updateComposeTabStoredOnly(tab, inWorkspaceID: workspaceID) else { return nil }
+        }
+        return tab.id
     }
 
     @MainActor
-    func assignSession(_ sessionID: UUID, toTabID tabID: UUID, setActiveForTab: Bool) async {
-        guard let idx = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
-        sessions[idx].composeTabID = tabID
+    @discardableResult
+    func assignSession(_ sessionID: UUID, toTabID tabID: UUID, setActiveForTab: Bool) async -> Bool {
+        guard let idx = sessions.firstIndex(where: { $0.id == sessionID }) else { return false }
+        let observed = sessions[idx]
+        var proposal = observed
+        proposal.composeTabID = tabID
+        // A new chat has no disk owner yet. Keep its first write ordered with queued input.
+        if observed.fileURL == nil { sessions[idx] = proposal }
+        scheduleMetadataSave(for: proposal, observed: observed)
+        if observed.fileURL != nil {
+            guard let workspaceID = observed.workspaceID else { return false }
+            await drainTrackedAutosaves(for: workspaceID, sessionID: sessionID)
+            guard workspaceManager.activeWorkspaceID == workspaceID,
+                  sessions.contains(where: { $0.id == sessionID && $0.composeTabID == tabID }) else { return false }
+        }
         refreshSessionLists()
         if setActiveForTab {
             workspaceManager.setActiveChatSessionID(sessionID, forTabID: tabID)
         }
-        let sessionToSave = sessions[idx]
-        scheduleTrackedAutosave(for: sessionToSave) { [weak self] in
-            guard let self else { return }
-            _ = try? await autosaveSession(sessionToSave)
-        }
+        return true
     }
 
     // MARK: - Workspace Switch Handling
@@ -570,6 +576,8 @@ extension OracleViewModel {
         fromPresentation: Bool = false
     ) async -> UUID? {
         _ = fromPresentation
+        // An older switch could finish while we look for a reusable blank chat.
+        if activateInUI { invalidatePendingSessionSwitch() }
         if let activeWorkspace = workspaceManager.activeWorkspace,
            workspaceID == nil || workspaceID == activeWorkspace.id
         {
@@ -726,8 +734,7 @@ extension OracleViewModel {
 
             // Persist the clone and capture the file URL so the stub can resolve it later
             do {
-                let url = try await autosaveSession(cloned)
-                cloned.fileURL = url
+                cloned = try await autosaveSession(cloned)
             } catch {
                 print("[OracleVM] Warning: failed to persist cloned session \(clonedID): \(error)")
                 continue
@@ -747,17 +754,16 @@ extension OracleViewModel {
 
     /// Forks the current chat session from the specified message ID.
     @MainActor
-    func forkChatSession(from messageId: UUID) async {
-        guard let originalSession = currentSession else {
-            print("Error: No current session to fork from.")
-            return
-        }
+    @discardableResult
+    func forkChatSession(from messageId: UUID, in sessionID: UUID) async -> UUID? {
+        let generation = sessionSwitchGeneration
+        guard isCurrentEditTarget(sessionID, generation: generation), let originalSession = currentSession,
+              OracleHistoryAdmission.shared.activeTurn(for: sessionID)?.edit == nil else { return nil }
 
         // Find the index of the message to fork from
         let liveMessages = messageStore[originalSession.id] ?? messages
         guard let forkMessageIndex = liveMessages.firstIndex(where: { $0.id == messageId }) else {
-            print("Error: Could not find the message to fork from in the current session.")
-            return
+            return nil
         }
 
         // Ensure the original session is saved before forking
@@ -768,23 +774,17 @@ extension OracleViewModel {
             // Continue anyway, but log the warning
         }
 
-        // Create the list of messages for the new session (up to and including the fork point)
-        let messagesToCopy = Array(liveMessages.prefix(through: forkMessageIndex)).map { msg in
-            StoredMessage(
-                id: msg.id,
-                isUser: msg.isUser,
-                rawText: msg.content,
-                timestamp: Date(),
-                sequenceIndex: msg.sequenceIndex,
-                allowedFilePaths: msg.allowedFilePaths.isEmpty ? nil : msg.allowedFilePaths,
-                fileAttachments: msg.fileAttachments.isEmpty ? nil : msg.fileAttachments,
-                promptTokens: msg.promptTokens,
-                completionTokens: msg.completionTokens,
-                cost: msg.cost,
-                modelName: msg.modelName
-            )
-        }
+        guard isCurrentEditTarget(sessionID, generation: generation) else { return nil }
+        var newSession = makeFork(of: originalSession)
+        newSession.messages = liveMessages.prefix(through: forkMessageIndex).map(Self.storedMessage)
+        sessions.append(newSession)
+        await switchToSession(newSession.id)
+        guard isCurrentEditTarget(newSession.id, generation: generation + 1) else { return nil }
+        autosaveChatHistory()
+        return newSession.id
+    }
 
+    func makeFork(of originalSession: ChatSession) -> ChatSession {
         // Determine a unique name for the forked session
         // First, extract the base name by removing any existing fork indicators
         let baseName: String
@@ -819,32 +819,31 @@ extension OracleViewModel {
         let newName = nextForkCount == 1 ? "\(baseName) (Forked)" : "\(baseName) (Forked \(nextForkCount))"
 
         // Create the new forked session
-        let newSession = ChatSession(
+        return ChatSession(
             id: UUID(), // New unique ID
             workspaceID: originalSession.workspaceID,
             composeTabID: originalSession.composeTabID,
             name: newName,
             savedAt: Date(), // Will be updated on save
             fileURL: nil, // New session, no file yet
-            messages: messagesToCopy,
-            selectedFilePaths: originalSession.selectedFilePaths, // Or maybe capture current selection? Decide based on desired UX
+            selectedFilePaths: originalSession.selectedFilePaths,
             selectedPromptIDs: originalSession.selectedPromptIDs, // Same as above
             preferredAIModel: originalSession.preferredAIModel,
             selectedChatPresetID: originalSession.selectedChatPresetID,
             oracleExecutionAuthority: originalSession.oracleExecutionAuthority
         )
+    }
 
-        // Add the new session to the list and switch to it
-        sessions.append(newSession)
-        await switchToSession(newSession.id)
-
-        // Trigger an autosave for the newly created session
-        autosaveChatHistory() // This will save the *new* current session
+    private func invalidatePendingSessionSwitch() {
+        guard sessionSwitchInProgressID != nil else { return }
+        sessionSwitchGeneration += 1
+        setSessionSwitchInProgressID(nil)
     }
 
     @MainActor
     func switchToSession(_ id: UUID, setActiveForTab: Bool = true) async {
         guard currentSessionID != id else {
+            if sessionSwitchInProgressID != id { invalidatePendingSessionSwitch() }
             return
         }
 
@@ -869,30 +868,22 @@ extension OracleViewModel {
             }
         }
 
-        let targetTabID = await ensureTabForSession(existingSession)
-        guard sessionSwitchGeneration == switchGeneration else { return }
-        if setActiveForTab, let targetTabID {
+        guard let targetTabID = await ensureTabForSession(existingSession),
+              sessionSwitchGeneration == switchGeneration else { return }
+        if setActiveForTab {
             workspaceManager.setActiveChatSessionID(id, forTabID: targetTabID)
         }
 
-        if let targetTabID,
-           promptViewModel.activeComposeTabID != targetTabID
-        {
+        if promptViewModel.activeComposeTabID != targetTabID {
             isSwitchingTabsForSession = true
             await promptViewModel.switchComposeTab(targetTabID, focusIntent: .preservesLiveText)
             isSwitchingTabsForSession = false
         }
         guard sessionSwitchGeneration == switchGeneration else { return }
 
-        let shouldPreload = sessionNeedsMessageLoad(existingSession)
-        let resolvedSession: ChatSession
-        if shouldPreload {
-            guard let loadedSession = await ensureSessionLoadedForBackground(existingSession) else { return }
-            guard sessionSwitchGeneration == switchGeneration else { return }
-            resolvedSession = loadedSession
-        } else {
-            resolvedSession = sessions.first(where: { $0.id == id }) ?? existingSession
-        }
+        guard let assigned = sessions.first(where: { $0.id == id && $0.composeTabID == targetTabID }),
+              let resolvedSession = await ensureSessionLoadedForBackground(assigned),
+              sessionSwitchGeneration == switchGeneration else { return }
 
         currentSessionID = id
         setDisplayedSession(id)
@@ -1146,12 +1137,10 @@ extension OracleViewModel {
      }
      */
 
-    /// Returns the newly saved file URL for a given session, if successful.
+    /// Return the exact committed session, including its file URL and any hydrated rows.
     /// If the session has no workspace assigned, fails.
-    /// If the session is a stub (messages unloaded), loads the full session first
-    /// to avoid overwriting disk content with empty messages.
     @discardableResult
-    func autosaveSession(_ session: ChatSession) async throws -> URL {
+    func autosaveSession(_ session: ChatSession, basedOn original: ChatSession? = nil, observed: ChatSession? = nil) async throws -> ChatSession {
         // Every app-managed Chat file save enters through this MainActor owner. Register
         // before hopping to storage so projection admission cannot race its submission.
         if let tabID = session.composeTabID {
@@ -1169,32 +1158,19 @@ extension OracleViewModel {
             throw ChatSessionError.invalidFilename("Session is missing a valid workspaceID.")
         }
 
-        var sessionToSave = session
-
-        // Stub-safe: if the session is a stub (messages unloaded), we need to
-        // load the full session from disk first to avoid wiping messages.
-        if session.isListStub {
-            do {
-                guard let fullSession = try await chatData.oracleSession(id: session.id, workspace: ws)
-                else { throw ChatSessionError.invalidFilename("Cannot locate the saved chat session.") }
-                // Merge any updated metadata from the stub into the full session
-                sessionToSave = fullSession
-                sessionToSave.name = session.name
-                sessionToSave.composeTabID = session.composeTabID
-                sessionToSave.agentModeSessionID = session.agentModeSessionID
-                sessionToSave.agentModeRunID = session.agentModeRunID
-                sessionToSave.selectedFilePaths = session.selectedFilePaths
-                sessionToSave.selectedPromptIDs = session.selectedPromptIDs
-                sessionToSave.preferredAIModel = session.preferredAIModel
-                sessionToSave.selectedChatPresetID = session.selectedChatPresetID
-                sessionToSave.oracleExecutionAuthority = session.oracleExecutionAuthority
-            } catch {
-                print("Warning: Failed to load full session for stub-safe save, skipping save: \(error)")
-                throw error
-            }
+        let ticket = try OracleHistoryAdmission.shared.captureWrite(workspaceID: wsId, sessionID: session.id)
+        guard OracleHistoryAdmission.shared.activeTurn(for: session.id)?.edit == nil else { throw CancellationError() }
+        let turn = OracleHistoryAdmission.shared.physicalTurn(for: session.id, in: ws)
+        let captured = observed ?? session
+        let saved = try await chatData.saveChatSession(session, for: ws, basedOn: original ?? captured, observed: captured, turn: turn, writeTicket: ticket)
+        if original == nil, let index = sessions.firstIndex(where: { $0.id == session.id && $0.savedAt == session.savedAt }) {
+            var updated = sessions[index].isListStub ? saved.listStub() : saved
+            updated.copyNameAndOwnership(from: sessions[index], changedSince: session)
+            // Publish a staged tab move only if the catalog still has its original owner.
+            if sessions[index].composeTabID == captured.composeTabID { updated.composeTabID = saved.composeTabID }
+            sessions[index] = updated
         }
-
-        return try await chatData.saveChatSession(sessionToSave, for: ws)
+        return saved
     }
 
     // MARK: - Loading All Sessions
@@ -1206,41 +1182,114 @@ extension OracleViewModel {
         await handleWorkspaceSwitched(to: workspaceManager.activeWorkspace)
     }
 
+    nonisolated static func storedMessage(_ msg: AIChatMessage) -> StoredMessage {
+        StoredMessage(
+            id: msg.id, isUser: msg.isUser, rawText: msg.content, timestamp: msg.timestamp, sequenceIndex: msg.sequenceIndex,
+            allowedFilePaths: msg.allowedFilePaths.isEmpty ? nil : msg.allowedFilePaths,
+            fileAttachments: msg.fileAttachments.isEmpty ? nil : msg.fileAttachments,
+            promptTokens: msg.promptTokens, completionTokens: msg.completionTokens, cost: msg.cost, modelName: msg.modelName
+        )
+    }
+
+    /// Reconcile even when no autosave was deferred. A later rename must see the winning transcript.
+    func reconcileEditConflict(base: ChatSession, rows: [AIChatMessage], workspace: WorkspaceModel) async -> Bool {
+        guard let winner = try? await chatData.oracleSession(id: base.id, workspace: workspace) else { return false }
+        let conflict = await Task.detached { () -> (saved: [AIChatMessage], unsaved: [AIChatMessage])? in
+            // A failed rename or a refreshed timestamp does not make older replies authoritative.
+            guard winner.canContinueHistory(of: base, in: workspace), !winner.hasSameTranscript(as: base) else { return nil }
+            let known = Dictionary(base.messages.map { ($0.id, $0.rawText) }, uniquingKeysWith: { first, _ in first })
+            let incoming = Dictionary(winner.messages.map { ($0.id, $0.rawText) }, uniquingKeysWith: { first, _ in first })
+            let unsaved = rows.filter { !$0.content.isEmpty && known[$0.id] != $0.content && incoming[$0.id] != $0.content }
+            return (winner.messages.map(Self.parseSingleRawMessage), unsaved)
+        }.value
+        guard let conflict, let index = sessions.firstIndex(where: { $0.id == base.id }) else { return false }
+        // Switching chats can evict the captured rows. Recovery is independent of replacing live UI.
+        for row in conflict.unsaved {
+            editor(for: row.id, in: base.id).begin(row.content)
+        }
+        guard messageStore[base.id] == rows else { return true }
+        if sessions[index].name != base.name, sessions[index].name != winner.name {
+            setSessionOperationError("Couldn’t rename “\(base.name)” to “\(sessions[index].name)” because the chat changed in another window. Review it and try again.")
+        }
+        sessions[index] = winner
+        installSessionMessages(conflict.saved, for: base.id, shouldAffectDisplayed: currentSessionID == base.id)
+        // Replacing the source must leave shared message IDs routed to the displayed fork.
+        if let currentSessionID, currentSessionID != base.id, let current = messageStore[currentSessionID] {
+            for message in current where sessionIDByMessageId[message.id] != currentSessionID {
+                registerMessage(message.id, sessionID: currentSessionID)
+            }
+        }
+        return true
+    }
+
     // MARK: - Autosave
 
+    func scheduleMetadataSave(for session: ChatSession, observed: ChatSession) {
+        scheduleTrackedAutosave(for: session) { [weak self] previous in
+            guard let self else { return nil }
+            var proposal = previous?.committed ?? session
+            proposal.copyNameAndOwnership(from: session, changedSince: observed)
+            do {
+                return try await autosaveSession(proposal, observed: previous?.committed ?? observed)
+            } catch {
+                setSessionOperationError("Couldn’t save changes to “\(session.name)”. Reopen the chat and try again.")
+                return nil
+            }
+        }
+    }
+
+    @discardableResult
     func scheduleTrackedAutosave(
         for session: ChatSession,
-        operation: @escaping @MainActor () async -> Void
-    ) {
-        guard let workspaceID = session.workspaceID else { return }
+        matching base: ChatSession? = nil,
+        submittedControls: ChatSession? = nil,
+        onInvalidation: @escaping () -> Void = {},
+        operation: @escaping @MainActor (TrackedAutosave.Snapshot?) async -> ChatSession?
+    ) -> Bool {
+        // Reject stale snapshots at capture, even if the task wouldn't start until the edit releases its turn.
+        guard let workspaceID = session.workspaceID,
+              base != nil || OracleHistoryAdmission.shared.activeTurn(for: session.id)?.edit == nil,
+              let ticket = try? OracleHistoryAdmission.shared.capture(workspaceID: workspaceID),
+              OracleHistoryAdmission.shared.isCurrent(ticket, sessionID: session.id, groupID: session.oracleGroupID) else { return false }
         let taskID = UUID()
         if let tabID = session.composeTabID {
             beginTabChatWork(for: tabID)
         }
-        let task = Task { @MainActor [weak self] in
+        // A follow-up mutation may have been captured before the preceding write updated the catalog.
+        let previous = autosaveTasksByWorkspaceID[workspaceID]?[session.id]?.task
+        let task = Task<TrackedAutosave.Snapshot?, Never> { [weak self] in
             defer {
-                if let tabID = session.composeTabID {
-                    OracleHistoryAdmission.shared.endTabWork(tabID)
-                }
+                if let tabID = session.composeTabID { OracleHistoryAdmission.shared.endTabWork(tabID) }
+                self?.finishTrackedAutosave(workspaceID: workspaceID, sessionID: session.id, taskID: taskID)
             }
-            await operation()
-            self?.finishTrackedAutosave(workspaceID: workspaceID, taskID: taskID)
+            let prior = await previous?.value
+            guard OracleHistoryAdmission.shared.isCurrent(ticket, sessionID: session.id, groupID: session.oracleGroupID) else {
+                onInvalidation()
+                return nil
+            }
+            guard let saved = await operation(prior) else { return prior }
+            return (saved, submittedControls ?? prior?.submittedControls)
         }
-        autosaveTasksByWorkspaceID[workspaceID, default: [:]][taskID] = TrackedAutosave(sessionID: session.id, task: task)
+        autosaveTasksByWorkspaceID[workspaceID, default: [:]][session.id] = TrackedAutosave(id: taskID, task: task)
+        return true
     }
 
     func drainTrackedAutosaves(for workspaceID: UUID, sessionID: UUID? = nil) async {
-        while let tasks = autosaveTasksByWorkspaceID[workspaceID]?.values.filter({ sessionID == nil || $0.sessionID == sessionID }),
-              !tasks.isEmpty
-        {
-            for tracked in tasks {
-                await tracked.task.value
+        while let tasks = autosaveTasksByWorkspaceID[workspaceID] {
+            if let sessionID {
+                guard let tracked = tasks[sessionID] else { return }
+                _ = await tracked.task.value
+            } else {
+                for tracked in tasks.values {
+                    _ = await tracked.task.value
+                }
             }
         }
     }
 
-    func finishTrackedAutosave(workspaceID: UUID, taskID: UUID) {
-        autosaveTasksByWorkspaceID[workspaceID]?.removeValue(forKey: taskID)
+    private func finishTrackedAutosave(workspaceID: UUID, sessionID: UUID, taskID: UUID) {
+        guard autosaveTasksByWorkspaceID[workspaceID]?[sessionID]?.id == taskID else { return }
+        autosaveTasksByWorkspaceID[workspaceID]?.removeValue(forKey: sessionID)
         if autosaveTasksByWorkspaceID[workspaceID]?.isEmpty == true {
             autosaveTasksByWorkspaceID.removeValue(forKey: workspaceID)
         }
@@ -1257,165 +1306,132 @@ extension OracleViewModel {
     func autosaveChatHistory(
         for sessionID: UUID,
         force: Bool = false,
+        matching base: ChatSession? = nil,
+        observed: ChatSession? = nil,
+        controls: ChatSession? = nil,
         completion: ((Bool) -> Void)? = nil
     ) {
-        // ------------------------------------------------------------------
-        // 0️⃣  Preconditions
-        // ------------------------------------------------------------------
-        guard let session = sessions.first(where: { $0.id == sessionID }), session.workspaceID != nil else {
-            completion?(false)
-            return
-        }
-        guard let liveMessages = messageStore[sessionID] ?? (sessionID == currentSessionID ? messages : nil) else {
+        guard let session = sessions.first(where: { $0.id == sessionID }), let workspaceID = session.workspaceID,
+              let liveMessages = messageStore[sessionID] ?? (sessionID == currentSessionID ? messages : nil)
+        else {
             completion?(false)
             return
         }
 
-        // ------------------------------------------------------------------
-        // 1️⃣  Fast‑path: detect "no changes" and bail early
-        // ------------------------------------------------------------------
         let isOracleControlled = oracleControlledResponseIDs.contains {
             sessionIDByMessageId[$0] == sessionID
         }
-        let usesPromptSelections = !isOracleControlled && Self.shouldUseLivePromptStateForAutosave(
+        let usesPromptSelections = !isOracleControlled && !workspaceManager.isPreparingForWindowClose && session.workspaceID == workspaceManager.activeWorkspaceID && Self.shouldUseLivePromptStateForAutosave(
             sessionID: sessionID,
             currentSessionID: currentSessionID,
             sessionComposeTabID: session.composeTabID,
             activeComposeTabID: promptViewModel.activeComposeTabID
         )
-        let selectedFilePaths = usesPromptSelections
-            ? promptViewModel.fileManager.selectedFiles.map(\.fullPath)
-            : session.selectedFilePaths
-        let selectedPromptIDs = usesPromptSelections
-            ? Array(promptViewModel.selectedPromptIDsForChat)
-            : session.selectedPromptIDs
+        var sessionCopy = session
+        if let controls {
+            sessionCopy.selectedFilePaths = controls.selectedFilePaths
+            sessionCopy.selectedPromptIDs = controls.selectedPromptIDs
+            sessionCopy.preferredAIModel = controls.preferredAIModel
+            sessionCopy.selectedChatPresetID = controls.selectedChatPresetID
+        } else if usesPromptSelections {
+            sessionCopy.selectedFilePaths = promptViewModel.fileManager.selectedFiles.map(\.fullPath)
+            sessionCopy.selectedPromptIDs = Array(promptViewModel.selectedPromptIDsForChat)
+            sessionCopy.preferredAIModel = promptViewModel.preferredModel
+            sessionCopy.selectedChatPresetID = promptViewModel.selectedChatPresetID
+        }
 
-        // Did the last message itself change?
-        let lastStored = session.messages.last
-        let lastLive = liveMessages.last
-        let lastMessageUnchanged: Bool = {
-            guard let stored = lastStored,
-                  let live = lastLive
-            else { return true } // no messages → treat as unchanged
-            return stored.id == live.id &&
-                stored.rawText == live.content
-        }()
-
-        // NEW ▶︎ catch changes to the session‑level preferred model
-        // Handle optional vs non-optional comparison properly
-        let sessionModel = session.preferredAIModel ?? ""
-        let modelChanged = usesPromptSelections
-            ? sessionModel != promptViewModel.preferredModel
-            : false
-
-        // NEW: Chat preset change detection
-        let presetChanged = usesPromptSelections
-            ? session.selectedChatPresetID != promptViewModel.selectedChatPresetID
-            : false
-
-        // Compare file paths and prompt IDs as sets to ignore order
-        let filePathsChanged = Set(session.selectedFilePaths) != Set(selectedFilePaths)
-        let promptIDsChanged = Set(session.selectedPromptIDs) != Set(selectedPromptIDs)
-
-        let shouldSkipChangeCheck = sessionID != currentSessionID || session.isListStub
-        let nothingChanged =
-            session.messages.count == liveMessages.count &&
-            !filePathsChanged &&
-            !promptIDsChanged &&
-            lastMessageUnchanged &&
-            !modelChanged && // ← NEW guard
-            !presetChanged // ← NEW guard for preset
-
-        /*
-                 print("""
-         Change Detection:
-         - Message count changed: \(currentSession.messages.count != messages.count) (\(currentSession.messages.count) → \(messages.count))
-         - File paths changed: \(filePathsChanged)
-           - Current session files (\(currentSession.selectedFilePaths.count)): \(currentSession.selectedFilePaths)
-           - New selected files (\(selectedFilePaths.count)): \(selectedFilePaths)
-           - Added files: \(Set(selectedFilePaths).subtracting(Set(currentSession.selectedFilePaths)))
-           - Removed files: \(Set(currentSession.selectedFilePaths).subtracting(Set(selectedFilePaths)))
-         - Prompt IDs changed: \(promptIDsChanged)
-         - Last message changed: \(!lastMessageUnchanged)
-         - Model changed: \(modelChanged) (\(String(describing: currentSession.preferredAIModel)) → \(String(describing: promptViewModel.preferredModel)))
-         - Nothing changed: \(nothingChanged)
-         """)
-                 */
-
-        if !force && !shouldSkipChangeCheck && nothingChanged {
+        let displayed = usesPromptSelections && controls == nil && displayedControlBaseline?.composeTabID == session.composeTabID
+            ? displayedControlBaseline : nil
+        let liveBase = displayed ?? session
+        if !force, sessionID == currentSessionID, !session.isListStub, deferredEditSaves[sessionID]?.controls == nil,
+           autosaveTasksByWorkspaceID[workspaceID]?[sessionID] == nil,
+           session.messages.count == liveMessages.count,
+           session.messages.last?.id == liveMessages.last?.id,
+           session.messages.last?.rawText == liveMessages.last?.content,
+           (liveBase.preferredAIModel ?? "") == (sessionCopy.preferredAIModel ?? ""),
+           liveBase.selectedChatPresetID == sessionCopy.selectedChatPresetID,
+           Set(liveBase.selectedFilePaths) == Set(sessionCopy.selectedFilePaths),
+           Set(liveBase.selectedPromptIDs) == Set(sessionCopy.selectedPromptIDs)
+        {
             oracleViewModelDebugLog("autosaveChatHistory -> skipped (no meaningful changes)")
             completion?(true)
             return
         }
 
-        // ------------------------------------------------------------------
-        // 2️⃣  Build StoredMessage array from live messages
-        // ------------------------------------------------------------------
-        let storedMessages: [StoredMessage] = liveMessages.map { msg in
-            StoredMessage(
-                id: msg.id,
-                isUser: msg.isUser,
-                rawText: msg.content,
-                timestamp: Date(),
-                sequenceIndex: msg.sequenceIndex,
-                allowedFilePaths: msg.allowedFilePaths.isEmpty ? nil : msg.allowedFilePaths,
-                fileAttachments: msg.fileAttachments.isEmpty ? nil : msg.fileAttachments,
-                promptTokens: msg.promptTokens,
-                completionTokens: msg.completionTokens,
-                cost: msg.cost,
-                modelName: msg.modelName
-            )
+        if deferredEditSaves[sessionID] != nil {
+            // Capture controls before the outgoing tab loses focus. A later rename only changes the name.
+            if usesPromptSelections { deferredEditSaves[sessionID]?.controls = sessionCopy.listStub() }
+            deferredEditSaves[sessionID]?.completions.append(completion)
+            return
         }
 
-        // ------------------------------------------------------------------
-        // 5️⃣  Capture current selections & preferred model
-        // ------------------------------------------------------------------
-        let sessionSelectedFilePaths = selectedFilePaths
-        let sessionSelectedPromptIDs = selectedPromptIDs
-        let selectedModelName = usesPromptSelections ? promptViewModel.preferredModel : session.preferredAIModel
-        let selectedChatPresetId = usesPromptSelections ? promptViewModel.selectedChatPresetID : session.selectedChatPresetID
-
-        // ------------------------------------------------------------------
-        // 6️⃣  Build an updated copy of the session
-        // ------------------------------------------------------------------
-        var sessionCopy = session
-        sessionCopy.messages = storedMessages
+        sessionCopy.messages = liveMessages.map(Self.storedMessage)
         // An empty live transcript after deleting the last row is not an unloaded stub.
         if !session.isListStub { sessionCopy.messageCount = nil }
-        sessionCopy.savedAt = Date()
-        sessionCopy.selectedFilePaths = sessionSelectedFilePaths
-        sessionCopy.selectedPromptIDs = sessionSelectedPromptIDs
-        sessionCopy.preferredAIModel = selectedModelName
-        sessionCopy.selectedChatPresetID = selectedChatPresetId
+        let captured = observed ?? session
+        let generation = sessionSwitchGeneration
 
-        // ------------------------------------------------------------------
-        // 7️⃣  Persist to disk
-        // ------------------------------------------------------------------
-        scheduleTrackedAutosave(for: sessionCopy) { [weak self] in
-            guard let self else { return }
+        let submitted = usesPromptSelections || controls != nil ? sessionCopy.listStub() : nil
+        let scheduled = scheduleTrackedAutosave(
+            for: sessionCopy, matching: base, submittedControls: submitted, onInvalidation: { completion?(false) }
+        ) { [weak self] previous in
+            guard let self else { return nil }
+            let original = previous?.committed ?? captured
             do {
-                let fileURL = try await autosaveSession(sessionCopy)
+                var updated = sessionCopy
+                if let base {
+                    guard let workspaceID = base.workspaceID, let workspace = workspaceManager.workspace(withID: workspaceID) else { throw CancellationError() }
+                    let ticket = try OracleHistoryAdmission.shared.captureWrite(workspaceID: workspaceID, sessionID: sessionID)
+                    updated = try await chatData.saveOracleSession(sessionCopy, for: workspace, matching: base, writeTicket: ticket, requireCurrent: {})
+                } else {
+                    var intent = captured
+                    if submitted != nil, let prior = previous?.submittedControls ?? displayed, prior.composeTabID == captured.composeTabID {
+                        intent.observeSubmittedControls(prior)
+                    }
+                    updated = try await autosaveSession(sessionCopy, basedOn: original, observed: intent)
+                }
+                let committed = updated
                 if let idx = sessions.firstIndex(where: { $0.id == sessionCopy.id }) {
-                    var updated = sessionCopy
-                    updated.fileURL = fileURL
-                    updated.savedAt = sessionCopy.savedAt
-
                     // Keep only the active session loaded; list entries should be lightweight.
                     // Skip stubbing if a caller has pinned the session.
                     if sessionCopy.id != currentSessionID, !isSessionPinned(sessionCopy.id) {
                         updated = updated.listStub()
-                        updated.fileURL = fileURL
-                        updated.savedAt = sessionCopy.savedAt
                     }
+                    updated.copyNameAndOwnership(from: sessions[idx], changedSince: session)
                     sessions[idx] = updated
+                    if usesPromptSelections, controls == nil, generation == sessionSwitchGeneration, sessionSwitchInProgressID == nil,
+                       currentSessionID == sessionID, workspaceManager.activeWorkspaceID == workspaceID, !workspaceManager.isPreparingForWindowClose,
+                       updated.composeTabID == session.composeTabID, promptViewModel.activeComposeTabID == updated.composeTabID
+                    {
+                        // Only chat prompts can be restored without replacing tab selection or applying preset settings.
+                        if updated.selectedPromptIDs != sessionCopy.selectedPromptIDs,
+                           promptViewModel.selectedPromptIDsForChat == Set(sessionCopy.selectedPromptIDs)
+                        {
+                            promptViewModel.restoreChatPromptSelectionFromSession(updated.selectedPromptIDs)
+                        }
+                        displayedControlBaseline = submitted
+                        displayedControlBaseline?.selectedPromptIDs = updated.selectedPromptIDs
+                    }
                 }
                 unloadNonCurrentSessions()
                 workspaceManager.pollAndSaveState()
                 completion?(true)
+                return committed
             } catch {
+                if case ChatDataError.transcriptChanged = error, let workspace = workspaceForOracleAdmission(session.workspaceID) {
+                    _ = await reconcileEditConflict(base: original, rows: liveMessages, workspace: workspace)
+                    setSessionOperationError("This chat was edited in another window. The older copy wasn’t saved.")
+                } else if let base, let workspace = workspaceForOracleAdmission(base.workspaceID) {
+                    #if DEBUG
+                        await beforeDeferredEditReconciliationForTesting?()
+                    #endif
+                    _ = await reconcileEditConflict(base: base, rows: liveMessages, workspace: workspace)
+                }
                 print("Autosave failed: \(error)")
                 completion?(false)
+                return nil
             }
         }
+        if !scheduled { completion?(false) }
     }
 }

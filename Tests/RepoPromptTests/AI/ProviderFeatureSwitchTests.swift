@@ -6,6 +6,7 @@ import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
+import RepoPromptClaudeProvider
 import RepoPromptDomainRuntime
 @testable import RepoPromptFoundation
 import RepoPromptHTTPProviders
@@ -29,9 +30,31 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         }
     }
 
-    /// Answers the OpenAI key test without a request.
+    /// Answers key tests without a request.
     private final class StubbedQueries: AIQueriesService {
         var testResult: () -> Bool = { false }
+
+        var pending: HeldResponse?
+        let generalProbes = Counter()
+
+        override func testGroqAPI(with _: String? = nil) async throws -> Bool {
+            testResult()
+        }
+
+        override func testZAIAPI(with _: String? = nil) async throws -> Bool {
+            guard let pending else { return false }
+            await pending.wait()
+            return true
+        }
+
+        override func probeZAIKey(_ key: String, endpoint: ZAIProvider.Endpoint) async throws -> Bool {
+            if endpoint == .generalAPI {
+                generalProbes.add()
+                return false
+            }
+            await pending?.wait()
+            return testResult()
+        }
 
         override func testOpenAIAPI(
             with _: String? = nil, baseURL _: String? = nil, httpCredentialConsentEndpoint _: String? = nil
@@ -154,6 +177,60 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         turn(.compatibleBackends, on: true)
         _ = try await resolver.resolve(variant: .glm, requestedModel: nil)
         XCTAssertEqual(reads.value, 1)
+    }
+
+    private actor RefusedConfig: ClaudeCLIConfigPreparing {
+        func prepareClaudeEmptyLaunchConfig() throws -> any ClaudeCLIConfigLease {
+            XCTFail("A revoked backend reached launch preparation")
+            throw CancellationError()
+        }
+    }
+
+    func testCompatibleProbeRequiresTheSamePermissionThroughLaunchAndPublication() async throws {
+        enum Change: CaseIterable { case none, duringBinaryCheck, duringSecretRead, windowClosed, afterLaunch }
+        preserveDefaults([ClaudeCodeCompatibleBackendStore.configsDefaultsKey])
+        for change in Change.allCases {
+            let settings = try makeSettings(on: [.compatibleBackends])
+            let model = settings.model
+            var config = ClaudeCodeCompatibleBackendID.custom.defaultPreset
+            config.baseURL = "https://backend.example"
+            config.isEnabled = true
+            model.saveCompatibleBackendConfig(config)
+            model.compatibleBackendSecretPresence[.custom] = true
+            var launches = 0
+            let result = await model.testCompatibleBackendConnection(.custom, binaryStatus: {
+                if change == .duringBinaryCheck { settings.store.setFeatures([.compatibleBackends: false]) }
+                return true
+            }) { validate in
+                XCTAssertNotEqual(change, .duringBinaryCheck)
+                try validate()
+                if change == .duringSecretRead {
+                    // Another window changes the store while this view still has the old config.
+                    let store = model.compatibleBackendStore
+                    let resolver = ClaudeCodeLaunchEnvironmentResolver(zaiKeyProvider: { nil }, backendSecretProvider: { id in
+                        var latest = store.config(for: id)
+                        latest.isEnabled = false
+                        store.saveConfig(latest)
+                        return "fixture"
+                    })
+                    let provider = ClaudeCodeProvider(configService: RefusedConfig(), makeLaunchResolver: { resolver })
+                    return try await provider.testCompatibleBackendConnection(
+                        variant: .customCompatible, requestedModel: { nil }, validateLaunch: validate
+                    )
+                }
+                if change == .windowClosed { model.prepareForWindowClose() }
+                try validate()
+                launches += 1
+                if change == .afterLaunch {
+                    settings.store.setFeatures([.compatibleBackends: false])
+                    settings.store.setFeatures([.compatibleBackends: true])
+                }
+                return true
+            }
+            XCTAssertEqual(launches, change == .none || change == .afterLaunch ? 1 : 0, "\(change)")
+            XCTAssertEqual(result.isSuccess, change == .none, "\(change)")
+            XCTAssertEqual(model.compatibleBackendLastTestResult[.custom] != nil, change == .none, "\(change)")
+        }
     }
 
     // MARK: - Discovery
@@ -388,6 +465,148 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         XCTAssertTrue(ClaudeCodeGLMIntegration.isConfigured())
     }
 
+    func testAPIKeyValidationCannotActivateOtherProviders() async throws {
+        let calls = Counter()
+        let settings = try makeSettings(queries: {
+            let queries = StubbedQueries(keyManager: $0)
+            queries.testResult = {
+                calls.add()
+                return false
+            }
+            return queries
+        })
+        settings.model.groqApiKey = "typed"
+        let direct = try await settings.model.validateGroqKey()
+        let wrapped = try await settings.model.validateAndSaveKey(key: "typed", for: .groq) {
+            calls.add()
+            return false
+        }
+        XCTAssertFalse(direct)
+        XCTAssertFalse(wrapped)
+        XCTAssertEqual(calls.value, 0)
+        XCTAssertEqual(settings.store.storedFeatureChoice(.otherHTTP), false)
+        settings.store.setFeatures([.otherHTTP: true])
+        let failed = try await settings.model.validateGroqKey()
+        XCTAssertFalse(failed)
+        XCTAssertEqual(calls.value, 1)
+        XCTAssertNil(settings.storage.value(for: .groqAPI))
+    }
+
+    func testDisabledAPISetupRefusesValidationBeforeReadingOrSavingKeys() async throws {
+        let settings = try makeSettings()
+        let azure = try await settings.model.validateAzureSettings()
+        let custom = try await settings.model.validateCustomProvider()
+        let router = try await settings.model.validateOpenRouterKey()
+        XCTAssertFalse(azure || custom || router)
+        XCTAssertTrue(settings.storage.calls.isEmpty)
+        XCTAssertTrue(settings.model.providersOn.isEmpty)
+    }
+
+    func testDisconnectDuringAPIValidationPreservesSavedCredential() async throws {
+        let settings = try makeSettings(on: [.otherHTTP], values: [.ollamaURL: "http://saved.test"])
+        settings.model.ollamaURL = "http://replacement.test"
+        let saved = try await settings.model.validateAndSaveKey(key: "http://replacement.test", for: .ollama) {
+            settings.store.setFeatures([.otherHTTP: false])
+            return true
+        }
+        XCTAssertFalse(saved)
+        XCTAssertEqual(settings.store.storedFeatureChoice(.otherHTTP), false)
+        XCTAssertEqual(settings.storage.value(for: .ollamaURL), "http://saved.test")
+    }
+
+    func testGLMValidationSavesSharedKeyWithoutEnablingOtherHTTP() async throws {
+        let settings = try makeSettings(on: [.compatibleBackends], queries: {
+            let queries = StubbedQueries(keyManager: $0)
+            queries.testResult = { true }
+            return queries
+        })
+        settings.model.zaiApiKey = "glm-key"
+        let saved = try await settings.model.validateZAICodingPlanKey()
+        XCTAssertTrue(saved)
+        XCTAssertEqual(settings.storage.value(for: .zAIAPI), "glm-key")
+        XCTAssertTrue(settings.model.compatibleBackendHasSecret(.glmZAI))
+        XCTAssertFalse(settings.model.isZaiKeyValid)
+        XCTAssertTrue(settings.model.availableZAIModels.isEmpty)
+        XCTAssertEqual(settings.store.storedFeatureChoice(.otherHTTP), false)
+    }
+
+    func testStaleKeyValidationCannotReplaceSavedCredential() async throws {
+        enum Change: CaseIterable { case disconnectAndReenable, edit, supersede, close, cancel }
+        for change in Change.allCases {
+            let reply = HeldResponse()
+            let settings = try makeSettings(on: [.otherHTTP], values: [.zAIAPI: "old"], queries: {
+                let queries = StubbedQueries(keyManager: $0)
+                queries.pending = reply
+                return queries
+            })
+            settings.model.zaiApiKey = "replacement"
+            let check = Task { try await settings.model.validateZAIKey() }
+            await fulfillment(of: [reply.started], timeout: 5)
+            switch change {
+            case .disconnectAndReenable:
+                settings.store.setFeatures([.otherHTTP: false])
+                settings.store.setFeatures([.otherHTTP: true])
+            case .edit: settings.model.zaiApiKey = "changed"
+            case .supersede:
+                let queries = try XCTUnwrap(settings.model.aiQueriesService as? StubbedQueries)
+                queries.pending = nil
+                let newer = try await settings.model.validateZAIKey()
+                XCTAssertFalse(newer)
+            case .close: settings.model.prepareForWindowClose()
+            case .cancel: check.cancel()
+            }
+            reply.answer.finish()
+            let saved = try await check.value
+            XCTAssertFalse(saved, "\(change)")
+            XCTAssertTrue(settings.model.isOn(.otherHTTP))
+            XCTAssertEqual(settings.storage.value(for: .zAIAPI), "old", "\(change)")
+        }
+    }
+
+    func testCustomProbeCannotPublishAKeyForAnotherEndpoint() async throws {
+        let settings = try makeSettings(on: [.customEndpoint], values: [.customProviderAPI: "old"])
+        let model = settings.model
+        model.customProviderURL = "https://first.invalid"
+        model.customProviderApiKey = "replacement"
+        model.customProviderUserModel = ""
+        let reply = HeldResponse()
+        let check = Task { try await model.validateCustomProvider(httpClient: reply) }
+        await fulfillment(of: [reply.started], timeout: 5)
+        model.customProviderURL = "https://second.invalid"
+        reply.answer.finish()
+        let saved = try await check.value
+        XCTAssertFalse(saved)
+        XCTAssertEqual(settings.storage.value(for: .customProviderAPI), "old")
+        XCTAssertEqual(model.customProviderApiKey, "replacement")
+        XCTAssertTrue(model.availableCustomModels.isEmpty)
+        XCTAssertNil(try? CustomProviderConfiguration.load())
+    }
+
+    func testCodingPlanDiagnosticRequiresContinuousGeneralAPIConsent() async throws {
+        enum Scenario: CaseIterable { case off, disabledDuringProbe, reenabled, codingPlanOff, cancelled, enabled }
+        for scenario in Scenario.allCases {
+            let reply = HeldResponse()
+            let settings = try makeSettings(on: scenario == .off ? [.compatibleBackends] : [.compatibleBackends, .otherHTTP], queries: {
+                let queries = StubbedQueries(keyManager: $0)
+                queries.pending = reply
+                return queries
+            })
+            let queries = try XCTUnwrap(settings.model.aiQueriesService as? StubbedQueries)
+            settings.model.zaiApiKey = "fixture"
+            let check = Task { try await settings.model.validateZAICodingPlanKey() }
+            await fulfillment(of: [reply.started], timeout: 5)
+            if scenario == .disabledDuringProbe || scenario == .reenabled { settings.store.setFeatures([.otherHTTP: false]) }
+            if scenario == .reenabled { settings.store.setFeatures([.otherHTTP: true]) }
+            if scenario == .codingPlanOff { settings.store.setFeatures([.compatibleBackends: false]) }
+            if scenario == .cancelled { check.cancel() }
+            reply.answer.finish()
+            let saved = try await check.value
+            XCTAssertFalse(saved)
+            XCTAssertEqual(queries.generalProbes.value, scenario == .enabled ? 1 : 0)
+            XCTAssertNil(settings.storage.value(for: .zAIAPI))
+        }
+    }
+
     // MARK: - Switching while the app runs
 
     func testSwitchingOffAndOnKeepsTheKeyAndTheSavedModel() async throws {
@@ -412,17 +631,204 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         XCTAssertEqual(settings.model.ollamaURL, "http://ollama.test")
     }
 
+    func testCustomProviderRejectsAReadOvertakenByReplacement() async throws {
+        preserveDefaults(["CustomProviderConfig"])
+        turn(.customEndpoint, on: true)
+        let read = expectation(description: "old credential read")
+        let release = DispatchSemaphore(value: 0)
+        let storage = TestSecureStorageBackend(values: [.customProviderAPI: "old"])
+        storage.afterGet = {
+            read.fulfill()
+            XCTAssertEqual(release.wait(timeout: .now() + 5), .success)
+        }
+        let keys = KeyManager(secureService: SecureKeysService(secureStorage: storage))
+        let pool = DisposableProviderPool(keyManager: keys)
+        try CustomProviderConfiguration.save(.init(url: "https://old.invalid", defaultModel: "old", headers: [:], name: "Custom"))
+        let pending = Task { _ = try await pool.createProvider(for: .customProviderUser(name: "model")) }
+        await fulfillment(of: [read], timeout: 5)
+        let new = try CustomProviderConfiguration(url: "https://new.invalid", defaultModel: "new", headers: [:], name: "Custom")
+        try await CustomProviderConfiguration.save(new, apiKey: "replacement", keyManager: keys)
+        release.signal()
+        do {
+            try await pending.value
+            XCTFail("An old request must not move to the new endpoint")
+        } catch AIProviderError.providerNotConfigured {}
+        let fresh = try await pool.createProvider(for: .customProvider(name: "new", provider: "Custom", model: "new"))
+        assertCustomProvider(fresh, url: new.url, key: "replacement")
+    }
+
+    func testCustomMetadataCannotRestoreAnEndpointDuringReplacement() async throws {
+        turn(.customEndpoint, on: true)
+        let writing = expectation(description: "new key write admitted")
+        let release = DispatchSemaphore(value: 0)
+        let storage = TestSecureStorageBackend(values: [.customProviderAPI: "old"]) {
+            writing.fulfill()
+            XCTAssertEqual(release.wait(timeout: .now() + 5), .success)
+        }
+        let keys = KeyManager(secureService: SecureKeysService(secureStorage: storage))
+        let model = try makeSettings(on: [.customEndpoint], keyManager: keys).model
+        let old = try CustomProviderConfiguration(url: "https://old.invalid", defaultModel: "old", headers: [:], name: "Custom")
+        try CustomProviderConfiguration.save(old)
+        model.customProviderURL = old.url
+        model.customProviderMaxTokensString = "1024"
+        try await model.saveCustomProviderMaxTokens()
+        await model.toggleCustomModel("old")
+        XCTAssertEqual(try CustomProviderConfiguration.load().maxTokens, 1024)
+        XCTAssertEqual(try CustomProviderConfiguration.load().enabledModels, ["old"])
+
+        let new = try CustomProviderConfiguration(url: "https://new.invalid", defaultModel: "new", headers: [:], name: "Custom")
+        let save = Task { try await CustomProviderConfiguration.save(new, apiKey: "replacement", keyManager: keys) }
+        await fulfillment(of: [writing], timeout: 5)
+        let started = expectation(description: "metadata edit and provider creation started")
+        started.expectedFulfillmentCount = 2
+        let edit = Task {
+            started.fulfill()
+            try await model.saveCustomProviderMaxTokens()
+        }
+        let creation = Task {
+            started.fulfill()
+            let provider = try await AIProviderFactory.createProvider(for: .customProvider, keyManager: keys)
+            assertCustomProvider(provider, url: new.url, key: "replacement")
+        }
+        await fulfillment(of: [started], timeout: 5)
+        release.signal()
+        try await save.value
+        do {
+            try await edit.value
+            XCTFail("A stale window must not edit the replacement")
+        } catch AIProviderError.providerNotConfigured {}
+        await model.toggleCustomModel("old")
+        XCTAssertEqual(try CustomProviderConfiguration.load(), new)
+        try await creation.value
+    }
+
+    func testCustomFactoryPreservesKeylessAndLegacyHTTPBoundaries() async throws {
+        preserveDefaults(["CustomProviderConfig"])
+        turn(.customEndpoint, on: true)
+        let storage = TestSecureStorageBackend()
+        let keys = KeyManager(secureService: SecureKeysService(secureStorage: storage))
+        let pool = DisposableProviderPool(keyManager: keys)
+        let model = AIModel.customProviderUser(name: "fixture")
+        let url = "http://provider.invalid"
+        try CustomProviderConfiguration.save(.init(url: url, defaultModel: "fixture", headers: [:], name: "Custom"))
+        let keyless = try await pool.createProvider(for: model)
+        assertCustomProvider(keyless, url: url, key: "")
+        do {
+            _ = try await AIProviderFactory.createProvider(for: .customProvider, keyManager: keys)
+            XCTFail("The strict factory still requires a key")
+        } catch AIProviderError.missingAPIKey {}
+        for headers in [["X-Custom": "fixture"], [:]] {
+            if headers.isEmpty { try await keys.saveAPIKey("fixture", for: .customProvider) }
+            try CustomProviderConfiguration.save(.init(url: url + "/v1", defaultModel: "fixture", headers: headers, name: "Custom"))
+            do {
+                _ = try await pool.createProvider(for: model)
+                XCTFail("Legacy HTTP credentials require consent")
+            } catch ProviderEndpointConsent.ValidationError.consentRequired {}
+        }
+        let approved = try CustomProviderConfiguration(url: url + "/v1", defaultModel: "fixture", headers: [:], name: "Custom", httpCredentialConsentEndpoint: url)
+        try CustomProviderConfiguration.save(approved)
+        let legacy = try await pool.createProvider(for: model)
+        XCTAssertTrue(legacy is OpenAIProvider)
+        try await CustomProviderConfiguration.revokeHTTPConsent(keyManager: keys)
+        do {
+            _ = try await AIProviderFactory.createProvider(for: .customProvider, keyManager: keys)
+            XCTFail("A saved key cannot restore revoked consent")
+        } catch ProviderEndpointConsent.ValidationError.consentRequired {}
+    }
+
+    private func assertCustomProvider(_ provider: AIProvider, url: String, key: String) {
+        XCTAssertTrue(provider is CustomOpenAIProvider)
+        let fields = Mirror(reflecting: provider).children
+        XCTAssertEqual(fields.first { $0.label == "baseURL" }?.value as? String, url)
+        XCTAssertTrue(fields.first { $0.label == "apiKey" }?.value as? String == key)
+    }
+
+    func testReenableInAnotherWindowDuringCustomKeySaveDiscoversOnlyTheNewPair() async throws {
+        let writing = expectation(description: "key write admitted")
+        let release = DispatchSemaphore(value: 0)
+        let storage = TestSecureStorageBackend(values: [.customProviderAPI: "old"]) {
+            writing.fulfill()
+            XCTAssertEqual(release.wait(timeout: .now() + 5), .success)
+        }
+        let keys = KeyManager(secureService: SecureKeysService(secureStorage: storage))
+        let writer = try makeSettings(on: [.customEndpoint], keyManager: keys)
+        let discovery = HeldResponse { request in
+            XCTAssertEqual(request.url?.host, "new.invalid")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer replacement")
+        }
+        let reader = try makeSettings(on: [.customEndpoint], keyManager: keys, endpointModelClient: discovery, storedDataLoadBoundary: {
+            // The old loader had already read the old URL here. Only now let the key change.
+            release.signal()
+        })
+        try CustomProviderConfiguration.save(.init(url: "https://old.invalid", defaultModel: "old", headers: [:], name: "Custom"))
+        writer.model.customProviderURL = "https://new.invalid"
+        writer.model.customProviderApiKey = "replacement"
+        writer.model.customProviderUserModel = ""
+        let probe = HeldResponse()
+        probe.answer.finish()
+        let save = Task { try await writer.model.validateCustomProvider(httpClient: probe) }
+        await fulfillment(of: [writing], timeout: 5)
+        for window in [writer, reader] {
+            window.store.setFeatures([.customEndpoint: false])
+            window.model.applyProviderSwitches()
+        }
+        reader.store.setFeatures([.customEndpoint: true])
+        await reader.model.loadAllKeys()
+        let published = try await save.value
+        XCTAssertFalse(published)
+        await fulfillment(of: [discovery.started], timeout: 5)
+        discovery.answer.finish()
+        await reader.model.customModelsTask?.value
+        XCTAssertEqual(reader.model.customProviderURL, "https://new.invalid")
+        XCTAssertEqual(reader.model.customProviderApiKey, "replacement")
+        XCTAssertEqual(reader.model.availableCustomModels, ["late"])
+    }
+
+    func testSupersededEndpointReadsCannotPublishOrStartDiscovery() async throws {
+        let client = HeldResponse { _ in XCTFail("Unexpected discovery with stale credentials") }
+        client.answer.finish()
+        let settings = try makeSettings(on: [.customEndpoint, .azure], endpointModelClient: client)
+        let model = settings.model
+        let keys = model.keyManager
+        let custom = try CustomProviderConfiguration(url: "https://old.invalid", defaultModel: "old", headers: [:], name: "Custom")
+        let azure = try AzureOpenAIConfiguration(baseURL: XCTUnwrap(URL(string: "https://old.invalid")), apiKey: "old", apiVersion: "2025-04-01-preview")
+        try await CustomProviderConfiguration.save(custom, apiKey: "old", keyManager: keys)
+        try await keys.saveAPIKey(String(decoding: JSONEncoder().encode(azure), as: UTF8.self), for: .azure)
+        for provider in [AIProviderType.customProvider, .azure] {
+            let stale = await model.loadStoredAPIKey(for: provider, accessMode: .interactive)
+            try await keys.deleteAPIKey(for: provider)
+            model.publish(stale, for: provider)
+        }
+        XCTAssertTrue(model.customProviderApiKey.isEmpty && model.azureApiKey.isEmpty)
+        XCTAssertNil(model.customModelsTask)
+        XCTAssertNil(model.azureModelsTask)
+    }
+
+    func testReplacingCustomKeyDiscardsInFlightDiscoveryInAnotherWindow() async throws {
+        let client = HeldResponse()
+        let settings = try makeSettings(on: [.customEndpoint], values: [.customProviderAPI: "old"], endpointModelClient: client)
+        let model = settings.model
+        let config = try CustomProviderConfiguration(url: "https://old.invalid", defaultModel: "old", headers: [:], name: "Custom")
+        try CustomProviderConfiguration.save(config)
+        await model.loadAllKeys()
+        let discovery = try XCTUnwrap(model.customModelsTask)
+        await fulfillment(of: [client.started], timeout: 5)
+        try await CustomProviderConfiguration.save(config, apiKey: "replacement", keyManager: model.keyManager)
+        client.answer.finish()
+        await discovery.value
+        XCTAssertTrue(model.availableCustomModels.isEmpty)
+    }
+
     func testSwitchingAzureOffDropsARunningDeploymentLookup() async throws {
         let configuration = try AzureOpenAIConfiguration(
             baseURL: XCTUnwrap(URL(string: "https://azure.test")), apiKey: "key", apiVersion: "2025-04-01-preview"
         )
         let json = try XCTUnwrap(String(data: JSONEncoder().encode(configuration), encoding: .utf8))
-        let settings = try makeSettings(on: [.azure], values: [.azureAPI: json])
+        let client = HeldResponse()
+        let settings = try makeSettings(on: [.azure], values: [.azureAPI: json], endpointModelClient: client)
         await settings.model.loadAllKeys()
         XCTAssertTrue(settings.model.isAzureKeyValid)
-        let client = HeldAzureClient()
-        let lookup = Task { await settings.model.updateAzureModels(httpClient: client) }
-        settings.model.azureModelsTask = lookup
+        let lookup = try XCTUnwrap(settings.model.azureModelsTask)
         await fulfillment(of: [client.started], timeout: 5)
 
         settings.store.setFeatures([.azure: false])
@@ -455,7 +861,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         }
     }
 
-    func testSavingAKeyTurnsItsProviderOnAndKeepsWhatWasTyped() async throws {
+    func testExplicitTurnOnKeepsTheKeyBeingReplaced() async throws {
         // The Z.AI key is loaded last, so the whole load has finished once it is published.
         let settings = try makeSettings(values: [.zAIAPI: "zai-key"])
         settings.model.groqApiKey = "typed"
@@ -467,7 +873,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         XCTAssertFalse(settings.reads().contains(.groqAPI))
     }
 
-    func testTurningOnACompatibleBackendTurnsItsProviderOn() throws {
+    func testEditingACompatibleBackendPreservesTheFamilyOptOut() throws {
         preserveDefaults([ClaudeCodeCompatibleBackendStore.configsDefaultsKey])
         let settings = try makeSettings()
         var backend = ClaudeCodeCompatibleBackendID.custom.defaultPreset
@@ -477,10 +883,9 @@ final class ProviderFeatureSwitchTests: XCTestCase {
 
         backend.isEnabled = true
         settings.model.saveCompatibleBackendConfig(backend)
-        XCTAssertEqual(settings.store.storedFeatureChoice(.compatibleBackends), true)
+        XCTAssertEqual(settings.store.storedFeatureChoice(.compatibleBackends), false)
+        XCTAssertTrue(settings.model.compatibleBackendConfig(for: .custom).isEnabled)
 
-        // Later edits must not undo a switch the user turned off in the list.
-        settings.store.setFeatures([.compatibleBackends: false])
         backend.displayName = "Renamed"
         settings.model.saveCompatibleBackendConfig(backend)
         XCTAssertEqual(settings.store.storedFeatureChoice(.compatibleBackends), false)
@@ -499,6 +904,10 @@ final class ProviderFeatureSwitchTests: XCTestCase {
             AgentOnboardingWizardViewModel.installedProviders(environment: ["PATH": directory.path], additionalPaths: []),
             [.cursor, .devin]
         )
+        XCTAssertEqual(
+            AgentOnboardingWizardViewModel.installedProviders(environment: ["PATH": directory.path], additionalPaths: [], candidates: [.cursor]),
+            [.cursor]
+        )
     }
 
     func testDevinIsLookedForOnlyWhileOn() throws {
@@ -513,38 +922,150 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         XCTAssertEqual(diskChecks.value, 1)
     }
 
-    func testEnablingACompatibleBackendTurnsTheFamilyOn() throws {
-        let configKey = ClaudeCodeCompatibleBackendStore.configsDefaultsKey
-        preserveDefaults([configKey])
-        UserDefaults.standard.removeObject(forKey: configKey)
+    func testDevinNeedsAnExplicitConnectionAndRollsBackWhenMissing() async throws {
+        turn(.devin, on: false) // Keep the shared discovery worker stopped.
+        let checks = Counter()
+        let settings = try makeSettings(devinInstalled: {
+            checks.add()
+            return false
+        })
+        XCTAssertEqual(checks.value, 0)
+        do {
+            try await settings.model.connectDevin()
+            XCTFail("A missing installation cannot connect")
+        } catch AIProviderError.invalidConfiguration {}
+        XCTAssertGreaterThan(checks.value, 0)
+        XCTAssertFalse(settings.model.isOn(.devin))
+    }
+
+    func testDevinConnectAfterInstallStartsOneModelRefresh() async throws {
+        // The fixture owns its switch. Keep the process-wide gate closed so no CLI can start.
+        turn(.devin, on: false)
+        for wasEnabled in [true, false] {
+            var installed = false
+            let settings = try makeSettings(on: wasEnabled ? [.devin] : [], devinInstalled: { installed })
+            let model = settings.model
+            XCTAssertFalse(model.isDevinRuntimeInstalled)
+            if wasEnabled { model.setDevinModelDiscoveryMessage("Devin CLI is not installed.") }
+            let started = expectation(description: "Model refresh after Connect, previously enabled: \(wasEnabled)")
+            started.assertForOverFulfill = true
+            let subscription = model.$isDiscoveringDevinModels.sink { if $0 { started.fulfill() } }
+            defer { subscription.cancel() }
+
+            installed = true
+            try await model.connectDevin()
+            await fulfillment(of: [started], timeout: 5)
+            await model.devinModelsTask?.value
+            XCTAssertTrue(model.directConnectedCLIProviders.contains(.devin))
+            XCTAssertNil(model.devinModelDiscoveryMessage)
+        }
+    }
+
+    func testSharedKeyDoesNotEnableCompatibleBackendsOrDirectAPIs() async throws {
         let settings = try makeSettings()
-        var config = settings.model.compatibleBackendConfig(for: .custom)
-        XCTAssertFalse(config.isEnabled)
+        try await settings.model.saveCompatibleBackendSecret("fixture", for: .glmZAI)
+        XCTAssertFalse(settings.model.isOn(.compatibleBackends))
+        XCTAssertFalse(settings.model.isOn(.otherHTTP))
+        XCTAssertFalse(settings.model.canTestCompatibleBackend(.glmZAI))
+        XCTAssertTrue(settings.model.hasStoredZAIKey)
+    }
 
-        config.displayName = "Mine"
-        settings.model.saveCompatibleBackendConfig(config)
-        XCTAssertFalse(settings.store.optionalFeatures().isOn(.compatibleBackends), "Editing is not enabling")
+    private struct CursorProbe: CursorACPModelDiscoveryClient {
+        let check: @Sendable () async throws -> Void
 
-        config.isEnabled = true
-        settings.model.saveCompatibleBackendConfig(config)
-        XCTAssertTrue(settings.store.optionalFeatures().isOn(.compatibleBackends))
+        func service() -> CursorACPModelPollingService {
+            CursorACPModelPollingService(
+                client: self,
+                registry: .init(update: { _ in false }, snapshot: { nil }, snapshotAfterWarm: { nil }),
+                isSuspended: true
+            )
+        }
+
+        func discoverModels(workspacePath _: String?) async throws -> ACPDiscoveredSessionModels? {
+            try await check()
+            return nil // Cursor's successful Auto fallback.
+        }
+    }
+
+    func testCursorReconnectRestoresOffOnFailureAndKeepsSavedConnection() async throws {
+        preserveDefaults(["CursorCLIConnected"])
+        UserDefaults.standard.set(true, forKey: "CursorCLIConnected")
+        let service = CursorProbe { throw URLError(.notConnectedToInternet) }.service()
+        let settings = try makeSettings(cursor: service)
+        let model = settings.model
+        XCTAssertTrue(model.isCursorConnected)
+        XCTAssertFalse(model.directConnectedCLIProviders.contains(.cursor))
+        do {
+            _ = try await model.testCursorConnection()
+            XCTFail("The fake connection should fail")
+        } catch is URLError {}
+        XCTAssertFalse(model.isOn(.cursor))
+        XCTAssertTrue(model.isCursorConnected)
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: "CursorCLIConnected"))
+        XCTAssertNil(model.cursorModelsTask)
+        await service.shutdown()
+    }
+
+    func testCursorConnectThenDisconnectClosesTheProviderGate() async throws {
+        preserveDefaults(["CursorCLIConnected"])
+        UserDefaults.standard.set(false, forKey: "CursorCLIConnected")
+        let service = CursorProbe {}.service()
+        let settings = try makeSettings(cursor: service)
+        let model = settings.model
+        let connected = try await model.testCursorConnection()
+        XCTAssertTrue(connected)
+        XCTAssertTrue(model.isOn(.cursor))
+        XCTAssertTrue(model.isCursorConnected)
+        model.disconnectCursor()
+        XCTAssertFalse(model.isOn(.cursor))
+        XCTAssertFalse(model.isCursorConnected)
+        XCTAssertNil(model.cursorModelsTask)
+        await service.shutdown()
+    }
+
+    func testCancelledCLIConnectionRespectsTheLatestChoice() async throws {
+        preserveDefaults(["OpenCodeCLIConnected"])
+        UserDefaults.standard.set(false, forKey: "OpenCodeCLIConnected")
+        let settings = try makeSettings()
+        for reenabled in [false, true] {
+            do {
+                try await settings.model.checkCLIConnection(.openCode) {
+                    XCTAssertTrue(settings.model.isOn(.openCode))
+                    if reenabled {
+                        settings.store.setFeatures([.openCode: false])
+                        settings.store.setFeatures([.openCode: true])
+                    }
+                    throw CancellationError()
+                }
+                XCTFail("Cancellation must reach the caller")
+            } catch is CancellationError {}
+            XCTAssertEqual(settings.model.isOn(.openCode), reenabled)
+        }
     }
 
     // MARK: - Fixtures
 
-    /// Answers with one deployment, even when the lookup was cancelled meanwhile.
-    private final class HeldAzureClient: RepoPromptFoundation.HTTPClient, @unchecked Sendable {
+    /// Hold a provider reply across a switch or input change without a real request.
+    private final class HeldResponse: RepoPromptFoundation.HTTPClient, @unchecked Sendable {
         let started = XCTestExpectation(description: "lookup starts")
         let answer: AsyncStream<Void>.Continuation
         private let answered: AsyncStream<Void>
 
-        init() {
+        private let inspect: @Sendable (URLRequest) -> Void
+
+        init(inspect: @escaping @Sendable (URLRequest) -> Void = { _ in }) {
+            self.inspect = inspect
             (answered, answer) = AsyncStream<Void>.makeStream()
         }
 
-        func data(for request: URLRequest) async throws -> RepoPromptFoundation.HTTPResponse {
+        func wait() async {
             started.fulfill()
             for await _ in answered {}
+        }
+
+        func data(for request: URLRequest) async throws -> RepoPromptFoundation.HTTPResponse {
+            inspect(request)
+            await wait()
             let url = try XCTUnwrap(request.url)
             let http = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
             return RepoPromptFoundation.HTTPResponse(data: Data(#"{"data":[{"id":"late","model":"gpt-4o","status":"succeeded"}]}"#.utf8), http: http)
@@ -711,7 +1232,10 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         on: Set<OptionalFeature> = [],
         values: [SecureStorageAccount: String] = [:],
         keyManager: KeyManager? = nil,
+        endpointModelClient: HeldResponse? = nil,
+        storedDataLoadBoundary: (@MainActor @Sendable () async -> Void)? = nil,
         queries: (KeyManager) -> AIQueriesService = { AIQueriesService(keyManager: $0) },
+        cursor: CursorACPModelPollingService = .shared,
         devinInstalled: @escaping @MainActor () -> Bool = { false }
     ) throws -> Settings {
         // Loading the Z.AI key updates GLM's flag. A saved custom endpoint would be contacted.
@@ -730,10 +1254,13 @@ final class ProviderFeatureSwitchTests: XCTestCase {
             aiQueriesService: queries(keys),
             keyManager: keys,
             loadStoredDataOnInit: false,
+            cursorModelPollingService: cursor,
+            storedDataLoadBoundary: storedDataLoadBoundary,
             antigravityRuntimeInstalledProvider: { false },
             antigravityCLIInstalledProvider: { false },
             devinRuntimeInstalledProvider: devinInstalled,
-            featureSettings: store
+            featureSettings: store,
+            endpointModelClient: endpointModelClient
         )
         addTeardownBlock { @MainActor in
             model.prepareForWindowClose()

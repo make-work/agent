@@ -68,6 +68,7 @@ struct CLIProvidersSettingsView: View {
     @State var isLoadingOpenCode = false
     @State var isLoadingCursor = false
     @State var isLoadingGrokBuild = false
+    @State var isLoadingDevin = false
     @State var isLoadingAntigravity = false
     @State var isAntigravityExpanded = false
     @State var isLoadingZAI = false
@@ -108,7 +109,7 @@ struct CLIProvidersSettingsView: View {
     @State var customSecretInput: String = ""
     @State var isSavingKimiSecret: Bool = false
     @State var isSavingCustomSecret: Bool = false
-    @State var testingCompatibleBackends: Set<ClaudeCodeCompatibleBackendID> = []
+    @State var testingCompatibleBackends: [ClaudeCodeCompatibleBackendID: Task<Void, Never>] = [:]
 
     // Per-backend "Advanced" disclosure state.
     @State var isGLMAdvancedExpanded: Bool = false

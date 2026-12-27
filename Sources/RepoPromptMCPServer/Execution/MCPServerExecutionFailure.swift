@@ -146,6 +146,17 @@ package struct MCPServerExecutionFailure {
                 "cancellation_origin": .string(MCPToolExecutionCancellationOrigin.watchdogDeadline.rawValue),
                 "settlement": .string("detached")
             ]
+        case MCPToolExecutionWatchdogError.executionNotStarted:
+            code = "tool_execution_not_started"
+            message = "Tool '\(toolName)' timed out before it started. No changes were made. Retry the call on this connection."
+            outcome = "executionNotStarted"
+            shouldForceDisconnect = false
+            errorMetadata = [
+                "retryable": .bool(true),
+                "mutation_state": .string("not_applied"),
+                "cancellation_origin": .string(MCPToolExecutionCancellationOrigin.watchdogDeadline.rawValue),
+                "settlement": .string("not_started")
+            ]
         case MCPToolExecutionWatchdogError.cleanupUnresponsive:
             code = "tool_execution_cleanup_unresponsive"
             message = "Tool '\(toolName)' exceeded its \(selectedDeadlineDescription)-second execution contract and did not stop during cancellation grace. The MCP connection was force-disconnected."

@@ -1347,7 +1347,7 @@ final class AgentComposerTestFixture {
     let session: AgentModeViewModel.TabSession
     private let root: URL
 
-    init(codexIdleShutdownDelayNanos: UInt64? = nil) async throws {
+    init(windowID: Int = 1, codexIdleShutdownDelayNanos: UInt64? = nil) async throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let gate = startGate
@@ -1355,6 +1355,7 @@ final class AgentComposerTestFixture {
         let tabID = UUID()
         let viewModel: AgentModeViewModel = await MainActor.run {
             let viewModel = AgentModeViewModel(
+                testWindowID: windowID,
                 testWorkspacePath: rootPath,
                 codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Composer tests must not start Codex") },
                 headlessProviderFactory: { _, _ in UnsupportedHeadlessAgentProvider(reason: "test terminal") },

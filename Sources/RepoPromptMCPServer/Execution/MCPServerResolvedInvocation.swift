@@ -39,7 +39,7 @@ package struct MCPServerResolvedInvocation: Sendable {
 
     package func invoke(
         context: ToolInvocationContext,
-        providerEntry: PromptExportProviderEntryBridge?,
+        providerEntry: MCPProviderEntry?,
         diagnosticSink: @escaping @Sendable (MCPInvocationContextFailure) -> Void,
         testOperation: @Sendable () async -> (@Sendable () async throws -> Value)? = { nil }
     ) async throws -> Value {
@@ -47,7 +47,7 @@ package struct MCPServerResolvedInvocation: Sendable {
             try await MCPInvocationContextBridge.withInvocation(context) {
                 #if DEBUG
                     if let operation = await testOperation() {
-                        try providerEntry?.providerWillEnter()
+                        try providerEntry?()
                         MCPLifecycleDiagnostics.shared.record(.providerEntered, connectionID: connectionID, invocationID: invocationID)
                         defer {
                             MCPLifecycleDiagnostics.shared.record(.providerReturning, connectionID: connectionID, invocationID: invocationID)
@@ -64,7 +64,7 @@ package struct MCPServerResolvedInvocation: Sendable {
                     admittedContext: admittedContext,
                     admissionDeadline: admissionDeadline,
                     onProviderEntry: {
-                        try providerEntry?.providerWillEnter()
+                        try providerEntry?()
                         MCPLifecycleDiagnostics.shared.record(.providerEntered, connectionID: connectionID, invocationID: invocationID)
                     },
                     onProviderReturn: {

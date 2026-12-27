@@ -1455,9 +1455,9 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let missing = await fixture.vm.ensureSessionReady(tabID: tabID)
         let target = try XCTUnwrap(fixture.vm.captureUnavailableTabRemoval(for: missing))
         let gate = TestReleaseFence(name: "autosave before Chat file submission")
-        oracle.scheduleTrackedAutosave(for: session) {
+        oracle.scheduleTrackedAutosave(for: session) { previous in
             await gate.enterAndWait()
-            _ = try? await oracle.autosaveSession(session)
+            return try? await oracle.autosaveSession(previous?.committed ?? session)
         }
         defer { gate.release() }
         XCTAssertNil(fixture.vm.captureUnavailableTabRemoval(for: missing), "Registration must precede the task's first turn")
@@ -1793,7 +1793,10 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertNotNil(fixture.vm.captureUnavailableTabRemoval(for: missing))
         let gate = TestReleaseFence(name: "inactive window autosave")
         let pending = ChatSession(workspaceID: workspace.id, composeTabID: ghost.id)
-        other.oracleViewModel.scheduleTrackedAutosave(for: pending) { await gate.enterAndWait() }
+        other.oracleViewModel.scheduleTrackedAutosave(for: pending) { _ in
+            await gate.enterAndWait()
+            return nil
+        }
         defer { gate.release() }
         XCTAssertNil(fixture.vm.captureUnavailableTabRemoval(for: missing))
         gate.release()

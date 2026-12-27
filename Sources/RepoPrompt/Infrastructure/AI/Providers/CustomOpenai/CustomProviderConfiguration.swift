@@ -1,8 +1,9 @@
 import Foundation
 import RepoPromptAIContracts
+import RepoPromptFoundation
 import RepoPromptHTTPProviders
 
-struct CustomProviderConfiguration: Codable {
+struct CustomProviderConfiguration: Codable, Equatable {
     let url: String
     let defaultModel: String
     let headers: [String: String]
@@ -59,6 +60,23 @@ struct CustomProviderConfiguration: Codable {
         self.httpCredentialConsentEndpoint = httpCredentialConsentEndpoint
     }
 
+    var address: String {
+        guard let apiVersion, !apiVersion.isEmpty else { return url }
+        return "\(url)/\(apiVersion)"
+    }
+
+    func discoverModels(key: String, httpClient: (any RepoPromptFoundation.HTTPClient)?) async throws -> [String] {
+        let split = OpenAIURLHelper.splitBaseURLAndVersion(address)
+        guard let base = split.base else { throw ProviderEndpointConsent.ValidationError.invalidEndpoint }
+        let provider = CustomOpenAIProvider(
+            host: CustomOpenAIAppHost(), baseURL: base.absoluteString, apiKey: key,
+            defaultModel: "", defaultTemperature: 0.7, apiVersion: split.version,
+            httpCredentialConsentEndpoint: httpCredentialConsentEndpoint,
+            httpClient: httpClient ?? DefaultHTTPClient.aiClient
+        )
+        return try await provider.getAvailableModels()
+    }
+
     var effectiveDefaultModel: String {
         userPreferredModel?.isEmpty == false ? userPreferredModel! : defaultModel
     }
@@ -75,34 +93,55 @@ struct CustomProviderConfiguration: Codable {
         UserDefaults.standard.set(data, forKey: "CustomProviderConfig")
     }
 
-    /// Writes the key first: if that fails, the old key must not be left with a new endpoint.
-    static func save(_ config: CustomProviderConfiguration, apiKey: String, keyManager: KeyManager) async throws {
+    /// All windows share the key manager. Its next read must see both writes or neither.
+    static func save(_ config: CustomProviderConfiguration, apiKey: String, keyManager: isolated KeyManager) throws {
         try ProviderEndpointConsent.validate(config.url, credentialBearing: ProviderEndpointConsent.hasCredentials(apiKey: apiKey, customHeaders: config.headers), consentEndpoint: config.httpCredentialConsentEndpoint)
+        let data = try JSONEncoder().encode(config)
         if apiKey.isEmpty {
-            try await keyManager.deleteAPIKey(for: .customProvider)
+            try keyManager.deleteAPIKey(for: .customProvider)
         } else {
-            try await keyManager.saveAPIKey(apiKey, for: .customProvider)
+            try keyManager.saveAPIKey(apiKey, for: .customProvider)
         }
-        try save(config)
+        UserDefaults.standard.set(data, forKey: "CustomProviderConfig")
     }
 
-    static func revokeHTTPConsent(defaults: UserDefaults = .standard) throws {
+    static func revokeHTTPConsent(keyManager: isolated KeyManager) throws {
+        try revokeHTTPConsent(defaults: .standard)
+    }
+
+    static func revokeHTTPConsent(defaults: UserDefaults) throws {
         guard let data = defaults.data(forKey: "CustomProviderConfig") else { return }
         var config = try JSONDecoder().decode(CustomProviderConfiguration.self, from: data)
         config.httpCredentialConsentEndpoint = nil
         try defaults.set(JSONEncoder().encode(config), forKey: "CustomProviderConfig")
     }
 
-    static func delete() {
+    static func delete(keyManager: isolated KeyManager) throws {
+        try keyManager.deleteAPIKey(for: .customProvider)
         UserDefaults.standard.removeObject(forKey: "CustomProviderConfig")
     }
 
-    mutating func updateModelSettings(model: String, isEnabled: Bool) {
-        if isEnabled {
-            enabledModels.insert(model)
-        } else {
-            enabledModels.remove(model)
+    enum MetadataEdit {
+        case maxTokens(Int?)
+        case toggleModel(String)
+    }
+
+    /// Edit the latest record on the same actor as key replacement, never a window's saved copy.
+    static func update(_ edit: MetadataEdit, address: String, keyManager: isolated KeyManager) throws -> Self {
+        try Task.checkCancellation()
+        var config = try load()
+        let typed = OpenAIURLHelper.splitBaseURLAndVersion(address)
+        let saved = OpenAIURLHelper.splitBaseURLAndVersion(config.address)
+        guard let base = typed.base, base == saved.base, typed.version == saved.version else {
+            throw AIProviderError.providerNotConfigured
         }
+        switch edit {
+        case let .maxTokens(limit): config.maxTokens = limit
+        case let .toggleModel(model):
+            if config.enabledModels.remove(model) == nil { config.enabledModels.insert(model) }
+        }
+        try save(config)
+        return config
     }
 
     func toProvider(apiKey: String) -> CustomOpenAIProvider {

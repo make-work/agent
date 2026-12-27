@@ -24,7 +24,7 @@ enum OracleExecutionAuthority: String, Codable {
     case frozen
 }
 
-struct ChatSession: Codable, Identifiable {
+struct ChatSession: Codable, Identifiable, Equatable {
     let id: UUID
     var workspaceID: UUID?
     var composeTabID: UUID?
@@ -34,7 +34,19 @@ struct ChatSession: Codable, Identifiable {
     var oracleLaneIndex: Int?
     var oracleGroupSize: Int?
     var oracleModelRaw: String?
-    var name: String
+    /// These controls can change in the catalog before an autosave is even requested.
+    /// Keep the original values across failed writes, outside CodingKeys.
+    struct Controls: Equatable {
+        let name: String
+        let model: String?
+        let preset: UUID?
+    }
+
+    private(set) var originalControls: Controls?
+    var name: String {
+        willSet { if name != newValue { captureControls() } }
+    }
+
     var savedAt: Date
     var fileURL: URL?
     var messages: [StoredMessage]
@@ -45,10 +57,14 @@ struct ChatSession: Codable, Identifiable {
     var selectedPromptIDs: [UUID]
 
     /// NEW: The user's selected AI model at the time of saving.
-    var preferredAIModel: String?
+    var preferredAIModel: String? {
+        willSet { if preferredAIModel != newValue { captureControls() } }
+    }
 
     /// NEW: The selected Chat Preset for this session
-    var selectedChatPresetID: UUID?
+    var selectedChatPresetID: UUID? {
+        willSet { if selectedChatPresetID != newValue { captureControls() } }
+    }
 
     var oracleExecutionAuthority: OracleExecutionAuthority?
     /// Exact standalone receipts that do not yet have a durable assistant reply.
@@ -203,6 +219,74 @@ struct ChatSession: Codable, Identifiable {
 }
 
 extension ChatSession {
+    private mutating func captureControls() {
+        if originalControls == nil { originalControls = Controls(name: name, model: preferredAIModel, preset: selectedChatPresetID) }
+    }
+
+    /// Live control changes can be queued before the catalog sees the preceding save.
+    /// Compare them with that submission, leaving name and ownership observations intact.
+    mutating func observeSubmittedControls(_ submitted: ChatSession) {
+        selectedFilePaths = submitted.selectedFilePaths
+        selectedPromptIDs = submitted.selectedPromptIDs
+        preferredAIModel = submitted.preferredAIModel
+        selectedChatPresetID = submitted.selectedChatPresetID
+        if let originalControls {
+            self.originalControls = Controls(name: originalControls.name, model: preferredAIModel, preset: selectedChatPresetID)
+        }
+    }
+
+    mutating func markSaved() {
+        savedAt = Date()
+        originalControls = nil
+    }
+
+    /// These catalog fields can change independently while a transcript is being saved.
+    mutating func copyNameAndOwnership(from session: ChatSession, changedSince base: ChatSession) {
+        if session.name != base.name { name = session.name }
+        if session.composeTabID != base.composeTabID { composeTabID = session.composeTabID }
+        if session.agentModeSessionID != base.agentModeSessionID { agentModeSessionID = session.agentModeSessionID }
+        if session.agentModeRunID != base.agentModeRunID { agentModeRunID = session.agentModeRunID }
+    }
+
+    /// Only an ordinary workspace chat may follow a reassignment to another known tab.
+    func canContinueHistory(of base: ChatSession, in workspace: WorkspaceModel, assignedTab: UUID? = nil) -> Bool {
+        guard id == base.id, workspaceID == base.workspaceID, workspaceID == workspace.id,
+              agentModeSessionID == base.agentModeSessionID, agentModeRunID == base.agentModeRunID,
+              oracleGroupID == base.oracleGroupID, oracleLaneIndex == base.oracleLaneIndex,
+              oracleExecutionAuthority == base.oracleExecutionAuthority, pendingStandaloneOracleTurnIDs == base.pendingStandaloneOracleTurnIDs
+        else { return false }
+        if composeTabID == base.composeTabID { return true }
+        return agentModeSessionID == nil && agentModeRunID == nil && oracleGroupID == nil && oracleExecutionAuthority == nil
+            && assignedTab != nil && composeTabID == assignedTab
+    }
+
+    mutating func applyChanges(from latest: ChatSession, since captured: ChatSession) {
+        var base = captured
+        if let original = captured.originalControls {
+            // An explicit change since capture wins, including changing back to the original value.
+            if latest.name == captured.name { base.name = original.name }
+            if latest.preferredAIModel == captured.preferredAIModel { base.preferredAIModel = original.model }
+            if latest.selectedChatPresetID == captured.selectedChatPresetID { base.selectedChatPresetID = original.preset }
+        }
+        copyNameAndOwnership(from: latest, changedSince: base)
+        if latest.oracleExecutionAuthority != base.oracleExecutionAuthority { oracleExecutionAuthority = latest.oracleExecutionAuthority }
+        if latest.selectedFilePaths != base.selectedFilePaths { selectedFilePaths = latest.selectedFilePaths }
+        if latest.selectedPromptIDs != base.selectedPromptIDs { selectedPromptIDs = latest.selectedPromptIDs }
+        if latest.preferredAIModel != base.preferredAIModel { preferredAIModel = latest.preferredAIModel }
+        if latest.selectedChatPresetID != base.selectedChatPresetID { selectedChatPresetID = latest.selectedChatPresetID }
+    }
+
+    /// Older autosaves regenerated timestamps and normalized empty selection and attachment lists.
+    func hasSameTranscript(as other: ChatSession) -> Bool {
+        messages.elementsEqual(other.messages) { lhs, rhs in
+            lhs.id == rhs.id && lhs.isUser == rhs.isUser && lhs.sequenceIndex == rhs.sequenceIndex && lhs.rawText == rhs.rawText
+                && lhs.modelName == rhs.modelName && lhs.promptTokens == rhs.promptTokens
+                && lhs.completionTokens == rhs.completionTokens && lhs.cost == rhs.cost
+                && (lhs.allowedFilePaths ?? []) == (rhs.allowedFilePaths ?? [])
+                && (lhs.fileAttachments ?? []) == (rhs.fileAttachments ?? [])
+        }
+    }
+
     /// Message count for UI and sorting when `messages` may be unloaded.
     var effectiveMessageCount: Int {
         messageCount ?? messages.count

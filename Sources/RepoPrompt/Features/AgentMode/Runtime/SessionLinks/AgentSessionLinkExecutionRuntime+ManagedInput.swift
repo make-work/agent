@@ -208,15 +208,16 @@ extension AgentSessionLinkExecutionRuntime {
             ) { withdrawManagedInput(command: command, session: session, row: row, rollback: rollback, turn: turn) }
         case .acpQueued:
             guard let service = owner.execution else { preconditionFailure("Admission requires an execution service") }
+            owner.drafts.keepCopy(row.agentsMapDraft, for: session)
             let steering = TabSession.ACPSteeringInstruction(
                 id: UUID(), targetRunID: session.runID, targetRunAttemptID: session.activeRunAttemptID,
                 providerText: wrapped,
                 attachments: [], taggedFileAttachments: [], draftText: "", optimisticUserItemID: row.id,
                 createdAt: Date(), managed: .init(
-                    sink: turn.sink,
-                    attributedItemID: row.id,
+                    sink: turn.sink, attributedItemID: row.id,
                     endpoint: turn.endpoint,
                     attribution: turn.attribution,
+                    externalInputOrigin: turn.externalInputMetadata?.origin,
                     liveness: turn.liveness
                 ),
                 runtimeInputAdmission: inputAdmission
@@ -581,7 +582,7 @@ extension AgentSessionLinkExecutionRuntime {
                 return
             }
             let proof = await agentSessionLinkProveProviderInput(for: session, claim: monitoring.claim)
-            guard isCurrent(), !Task.isCancelled,
+            guard isCurrent(), await environment?.externalInputFence?.revalidate?() ?? true, isCurrent(), !Task.isCancelled,
                   agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: readiness),
                   let waitID,
                   resumeWaitingInstructionContinuation(

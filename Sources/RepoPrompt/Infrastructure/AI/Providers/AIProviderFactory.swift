@@ -6,6 +6,7 @@ import RepoPromptClaudeProvider
 import RepoPromptDomainRuntime
 import RepoPromptHTTPProviders
 import RepoPromptInstrumentation
+import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 
 extension OptionalFeatureSnapshot {
@@ -46,6 +47,10 @@ class AIProviderFactory {
     ) async throws -> AIProvider {
         try GlobalSettingsStore.sharedOptionalFeatures().require(providerType.optionalFeature)
 
+        if providerType == .customProvider {
+            return try await createCustomProvider(keyManager: keyManager, requiresKey: true)
+        }
+
         // If Azure config is provided, skip key fetching
         if providerType == .azure, let config = azureConfiguration {
             return try await createProvider(
@@ -75,6 +80,24 @@ class AIProviderFactory {
             ollamaURL: ollamaURL,
             azureConfiguration: azureConfiguration
         )
+    }
+
+    /// The pool supports keyless endpoints. The key-manager overload still requires a stored key.
+    static func createCustomProvider(keyManager: isolated KeyManager, requiresKey: Bool) async throws -> AIProvider {
+        try GlobalSettingsStore.sharedOptionalFeatures().require(.customEndpoint)
+        let revision = SecureKeysService.changes(in: .customProviderAPI)
+        let key: String
+        if requiresKey {
+            guard let stored = try await keyManager.getAPIKey(for: .customProvider) else { throw AIProviderError.missingAPIKey }
+            key = stored
+        } else {
+            key = await (try? keyManager.getAPIKey(for: .customProvider)) ?? ""
+        }
+        try Task.checkCancellation()
+        try GlobalSettingsStore.sharedOptionalFeatures().require(.customEndpoint)
+        guard revision == SecureKeysService.changes(in: .customProviderAPI) else { throw AIProviderError.providerNotConfigured }
+        // No suspension between reading the credential and binding it to the saved configuration.
+        return try makeCustomProvider(config: .load(), key: key)
     }
 
     static func createProvider(
@@ -137,67 +160,70 @@ class AIProviderFactory {
         case .devin:
             return DevinCLIProvider()
         case .customProvider:
-            let config = try CustomProviderConfiguration.load()
+            // Only explicit credentials reach this overload. Stored credentials use the isolated path above.
+            return try makeCustomProvider(config: .load(), key: key)
+        }
+    }
 
-            // The config should already have base URL (without version) and apiVersion split
-            // Only do regex split as fallback for legacy configs
-            let baseStr: String
-            let version: String?
+    private static func makeCustomProvider(config: CustomProviderConfiguration, key: String) throws -> AIProvider {
+        // The config should already have base URL (without version) and apiVersion split
+        // Only do regex split as fallback for legacy configs
+        let baseStr: String
+        let version: String?
 
-            if let storedVersion = config.apiVersion {
-                // New config format: URL and version already split
-                baseStr = config.url.hasSuffix("/") ? String(config.url.dropLast()) : config.url
-                version = storedVersion
-            } else {
-                // Legacy fallback: config might still have version in URL
-                let split = OpenAIURLHelper.splitBaseURLAndVersion(config.url)
-                guard let base = split.base else { throw ProviderEndpointConsent.ValidationError.invalidEndpoint }
-                baseStr = base.absoluteString
-                version = split.version
+        if let storedVersion = config.apiVersion {
+            // New config format: URL and version already split
+            baseStr = config.url.hasSuffix("/") ? String(config.url.dropLast()) : config.url
+            version = storedVersion
+        } else {
+            // Legacy fallback: config might still have version in URL
+            let split = OpenAIURLHelper.splitBaseURLAndVersion(config.url)
+            guard let base = split.base else { throw ProviderEndpointConsent.ValidationError.invalidEndpoint }
+            baseStr = base.absoluteString
+            version = split.version
+        }
+
+        try ProviderEndpointConsent.validate(baseStr, credentialBearing: ProviderEndpointConsent.hasCredentials(apiKey: key, customHeaders: config.headers), consentEndpoint: config.httpCredentialConsentEndpoint)
+
+        // Read the configured maxTokens, defaulting as before
+        var configuredMaxTokens = config.maxTokens ?? 8192
+        if configuredMaxTokens == 0 {
+            configuredMaxTokens = 2048
+        }
+
+        // Prefer the SwiftOpenAI-backed OpenAIProvider for any OpenAI-style API version: ^v\d+(...)? (e.g., v1, v1-beta, v4, v4.1, etc.)
+        let openAIStyleVersion: Bool = {
+            guard let v = version?.lowercased() else { return false }
+            return v.range(of: #"^v\d+([A-Za-z0-9._-]+)?$"#, options: .regularExpression) != nil
+        }()
+
+        if openAIStyleVersion {
+            guard let baseURL = URL(string: baseStr) else {
+                throw AIProviderError.missingURL
             }
-
-            try ProviderEndpointConsent.validate(baseStr, credentialBearing: ProviderEndpointConsent.hasCredentials(apiKey: key, customHeaders: config.headers), consentEndpoint: config.httpCredentialConsentEndpoint)
-
-            // Read the configured maxTokens, defaulting as before
-            var configuredMaxTokens = config.maxTokens ?? 8192
-            if configuredMaxTokens == 0 {
-                configuredMaxTokens = 2048
-            }
-
-            // Prefer the SwiftOpenAI-backed OpenAIProvider for any OpenAI-style API version: ^v\d+(...)? (e.g., v1, v1-beta, v4, v4.1, etc.)
-            let openAIStyleVersion: Bool = {
-                guard let v = version?.lowercased() else { return false }
-                return v.range(of: #"^v\d+([A-Za-z0-9._-]+)?$"#, options: .regularExpression) != nil
-            }()
-
-            if openAIStyleVersion {
-                guard let baseURL = URL(string: baseStr) else {
-                    throw AIProviderError.missingURL
-                }
-                return OpenAIProvider(
-                    host: OpenAIProviderAppHost(),
-                    apiKey: key,
-                    baseURL: baseURL,
-                    configuredMaxTokens: configuredMaxTokens,
-                    overrideVersion: version,
-                    includeUsageInStream: false,
-                    httpCredentialConsentEndpoint: config.httpCredentialConsentEndpoint
-                )
-            }
-
-            // Fallback: manual HTTP provider for exotic/custom formats
-            return CustomOpenAIProvider(
-                host: CustomOpenAIAppHost(), baseURL: baseStr,
+            return OpenAIProvider(
+                host: OpenAIProviderAppHost(),
                 apiKey: key,
-                defaultModel: config.defaultModel,
-                defaultTemperature: 0, // Keep deterministic by default; configurable later if needed
-                customHeaders: config.headers,
+                baseURL: baseURL,
                 configuredMaxTokens: configuredMaxTokens,
-                includeContentTypeHeader: config.includeContentTypeHeader,
-                apiVersion: version,
+                overrideVersion: version,
+                includeUsageInStream: false,
                 httpCredentialConsentEndpoint: config.httpCredentialConsentEndpoint
             )
         }
+
+        // Fallback: manual HTTP provider for exotic/custom formats
+        return CustomOpenAIProvider(
+            host: CustomOpenAIAppHost(), baseURL: baseStr,
+            apiKey: key,
+            defaultModel: config.defaultModel,
+            defaultTemperature: 0, // Keep deterministic by default; configurable later if needed
+            customHeaders: config.headers,
+            configuredMaxTokens: configuredMaxTokens,
+            includeContentTypeHeader: config.includeContentTypeHeader,
+            apiVersion: version,
+            httpCredentialConsentEndpoint: config.httpCredentialConsentEndpoint
+        )
     }
 }
 

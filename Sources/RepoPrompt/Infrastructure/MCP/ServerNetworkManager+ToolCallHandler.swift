@@ -1345,6 +1345,7 @@ extension ServerNetworkManager {
                                 fence: dispatchFence,
                                 effects: executionEffects,
                                 codeStructureSettlementRegistry: self.codeStructureSettlementRegistry,
+                                withdrawalBudget: self.withdrawalBudget,
                                 executionWatchdogEnvironment: executionWatchdogEnvironment,
                                 executionSink: executionSink,
                                 handlerPhaseRecorder: handlerPhaseRecorder,
@@ -1574,7 +1575,7 @@ extension ServerNetworkManager {
                                     admittedContext: admittedDomainContext,
                                     admissionDeadline: promptExportExecutionEnvelope?.admissionDeadline
                                 )
-                                let resolvedOperation: @Sendable (PromptExportProviderEntryBridge?, ToolInvocationContext) async throws -> Value = { providerEntryBridge, invocationContext in
+                                let resolvedOperation: @Sendable (MCPProviderEntry?, ToolInvocationContext) async throws -> Value = { providerEntry, invocationContext in
                                     let isExplicitOraclePage = toolName == MCPWindowToolName.oracleChatLog && effectiveArgs["page"] != nil
                                     if isExplicitOraclePage {
                                         let requestedOp = try OracleBackgroundContract.operation(effectiveArgs, read: true)
@@ -1592,7 +1593,7 @@ extension ServerNetworkManager {
                                     let value = try await MCPDomainMutationCall.$current.withValue(mutationCall) {
                                         try await resolvedInvocation.invoke(
                                             context: invocationContext,
-                                            providerEntry: providerEntryBridge,
+                                            providerEntry: providerEntry,
                                             diagnosticSink: { diagnosticAdapter.report($0) },
                                             testOperation: {
                                                 #if DEBUG

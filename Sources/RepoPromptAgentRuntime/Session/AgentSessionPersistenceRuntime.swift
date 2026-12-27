@@ -807,7 +807,6 @@ package final class AgentSessionPersistenceRuntime {
             }
 
             // Build the persisted session only for the binding generation captured below.
-            let canonicalItemCount = persistableSnapshot.canonicalVisibleRowCount
             let renameGeneration = renameGenerations[sessionID] ?? 0
             let sessionName = displayName(in: targetWorkspace)
             var lastValidatedWorkspace = targetWorkspace
@@ -815,6 +814,7 @@ package final class AgentSessionPersistenceRuntime {
                 session: session, sessionID: sessionID, workspaceID: targetWorkspace.id,
                 name: sessionName, snapshot: persistableSnapshot
             )
+            let canonicalItemCount = agentSession.itemCount ?? persistableSnapshot.canonicalVisibleRowCount
             guard let saveToken = makeSaveCommitToken(for: session, workspace: targetWorkspace, allowsNewerContent: allowsNewerContent),
                   isSaveCommitTokenCurrent(saveToken, requireWorkspaceMatch: composition?.canonicalStorage == nil, creationHandle: effectiveCreationSave?.handle)
             else {

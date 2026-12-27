@@ -858,6 +858,11 @@ extension ACPIntegratedAgentModeRunner {
             session.recordRunProgress(ownership: ownership, kind: .stageTransition, stage: .running)
         }
         for await event in events {
+            #if DEBUG
+                if case let .approvalRequested(request) = event {
+                    await session.acpSteeringAttemptLedger?.test_beforeApprovalConsumption?(request.id)
+                }
+            #endif
             guard session.runID == runID,
                   session.activeRunAttemptID == runAttemptID,
                   let ingressOwner = session.activeRunOwnership,

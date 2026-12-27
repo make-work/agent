@@ -6,13 +6,6 @@ import RepoPromptHTTPProviders
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 
-/// What the keychain said about one provider's credential. An unreadable keychain is not "no key".
-enum StoredCredential: Equatable {
-    case found(String)
-    case absent
-    case unreadable
-}
-
 /// Applies the provider switches to this view model. Switching a provider off clears only what is in
 /// memory: the keychain, the connected flags and the saved model choices stay as they are.
 extension APISettingsViewModel {
@@ -50,6 +43,24 @@ extension APISettingsViewModel {
     func publish(_ credential: StoredCredential, for provider: AIProviderType) {
         let key: String
         switch credential {
+        case let .endpoint(value, config, revision):
+            guard let account = provider.secureStorageAccount, isOn(provider.optionalFeature),
+                  !Task.isCancelled, !windowCloseRequested, !hasPreparedForWindowClose,
+                  SecureKeysService.changes(in: account) == revision else { return }
+            if provider == .customProvider {
+                customModelsTask?.cancel()
+                applyCustomProviderConfiguration(config, key: value)
+                guard let config else { return }
+                let current = endpointCheck(for: provider, revision: revision)
+                customModelsTask = Task { await self.fetchCustomModels(config, key: value, ifCurrent: current) }
+            } else {
+                azureModelsTask?.cancel()
+                setStoredAzureConfiguration(value)
+                guard isAzureKeyValid else { return }
+                let current = endpointCheck(for: provider, revision: revision)
+                azureModelsTask = Task { await self.updateAzureModels(ifCurrent: current) }
+            }
+            return
         case let .found(value):
             key = value
         case .absent:
@@ -118,16 +129,27 @@ extension APISettingsViewModel {
             isAzureKeyValid = false
             return
         }
+        if azureBaseURL != config.baseURL.absoluteString { azureApiKey = "" }
         azureBaseURL = config.baseURL.absoluteString
         azureHTTPConsentEndpoint = config.httpCredentialConsentEndpoint
-        azureApiKey = config.apiKey
         azureApiVersion = config.apiVersion
+        azureApiKey = config.apiKey
         setAvailableAzureModels(AzureOpenAIProvider.mergedWithDefaultDescriptors(config.models))
         isAzureKeyValid = !config.apiKey.isEmpty
         if !config.models.isEmpty, !config.models.contains(where: { $0.id == azureCustomModel }) {
             azureCustomModel = ""
             UserDefaults.standard.removeObject(forKey: "customModelAzure")
         }
+    }
+
+    func endpointCheck(for provider: AIProviderType, revision: SecureKeysService.Changes? = nil) -> () -> Bool {
+        guard let account = provider.secureStorageAccount else { return { false } }
+        let current = validationCheck(provider.optionalFeature) { [self] in
+            provider == .customProvider
+                ? [customProviderURL, customProviderApiKey, customProviderHTTPConsentEndpoint]
+                : [azureBaseURL, azureApiKey, azureApiVersion, azureHTTPConsentEndpoint]
+        }
+        return { current() && (revision == nil || SecureKeysService.changes(in: account) == revision) }
     }
 
     func startModelFetchIfNeeded(for provider: AIProviderType) {
@@ -144,10 +166,6 @@ extension APISettingsViewModel {
             groqModelsTask = Task { await self.updateGroqModels() }
         case .openRouter where isOpenRouterKeyValid:
             openRouterModelsTask = Task { await self.fetchOpenRouterModels() }
-        case .customProvider where isCustomProviderValid:
-            customModelsTask = Task { await self.fetchCustomModels() }
-        case .azure where isAzureKeyValid:
-            azureModelsTask = Task { await self.updateAzureModels() }
         default:
             break
         }
@@ -182,9 +200,14 @@ extension APISettingsViewModel {
             guard let self, shouldReadStoredKey(for: provider), !hasPreparedForWindowClose else { return }
             let credential = await loadStoredAPIKey(for: provider, accessMode: .nonInteractive(reason: .bulkSettingsLoad))
             guard shouldReadStoredKey(for: provider), !hasPreparedForWindowClose else { return }
-            // This window may show another address than the one a new key was saved for.
-            guard credential == .absent || !hasCustomAddress(provider) else { return }
-            publish(credential, for: provider)
+            // Leave another window's form alone on replacement. A deletion clears only the key.
+            if case let .endpoint(key, _, revision) = credential {
+                guard key.isEmpty, SecureKeysService.changes(in: account) == revision else { return }
+                setStoredKey("", for: provider)
+            } else {
+                guard credential == .absent || !hasCustomAddress(provider) else { return }
+                publish(credential, for: provider)
+            }
             await updateAvailableModels()
         }
     }
@@ -248,9 +271,6 @@ extension APISettingsViewModel {
             }
             await loadCompatibleBackendState()
         case .openRouter, .customEndpoint, .azure, .otherHTTP:
-            if feature == .customEndpoint, connecting != .customProvider {
-                loadCustomProviderConfiguration()
-            }
             for provider in Self.storedKeyProviders where provider.optionalFeature == feature && provider != connecting {
                 await loadStoredKey(for: provider, feature: feature)
                 guard isOn(feature), !hasPreparedForWindowClose else { return }
@@ -293,7 +313,7 @@ extension APISettingsViewModel {
         case .customEndpoint:
             customModelsTask?.cancel()
             customModelsTask = nil
-            loadCustomProviderConfiguration()
+            applyCustomProviderConfiguration(nil, key: "")
         case .azure:
             azureModelsTask?.cancel()
             azureModelsTask = nil

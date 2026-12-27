@@ -19,16 +19,21 @@ final class TestSecureStorageBackend: SecureKeyValueStorageBackend, @unchecked S
     var saveErrors: [SecureStorageAccount: KeychainService.KeychainError] = [:]
     var deleteErrors: [SecureStorageAccount: KeychainService.KeychainError] = [:]
     var savedValueOverride: String?
+    var afterGet: (@Sendable () -> Void)?
 
     private var values: [String: String]
     private(set) var calls: [Call] = []
     private let lock = NSRecursiveLock()
 
-    init(values: [SecureStorageAccount: String] = [:]) {
+    private let beforeSave: (@Sendable () -> Void)?
+
+    init(values: [SecureStorageAccount: String] = [:], beforeSave: (@Sendable () -> Void)? = nil) {
+        self.beforeSave = beforeSave
         self.values = Dictionary(uniqueKeysWithValues: values.map { ($0.key.identifier, $0.value) })
     }
 
     func save(_ value: String, for key: String, accessMode: KeychainAccessMode) throws {
+        beforeSave?()
         try withLock {
             let account = try account(for: key)
             calls.append(Call(operation: .save, account: account, accessMode: accessMode))
@@ -38,13 +43,15 @@ final class TestSecureStorageBackend: SecureKeyValueStorageBackend, @unchecked S
     }
 
     func get(for key: String, accessMode: KeychainAccessMode) throws -> String {
-        try withLock {
+        let result = try withLock {
             let account = try account(for: key)
             calls.append(Call(operation: .get, account: account, accessMode: accessMode))
             if let error = getErrors[account] { throw error }
             guard let value = values[key] else { throw KeychainService.KeychainError.itemNotFound }
             return value
         }
+        afterGet?()
+        return result
     }
 
     func delete(for key: String, accessMode: KeychainAccessMode) throws {

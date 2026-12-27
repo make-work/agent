@@ -146,17 +146,19 @@ extension AgentModeRunService {
                     withdrawQueuedManagedACPSteering(id: revoked.id, session: session, stopFence: flushStopFence)
                     continue
                 }
+                // Each Map message needs its own window check, separate from other sources of input.
+                let firstFence = session.pendingACPSteeringInstructions.first?.runtimeInputAdmission?.externalInputFence
                 let queuedBatch = Array(session.pendingACPSteeringInstructions.prefix(while: {
                     $0.targetRunID == runID && $0.targetRunAttemptID == runAttemptID
+                        && $0.runtimeInputAdmission?.externalInputFence === firstFence
                         && $0.skipsSlashExpansion == session.pendingACPSteeringInstructions.first?.skipsSlashExpansion
                 }))
                 guard !queuedBatch.isEmpty else { continue }
                 session.pendingACPSteeringInstructions.removeFirst(queuedBatch.count)
+                let batchTokens = session.pendingNonCodexUserInputTokenQueue.prefix(queuedBatch.count)
+                session.pendingNonCodexUserInputTokenQueue.removeFirst(batchTokens.count)
                 let steeringBatch = currentACPSteeringInstructions(queuedBatch, session: session)
-                guard !steeringBatch.isEmpty else {
-                    session.pendingNonCodexUserInputTokenQueue.removeFirst(min(queuedBatch.count, session.pendingNonCodexUserInputTokenQueue.count))
-                    continue
-                }
+                guard !steeringBatch.isEmpty else { continue }
 
                 let batchID = UUID()
                 let batchProvenance = steeringBatch.map { instruction in
@@ -197,10 +199,8 @@ extension AgentModeRunService {
                 )
                 var dequeuedUserInputTokens: [Int] = []
                 let retainedIDs = Set(steeringBatch.map(\.id))
-                for instruction in queuedBatch {
-                    guard !session.pendingNonCodexUserInputTokenQueue.isEmpty else { break }
-                    let tokens = session.pendingNonCodexUserInputTokenQueue.removeFirst()
-                    if retainedIDs.contains(instruction.id) { dequeuedUserInputTokens.append(tokens) }
+                for (instruction, tokens) in zip(queuedBatch, batchTokens) where retainedIDs.contains(instruction.id) {
+                    dequeuedUserInputTokens.append(tokens)
                 }
                 let steeringUserInputTokens = dequeuedUserInputTokens.count == steeringBatch.count
                     ? dequeuedUserInputTokens.reduce(0, +)
@@ -211,7 +211,9 @@ extension AgentModeRunService {
                 // subsequent steers can deliver mid-turn without waiting for the RPC to settle.
                 let consumeFiles = hooks.attachments.steerFilesConsumer(steeringBatch.flatMap(\.attachments), session, ownership)
                 let writePhaseSignal = cancelFirst ? nil : ACPNonCancellingWritePhaseSignal()
-                let writeReceipt = ACPAgentSessionController.PromptWriteReceipt { [weak ledger, writePhaseSignal] in
+                let writeReceipt = ACPAgentSessionController.PromptWriteReceipt(
+                    requiresNoPendingPermission: steeringBatch.first?.managed?.externalInputOrigin == .connectedAgentsMap
+                ) { [weak ledger, writePhaseSignal] in
                     Task { @AgentSessionActor in
                         consumeFiles()
                         steeringBatch.forEach { $0.managed?.sink.resolve(.delivered(.providerPromptWritten)) }
@@ -260,8 +262,7 @@ extension AgentModeRunService {
                       ledger.canWrite(batchID: batchID)
                 else {
                     ledger.releaseInFlight(batchID: batchID)
-                    withdrawManagedACPSteering(steeringBatch, session: session, stopFence: flushStopFence)
-                    restoreLocalACPSteeringDrafts(steeringBatch, tabID: tabID, session: session, stopFence: flushStopFence)
+                    withdrawUnwrittenACPSteering(steeringBatch, session: session, stopFence: flushStopFence)
                     session.noteMonitorObservationInputsChanged()
                     return
                 }
@@ -271,8 +272,7 @@ extension AgentModeRunService {
                       hooks.queuedWorkRecovery.isCurrentSessionBinding(session, flushStopFence)
                 else {
                     ledger.releaseInFlight(batchID: batchID)
-                    withdrawManagedACPSteering(steeringBatch, session: session, stopFence: flushStopFence)
-                    restoreLocalACPSteeringDrafts(steeringBatch, tabID: tabID, session: session, stopFence: flushStopFence)
+                    withdrawUnwrittenACPSteering(steeringBatch, session: session, stopFence: flushStopFence)
                     session.noteMonitorObservationInputsChanged()
                     return
                 }
@@ -361,8 +361,7 @@ extension AgentModeRunService {
                                             stopFence: flushStopFence
                                         )
                                     } else {
-                                        withdrawManagedACPSteering(pendingForAttempt, session: session, stopFence: flushStopFence)
-                                        restoreLocalACPSteeringDrafts(pendingForAttempt, tabID: tabID, session: session, stopFence: flushStopFence)
+                                        withdrawUnwrittenACPSteering(pendingForAttempt, session: session, stopFence: flushStopFence)
                                     }
                                 }
                             }
@@ -446,8 +445,7 @@ extension AgentModeRunService {
                                     stopFence: flushStopFence
                                 )
                             } else {
-                                withdrawManagedACPSteering(pendingForAttempt, session: session, stopFence: flushStopFence)
-                                restoreLocalACPSteeringDrafts(pendingForAttempt, tabID: tabID, session: session, stopFence: flushStopFence)
+                                withdrawUnwrittenACPSteering(pendingForAttempt, session: session, stopFence: flushStopFence)
                             }
                         }
                     }
@@ -470,10 +468,7 @@ extension AgentModeRunService {
                         && hooks.queuedWorkRecovery.isCurrentSessionBinding(session, flushStopFence)
                     // A definite content refusal cannot become a warm follow-up with the same input.
                     guard !contentRefused, flushIsCurrent else {
-                        withdrawManagedACPSteering(steeringBatch, session: session, stopFence: flushStopFence)
-                        restoreLocalACPSteeringDrafts(
-                            steeringBatch, tabID: tabID, session: session, stopFence: flushStopFence
-                        )
+                        withdrawUnwrittenACPSteering(steeringBatch, session: session, stopFence: flushStopFence)
                         session.noteMonitorObservationInputsChanged()
                         if let refusalMessage, flushIsCurrent {
                             session.appendItem(.error(refusalMessage, sequenceIndex: session.nextSequenceIndex))
@@ -483,13 +478,17 @@ extension AgentModeRunService {
                         }
                         return
                     }
+                    // A direct send cannot roll over without its window proof. Leave other senders in place.
+                    if firstFence != nil {
+                        withdrawManagedACPSteering(steeringBatch, session: session, stopFence: flushStopFence)
+                        continue
+                    }
                     // If the run already ended in failure/cancel OR the predecessor was actually
                     // cancelled (whose abandoned `.cancelled` terminal will not trigger a
                     // completed-only follow-up), restore local drafts and withdraw managed entries
                     // immediately so nothing is stranded or re-entered into the dying attempt.
                     if wasActuallyCancelled || (!session.runState.isActive && session.runState != .completed) {
-                        withdrawManagedACPSteering(steeringBatch, session: session, stopFence: flushStopFence)
-                        restoreLocalACPSteeringDrafts(steeringBatch, tabID: tabID, session: session, stopFence: flushStopFence)
+                        withdrawUnwrittenACPSteering(steeringBatch, session: session, stopFence: flushStopFence)
                         return
                     }
                     if !interruptedIntentsAreCurrent()
@@ -568,12 +567,7 @@ extension AgentModeRunService {
                 )
             }
         } else {
-            if !allUnwritten.isEmpty {
-                withdrawManagedACPSteering(allUnwritten, session: session, stopFence: stopFence)
-                restoreLocalACPSteeringDrafts(
-                    allUnwritten, tabID: session.tabID, session: session, stopFence: stopFence
-                )
-            }
+            withdrawUnwrittenACPSteering(allUnwritten, session: session, stopFence: stopFence)
             // These entries already passed through steering. Once their successor fails,
             // no managed envelope may be returned by a later wait or sent on a new run.
             let rollovers = session.pendingInstructions.filter { $0.acpManagedContext != nil }
@@ -716,6 +710,27 @@ extension AgentModeRunService {
         """
     }
 
+    /// Each restorer prepends. Process contiguous groups newest first, keeping order within a group.
+    func withdrawUnwrittenACPSteering(
+        _ entries: [AgentTabSession.ACPSteeringInstruction], session: AgentTabSession, stopFence: AgentRunStartStopFence? = nil
+    ) {
+        var end = entries.endIndex
+        while end > 0 {
+            var start = end - 1
+            let local = entries[start].managed == nil
+            while start > 0, (entries[start - 1].managed == nil) == local {
+                start -= 1
+            }
+            let group = Array(entries[start ..< end])
+            if local {
+                restoreLocalACPSteeringDrafts(group, tabID: session.tabID, session: session, stopFence: stopFence)
+            } else {
+                withdrawManagedACPSteering(group, session: session, stopFence: stopFence)
+            }
+            end = start
+        }
+    }
+
     func withdrawManagedACPSteering(
         _ instructions: [AgentTabSession.ACPSteeringInstruction],
         session: AgentTabSession,
@@ -724,23 +739,38 @@ extension AgentModeRunService {
         let mayMutateOriginalBinding = stopFence.map {
             hooks.queuedWorkRecovery.isCurrentSessionBinding(session, $0)
         } ?? true
-        var removedRow = false
-        for instruction in instructions {
-            guard let managed = instruction.managed else { continue }
-            if mayMutateOriginalBinding, instruction.runtimeInputAdmission?.ownsCleanup() != false,
-               let index = session.items.firstIndex(where: { $0.id == managed.attributedItemID })
-            {
-                session.retireRequestTurn(managed.attributedItemID)
-                _ = session.removeItem(at: index)
-                removedRow = true
+        // Restoration prepends. Return the remaining Map messages for this attempt with the refused
+        // one so separate write batches cannot reverse their order or send past a refused predecessor.
+        var withdrawing = instructions
+        if let first = instructions.first(where: { $0.runtimeInputAdmission?.externalInputFence != nil }),
+           !session.pendingACPSteeringInstructions.isEmpty, session.runState.isActive,
+           session.acpSteeringAttemptLedger?.isClosed == false
+        {
+            withdrawing += removePendingACPSteeringInstructions(from: session) {
+                $0.runtimeInputAdmission?.externalInputFence != nil && $0.targetRunAttemptID == first.targetRunAttemptID
             }
-            if instruction.runtimeInputAdmission?.ownsCleanup() == false {
+        }
+        var removedRow = false
+        var returned = Set<UUID>()
+        for instruction in withdrawing {
+            guard let managed = instruction.managed else { continue }
+            let ownsCleanup = instruction.runtimeInputAdmission?.ownsCleanup() != false
+            if mayMutateOriginalBinding, ownsCleanup {
+                if instruction.runtimeInputAdmission?.externalInputFence != nil {
+                    returned.insert(managed.attributedItemID)
+                } else if let index = session.items.firstIndex(where: { $0.id == managed.attributedItemID }) {
+                    session.retireRequestTurn(managed.attributedItemID)
+                    _ = session.removeItem(at: index)
+                    removedRow = true
+                }
+            }
+            if !ownsCleanup {
                 managed.sink.resolve(.unconfirmed(message: "The originating ACP writer changed before input settlement."))
             } else {
                 managed.sink.resolve(.notAccepted(message: "The ACP steer was withdrawn before the provider accepted it."))
             }
         }
-        if removedRow {
+        if session.withdrawUnsentRows(returned, recoveringWith: hooks.queuedWorkRecovery) || removedRow {
             session.isDirty = true
             hooks.bindingObservation.updateBindings(session)
             hooks.persistence.scheduleSave(session)
@@ -759,15 +789,13 @@ extension AgentModeRunService {
                 return false
             }
             guard session.admitsManagedACPSteering(managed), instruction.runtimeInputAdmission?.isCurrent() != false else {
-                withdrawManagedACPSteering([instruction], session: session)
+                revoked.append(instruction)
                 return false
             }
             return true
         }
         // Restoration prepends to the composer. Batch the revoked entries in arrival order.
-        if !revoked.isEmpty {
-            restoreLocalACPSteeringDrafts(revoked, tabID: session.tabID, session: session)
-        }
+        withdrawUnwrittenACPSteering(revoked, session: session)
         return current
     }
 
@@ -817,8 +845,7 @@ extension AgentModeRunService {
             }
         }
         let withdrawn = indices.map { queue[$0] }
-        restoreLocalACPSteeringDrafts(withdrawn, tabID: session.tabID, session: session, stopFence: stopFence)
-        withdrawManagedACPSteering(withdrawn, session: session, stopFence: stopFence)
+        withdrawUnwrittenACPSteering(withdrawn, session: session, stopFence: stopFence)
     }
 
     /// Submission can lose the flush race to a terminal/attempt transition. The run service owns
@@ -864,8 +891,7 @@ extension AgentModeRunService {
         allowImmediateFollowUpLaunch: Bool = true
     ) {
         guard stopFence.permitsStart(of: session) else {
-            withdrawManagedACPSteering(instructions, session: session, stopFence: stopFence)
-            restoreLocalACPSteeringDrafts(instructions, tabID: tabID, session: session, stopFence: stopFence)
+            withdrawUnwrittenACPSteering(instructions, session: session, stopFence: stopFence)
             return
         }
         // On a non-active, non-completed session (failed/cancelled), never enqueue into
@@ -874,8 +900,7 @@ extension AgentModeRunService {
            !session.runState.isActive,
            !(session.runState == .completed && session.acpController != nil)
         {
-            withdrawManagedACPSteering(instructions, session: session, stopFence: stopFence)
-            restoreLocalACPSteeringDrafts(instructions, tabID: tabID, session: session, stopFence: stopFence)
+            withdrawUnwrittenACPSteering(instructions, session: session, stopFence: stopFence)
             return
         }
         let qualified = currentACPSteeringInstructions(instructions, session: session)

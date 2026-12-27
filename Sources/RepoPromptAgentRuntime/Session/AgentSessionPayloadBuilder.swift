@@ -106,8 +106,44 @@ package enum AgentSessionPayloadBuilder {
         if session.storageCache == nil { session.storageCache = AgentToolResultPersistencePolicy.StorageCache() }
         agentSession.storageCache = session.storageCache
         agentSession.pendingComposerQueueRecovery = savedQueue(session, beside: snapshot.transcript)
+        saveUnwrittenMapSteers(session, in: &agentSession)
         applyCodexPersistence(from: session, to: &agentSession)
         return agentSession
+    }
+
+    /// Only the live transcript shows optimistic Map rows. A restart returns their text for review.
+    private static func saveUnwrittenMapSteers(_ session: AgentTabSession, in payload: inout AgentSession) {
+        var pending = session.pendingACPSteeringInstructions
+        if let batch = session.acpSteeringAttemptLedger?.inFlight, !batch.writeReceipt.hasWriteAdmission {
+            pending += batch.entries
+        }
+        var ids = Set(pending.compactMap { entry in
+            entry.runtimeInputAdmission?.externalInputFence == nil ? nil : entry.managed?.attributedItemID
+        })
+        guard !ids.isEmpty, var transcript = payload.transcript, let counts = payload.transcriptProjectionCounts else { return }
+        var drafts: [AgentQueuedDraft] = []
+        var visible = 0
+        for index in transcript.turns.indices.reversed() {
+            guard let request = transcript.turns[index].request, ids.remove(request.id) != nil,
+                  let draft = request.toItem().agentsMapDraft else { continue }
+            drafts.append(draft)
+            if transcript.turns[index].retentionTier != .archived { visible += 1 }
+            if transcript.turns[index].hasOnlyItsRequest {
+                transcript.turns.remove(at: index)
+            } else {
+                transcript.turns[index].request = nil
+            }
+            if ids.isEmpty { break }
+        }
+        guard !drafts.isEmpty else { return }
+        payload.pendingComposerQueueRecovery = Array(drafts.reversed()) + (payload.pendingComposerQueueRecovery ?? [])
+        payload.transcript = transcript
+        payload.lastUserMessageAt = AgentTranscriptIO.lastUserInteractionDate(in: transcript)
+        payload.transcriptProjectionCounts = .init(
+            canonicalVisibleRowCount: counts.canonicalVisibleRowCount - drafts.count,
+            defaultPresentedRowCount: counts.defaultPresentedRowCount - visible
+        )
+        payload.itemCount = payload.transcriptProjectionCounts?.canonicalVisibleRowCount
     }
 
     /// Owned children can be restored outside MCP control. The forced runtime value is not

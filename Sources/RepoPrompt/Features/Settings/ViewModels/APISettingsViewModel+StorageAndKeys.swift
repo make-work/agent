@@ -3,6 +3,7 @@ import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptCodexProvider
+import RepoPromptDomainRuntime
 import RepoPromptHTTPProviders
 import RepoPromptProcess
 import RepoPromptSecureStorage
@@ -34,19 +35,15 @@ extension APISettingsViewModel {
         }
         isCodexConnected = UserDefaults.standard.bool(forKey: "CodexCLIConnected")
         isOpenCodeConnected = UserDefaults.standard.bool(forKey: "OpenCodeCLIConnected")
-
-        loadCustomProviderConfiguration()
     }
 
-    /// Fills in the saved endpoint, or clears the fields when there is none or the endpoint is switched off.
-    func loadCustomProviderConfiguration() {
-        if isOn(.customEndpoint), let customConfig = try? CustomProviderConfiguration.load() {
-            if let version = customConfig.apiVersion, !version.isEmpty {
-                customProviderURL = "\(customConfig.url)/\(version)"
-            } else {
-                customProviderURL = customConfig.url
-            }
+    /// Clear the previous key before changing the address, including for observers of the form.
+    func applyCustomProviderConfiguration(_ customConfig: CustomProviderConfiguration?, key: String) {
+        customProviderApiKey = ""
+        if let customConfig {
+            customProviderURL = customConfig.address
             customProviderHTTPConsentEndpoint = customConfig.httpCredentialConsentEndpoint
+            customProviderApiKey = key
             availableCustomModels = Array(customConfig.enabledModels).sorted()
             setCustomEnabledModelSet(customConfig.enabledModels)
             customProviderMaxTokensString = String(customConfig.maxTokens ?? 8192)
@@ -314,10 +311,10 @@ extension APISettingsViewModel {
         accessMode: KeychainAccessMode
     ) async -> StoredCredential {
         do {
-            guard let key = try await keyManager.getAPIKey(for: provider, accessMode: accessMode), !key.isEmpty else {
-                return .absent
-            }
-            return .found(key)
+            let current = provider == .customProvider || provider == .azure ? endpointCheck(for: provider) : nil
+            guard current?() != false else { return .unreadable }
+            let credential = try await keyManager.storedCredential(for: provider, accessMode: accessMode)
+            return current?() == false ? .unreadable : credential
         } catch {
             recordKeychainAccessDiagnostic(provider: provider, error: error)
             return .unreadable
@@ -864,11 +861,19 @@ extension APISettingsViewModel {
         validationFunc: @escaping () async throws -> Bool
     ) async throws -> Bool {
         let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        turnOn(provider.optionalFeature, connecting: provider)
+        let current = validationCheck(provider.optionalFeature) { [self] in
+            provider == .ollama ? [ollamaURL] : []
+        }
+        guard current(), provider != .ollama || ollamaURL == key else { return false }
         let isValid = try await validationFunc()
+        guard current() else { return false }
         if isValid {
-            // `validateOpenAIKey()` has saved the key, after checking its address.
-            if provider != .openAI { try await keyManager.saveAPIKey(trimmedKey, for: provider) }
+            // Optional API key validators save their tested credential themselves. Never
+            // write the caller's older copy over it after model discovery has suspended.
+            if provider == .ollama || (provider.optionalFeature == nil && provider != .openAI) {
+                try await keyManager.saveAPIKey(trimmedKey, for: provider)
+                guard current() else { return false }
+            }
 
             switch provider {
             case .anthropic:
@@ -887,53 +892,18 @@ extension APISettingsViewModel {
                 ollamaURL = trimmedKey
                 isOllamaURLValid = true
             case .openRouter:
-                openRouterApiKey = trimmedKey
-                isOpenRouterKeyValid = true
                 seedPreferredComposeModelIfMissing(AIModel.openrouterClaudeSonnet55, reason: "api_settings.validate_key.default_seed.openrouter")
-            case .azure:
-                azureBaseURL = ""
-                azureApiKey = ""
-                azureApiVersion = "2025-04-01-preview"
-                setAvailableAzureModels([])
-                isAzureKeyValid = false
-            case .customProvider:
-                customProviderApiKey = trimmedKey
-                isCustomProviderValid = true
             case .deepseek:
-                deepSeekApiKey = trimmedKey
-                isDeepSeekKeyValid = true
                 seedPreferredComposeModelIfMissing(AIModel.deepseekChat, reason: "api_settings.validate_key.default_seed.deepseek")
             case .fireworks:
-                fireworksApiKey = trimmedKey
-                isFireworksKeyValid = true
                 seedPreferredComposeModelIfMissing(AIModel.fireworksDeepseekV3p1Terminus, reason: "api_settings.validate_key.default_seed.fireworks")
             case .grok:
-                grokApiKey = trimmedKey
-                isGrokKeyValid = true
                 seedPreferredComposeModelIfMissing(AIModel.grokCodeFast1, reason: "api_settings.validate_key.default_seed.grok")
             case .groq:
-                groqApiKey = trimmedKey
-                isGroqKeyValid = true
                 seedPreferredComposeModelIfMissing(AIModel.groqKimi, reason: "api_settings.validate_key.default_seed.groq")
             case .zAI:
-                invalidateCompatibleBackendTestResult(for: .glmZAI)
-                hasStoredZAIKey = true
-                zaiApiKey = trimmedKey
-                isZaiKeyValid = true
-                availableZAIModels = defaultZAIModels
-                refreshClaudeCodeGLMAvailability()
                 seedPreferredComposeModelIfMissing(AIModel.zaiGLM52, reason: "api_settings.validate_key.default_seed.zai")
-            case .claudeCode:
-                break
-            case .codex:
-                break
-            case .openCode:
-                break
-            case .cursor:
-                break
-            case .grokBuild:
-                break
-            case .antigravity, .devin:
+            case .azure, .customProvider, .claudeCode, .codex, .openCode, .cursor, .grokBuild, .antigravity, .devin:
                 break
             }
 

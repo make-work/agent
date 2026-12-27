@@ -42,11 +42,17 @@ package enum OptionalFeature: String, CaseIterable {
         }
     }
 
-    package var isProvider: Bool {
+    package var isProvider: Bool { providerSettingsPage != nil }
+
+    fileprivate var providerSettingsPage: String? {
         switch self {
-        case .mobileRemote, .contextBuilder, .spotlight, .operatorPresence, .agentsMapLiveState, .history, .branchSwitcher: false
-        case .openCode, .cursor, .devin, .grokBuild, .compatibleBackends,
-             .openRouter, .customEndpoint, .azure, .otherHTTP: true
+        case .mobileRemote, .contextBuilder, .spotlight, .operatorPresence, .agentsMapLiveState, .history, .branchSwitcher: nil
+        case .openCode, .cursor, .devin, .grokBuild: "CLI Providers"
+        case .compatibleBackends: "CLI Providers → Claude Code–Compatible Backends"
+        case .openRouter: "OpenRouter"
+        case .customEndpoint: "Custom API"
+        case .azure: "API Providers"
+        case .otherHTTP: "API Providers → Other API providers"
         }
     }
 
@@ -135,8 +141,10 @@ package struct OptionalFeatureSnapshot: Equatable, Sendable {
     /// Why a request for this feature is refused, or `nil` while it is on.
     package func refusal(for feature: OptionalFeature) -> String? {
         guard !isOn(feature) else { return nil }
-        let remedy = "\(feature.name) is turned off. Turn it on in Settings → Experimental"
-        return feature.isProvider ? "\(remedy), or choose another model." : "\(remedy)."
+        guard let page = feature.providerSettingsPage else {
+            return "\(feature.name) is turned off. Turn it on in Settings → Experimental."
+        }
+        return "\(feature.name) is turned off. Enable it in Settings → \(page) or choose another model."
     }
 
     private static func resolve(_ stored: [OptionalFeature: Bool]) -> Set<OptionalFeature> {

@@ -331,7 +331,10 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         }
         XCTAssertEqual(oracle.activeQueryId(for: id), physicalQuery)
 
-        oracle.scheduleTrackedAutosave(for: seed) { await pendingSave.wait() }
+        oracle.scheduleTrackedAutosave(for: seed) { _ in
+            await pendingSave.wait()
+            return nil
+        }
         finish(windowStream.continuation, text: "window answer")
         try await AsyncTestWait.waitUntil("the window finalized its answer while its save is held") {
             oracle.messagesSnapshot(for: id).last?.isFinalized == true

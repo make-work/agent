@@ -13,6 +13,14 @@ import XCTest
 @AgentSessionActor
 func assertAgentsMapRecoveryAfterRestart(_ text: String, in session: AgentTabSession, parked: Bool = false) async throws {
     XCTAssertEqual(session.draftText, parked ? "" : text)
+    let reopened = try await saveAndReopenMapSession(session)
+    XCTAssertEqual(reopened.draftText, text)
+    XCTAssertFalse(AgentTranscriptIO.buildConversationHistory(from: reopened.transcript).contains(text))
+    XCTAssertEqual(reopened.items.count(where: { $0.kind == .system && $0.text.contains("from Map") && $0.text.contains("not sent") }), 1)
+}
+
+@AgentSessionActor
+func saveAndReopenMapSession(_ session: AgentTabSession) async throws -> AgentTabSession {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("MapRecovery-\(UUID())")
     defer { try? FileManager.default.removeItem(at: folder) }
     let workspace = WorkspaceModel(name: "Recovered", repoPaths: [], customStoragePath: folder)
@@ -42,12 +50,10 @@ func assertAgentsMapRecoveryAfterRestart(_ text: String, in session: AgentTabSes
         codexPolicy: .init(options: [], defaultEffort: nil, lastUsed: nil), indexedPlacement: nil, usage: scope.usage
     ))
     XCTAssertTrue(applied.commitReadiness())
-    XCTAssertEqual(reopened.draftText, text)
     XCTAssertTrue(reopened.pendingInstructions.isEmpty)
     XCTAssertFalse(reopened.hasDirectFollowUps)
     XCTAssertFalse(reopened.composerState.recoveredQueue.contains { $0.pendingAgentsMapMessage == true })
-    XCTAssertFalse(AgentTranscriptIO.buildConversationHistory(from: reopened.transcript).contains(text))
-    XCTAssertEqual(reopened.items.count(where: { $0.kind == .system && $0.text.contains("from Map") && $0.text.contains("not sent") }), 1)
+    return reopened
 }
 
 /// Fixed-identity transport fixtures only. Authority and withdrawal tests use the issuing actor.
@@ -1291,6 +1297,11 @@ enum AgentSessionLinkACPServerScript {
                     while b"\n" in stdin_buf:
                         raw, stdin_buf = stdin_buf.split(b"\n", 1)
                         handle_rpc_line(raw.decode("utf-8", errors="replace"))
+                    if prompt_ordinal and len(stdin_buf) >= 16384 and os.environ.get("ACP_DROP_PROMPT_AFTER_PARTIAL_READ") == "1":
+                        # Keep the initial prompt open and sever the pipe during its first steer.
+                        import threading
+                        os.close(stdin_fd)
+                        threading.Event().wait()
                 if control_fd in readable:
                     try:
                         chunk = os.read(control_fd, 65536)

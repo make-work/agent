@@ -639,12 +639,9 @@ extension OracleViewModel {
                 tabID: tabID
             ) {
                 guard sessions[index].name != expectedName else { continue }
+                let observed = sessions[index]
                 sessions[index].name = expectedName
-                let savedURL = try await autosaveSession(sessions[index])
-                if let refreshed = sessions.firstIndex(where: { $0.id == member.memberID.rawValue }) {
-                    sessions[refreshed].fileURL = savedURL
-                    sessions[refreshed].savedAt = Date()
-                }
+                try await autosaveSession(sessions[index], observed: observed)
                 continue
             }
             // The app sends from ChatSession history, not the canonical result log.
@@ -1150,22 +1147,19 @@ extension OracleViewModel {
         var projectionSaveFailed = false
         for member in group.members {
             guard let index = sessions.firstIndex(where: { $0.id == member.memberID.rawValue }) else { continue }
+            let observed = sessions[index]
             sessions[index].name = OracleConversationExecution.oracleProjectionName(base: normalizedName, laneIndex: member.laneID.index)
             let projection = sessions[index]
             if projection.id == currentSessionID {
                 let saved = await withCheckedContinuation { continuation in
-                    autosaveChatHistory(for: projection.id, force: true) {
+                    autosaveChatHistory(for: projection.id, force: true, observed: observed) {
                         continuation.resume(returning: $0)
                     }
                 }
                 projectionSaveFailed = projectionSaveFailed || !saved
             } else {
                 do {
-                    let savedURL = try await autosaveSession(projection)
-                    if let refreshed = sessions.firstIndex(where: { $0.id == projection.id }) {
-                        sessions[refreshed].fileURL = savedURL
-                        sessions[refreshed].savedAt = Date()
-                    }
+                    try await autosaveSession(projection, observed: observed)
                 } catch {
                     projectionSaveFailed = true
                 }

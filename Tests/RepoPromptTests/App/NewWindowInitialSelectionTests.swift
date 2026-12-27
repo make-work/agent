@@ -3609,6 +3609,25 @@ import XCTest
             }
         }
 
+        func testOnlyTheFirstBridgeSubscriptionIsTimed() async throws {
+            try await Fixture.run { f in
+                let log = StartupPhaseLogTests.Recorder(ticks: [1, 3])
+                StartupPhaseLog.installForTesting(.init(uptime: {
+                    XCTAssertFalse(Thread.isMainThread)
+                    return log.uptime()
+                }, processStartUptime: 0, emit: { log.emit($0) }))
+                defer { StartupPhaseLog.resetForTesting() }
+                for windowID in [-41, -42] {
+                    _ = await DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: windowID).subscribe()
+                }
+                StartupPhaseLog.drainOnceForTesting()
+                XCTAssertEqual(log.emissions, [
+                    "phase=bridgeSubscribe boundary=begin window=-41 elapsed_ms=1000",
+                    "phase=bridgeSubscribe boundary=end window=-41 elapsed_ms=3000 span_ms=2000"
+                ])
+            }
+        }
+
         func testProgrammaticWorkspaceRoutingJoinsCatalogAfterFastDefaultInitialization() async throws {
             try await Fixture.run { f in
                 let window = f.makeWindow()

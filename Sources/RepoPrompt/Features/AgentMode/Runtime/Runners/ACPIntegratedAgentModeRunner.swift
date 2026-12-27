@@ -932,8 +932,13 @@ final class ACPIntegratedAgentModeRunner {
                 await abandonReplacementIfNeeded()
                 return false
             }
+            #if DEBUG
+                await ledger?.test_beforeProviderInputProof?()
+            #endif
             inputProof = await hooks.providerInput.proveAgentSessionLinkProviderInput(session, decorated.claim)
-            guard inputResourcesAreCurrent() else {
+            // All entries in a batch share one fence. Window tools can be disabled during the proof.
+            let fence = ledger?.inFlight?.entries.first?.runtimeInputAdmission?.externalInputFence
+            guard inputResourcesAreCurrent(), await fence?.revalidate?() ?? true, inputResourcesAreCurrent() else {
                 hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
                 await abandonReplacementIfNeeded()
                 return false

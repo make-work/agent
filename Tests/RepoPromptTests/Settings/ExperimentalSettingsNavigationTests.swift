@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
@@ -134,6 +135,51 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
             XCTAssertEqual(view.scope, .optedInOnly)
             XCTAssertEqual(view.storedMinutes, 10)
             XCTAssertTrue(view.announcesAway)
+        }
+    }
+
+    func testExperimentalShowsOnlyNonProviderFeatures() {
+        XCTAssertEqual(
+            ExperimentalSettingsView.displayedFeatures,
+            [.mobileRemote, .contextBuilder, .spotlight, .operatorPresence, .agentsMapLiveState, .history, .branchSwitcher]
+        )
+        XCTAssertFalse(SettingsTab.experimental.searchTags.contains("providers"))
+        XCTAssertFalse(SettingsView.searchResults(for: "providers").contains(.experimental))
+    }
+
+    func testProviderNamesRouteToOwningSettingsTabs() {
+        let expected: [(OptionalFeature, SettingsTab)] = [
+            (.openCode, .cliProviders), (.cursor, .cliProviders), (.devin, .cliProviders),
+            (.grokBuild, .cliProviders), (.compatibleBackends, .cliProviders),
+            (.openRouter, .openRouter), (.customEndpoint, .customProvider),
+            (.azure, .apiGeneral), (.otherHTTP, .apiGeneral)
+        ]
+        XCTAssertEqual(Set(expected.map(\.0)), Set(OptionalFeature.allCases.filter(\.isProvider)))
+        for (feature, tab) in expected {
+            let results = SettingsView.searchResults(for: feature.name)
+            XCTAssertTrue(results.contains(tab), feature.name)
+            XCTAssertFalse(results.contains(.experimental), feature.name)
+        }
+        XCTAssertTrue(SettingsView.searchResults(for: "compatible backends").contains(.cliProviders))
+        for binding in AgentProviderBindingID.allCases {
+            let results = SettingsView.searchResults(for: binding.displayName)
+            XCTAssertTrue(results.contains(.cliProviders), binding.displayName)
+            XCTAssertFalse(results.contains(.experimental), binding.displayName)
+        }
+    }
+
+    func testProviderAliasesFindOnlyTheirSetupPages() {
+        XCTAssertEqual(SettingsView.searchResults(for: "Kimi"), [.cliProviders])
+        XCTAssertEqual(SettingsView.searchResults(for: "OpenCode CLI"), [.cliProviders])
+        XCTAssertEqual(SettingsView.searchResults(for: "Other API providers"), [.apiGeneral])
+        XCTAssertEqual(SettingsView.searchResults(for: "OpenRouter"), [.openRouter])
+    }
+
+    func testOverviewProviderStatusRowsCoverAllBindings() {
+        for (capacity, counts) in [(7, [7]), (4, [4, 3]), (3, [3, 3, 1]), (2, [2, 2, 2, 1]), (1, [1, 1, 1, 1, 1, 1, 1])] {
+            let rows = AgentModeGeneralSettingsView.providerStatusRows(maxPerRow: capacity)
+            XCTAssertEqual(rows.map(\.count), counts)
+            XCTAssertEqual(rows.flatMap(\.self), AgentProviderBindingID.allCases)
         }
     }
 }

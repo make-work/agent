@@ -5,6 +5,7 @@ import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
+import RepoPromptFoundation
 import RepoPromptHTTPProviders
 import RepoPromptProcess
 import RepoPromptSecureStorage
@@ -252,6 +253,7 @@ public class APISettingsViewModel: ObservableObject {
     var hasLoadedStoredData = false
     var isLoadingStoredData = false
     var hasStoredZAIKey = false
+    var latestKeyValidation: [AIProviderType: UUID] = [:]
     /// Providers whose stored keys and subscriptions this view model has loaded.
     var appliedProviders: Set<OptionalFeature> = []
     /// Switches flipped while stored keys load are applied when the load ends.
@@ -670,6 +672,7 @@ public class APISettingsViewModel: ObservableObject {
     let aiQueriesService: AIQueriesService
     let keyManager: KeyManager
     let featureSettings: GlobalSettingsStore
+    let endpointModelClient: (any RepoPromptFoundation.HTTPClient)?
     let cursorModelPollingService: CursorACPModelPollingService
     let antigravityRuntimeInstalledProvider: (@MainActor () -> Bool)?
     let antigravityCLIInstalledProvider: (@MainActor () -> Bool)?
@@ -698,11 +701,13 @@ public class APISettingsViewModel: ObservableObject {
         antigravityRuntimeInstalledProvider: (@MainActor () -> Bool)? = nil,
         antigravityCLIInstalledProvider: (@MainActor () -> Bool)? = nil,
         devinRuntimeInstalledProvider: (@MainActor () -> Bool)? = nil,
-        featureSettings: GlobalSettingsStore? = nil
+        featureSettings: GlobalSettingsStore? = nil,
+        endpointModelClient: (any RepoPromptFoundation.HTTPClient)? = nil
     ) {
         self.aiQueriesService = aiQueriesService
         self.keyManager = keyManager
         self.featureSettings = featureSettings ?? .shared
+        self.endpointModelClient = endpointModelClient
         self.antigravityRuntimeInstalledProvider = antigravityRuntimeInstalledProvider
         self.antigravityCLIInstalledProvider = antigravityCLIInstalledProvider
         self.devinRuntimeInstalledProvider = devinRuntimeInstalledProvider
@@ -775,7 +780,10 @@ public class APISettingsViewModel: ObservableObject {
     // Leases keep the exact captured settings owner active. Closing a window releases its UI
     // ownership, but subscriptions remain active while a runtime holds a lease.
     private(set) var managedRuntimeLeaseCount = 0
-    var windowCloseRequested = false
+    private nonisolated let closeRequested = OSAllocatedUnfairLock(initialState: false)
+    nonisolated var windowCloseRequested: Bool {
+        closeRequested.withLock { $0 }
+    }
 
     var canAcquireManagedRuntimeLease: Bool {
         !hasPreparedForWindowClose
@@ -793,7 +801,7 @@ public class APISettingsViewModel: ObservableObject {
     }
 
     func prepareForWindowClose() {
-        windowCloseRequested = true
+        closeRequested.withLock { $0 = true }
         guard managedRuntimeLeaseCount == 0, !hasPreparedForWindowClose else { return }
         hasPreparedForWindowClose = true
         cliAvailabilityRefresh?.task.cancel()
@@ -867,14 +875,6 @@ public class APISettingsViewModel: ObservableObject {
 
     func setCustomEnabledModelSet(_ models: Set<String>) {
         customEnabledModelSet = models
-    }
-
-    func insertCustomEnabledModel(_ modelName: String) {
-        customEnabledModelSet.insert(modelName)
-    }
-
-    func removeCustomEnabledModel(_ modelName: String) {
-        customEnabledModelSet.remove(modelName)
     }
 
     func setAvailableModels(_ models: [AIModel]) {

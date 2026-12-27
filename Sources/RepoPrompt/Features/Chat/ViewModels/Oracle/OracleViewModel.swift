@@ -54,7 +54,8 @@ class OracleViewModel: ObservableObject {
     var streamIDsByQueryId: [UUID: ChatStreamID] = [:]
 
     /// Stores ephemeral message state that persists even when messages array is cleared
-    let ephemeralState = EphemeralMessageState()
+    var ephemeralState = EphemeralMessageState()
+    var messageEditors: [UUID: [UUID: Editor]] = [:]
 
     /// Gradual message cleanup to prevent UI stalls
     let messageReaper = MessageReaper()
@@ -100,8 +101,11 @@ class OracleViewModel: ObservableObject {
         }
     }
 
+    // The displayed tab can retain different controls from the merged chat history.
+    var displayedControlBaseline: ChatSession?
     @Published var currentSessionID: UUID? {
         didSet {
+            displayedControlBaseline = nil
             syncMCPGlobalsForCurrentSession()
         }
     }
@@ -115,6 +119,7 @@ class OracleViewModel: ObservableObject {
     }
 
     @Published private(set) var visibleSessions: [ChatSession] = []
+    private(set) var sessionOperationErrorID: UUID?
     @Published private(set) var sessionOperationError: String?
 
     struct MCPSessionUIState: Equatable {
@@ -231,8 +236,9 @@ class OracleViewModel: ObservableObject {
     var latestTokenCountsTask: Task<Void, Never>?
     var upcomingTokenEstimateTask: Task<Void, Never>?
     struct TrackedAutosave {
-        let sessionID: UUID
-        let task: Task<Void, Never>
+        typealias Snapshot = (committed: ChatSession, submittedControls: ChatSession?)
+        let id: UUID
+        let task: Task<Snapshot?, Never>
     }
 
     struct PhysicalOracleWork {
@@ -241,6 +247,12 @@ class OracleViewModel: ObservableObject {
     }
 
     var autosaveTasksByWorkspaceID: [UUID: [UUID: TrackedAutosave]] = [:]
+    struct DeferredEditSave {
+        var controls: ChatSession?
+        var completions: [((Bool) -> Void)?] = []
+    }
+
+    var deferredEditSaves: [UUID: DeferredEditSave] = [:]
     var physicalOracleWork: [UUID: PhysicalOracleWork] = [:]
 
     /// Store Combine cancellables
@@ -354,7 +366,7 @@ class OracleViewModel: ObservableObject {
                 && runStateBySession[id]?.pendingAttachmentPreparationID == nil
                 && pinnedSessionRefCounts[id, default: 0] == 0
                 && sessionSwitchInProgressID != id
-                && autosaveTasksByWorkspaceID[workspaceID]?.values.contains(where: { $0.sessionID == id }) != true
+                && autosaveTasksByWorkspaceID[workspaceID]?[id] == nil
                 && OracleHistoryAdmission.shared.activeTurn(for: id) == nil
         }
     }
@@ -609,12 +621,10 @@ class OracleViewModel: ObservableObject {
         await switchToSession(sessionID, setActiveForTab: setActiveForTab)
     }
 
-    @MainActor
     func pinSession(_ sessionID: UUID) {
         pinnedSessionRefCounts[sessionID, default: 0] += 1
     }
 
-    @MainActor
     func unpinSession(_ sessionID: UUID) {
         let newCount = (pinnedSessionRefCounts[sessionID] ?? 0) - 1
         if newCount <= 0 {
@@ -625,7 +635,6 @@ class OracleViewModel: ObservableObject {
         unloadNonCurrentSessions()
     }
 
-    @MainActor
     func isSessionPinned(_ sessionID: UUID) -> Bool {
         (pinnedSessionRefCounts[sessionID] ?? 0) > 0
     }
@@ -803,6 +812,9 @@ class OracleViewModel: ObservableObject {
             stream: AsyncThrowingStream<ChatStreamOutput, Error>
         )
 
+        var beforeEditPublicationForTesting: (@MainActor () async throws -> Void)?
+        var afterEditCommitForTesting: (@MainActor () async -> Void)?
+        var beforeDeferredEditReconciliationForTesting: (@MainActor () async -> Void)?
         var oracleImageThumbnailsForTesting: (@MainActor ([OracleAttachment]) async throws -> [AIChatFileAttachment])?
 
         var oracleReviewPackagingTraceObserverForTesting:
@@ -954,8 +966,9 @@ class OracleViewModel: ObservableObject {
                       let windowID = notification.userInfo?["windowID"] as? Int,
                       windowID == self.promptViewModel.windowID else { return }
                 let tabID = notification.userInfo?["tabID"] as? UUID
+                let userInitiated = notification.userInfo?["userInitiated"] as? Bool == true
                 Task { [weak self] in
-                    await self?.handleActiveComposeTabChanged(tabID: tabID)
+                    await self?.handleActiveComposeTabChanged(tabID: tabID, userInitiated: userInitiated)
                 }
             }
 
@@ -1082,7 +1095,8 @@ class OracleViewModel: ObservableObject {
         sessionSwitchInProgressID = sessionID
     }
 
-    func setSessionOperationError(_ error: String?) {
+    func setSessionOperationError(_ error: String?, in sessionID: UUID? = nil) {
+        sessionOperationErrorID = sessionID
         sessionOperationError = error
     }
 

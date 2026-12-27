@@ -160,9 +160,64 @@ enum ChatMode: String, Codable {
     }
 }
 
-/// Stores ephemeral message state that shouldn't be cleared when the messages array is cleared
-@MainActor
-class EphemeralMessageState {
+extension OracleViewModel {
+    @MainActor
+    final class Editor: ObservableObject, Identifiable {
+        @Published var text = ""
+        @Published private(set) var submission: Task<Void, Never>?
+        @Published private(set) var isEditing = false {
+            didSet { retainEditor(isEditing ? self : nil) }
+        }
+
+        private let retainEditor: (Editor?) -> Void
+
+        init(retainEditor: @escaping (Editor?) -> Void = { _ in }) {
+            self.retainEditor = retainEditor
+        }
+
+        func begin(_ content: String) {
+            guard !isEditing else { return }
+            text = content
+            isEditing = true
+        }
+
+        func isVisible(in policy: ChatTranscriptActionPolicy) -> Bool {
+            policy.allowsMutatingActions && isEditing
+        }
+
+        func submit(_ viewModel: OracleViewModel, messageID: UUID, sessionID: UUID, policy: ChatTranscriptActionPolicy) {
+            guard isVisible(in: policy), submission == nil else { return }
+            submission = Task {
+                defer { submission = nil }
+                if await viewModel.editAndResendMessage(messageId: messageID, newContent: text, in: sessionID) {
+                    isEditing = false
+                }
+            }
+        }
+
+        func cancel() {
+            if let submission { submission.cancel() } else { isEditing = false }
+        }
+    }
+
+    /// Forks can share row IDs. Retain only active editors across lazy row and chat changes.
+    func unmatchedEditors(in session: UUID, rows: [AIChatMessage]) -> [Editor] {
+        guard let active = messageEditors[session] else { return [] }
+        return active.compactMap { id, editor in rows.contains { $0.id == id && $0.isUser } ? nil : editor }
+    }
+
+    func editor(for row: UUID, in session: UUID?) -> Editor {
+        guard let session else { return Editor() }
+        if let active = messageEditors[session]?[row] { return active }
+        return Editor { [weak self] editor in
+            self?.messageEditors[session, default: [:]][row] = editor
+            if self?.messageEditors[session]?.isEmpty == true { self?.messageEditors[session] = nil }
+        }
+    }
+}
+
+/// Per-window reasoning retained when the displayed messages change.
+struct EphemeralMessageState {
     /// Maps message IDs to their reasoning content
     private var reasoningContentMap: [UUID: String] = [:]
 
@@ -178,7 +233,7 @@ class EphemeralMessageState {
     }
 
     /// Set reasoning content for a message with guards for nil UUID and content
-    func setReasoningContent(_ content: String?, for messageId: UUID?) {
+    mutating func setReasoningContent(_ content: String?, for messageId: UUID?) {
         guard let id = messageId else {
             #if DEBUG
                 print("Warning: Attempted to set reasoning content with nil messageId")
@@ -196,7 +251,7 @@ class EphemeralMessageState {
     }
 
     /// Append to existing reasoning content with guards
-    func appendReasoningContent(_ delta: String?, for messageId: UUID?) {
+    mutating func appendReasoningContent(_ delta: String?, for messageId: UUID?) {
         guard let id = messageId else {
             #if DEBUG
                 print("Warning: Attempted to append reasoning content with nil messageId")
@@ -214,12 +269,12 @@ class EphemeralMessageState {
     }
 
     /// Clear all ephemeral state (optional, for memory management)
-    func clearAll() {
+    mutating func clearAll() {
         reasoningContentMap.removeAll()
     }
 
     /// Clear state for a specific message with guard for nil UUID
-    func clear(for messageId: UUID?) {
+    mutating func clear(for messageId: UUID?) {
         guard let id = messageId else {
             #if DEBUG
                 print("Warning: Attempted to clear reasoning content with nil messageId")

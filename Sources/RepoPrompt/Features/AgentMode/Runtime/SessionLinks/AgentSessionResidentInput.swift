@@ -92,7 +92,7 @@ struct AgentSessionResidentInput {
             route: runtime.agentSessionLinkManagedSteerRoute(for: session)
         )
         if direct, !draining, when == .afterTurn,
-           session.runState == .running || session.hasDirectFollowUps
+           session.runState == .running || session.runState == .waitingForUser || session.hasDirectFollowUps
         {
             switch admission {
             case .blocked(.providerSwitchUnconfirmed), .blocked(.providerHandoverNeedsReview):
@@ -214,6 +214,8 @@ struct AgentSessionResidentInput {
         switch outcome {
         case let .refused(status, code, _):
             return result(status, reason: .init(code))
+        case let .active(.acpQueued, .delivered(.providerPromptWritten), itemID?) where externalInputMetadata.origin == .connectedAgentsMap:
+            return result(.sent, itemID: itemID, admitted: true, accepted: true, dispatched: true)
         case let .active(_, .delivered(state), itemID):
             switch state {
             case .queuedFollowUp, .queuedInterrupt:
@@ -324,12 +326,19 @@ struct AgentSessionResidentInput {
                 return .refused(.busy, .notSendable, legacy: "Wait for the current run to finish before sending attachments.")
             }
         }
+        // Only a connected Map may join a live prompt. Keep explicit Queue and its successors in order.
+        let phase = session.acpSteeringAttemptLedger?.phase
+        let steerMap = originatingCommand != nil && admission == .steer(.acpQueued) && when == nil
+            && externalInputMetadata?.origin == .connectedAgentsMap && !session.hasDirectFollowUps
+            && session.steersWithoutInterrupting && (phase == .starting || phase == .ready)
+        let attemptID = session.activeRunAttemptID
         let directSendFence: TargetCheck? = if originatingCommand != nil {
             { [weak runtime = runtime, weak session] in
                 guard let runtime, let session else { return false }
                 // A first-turn launch installs its own hook gate even when there is no review.
                 // Actual pending reviews are always protected, including this launch's own review.
                 return targetIsCurrent()
+                    && (!steerMap || (session.activeRunAttemptID == attemptID && session.steersWithoutInterrupting))
                     && runtime.sessions[session.tabID] === session
                     && !Self(runtime: runtime).hasDirectSendProtectedPrompt(session, includesHookGateOperation: false)
             }
@@ -338,7 +347,7 @@ struct AgentSessionResidentInput {
         }
         if drainingDirectSend {
             guard case .idleTurn = admission else { return busy }
-        } else if let originatingCommand,
+        } else if let originatingCommand, !steerMap,
                   when == .afterTurn || session.selectedAgent.acpProviderID != nil
         {
             if admission == .steer(.acpQueued) {
@@ -399,6 +408,7 @@ struct AgentSessionResidentInput {
             }
         }
         guard let environment = await context.environment() else { return busy }
+        if steerMap, session.hasDirectFollowUps || residentAdmission(session, direct: true) != admission { return busy }
         switch admission {
         case let .blocked(failure):
             switch failure {
@@ -417,7 +427,7 @@ struct AgentSessionResidentInput {
             guard runtime.submitNoncomposerSteer(
                 tabID: session.tabID, session: session, displayText: displayText,
                 turn: turn, route: route, workflow: workflow,
-                environment: directSendFence.map { environment.requiring($0, revalidating: context.revalidate) } ?? environment,
+                environment: directSendFence.map { environment.requiring($0, for: route, revalidating: context.revalidate) } ?? environment,
                 originatingCommand: originatingCommand
             ) else { return busy }
             // A CLI timeout ends response waiting, not the app's in-flight reservation.
@@ -425,6 +435,11 @@ struct AgentSessionResidentInput {
                 timeoutSeconds: originatingCommand == nil
                     ? AgentSessionLinkExecutionRuntime.agentSessionLinkManagedSteerOutcomeTimeoutSeconds : nil
             )
+            // A save during preparation kept the message as a draft. Persist the settled row or withdrawal.
+            if steerMap, originatingCommand?.isCurrent == true {
+                session.isDirty = true
+                runtime.scheduleSave(for: session)
+            }
             return .active(route, outcome, itemID: sink.appendedItemID)
         case .idleTurn:
             guard let claim = await context.claimIdleTurn() else { return busy }

@@ -35,6 +35,9 @@ actor DisposableProviderPool {
             // For Ollama, the "key" is actually the user-typed URL
             return try await createOllamaProvider(for: providerType, ollamaURL: ollamaURL, azureConfiguration: azureConfiguration)
 
+        case .customProvider:
+            return try await AIProviderFactory.createCustomProvider(keyManager: keyManager, requiresKey: false)
+
         case .azure:
             // For Azure, parse the stored JSON configuration
             return try await createAzureProvider(for: providerType, ollamaURL: ollamaURL, azureConfiguration: azureConfiguration)

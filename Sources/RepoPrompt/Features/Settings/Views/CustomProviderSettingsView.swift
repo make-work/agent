@@ -1,4 +1,5 @@
 import RepoPromptDesignSystem
+import RepoPromptDomainRuntime
 import SwiftUI
 
 struct CustomProviderSettingsView: View {
@@ -39,7 +40,10 @@ struct CustomProviderSettingsView: View {
 
     var body: some View {
         ScrollView {
-            settingsContent
+            APIProviderSetup(settings: viewModel.featureSettings, feature: .customEndpoint) {
+                settingsContent
+            }
+            .padding(.horizontal)
         }
         .alert(isPresented: $showAlert) {
             Alert(title: Text("Custom Provider"), message: Text(alertMessage), dismissButton: .default(Text("OK")))
@@ -72,10 +76,14 @@ struct CustomProviderSettingsView: View {
             ProviderHTTPConsentView(endpoint: viewModel.customProviderConsentURL, consentEndpoint: Binding(
                 get: { viewModel.customProviderHTTPConsentEndpoint },
                 set: { endpoint in
-                    do { try viewModel.setCustomProviderHTTPConsent(endpoint) }
-                    catch {
-                        alertMessage = "Could not update HTTP consent: \(error.localizedDescription)"
-                        showAlert = true
+                    isValidating = true
+                    Task {
+                        defer { isValidating = false }
+                        do { try await viewModel.setCustomProviderHTTPConsent(endpoint) }
+                        catch {
+                            alertMessage = "Could not update HTTP consent: \(error.localizedDescription)"
+                            showAlert = true
+                        }
                     }
                 }
             ))
@@ -119,10 +127,8 @@ struct CustomProviderSettingsView: View {
                         defer { isValidating = false }
                         do {
                             let ok = try await viewModel.validateCustomProvider()
-                            if ok {
-                                viewModel.isCustomProviderValid = true
-                                alertMessage = "Custom provider configured successfully"
-                            }
+                            guard ok else { return }
+                            alertMessage = "Custom provider configured successfully"
                         } catch {
                             alertMessage = "Error validating custom provider: \(error.localizedDescription)"
                         }
@@ -164,7 +170,6 @@ struct CustomProviderSettingsView: View {
                 Spacer()
             }
         }
-        .padding(.horizontal)
     }
 
     private var modelListSection: some View {
@@ -199,7 +204,7 @@ struct CustomProviderSettingsView: View {
     private func modelRow(_ model: String) -> some View {
         HStack {
             Button(action: {
-                viewModel.toggleCustomModel(model)
+                Task { await viewModel.toggleCustomModel(model) }
             }) {
                 Image(systemName: viewModel.isCustomModelEnabled(model) ? "minus.circle.fill" : "plus.circle")
                     .foregroundColor(viewModel.isCustomModelEnabled(model) ? .red : .blue)

@@ -12,6 +12,7 @@ enum ChatDataError: Error {
     case decodingFailed(Error)
     case loadFailed(Error)
     case saveFailed(Error)
+    case transcriptChanged
 }
 
 /// Lightweight metadata for chat session listing
@@ -177,18 +178,32 @@ actor ChatDataService {
 
     /// Absent projections can be created or cleaned up by the group store. An existing
     /// projection must belong to this workspace and its name must match the stored ID.
-    private nonisolated static func validateOwnerIfPresent(_ url: URL, location: WorkspaceSessionLocation) throws {
+    @discardableResult
+    private nonisolated static func validateOwnerIfPresent(
+        _ url: URL, location: WorkspaceSessionLocation, basedOn base: ChatSession? = nil
+    ) throws -> ChatSession? {
         var info = stat()
         guard lstat(url.path, &info) == 0 else {
-            if errno == ENOENT { return }
-            throw WorkspaceSessionLocation.Failure.unavailable
+            guard errno == ENOENT else { throw WorkspaceSessionLocation.Failure.unavailable }
+            guard base?.fileURL == nil else { throw ChatDataError.transcriptChanged }
+            return nil
         }
         guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { throw WorkspaceSessionLocation.Failure.unavailable }
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
-        let owner = try JSONDecoder().decode(FileOwner.self, from: data)
+        let owner: FileOwner
+        var current: ChatSession?
+        if let base {
+            guard base.fileURL != nil else { throw ChatDataError.transcriptChanged }
+            let prior = try JSONDecoder().decode(ChatSession.self, from: data)
+            owner = FileOwner(id: prior.id, workspaceID: prior.workspaceID)
+            current = prior
+        } else {
+            owner = try JSONDecoder().decode(FileOwner.self, from: data)
+        }
         guard url.lastPathComponent == "ChatSession-\(owner.id.uuidString).json",
               owner.workspaceID == nil || owner.workspaceID == location.workspaceID
         else { throw WorkspaceSessionLocation.Failure.conflictingHistory }
+        return current
     }
 
     private nonisolated static func validateRemoval(
@@ -252,6 +267,12 @@ actor ChatDataService {
         }
     }
 
+    nonisolated static func drainFileSaveQueue() async {
+        await withCheckedContinuation { continuation in
+            fileSaveQueue.async { continuation.resume() }
+        }
+    }
+
     #if DEBUG
         nonisolated static func test_setWorkspaceRootOverride(_ root: URL?) async {
             await withCheckedContinuation { continuation in
@@ -263,9 +284,7 @@ actor ChatDataService {
         }
 
         nonisolated static func test_drainFileSaveQueue() async {
-            await withCheckedContinuation { continuation in
-                fileSaveQueue.async { continuation.resume() }
-            }
+            await drainFileSaveQueue()
         }
 
         nonisolated static func test_workspaceRootURL() -> URL {
@@ -386,12 +405,25 @@ actor ChatDataService {
 
     // MARK: - Public API
 
-    /// Encode off the main actor and outside the commit queue. The final rename shares the
-    /// legacy save/delete queue and the admitting actor turn, so a stale writer cannot
-    /// publish a queued response after Stop or switch to a new writer with the same ID.
+    #if DEBUG
+        private var afterChatWriteForTesting: (@Sendable () async -> Void)?
+        func setAfterChatWriteForTesting(_ hook: (@Sendable () async -> Void)?) {
+            afterChatWriteForTesting = hook
+        }
+
+        private var beforeEditRenameForTesting: (@Sendable () -> Void)?
+        func setBeforeEditRenameForTesting(_ hook: (@Sendable () -> Void)?) {
+            beforeEditRenameForTesting = hook
+        }
+    #endif
+
+    /// Stage on the storage actor, then serialize the identity check and rename with legacy writers.
     func saveOracleSession(
         _ session: ChatSession,
         for workspace: WorkspaceModel,
+        matching original: ChatSession? = nil,
+        editPermit: OracleHistoryAdmission.EditPermit? = nil,
+        writeTicket: OracleHistoryAdmission.Ticket? = nil,
         requireCurrent: @MainActor @Sendable () async throws -> Void,
         requireHistory: @MainActor @Sendable () throws -> Void = {}
     ) async throws -> ChatSession {
@@ -409,19 +441,52 @@ actor ChatDataService {
             // decoding, then compare again under the queue when installing this version.
             expectedFileNumber = try Self.fileNumber(destination)
             let prior = try Self.loadChatSessionStubFromDisk(from: destination)
-            guard prior.id == session.id, prior.savedAt == session.savedAt,
-                  prior.workspaceID == nil || prior.workspaceID == workspace.id
-            else {
+            guard prior.id == session.id, prior.workspaceID == nil || prior.workspaceID == workspace.id else {
                 throw ChatToolError.invalidParams("Oracle conversation changed during execution")
+            }
+            if let original, !prior.canContinueHistory(of: original, in: workspace) {
+                throw ChatToolError.invalidParams("Oracle conversation ownership changed during execution")
+            }
+            if prior.savedAt != session.savedAt {
+                // Legacy autosaves timestamp their disk copy independently of the displayed session.
+                guard var expected = original else { throw ChatToolError.invalidParams("Oracle conversation changed during execution") }
+                let current = try await loadChatSession(from: destination)
+                expected.savedAt = prior.savedAt
+                if current.hasSameTranscript(as: expected) { expected.messages = current.messages }
+                guard current == expected else {
+                    throw ChatToolError.invalidParams("Oracle conversation changed during execution")
+                }
             }
         } else { expectedFileNumber = nil }
 
         var copy = session
-        copy.savedAt = Date()
+        copy.markSaved()
         copy.fileURL = destination
         defer { try? FileManager.default.removeItem(at: staged) }
         try JSONEncoder().encode(copy).write(to: staged, options: .withoutOverwriting)
-        try await Self.publishOracleSession(staged, to: destination, location: location, replacing: expectedFileNumber, requireCurrent: requireCurrent, requireHistory: requireHistory)
+        // Let prior writes drain before validating UI ownership. Only storage waits on the queue.
+        await Self.drainFileSaveQueue()
+        try await requireCurrent()
+        try await requireHistory()
+        try Task.checkCancellation()
+        try Self.fileSaveQueue.sync {
+            try location.validate(folder: "Chats", filename: destination.lastPathComponent)
+            try AppProfileLocations.current.validateMetadataFile(destination)
+            if let expectedFileNumber, try Self.fileNumber(destination) != expectedFileNumber {
+                throw ChatToolError.invalidParams("Oracle conversation changed during execution")
+            }
+            #if DEBUG
+                if editPermit != nil { beforeEditRenameForTesting?() }
+            #endif
+            try Task.checkCancellation()
+            try writeTicket?.publication.claim()
+            try editPermit?.claim()
+            if expectedFileNumber != nil {
+                _ = try FileManager.default.replaceItemAt(destination, withItemAt: staged)
+            } else {
+                try FileManager.default.moveItem(at: staged, to: destination)
+            }
+        }
         return copy
     }
 
@@ -432,36 +497,18 @@ actor ChatDataService {
         return number
     }
 
-    @MainActor
-    private static func publishOracleSession(
-        _ staged: URL,
-        to destination: URL,
-        location: WorkspaceSessionLocation,
-        replacing number: NSNumber?,
-        requireCurrent: @MainActor @Sendable () async throws -> Void,
-        requireHistory: @MainActor @Sendable () throws -> Void
-    ) async throws {
-        try await requireCurrent()
-        try Task.checkCancellation()
-        try requireHistory()
-        try fileSaveQueue.sync {
-            try location.validate(folder: "Chats", filename: destination.lastPathComponent)
-            try AppProfileLocations.current.validateMetadataFile(destination)
-            if let number {
-                guard try fileNumber(destination) == number else { throw ChatToolError.invalidParams("Oracle conversation changed during execution") }
-                _ = try FileManager.default.replaceItemAt(destination, withItemAt: staged)
-            } else {
-                try FileManager.default.moveItem(at: staged, to: destination)
-            }
-        }
+    func saveChatSession(
+        _ session: ChatSession, for workspace: WorkspaceModel, writeTicket: OracleHistoryAdmission.Ticket? = nil
+    ) async throws -> URL {
+        let saved = try await saveChatSession(session, for: workspace, basedOn: nil, writeTicket: writeTicket)
+        guard let url = saved.fileURL else { throw WorkspaceSessionLocation.Failure.unavailable }
+        return url
     }
 
-    /// Save a ChatSession for a given workspace, returning the file URL on success.
-    /// Performs file I/O inline (still off the main thread due to actor isolation).
     func saveChatSession(
-        _ session: ChatSession,
-        for workspace: WorkspaceModel
-    ) async throws -> URL {
+        _ session: ChatSession, for workspace: WorkspaceModel, basedOn base: ChatSession?, observed: ChatSession? = nil,
+        turn: OracleHistoryAdmission.Turn? = nil, writeTicket: OracleHistoryAdmission.Ticket?
+    ) async throws -> ChatSession {
         guard session.workspaceID == nil || session.workspaceID == workspace.id else { throw WorkspaceSessionLocation.Failure.unavailable }
         // 1) Get "Chats" folder
         let location = try chatLocation(workspace, id: session.id)
@@ -473,27 +520,51 @@ actor ChatDataService {
         let filename = "ChatSession-\(session.id.uuidString).json"
         let fileURL = chatsFolder.appendingPathComponent(filename)
 
-        // 3) Update session with file path & timestamp and capture it as a constant copy
-        var sessionToSave = session
-        sessionToSave.fileURL = fileURL
-        sessionToSave.savedAt = Date()
-        let sessionCopy = sessionToSave // constant copy to capture in the closure
-
-        // 4) Encode & write using a fresh encoder inside the shared static queue
-        return try await withCheckedThrowingContinuation { continuation in
+        // Read and merge on the same queue that publishes the file. A successor can change
+        // controls while the previous window is still finishing the answer.
+        let saved: ChatSession = try await withCheckedThrowingContinuation { continuation in
             Self.fileSaveQueue.async {
                 let outcome = Result {
-                    let freshEncoder = JSONEncoder()
-                    let data = try freshEncoder.encode(sessionCopy)
                     try AppProfileLocations.current.validateMetadataFile(fileURL)
                     try location.validate(folder: "Chats", filename: filename)
-                    try Self.validateOwnerIfPresent(fileURL, location: location)
+                    var copy = session
+                    let prior = try Self.validateOwnerIfPresent(fileURL, location: location, basedOn: base)
+                    if let base, let prior {
+                        // The preceding commit validates the rows. Only the caller's changes
+                        // relative to what it saw may replace the latest saved metadata.
+                        let captured = observed ?? base
+                        let assignedTab = turn?.committedTab.withLock { $0?.file == fileURL ? $0?.id : nil }
+                        guard prior.canContinueHistory(of: base, in: workspace, assignedTab: assignedTab),
+                              prior.canContinueHistory(of: captured, in: workspace, assignedTab: assignedTab),
+                              prior.composeTabID == captured.composeTabID || session.canContinueHistory(of: captured, in: workspace),
+                              session.isListStub || (base.isListStub ? prior.savedAt == base.savedAt : prior.hasSameTranscript(as: base))
+                        else { throw ChatDataError.transcriptChanged }
+                        copy = prior
+                        copy.applyChanges(from: session, since: captured)
+                        if !session.isListStub {
+                            copy.messages = session.messages
+                            copy.messageCount = session.messageCount
+                        }
+                    } else if session.isListStub { throw ChatDataError.transcriptChanged }
+                    copy.fileURL = fileURL
+                    copy.markSaved()
+                    let data = try JSONEncoder().encode(copy)
+                    try writeTicket?.publication.claim()
                     try data.write(to: fileURL, options: .atomic)
-                    return fileURL
+                    if let turn, let prior, copy.composeTabID != prior.composeTabID {
+                        let tab = workspace.composeTabs.first { $0.id == copy.composeTabID }?.id
+                        let allowed = copy.canContinueHistory(of: prior, in: workspace, assignedTab: tab)
+                        turn.committedTab.withLock { $0 = allowed ? tab.map { (fileURL, $0) } : nil }
+                    }
+                    return copy
                 }
                 continuation.resume(with: outcome)
             }
         }
+        #if DEBUG
+            await afterChatWriteForTesting?()
+        #endif
+        return saved
     }
 
     enum StandaloneRecovery {

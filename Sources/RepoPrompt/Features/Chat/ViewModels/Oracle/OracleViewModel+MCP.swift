@@ -211,7 +211,7 @@ extension OracleViewModel {
         if let fallbackTabID,
            workspaceManager.composeTab(with: fallbackTabID) != nil
         {
-            await assignSession(session.id, toTabID: fallbackTabID, setActiveForTab: false)
+            guard await assignSession(session.id, toTabID: fallbackTabID, setActiveForTab: false) else { return nil }
             return fallbackTabID
         }
 
@@ -409,6 +409,7 @@ extension OracleViewModel {
         guard agentModeSessionID != nil || agentModeRunID != nil else { return }
         guard let index = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
 
+        let observed = sessions[index]
         var changed = false
         if let tabID, sessions[index].composeTabID == nil {
             sessions[index].composeTabID = tabID
@@ -424,11 +425,7 @@ extension OracleViewModel {
         }
         guard changed else { return }
 
-        let sessionToSave = sessions[index]
-        scheduleTrackedAutosave(for: sessionToSave) { [weak self] in
-            guard let self else { return }
-            _ = try? await autosaveSession(sessionToSave)
-        }
+        scheduleMetadataSave(for: sessions[index], observed: observed)
     }
 
     @MainActor
@@ -437,24 +434,24 @@ extension OracleViewModel {
         resolvedTabID: UUID?,
         activateInUI: Bool,
         contextBuilderScope: ContextBuilderOracleLaneScope? = nil
-    ) async {
-        guard contextBuilderScope?.isLive != false else { return }
+    ) async throws {
+        try contextBuilderScope?.checkpoint()
         if activateInUI {
             await switchToSession(session.id)
+            guard currentSessionID == session.id else { throw ChatToolError.internalError("Could not activate the selected chat.") }
             return
         }
 
-        _ = await ensureSessionLoadedForBackground(session, contextBuilderScope: contextBuilderScope)
-        guard contextBuilderScope?.isLive != false else { return }
-        let targetTabID = await resolveBackgroundTabID(
-            for: session,
-            fallbackTabID: resolvedTabID,
-            contextBuilderScope: contextBuilderScope
-        )
-        guard contextBuilderScope?.isLive != false else { return }
-        if let targetTabID {
-            workspaceManager.setActiveChatSessionID(session.id, forTabID: targetTabID)
+        guard let loaded = await ensureSessionLoadedForBackground(session, contextBuilderScope: contextBuilderScope),
+              let targetTabID = await resolveBackgroundTabID(
+                  for: loaded, fallbackTabID: resolvedTabID, contextBuilderScope: contextBuilderScope
+              )
+        else {
+            try contextBuilderScope?.checkpoint()
+            throw ChatToolError.internalError("Could not assign the selected chat to a tab.")
         }
+        try contextBuilderScope?.checkpoint()
+        workspaceManager.setActiveChatSessionID(session.id, forTabID: targetTabID)
     }
 
     @MainActor
@@ -581,7 +578,7 @@ extension OracleViewModel {
             )
             try contextBuilderScope?.checkpoint()
             let latest = sessions.first(where: { $0.id == existing.id }) ?? existing
-            await activateResolvedChatSession(latest, resolvedTabID: resolvedTabID, activateInUI: activateInUI, contextBuilderScope: contextBuilderScope)
+            try await activateResolvedChatSession(latest, resolvedTabID: resolvedTabID, activateInUI: activateInUI, contextBuilderScope: contextBuilderScope)
             try contextBuilderScope?.checkpoint()
 
             if let newName = desiredName,
@@ -617,7 +614,7 @@ extension OracleViewModel {
                 agentModeRunID: agentModeRunID
             )
             let latest = sessions.first(where: { $0.id == candidate.id }) ?? candidate
-            await activateResolvedChatSession(latest, resolvedTabID: resolvedTabID, activateInUI: activateInUI)
+            try await activateResolvedChatSession(latest, resolvedTabID: resolvedTabID, activateInUI: activateInUI)
             if let newName = desiredName,
                !newName.isEmpty,
                newName != candidate.name
@@ -752,6 +749,8 @@ extension OracleViewModel {
             }
         )
         guard let turn = reservedTurn else { throw ChatToolError.internalError("Oracle conversation was not reserved.") }
+        // Resolve the owner assignment before capturing the base for execution settings.
+        if let workspaceID = turn.workspaceID { await drainTrackedAutosaves(for: workspaceID, sessionID: chatID) }
         try OracleHistoryAdmission.shared.requirePublication(turn)
         try contextBuilderScope?.checkpoint()
         pinSession(chatID)
@@ -760,18 +759,13 @@ extension OracleViewModel {
         guard let sessionIndex = sessions.firstIndex(where: { $0.id == chatID }) else {
             throw ChatToolError.internalError("Oracle conversation was not created.")
         }
-        let requiresAuthorityPersistence = sessions[sessionIndex].oracleExecutionAuthority == nil
+        let observed = sessions[sessionIndex]
+        let requiresAuthorityPersistence = observed.oracleExecutionAuthority == nil
         sessions[sessionIndex].preferredAIModel = selectedModel.rawValue
         sessions[sessionIndex].selectedChatPresetID = resolvedExecution.promptConfiguration.chatPresetID
         sessions[sessionIndex].oracleExecutionAuthority = .frozen
         if requiresAuthorityPersistence {
-            let sessionToPersist = sessions[sessionIndex]
-            let savedURL = try await autosaveSession(sessionToPersist)
-            // Record the write that already happened, even if the lane expired during I/O.
-            if let refreshedIndex = sessions.firstIndex(where: { $0.id == chatID }) {
-                sessions[refreshedIndex].fileURL = savedURL
-                sessions[refreshedIndex].savedAt = Date()
-            }
+            try await autosaveSession(sessions[sessionIndex], observed: observed)
             try contextBuilderScope?.checkpoint()
         }
         setMCPSessionUIState(
@@ -1365,8 +1359,7 @@ extension OracleViewModel {
         }
 
         // 3) Persist to disk via ChatDataService
-        let fileURL = try await autosaveSession(session)
-        session.fileURL = fileURL
+        session = try await autosaveSession(session)
 
         // 4) Register in-memory but DO NOT disturb the live session/stream
         if workspace.id == workspaceManager.activeWorkspaceID {
