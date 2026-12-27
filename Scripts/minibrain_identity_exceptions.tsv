@@ -54,6 +54,7 @@ display	Sources/RepoPrompt/Features/Settings/ViewModels/APISettingsViewModel+CLI
 display	Sources/RepoPrompt/Infrastructure/MCP/RepoPromptMCPServerConfigurationAppAdapters.swift	1	case let .emptyCommand(serverName):	RepoPrompt CLI
 display	Sources/RepoPrompt/Infrastructure/MCP/RepoPromptMCPServerConfigurationAppAdapters.swift	1	case let .unresolvedCommand(serverName, command):	RepoPrompt CLI
 display	Sources/RepoPromptMCPCore/Exec/ExecMCPService.swift	2	fputs(	RepoPrompt.app
+display	Sources/RepoPromptShared/MCP/AgentsMapDirectSendMessages.swift	1	public static let displayName =	minibrain
 display	Sources/RepoPromptShared/Workflows/WorkflowPromptVariant.swift	1	case .cli:	RepoPrompt CLI
 distribution	.github/workflows/makework-qa.yml	2	${{	Minibrain-Agent-arm64
 distribution	.github/workflows/makework-qa.yml	1	MAKEWORK_PRODUCT=	minibrain-agent
@@ -255,6 +256,7 @@ trust	Sources/RepoPromptSecureStorage/SecureStorageAccountCatalog.swift	1	case .
 trust	Sources/RepoPromptSecureStorage/SecureStorageAccountCatalog.swift	1	case .remotePairedDevice:	com.repoprompt.ce.remote.device
 trust	Sources/RepoPromptSecureStorage/SecureStorageIdentityMigration.swift	1	static let account =	RepoPromptIdentityMigrationStateV2
 trust	Sources/RepoPromptSecureStorage/SecureStorageIdentityMigration.swift	1	static let bridgeManifestAccount =	RepoPromptIdentityMigrationBridgeManifestV2
+wire	Sources/RepoPrompt/Features/Settings/Views/Components/AgentsMapConnectionSection.swift	1	URL(string:	connect-minibrain-agent
 wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	.union(	RepoPrompt__*
 wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	let canonical = toolName ==	RepoPrompt__*
 wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	let codeQuestionWorkflow =	RepoPrompt__*
