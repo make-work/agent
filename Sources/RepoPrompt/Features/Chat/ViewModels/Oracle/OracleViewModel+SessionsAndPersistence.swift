@@ -253,9 +253,10 @@ extension OracleViewModel {
         workspaceManager.updateComposeTabStoredOnly(updatedTab)
 
         if let idx = sessions.firstIndex(where: { $0.id == session.id }) {
+            let observed = sessions[idx]
             sessions[idx].composeTabID = updatedTab.id
             refreshSessionLists()
-            scheduleMetadataSave(for: sessions[idx])
+            scheduleMetadataSave(for: sessions[idx], observed: observed)
         }
 
         return updatedTab.id
@@ -264,12 +265,13 @@ extension OracleViewModel {
     @MainActor
     func assignSession(_ sessionID: UUID, toTabID tabID: UUID, setActiveForTab: Bool) async {
         guard let idx = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
+        let observed = sessions[idx]
         sessions[idx].composeTabID = tabID
         refreshSessionLists()
         if setActiveForTab {
             workspaceManager.setActiveChatSessionID(sessionID, forTabID: tabID)
         }
-        scheduleMetadataSave(for: sessions[idx])
+        scheduleMetadataSave(for: sessions[idx], observed: observed)
     }
 
     // MARK: - Workspace Switch Handling
@@ -1126,10 +1128,8 @@ extension OracleViewModel {
 
     /// Return the exact committed session, including its file URL and any hydrated rows.
     /// If the session has no workspace assigned, fails.
-    /// If the session is a stub (messages unloaded), loads the full session first
-    /// to avoid overwriting disk content with empty messages.
     @discardableResult
-    func autosaveSession(_ session: ChatSession, basedOn original: ChatSession? = nil) async throws -> ChatSession {
+    func autosaveSession(_ session: ChatSession, basedOn original: ChatSession? = nil, observed: ChatSession? = nil) async throws -> ChatSession {
         // Every app-managed Chat file save enters through this MainActor owner. Register
         // before hopping to storage so projection admission cannot race its submission.
         if let tabID = session.composeTabID {
@@ -1142,36 +1142,18 @@ extension OracleViewModel {
         }
         // Must have a workspace
         guard let wsId = session.workspaceID,
-              let ws = workspaceManager.workspaces.first(where: { $0.id == wsId })
+              var ws = workspaceManager.workspaces.first(where: { $0.id == wsId })
         else {
             throw ChatSessionError.invalidFilename("Session is missing a valid workspaceID.")
         }
 
         let ticket = try OracleHistoryAdmission.shared.captureWrite(workspaceID: wsId, sessionID: session.id)
-        var sessionToSave = session
-
-        // Stub-safe: if the session is a stub (messages unloaded), we need to
-        // load the full session from disk first to avoid wiping messages.
-        if session.isListStub {
-            do {
-                guard let fullSession = try await chatData.oracleSession(id: session.id, workspace: ws)
-                else { throw ChatSessionError.invalidFilename("Cannot locate the saved chat session.") }
-                // Merge any updated metadata from the stub into the full session
-                sessionToSave = fullSession
-                sessionToSave.copyNameAndOwnership(from: session)
-                sessionToSave.selectedFilePaths = session.selectedFilePaths
-                sessionToSave.selectedPromptIDs = session.selectedPromptIDs
-                sessionToSave.preferredAIModel = session.preferredAIModel
-                sessionToSave.selectedChatPresetID = session.selectedChatPresetID
-                sessionToSave.oracleExecutionAuthority = session.oracleExecutionAuthority
-            } catch {
-                print("Warning: Failed to load full session for stub-safe save, skipping save: \(error)")
-                throw error
-            }
-        }
-
         guard OracleHistoryAdmission.shared.activeTurn(for: session.id)?.edit == nil else { throw CancellationError() }
-        let saved = try await chatData.saveChatSession(sessionToSave, for: ws, basedOn: original ?? sessionToSave, writeTicket: ticket)
+        if workspaceManager.isPreparingForWindowClose, let tabs = workspaceManager.workspaceActivityCoordinator.currentComposeTabs(for: ws) {
+            ws.composeTabs = tabs
+        }
+        let captured = observed ?? session
+        let saved = try await chatData.saveChatSession(session, for: ws, basedOn: original ?? captured, observed: captured, writeTicket: ticket)
         if original == nil, let index = sessions.firstIndex(where: { $0.id == session.id && $0.savedAt == session.savedAt }) {
             var updated = sessions[index].isListStub ? saved.listStub() : saved
             updated.copyNameAndOwnership(from: sessions[index], changedSince: session)
@@ -1229,13 +1211,13 @@ extension OracleViewModel {
 
     // MARK: - Autosave
 
-    func scheduleMetadataSave(for session: ChatSession) {
+    func scheduleMetadataSave(for session: ChatSession, observed: ChatSession) {
         scheduleTrackedAutosave(for: session) { [weak self] previous in
             guard let self else { return nil }
             var proposal = previous ?? session
-            proposal.copyNameAndOwnership(from: session)
+            proposal.copyNameAndOwnership(from: session, changedSince: observed)
             do {
-                return try await autosaveSession(proposal)
+                return try await autosaveSession(proposal, observed: previous ?? observed)
             } catch {
                 setSessionOperationError("Couldn’t save changes to “\(session.name)”. Reopen the chat and try again.")
                 return nil
@@ -1308,6 +1290,7 @@ extension OracleViewModel {
         for sessionID: UUID,
         force: Bool = false,
         matching base: ChatSession? = nil,
+        observed: ChatSession? = nil,
         controls: ChatSession? = nil,
         completion: ((Bool) -> Void)? = nil
     ) {
@@ -1320,7 +1303,7 @@ extension OracleViewModel {
         let isOracleControlled = oracleControlledResponseIDs.contains {
             sessionIDByMessageId[$0] == sessionID
         }
-        let usesPromptSelections = !isOracleControlled && session.workspaceID == workspaceManager.activeWorkspaceID && Self.shouldUseLivePromptStateForAutosave(
+        let usesPromptSelections = !isOracleControlled && !workspaceManager.isPreparingForWindowClose && session.workspaceID == workspaceManager.activeWorkspaceID && Self.shouldUseLivePromptStateForAutosave(
             sessionID: sessionID,
             currentSessionID: currentSessionID,
             sessionComposeTabID: session.composeTabID,
@@ -1364,11 +1347,11 @@ extension OracleViewModel {
         sessionCopy.messages = liveMessages.map(Self.storedMessage)
         // An empty live transcript after deleting the last row is not an unloaded stub.
         if !session.isListStub { sessionCopy.messageCount = nil }
-        sessionCopy.savedAt = Date()
+        let captured = observed ?? session
 
         let scheduled = scheduleTrackedAutosave(for: sessionCopy, matching: base, onInvalidation: { completion?(false) }) { [weak self] previous in
             guard let self else { return nil }
-            let original = previous ?? session
+            let original = previous ?? captured
             do {
                 var updated = sessionCopy
                 if let base {
@@ -1376,7 +1359,7 @@ extension OracleViewModel {
                     let ticket = try OracleHistoryAdmission.shared.captureWrite(workspaceID: workspaceID, sessionID: sessionID)
                     updated = try await chatData.saveOracleSession(sessionCopy, for: workspace, matching: base, writeTicket: ticket, requireCurrent: {})
                 } else {
-                    updated = try await autosaveSession(sessionCopy, basedOn: original)
+                    updated = try await autosaveSession(sessionCopy, basedOn: original, observed: captured)
                 }
                 let committed = updated
                 if let idx = sessions.firstIndex(where: { $0.id == sessionCopy.id }) {
