@@ -127,7 +127,7 @@ package actor BootstrapSocketConnectionManager: MCPServerConnection {
         closeWatchTask = Task { [weak self] in
             guard let self else { return }
             for await closeSnapshot in await transport.closed() {
-                cancelConfirmation?()
+                await cancelConfirmation?()
                 let id = connectionID
                 let ingressSnapshot = await transport.ingressSnapshot()
                 mcpConnectionLog("BootstrapSocketConnectionManager: transport closed for \(id)")

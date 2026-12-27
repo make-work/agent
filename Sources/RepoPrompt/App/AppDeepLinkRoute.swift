@@ -280,6 +280,7 @@ enum AppDeepLinkRoute: Equatable {
     case agentSession(AgentSessionDeepLinkRoute)
     case legacyURL(URL)
     case agentOversight([AgentOversightDeepLinkOperation])
+    case agentsMapSettings
 
     static func parse(url: URL) -> AppDeepLinkURLParseResult {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
@@ -289,6 +290,9 @@ enum AppDeepLinkRoute: Equatable {
         }
 
         let host = components.host?.lowercased()
+        if host == "settings" {
+            return url.absoluteString == "\(AppDeepLinkURLScheme.canonical)://settings/agents-map" ? .route(.agentsMapSettings) : .unsupported
+        }
         let opensWorkspace = host == "workspace" && components.path == "/open"
         if opensWorkspace || (host == "agent" && components.path == "/session") {
             let items = components.queryItems ?? []

@@ -212,7 +212,7 @@ struct AgentModeGeneralSettingsView: View {
             linkRow(
                 icon: SettingsTab.agentsMap.iconName,
                 title: SettingsTab.agentsMap.title,
-                detail: "Manage the connection that identifies messages from Agents Map.",
+                detail: "Manage the connection to \(AgentsMapDirectSend.displayName).",
                 tab: .agentsMap
             )
 
