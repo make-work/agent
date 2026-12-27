@@ -173,42 +173,22 @@ extension AgentSessionLinkExecutionRuntime {
         if includeOwedContent, let note = session.selfCompactState.parkedNote { strings.append(note.frame) }
         var supplement = ""
         if includeSupplement, let context = agentSessionLinkPromptContext(for: session), context.epoch.allowsAnySupplement {
-            let offeredPassive: AgentSessionLinkPassiveStatusNotices.Snapshot? = if includeOwedContent, let passive = context.passiveNotices {
-                session.isExcludedFromOverseerMessages
-                    ? AgentSessionLinkPassiveStatusNotices.Snapshot(
-                        observerEndpoint: passive.observerEndpoint,
-                        queueEpoch: passive.queueEpoch,
-                        queueRevision: passive.queueRevision,
-                        linkSetRevision: passive.linkSetRevision,
-                        communicationRevision: passive.communicationRevision,
-                        isEnabled: passive.isEnabled,
-                        isDeliverable: passive.isDeliverable,
-                        isCommunicationDeliverable: false,
-                        entries: passive.entries,
-                        attentionRequests: passive.attentionRequests,
-                        overseerMessages: [],
-                        communicationPeers: [],
-                        unacknowledgedOverflowCount: passive.unacknowledgedOverflowCount,
-                        overflowProduced: passive.overflowProduced,
-                        autoWakeLanes: passive.autoWakeLanes
-                    )
-                    : passive
-            } else {
-                nil
-            }
-            let baseline = AgentSessionLinkPrompts.rendered(.init(
-                membershipKind: context.inventory.hasAnyMembership ? .inventory : nil,
-                inventory: context.inventory,
-                passiveNotices: offeredPassive,
-                toolReference: context.epoch.toolReference,
+            supplement = AgentSessionLinkRuntimeBridge.providerSwitchSupplement(
+                context, excludingMessages: session.isExcludedFromOverseerMessages, includeOwedContent: includeOwedContent,
                 requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence
-            ))
-            supplement = includeOwedContent ? (AgentSessionLinkRuntimeBridge.shared.localInputDecoration(
-                observer: context.epoch.endpoint, inventory: context.inventory, baseline: baseline
-            )?.fragment ?? baseline.fragment) : baseline.fragment
+            )
         }
         strings.append(supplement)
         return strings
+    }
+
+    /// A selected status entry can establish a missing local-input frontier even without a switch.
+    func refreshProviderSwitchNoticeBaseline(_ session: TabSession) {
+        guard let id = session.activeAgentSessionID, agentSessionLinkPassiveNoticesBySessionID[id]?.entries.isEmpty == false,
+              let context = agentSessionLinkPromptContext(for: session), context.epoch.allowsAnySupplement else { return }
+        _ = AgentSessionLinkRuntimeBridge.providerSwitchSupplement(
+            context, excludingMessages: session.isExcludedFromOverseerMessages, includeOwedContent: true
+        )
     }
 
     func prepareProviderSwitchHandoverForSend(

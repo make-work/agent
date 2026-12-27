@@ -1231,7 +1231,8 @@ extension AgentSessionRuntimeHost {
         let snapshot = scope.handoff.captureProviderSwitchSessionSnapshot(for: session)
         let instructions = links.providerSwitchInstructionStrings(session, destination: resolvedDestination)
         let provenance = links.providerSwitchInstructionStrings(session, destination: resolvedDestination, includeOwedContent: false)
-        w25_refreshSnapshotCache(for: session)
+        // The sheet publishes its destination only after this actor returns.
+        w25_refreshSnapshotCache(for: session, openingInstructions: resolvedDestination == session.selectedAgent ? instructions : nil)
         return W25ProviderSwitchOpenSnapshot(
             sessionSnapshot: snapshot,
             descriptor: descriptor,
@@ -1250,6 +1251,14 @@ extension AgentSessionRuntimeHost {
               ObjectIdentifier(session) == expectedSessionObjectID,
               session.currentRestorationBindingToken == expectedBinding
         else { return nil }
+        // A callback between opening and presentation may have replaced the opening proof.
+        let target = w25SnapshotCache.withLock(\.openProviderSwitchPreviewTarget)
+        if target?.tabID == tabID, target?.destination == session.selectedAgent,
+           let cached = w25_cachedProviderSwitchTab(for: tabID), cached.instructionsForCurrentAgent.isEmpty,
+           cached.previewDestinationForInstructions != target?.destination
+        {
+            w25_refreshSnapshotCache(for: session)
+        }
         return W25ProviderSwitchBuildInputs(
             transcript: session.transcript,
             items: session.items,

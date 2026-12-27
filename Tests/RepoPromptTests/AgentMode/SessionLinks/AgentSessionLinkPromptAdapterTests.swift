@@ -4357,6 +4357,20 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         XCTAssertEqual(replacementMessages.count, 3)
         XCTAssertFalse(try XCTUnwrap(replacementMessages.last).contains(marker))
         XCTAssertEqual(readCalls, 1)
+
+        // The retained index can change epoch between lifecycle passes. A refresh must
+        // establish the new baseline before the next local input, even without a switch.
+        await status(.running)
+        await status(.idle)
+        let pending = try XCTUnwrap(host.publishedPassiveNoticesByEndpoint[observerEndpoint])
+        let selected = AgentSessionLinkPrompts.rendered(.init(membershipKind: nil, inventory: inventory, passiveNotices: pending))
+        target.session.localInputIndex = AgentSessionLinkRetainedLocalInputIndex()
+        observer.viewModel.test_runtimeHost.w25_refreshSnapshotCache(for: observer.session)
+        target.session.localInputIndex.settle(
+            AgentChatItem.user("First input after epoch change", sequenceIndex: 0, userInputOrigin: .localComposer), at: 0
+        )
+        let next = bridge.localInputDecoration(observer: observerEndpoint, inventory: inventory, baseline: selected)
+        XCTAssertEqual(next?.requirements.first?.offer.totalCount, 1)
     }
 
     func testRetentionPreservesCanonicalOnlyRecordsAndExactPendingProducerTokens() async throws {
