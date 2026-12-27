@@ -185,6 +185,7 @@ final class AgentsMapConnectionTests: XCTestCase {
         let corrupt = Data("{".utf8)
         try corrupt.write(to: recordURL)
         let unreadable = await connection.snapshot()
+        XCTAssertEqual(unreadable.state, .unreadable)
         do {
             _ = try await connection.connect(ifUnchanged: unreadable)
             XCTFail("Unreadable record was replaced")
@@ -193,6 +194,14 @@ final class AgentsMapConnectionTests: XCTestCase {
         try await connection.disconnect(ifUnchanged: unreadable)
         let state = await connection.state()
         XCTAssertEqual(state, .notConnected)
+
+        let replacement = try await connectToken(connection)
+        do {
+            try await connection.disconnect(ifUnchanged: unreadable)
+            XCTFail("A stale disconnect removed the replacement connection")
+        } catch AgentsMapConnection.ConnectionError.connectionChanged {}
+        let accepted = await connection.accepts(replacement)
+        XCTAssertTrue(accepted)
     }
 
     func testWriteIntoUnwritableDirectoryThrowsAndPreservesPreviousToken() async throws {

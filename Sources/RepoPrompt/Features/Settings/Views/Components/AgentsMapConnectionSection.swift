@@ -188,7 +188,7 @@ struct AgentsMapConnectionSection: View {
                 isWorking = false
             } catch {
                 snapshot = await connection.snapshot()
-                errorMessage = "Couldn't remove the connection. It still works."
+                errorMessage = "Couldn’t disconnect. Check the connection and try again."
                 isWorking = false
             }
         }
