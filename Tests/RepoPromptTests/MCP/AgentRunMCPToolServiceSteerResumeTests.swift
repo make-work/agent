@@ -5138,7 +5138,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
             let provider = AgentSessionLinkCapturingACPProvider(providerID: .antigravity, commandPath: script.path, environment: environment)
             let fixture = try await makeFixture(directory: directory, provider: provider)
-            let window = try await openIdleSession(fixture, agent: .antigravity)
+            let window = try await openIdleSession(fixture, antigravity: provider)
             let session = try fixture.liveSession()
             let token = try await fixture.connectToken()
             let target = try await resolveReady(fixture)
@@ -5403,7 +5403,8 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
         }
 
-        private func openIdleSession(_ fixture: Fixture, agent: AgentProviderKind = .openCode) async throws -> WindowState {
+        private func openIdleSession(_ fixture: Fixture, antigravity: AgentSessionLinkCapturingACPProvider? = nil) async throws -> WindowState {
+            let agent: AgentProviderKind = antigravity == nil ? .openCode : .antigravity
             _ = try await AgentSessionDataService.shared.saveAgentSession(
                 .init(
                     id: fixture.sessionID, workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Idle",
@@ -5413,8 +5414,16 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 for: fixture.workspace
             )
             let window = try await openWindow(fixture)
-            if agent == .antigravity {
-                window.apiSettingsViewModel.setIsAntigravityConnected(true)
+            if let antigravity {
+                // Startup checks installation separately from connection. Let the machine probe finish first.
+                let settings = window.apiSettingsViewModel
+                try await settings.awaitInitialCLIAvailability()
+                settings.applyCLIAvailability(
+                    standalone: false, runtime: FileManager.default.isExecutableFile(atPath: antigravity.commandPath),
+                    devin: settings.isDevinRuntimeInstalled
+                )
+                settings.setIsAntigravityConnected(true)
+                XCTAssertTrue(settings.agentAvailabilitySnapshot.antigravityAvailable, "Scripted Antigravity runtime unavailable at \(antigravity.commandPath)")
             } else {
                 window.apiSettingsViewModel.isOpenCodeConnected = true
             }
