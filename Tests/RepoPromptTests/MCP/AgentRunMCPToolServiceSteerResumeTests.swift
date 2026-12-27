@@ -5111,7 +5111,15 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             try await exerciseMapSteering(.revokeDuringProof)
         }
 
-        private enum MapSteering { case fourSends, partialWrite, stopBeforeWrite, revokeDuringProof }
+        func testConnectedMapRevokedDuringPlacementNeverWrites() async throws {
+            try await exerciseMapSteering(.revokeDuringPlacement)
+        }
+
+        func testConnectedMapApprovalDuringDispatchRestoresAllSteersInOrder() async throws {
+            try await exerciseMapSteering(.approvalDuringDispatch)
+        }
+
+        private enum MapSteering { case fourSends, partialWrite, stopBeforeWrite, revokeDuringProof, revokeDuringPlacement, approvalDuringDispatch }
 
         private func exerciseMapSteering(_ scenario: MapSteering) async throws {
             let directory = try makeDirectory()
@@ -5163,12 +5171,19 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             let release = await AgentSessionLinkStopSignal<Void>()
             let host = try fixture.liveHost()
             addTeardownBlock { await release.finish(()) }
-            let proof = scenario == .revokeDuringProof ? expectation(description: "Suspended provider proof") : nil
+            let duringPlacement = scenario == .revokeDuringPlacement
+            let blocked = duringPlacement || scenario == .revokeDuringProof || scenario == .approvalDuringDispatch
+                ? expectation(description: "Suspended Map dispatch") : nil
             await AgentSessionActor.run {
-                if let proof {
-                    session.acpSteeringAttemptLedger?.test_beforeProviderInputProof = {
-                        proof.fulfill()
+                if let blocked {
+                    let pause: @AgentSessionActor () async -> Void = {
+                        blocked.fulfill()
                         await release.value()
+                    }
+                    if duringPlacement {
+                        host.workspaceActivation?.test_afterMapPlacement = pause
+                    } else {
+                        session.acpSteeringAttemptLedger?.test_beforeProviderInputProof = pause
                     }
                 } else {
                     host.scope.installedProviderInput?.test_afterProviderInputAugmentation = { await release.value() }
@@ -5191,10 +5206,17 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 }
                 XCTAssertEqual(reason?.code, .inProgress)
             }
-            if let proof {
-                await fulfillment(of: [proof], timeout: 5)
-                _ = await window.mcpServer.setWindowToolsEnabled(false)
-                XCTAssertTrue(window.mcpServer.windowToolsExplicitlyDisabled)
+            if let blocked {
+                await fulfillment(of: [blocked], timeout: 5)
+                if scenario == .approvalDuringDispatch {
+                    scheduler.requestPermission(1)
+                    try await AsyncTestWait.waitUntil("Approval while the first Map send is suspended") {
+                        await AgentSessionActor.run { session.pendingApproval != nil && session.runState == .waitingForApproval }
+                    }
+                } else {
+                    _ = await window.mcpServer.setWindowToolsEnabled(false)
+                    XCTAssertTrue(window.mcpServer.windowToolsExplicitlyDisabled)
+                }
             }
             let expected = sends.map { $0.1 }.joined(separator: "\n")
             if scenario == .fourSends {
@@ -5211,18 +5233,25 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 }
             }
             await AgentSessionActor.run {
+                host.workspaceActivation?.test_afterMapPlacement = nil
                 session.acpSteeringAttemptLedger?.test_beforeProviderInputProof = nil
                 host.scope.installedProviderInput?.test_afterProviderInputAugmentation = nil
                 release.finish(())
             }
-            if scenario == .revokeDuringProof {
+            if blocked != nil {
                 for send in sends {
                     let reply = await send.3.value
                     guard case .receipt(_, .error, false, false, false, _, _, _) = reply else {
-                        return XCTFail("Permission revoked before write, got \(reply)")
+                        return XCTFail("Dispatch blocked before write, got \(reply)")
                     }
                 }
                 XCTAssertFalse(scheduler.hasPrompt(2))
+                if scenario == .approvalDuringDispatch {
+                    await AgentSessionActor.run {
+                        XCTAssertNotNil(session.pendingApproval)
+                        XCTAssertEqual(session.runState, .waitingForApproval)
+                    }
+                }
                 try await assertAgentsMapRecoveryAfterRestart(expected, in: session)
                 return
             }

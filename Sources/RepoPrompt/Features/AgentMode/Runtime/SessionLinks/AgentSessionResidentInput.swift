@@ -427,7 +427,7 @@ struct AgentSessionResidentInput {
             guard runtime.submitNoncomposerSteer(
                 tabID: session.tabID, session: session, displayText: displayText,
                 turn: turn, route: route, workflow: workflow,
-                environment: directSendFence.map { environment.requiring($0, revalidating: context.revalidate) } ?? environment,
+                environment: directSendFence.map { environment.requiring($0, for: route, revalidating: context.revalidate) } ?? environment,
                 originatingCommand: originatingCommand
             ) else { return busy }
             // A CLI timeout ends response waiting, not the app's in-flight reservation.

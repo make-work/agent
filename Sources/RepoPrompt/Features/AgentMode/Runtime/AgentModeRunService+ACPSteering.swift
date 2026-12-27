@@ -739,7 +739,7 @@ extension AgentModeRunService {
         // one so separate write batches cannot reverse their order or send past a refused predecessor.
         var withdrawing = instructions
         if let first = instructions.first(where: { $0.runtimeInputAdmission?.externalInputFence != nil }),
-           !session.pendingACPSteeringInstructions.isEmpty, session.runState == .running,
+           !session.pendingACPSteeringInstructions.isEmpty, session.runState.isActive,
            session.acpSteeringAttemptLedger?.isClosed == false
         {
             withdrawing += removePendingACPSteeringInstructions(from: session) {

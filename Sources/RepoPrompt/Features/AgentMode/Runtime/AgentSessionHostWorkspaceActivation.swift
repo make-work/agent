@@ -14,6 +14,7 @@ import RepoPromptWorkspaceCore
 final class AgentSessionHostWorkspaceActivation {
     let gitArtifactAdvertisements = MCPGitArtifactAdvertisementRegistry()
     #if DEBUG
+        var test_afterMapPlacement: (@AgentSessionActor () async -> Void)?
         var test_beforeGitArtifactAdvertisement: (@AgentSessionActor () async -> Void)?
     #endif
 

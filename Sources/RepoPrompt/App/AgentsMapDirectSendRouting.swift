@@ -604,8 +604,7 @@ enum AgentsMapDirectSendRouting {
     private static func captureHost(
         sessionID: UUID, workspaceID: UUID?, tabID: UUID?, epoch: UUID
     ) async -> Result<HostCapture, CaptureFailure> {
-        let inventory = MCPRoutingInventory.shared.snapshot
-        guard !inventory.isTerminating else { return .failure(.init(.targetUnavailable)) }
+        guard !MCPRoutingInventory.shared.snapshot.isTerminating else { return .failure(.init(.targetUnavailable)) }
         let host: AgentSessionRuntimeHost
         let session: AgentTabSession
         let resolvedWorkspaceID: UUID
@@ -631,16 +630,19 @@ enum AgentsMapDirectSendRouting {
             return .failure(.init(.targetUnavailable))
         }
 
+        // Placement can suspend while a window disables tools. Read the window policy last.
+        let carrier = await activation.authority.agentCarrierPlacement(
+            .init(workspaceID: resolvedWorkspaceID, contextID: session.tabID), sessionID: sessionID
+        )
         let effectiveWindowID: Int
         let isPresentedByVisualWindow: Bool
-        if !inventory.windows.isEmpty {
+        if !MCPRoutingInventory.shared.snapshot.windows.isEmpty {
             let overlay = await WindowStatesManager.shared.agentsMapVisualOverlay(
                 host: host,
                 workspaceID: resolvedWorkspaceID,
                 tabID: session.tabID,
                 sessionID: sessionID,
-                isRetainedCarrier: activation.retainedCarrierSessionID != nil,
-                detachedWindowToolsEnabled: activation.detachedWindowToolsEnabled
+                isRetainedCarrier: activation.retainedCarrierSessionID != nil
             )
             if overlay.presentingWindowIsAmbiguous {
                 return .failure(.init(.ambiguousTarget))
@@ -661,7 +663,7 @@ enum AgentsMapDirectSendRouting {
                 guard AgentSessionMCPRuntime.isMCPResidentAppOwned(session) else {
                     return .failure(.init(.targetNotResident))
                 }
-                guard overlay.toolsAllowed else {
+                guard (overlay.toolsAllowed ?? activation.detachedWindowToolsEnabled) != false else {
                     return .failure(.init(.windowToolsDisabled))
                 }
                 guard overlay.presentingWindowOwnsOpenTab else {
@@ -679,7 +681,7 @@ enum AgentsMapDirectSendRouting {
                 guard AgentSessionMCPRuntime.isMCPResidentAppOwned(session) else {
                     return .failure(.init(.targetNotResident))
                 }
-                guard overlay.toolsAllowed else {
+                guard (overlay.toolsAllowed ?? activation.detachedWindowToolsEnabled) != false else {
                     return .failure(.init(.windowToolsDisabled))
                 }
                 effectiveWindowID = host.routeID
@@ -717,9 +719,8 @@ enum AgentsMapDirectSendRouting {
             sessionID: sessionID, appEpoch: epoch, persistentBindingGeneration: generation,
             bindingTransitionGeneration: endpoint.bindingTransitionGeneration
         ) else { return .failure(.init(.targetChanged)) }
-        guard let carrier = await activation.authority.agentCarrierPlacement(
-            .init(workspaceID: target.workspaceID, contextID: target.tabID), sessionID: sessionID
-        ), carrier.placement != .absent else { return .failure(.init(.targetChanged)) }
+        guard let carrier, carrier.placement != .absent, target.workspaceID == resolvedWorkspaceID,
+              host.workspaceActivation === activation, activation.isCurrent else { return .failure(.init(.targetChanged)) }
         guard carrier.placement == .openTab else { return .failure(.init(.ambiguousTarget)) }
         // The canonical read suspended, so the live target must still be the one it described.
         guard writer.isCurrent, hostTargetIsCurrent(
@@ -782,7 +783,13 @@ enum AgentsMapDirectSendRouting {
             // Revalidate canonical tab ownership and live tool-switch policy after each save or
             // queue wait; skips WindowStatesManager completely when no windows are open.
             revalidate: { [weak host = captured.host] in
-                guard let host, let activation = host.workspaceActivation else { return false }
+                guard let host, let activation = host.workspaceActivation,
+                      await activation.authority.agentCarrierPlacement(
+                          .init(workspaceID: expected.workspaceID, contextID: expected.tabID), sessionID: expected.sessionID
+                      )?.placement == .openTab else { return false }
+                #if DEBUG
+                    await activation.test_afterMapPlacement?()
+                #endif
                 let inventory = MCPRoutingInventory.shared.snapshot
                 guard !inventory.isTerminating else { return false }
                 if !inventory.windows.isEmpty {
@@ -791,19 +798,15 @@ enum AgentsMapDirectSendRouting {
                         workspaceID: expected.workspaceID,
                         tabID: expected.tabID,
                         sessionID: expected.sessionID,
-                        isRetainedCarrier: activation.retainedCarrierSessionID != nil,
-                        detachedWindowToolsEnabled: activation.detachedWindowToolsEnabled
+                        isRetainedCarrier: activation.retainedCarrierSessionID != nil
                     )
-                    guard overlay.toolsAllowed else { return false }
-                    if overlay.presentingWindowID == expected.windowID, !overlay.presentingWindowOwnsOpenTab {
-                        return false
-                    }
+                    guard (overlay.toolsAllowed ?? activation.detachedWindowToolsEnabled) != false,
+                          !overlay.presentingWindowIsAmbiguous, !overlay.hasHeadlessOwningWindow,
+                          overlay.presentingWindowID == nil || overlay.presentingWindowOwnsOpenTab else { return false }
                 } else if activation.detachedWindowToolsEnabled == false {
                     return false
                 }
-                return await activation.authority.agentCarrierPlacement(
-                    .init(workspaceID: expected.workspaceID, contextID: expected.tabID), sessionID: expected.sessionID
-                )?.placement == .openTab
+                return host.workspaceActivation === activation && activation.isCurrent
             }
         )
         return await AgentSessionResidentInput(runtime: captured.executor).submitDirectSend(
@@ -1049,7 +1052,8 @@ extension WindowStatesManager {
         let presentingWindowWorkspaceInitialized: Bool
         let presentingWindowWorkspaceID: UUID?
         let presentingWindowOwnsOpenTab: Bool
-        let toolsAllowed: Bool
+        // With no current owner, read the last departing window's setting after the actor hop.
+        let toolsAllowed: Bool?
     }
 
     struct AgentsMapCreateVisualOverlay {
@@ -1066,8 +1070,7 @@ extension WindowStatesManager {
         workspaceID: UUID,
         tabID: UUID,
         sessionID: UUID,
-        isRetainedCarrier: Bool,
-        detachedWindowToolsEnabled: Bool?
+        isRetainedCarrier: Bool
     ) -> AgentsMapVisualWindowOverlay {
         let hostOwners = allWindows.filter {
             !$0.isClosing && $0.agentModeViewModel.runtimeHost === host
@@ -1101,17 +1104,9 @@ extension WindowStatesManager {
                 toolsAllowed: !window.mcpServer.windowToolsExplicitlyDisabled
             )
         }
-        let toolsAllowed: Bool = if isRetainedCarrier {
-            {
-                let workspaceOwners = allWindows.filter {
-                    !$0.isClosing && $0.workspaceManager.activeWorkspaceID == workspaceID
-                }
-                guard !workspaceOwners.isEmpty else { return detachedWindowToolsEnabled != false }
-                return workspaceOwners.allSatisfy { !$0.mcpServer.windowToolsExplicitlyDisabled }
-            }()
-        } else {
-            detachedWindowToolsEnabled != false
-        }
+        let workspaceOwners = isRetainedCarrier ? allWindows.filter {
+            !$0.isClosing && $0.workspaceManager.activeWorkspaceID == workspaceID
+        } : []
         return AgentsMapVisualWindowOverlay(
             presentingWindowID: nil,
             presentingWindowIsAmbiguous: false,
@@ -1119,7 +1114,7 @@ extension WindowStatesManager {
             presentingWindowWorkspaceInitialized: false,
             presentingWindowWorkspaceID: nil,
             presentingWindowOwnsOpenTab: false,
-            toolsAllowed: toolsAllowed
+            toolsAllowed: workspaceOwners.isEmpty ? nil : workspaceOwners.allSatisfy { !$0.mcpServer.windowToolsExplicitlyDisabled }
         )
     }
 

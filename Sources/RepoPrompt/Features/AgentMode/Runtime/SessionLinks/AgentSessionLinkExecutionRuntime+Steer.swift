@@ -44,14 +44,14 @@ extension AgentSessionLinkExecutionRuntime {
         }
 
         @AgentSessionActor
-        func requiring(_ routeIsCurrent: @escaping @AgentSessionActor () -> Bool, revalidating revalidate: (@AgentSessionActor () async -> Bool)? = nil) -> Self {
+        func requiring(_ routeIsCurrent: @escaping @AgentSessionActor () -> Bool, for route: AgentSessionLinkManagedSteerRoute? = nil, revalidating revalidate: (@AgentSessionActor () async -> Bool)? = nil) -> Self {
             Self(
-                workspaceID: workspaceID,
-                resourcesAreCurrent: { resourcesAreCurrent() && routeIsCurrent() },
+                workspaceID: workspaceID, resourcesAreCurrent: { resourcesAreCurrent() && routeIsCurrent() },
                 settings: settings, tools: tools,
                 externalInputFence: AgentProviderLaunchInput.DispatchFence(routeIsCurrent, revalidate: revalidate),
                 validateResources: { command in
-                    guard routeIsCurrent(), await validateResources(command), await revalidate?() ?? true else { return false }
+                    guard routeIsCurrent(), await validateResources(command) else { return false }
+                    if route != .waitingInstruction, await revalidate?() == false { return false }
                     return routeIsCurrent()
                 },
                 captureProviderLaunchInput: captureProviderLaunchInput

@@ -582,7 +582,7 @@ extension AgentSessionLinkExecutionRuntime {
                 return
             }
             let proof = await agentSessionLinkProveProviderInput(for: session, claim: monitoring.claim)
-            guard isCurrent(), !Task.isCancelled,
+            guard isCurrent(), await environment?.externalInputFence?.revalidate?() ?? true, isCurrent(), !Task.isCancelled,
                   agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: readiness),
                   let waitID,
                   resumeWaitingInstructionContinuation(
