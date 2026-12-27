@@ -351,7 +351,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         ))
     }
 
-    func testDirectSendRejectsProviderFromAnIndependentRoute() async throws {
+    func testAgentsMapDirectSendRejectsProviderFromAnIndependentRoute() async throws {
         let network = ServerNetworkManager.shared
         let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil)
         let runID = UUID()
@@ -371,6 +371,11 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         XCTAssertTrue(expected.contains(peer.pid))
         let independent = await network.isIndependentAgentsMapPeer(peer)
         XCTAssertFalse(independent)
+        let socketID = UUID(), requestID = UUID()
+        let approved = await network.recordAgentsMapApprovedPeer(peer, connectionID: socketID)
+        XCTAssertFalse(approved)
+        let reply = await network.handleAgentsMap(.connect(id: requestID), connectionID: socketID)
+        XCTAssertEqual(reply, .connect(id: requestID, connection: nil, reason: .init(.unauthorized)))
     }
 
     func testAgentsMapUsesExactResidentInstructionWithoutConsumingDraft() async throws {
@@ -4185,6 +4190,82 @@ final class AgentsMapDirectSendTests: XCTestCase {
             XCTAssertNil(payload["client_label"])
             XCTAssertNil(payload["cross_session_origin"])
         }
+    }
+
+    func testAgentsMapConnectionRequiresConsentEveryTimeAndNeverReplaysSecrets() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let connection = AgentsMapConnection(recordURL: url)
+        let service = AgentsMapDirectSendService(connection: connection)
+        let id = UUID()
+        let gate = Gate()
+        let pending = Task {
+            await service.handle(.connect(id: id)) { replacing in
+                XCTAssertFalse(replacing)
+                await gate.hold()
+                return .approved
+            }
+        }
+        await gate.waitForAdmission()
+        let second = UUID()
+        let busy = await service.handle(.connect(id: second)) { _ in XCTFail("Second prompt")
+            return .approved
+        }
+        XCTAssertEqual(busy, .connect(id: second, connection: nil, reason: .init(.confirmationOpen)))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        await gate.release()
+        guard case let .connect(_, first?, nil) = await pending.value else { return XCTFail("Expected approval") }
+        let receipt = await service.handle(.receipt(id: id, appEpoch: service.epoch))
+        guard case let .receipt(_, _, _, _, _, _, _, .some(reason)) = receipt else { return XCTFail("Expected unavailable receipt") }
+        XCTAssertEqual(reason.code, .receiptUnavailable)
+        let before = try Data(contentsOf: url)
+        for code in [Wire.Reason.Code.declined, .confirmationExpired, .connectionDenied] {
+            let refused = await service.handle(.connect(id: id)) { _ in .refused(code) }
+            XCTAssertEqual(refused, .connect(id: id, connection: nil, reason: .init(code)))
+            XCTAssertEqual(try Data(contentsOf: url), before)
+        }
+        let replacement = await service.handle(.connect(id: id)) { replacing in
+            XCTAssertTrue(replacing)
+            return .approved
+        }
+        guard case let .connect(_, next?, nil) = replacement else { return XCTFail("Expected replacement") }
+        XCTAssertNotEqual(first, next)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(first)) as? [String: Any])
+        let valid = try await connection.accepts(XCTUnwrap(json["token"] as? String))
+        XCTAssertFalse(valid)
+    }
+
+    func testAgentsMapLosingSocketCancelsOpenConsent() async throws {
+        var descriptors = [Int32](repeating: -1, count: 2)
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors) == 0 else { return XCTFail("socketpair") }
+        let id = UUID(), token = UUID().uuidString
+        let server = try BootstrapSocketConnectionManager(
+            connectionID: id, sessionToken: token, clientPid: Int(getpid()), clientName: "consent-test",
+            purpose: .unknown, connectedFD: descriptors[0], parentManager: ServerNetworkManager.shared
+        )
+        let transport = try UnixSocketMCPTransport(connectedFD: descriptors[1], connectionID: id, correlationConnectionID: token)
+        try await server.start { _ in true }
+        let client = Client(name: "consent-test", version: "1")
+        _ = try await client.connect(transport: transport)
+        let opened = expectation(description: "Confirmation opened")
+        let dismissed = expectation(description: "Socket loss dismissed confirmation")
+        let (stream, sender) = AsyncStream<Void>.makeStream()
+        defer { sender.finish() }
+        let waiting = Task {
+            let answer = await server.confirmWhileConnected {
+                opened.fulfill()
+                for await _ in stream {}
+                return true
+            }
+            XCTAssertNil(answer)
+            dismissed.fulfill()
+        }
+        await fulfillment(of: [opened], timeout: 3)
+        await client.disconnect()
+        await transport.disconnect()
+        await fulfillment(of: [dismissed], timeout: 3)
+        waiting.cancel()
+        await server.stop()
     }
 
     func testConnectedAgentsMapTokenAuthorizationLedgerAndRevoke() async throws {

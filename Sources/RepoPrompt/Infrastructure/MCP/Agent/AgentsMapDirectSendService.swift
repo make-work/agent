@@ -123,10 +123,28 @@ actor AgentsMapDirectSendService {
         )
     }
 
-    func handle(_ document: Wire.Document) async -> Wire.Response {
+    enum Confirmation { case approved, refused(Wire.Reason.Code) }
+    private var confirming = false
+
+    func handle(_ document: Wire.Document, confirm: (@Sendable (Bool) async -> Confirmation)? = nil) async -> Wire.Response {
         switch document {
-        case .connect:
-            return Self.refusal(document, status: .error, code: .unauthorized)
+        case let .connect(id):
+            // Never put a bearer in the receipt ledger, even for a repeated request ID.
+            guard let confirm else { return Self.refusal(document, status: .error, code: .unauthorized) }
+            guard !confirming else { return Self.refusal(document, status: .busy, code: .confirmationOpen) }
+            confirming = true
+            defer { confirming = false }
+            if case let .refused(refusal) = await confirm(connection.state() != .notConnected) {
+                return Self.refusal(document, status: .error, code: refusal)
+            }
+            guard !Task.isCancelled else { return Self.refusal(document, status: .error, code: .connectionDenied) }
+            do {
+                let bytes = try await connection.connect()
+                let payload = try JSONDecoder().decode(Wire.ConnectPayload.self, from: bytes)
+                return .connect(id: id, connection: payload, reason: nil)
+            } catch {
+                return Self.refusal(document, status: .error, code: .persistenceFailed)
+            }
         case let .request(request, nil):
             if request.requiresBearerToken {
                 return Self.refusal(request, status: .error, code: .invalidBearerToken)

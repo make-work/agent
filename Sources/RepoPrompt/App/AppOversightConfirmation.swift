@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import RepoPromptDomainRuntime
+import RepoPromptShared
 import SwiftUI
 
 @MainActor
@@ -209,15 +210,20 @@ final class AppOversightConfirmation: ObservableObject {
         return candidates.first
     }
 
-    private func makePanel() -> NSPanel {
+    fileprivate static func reviewPanel(title: String) -> NSPanel {
         let panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 500, height: 360),
             styleMask: [.titled, .utilityWindow, .nonactivatingPanel], backing: .buffered, defer: false
         )
-        panel.title = "Review Oversight Changes"
+        panel.title = title
         panel.isReleasedWhenClosed = false
         panel.isRestorable = false
         panel.hidesOnDeactivate = false
+        return panel
+    }
+
+    private func makePanel() -> NSPanel {
+        let panel = Self.reviewPanel(title: "Review Oversight Changes")
         panel.contentView = NSHostingView(rootView: AppOversightConfirmationView(model: self) { [weak self] in
             guard let self, !applying else { return }
             requestID = UUID()
@@ -226,6 +232,54 @@ final class AppOversightConfirmation: ObservableObject {
         })
         panel.center()
         return panel
+    }
+}
+
+struct AgentsMapConfirmation: View {
+    static let name = AgentsMapDirectSend.displayName
+    static let explanation = "\(name) can send messages, start chats, answer questions, approve requests and stop turns."
+    let replacing: Bool
+    let answer: (Bool) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Connect \(Self.name)?").font(.title2.bold())
+            Text("Only connect if you just clicked Connect in \(Self.name). Agent can’t verify which app asked.")
+            Text(Self.explanation)
+            if replacing { Text("This will replace your current connection. The old connection will stop working.").bold() }
+            HStack {
+                Spacer()
+                Button("Cancel") { answer(false) }.keyboardShortcut(.defaultAction)
+                Button("Connect") { answer(true) }
+            }
+        }
+        .padding(24).frame(width: 440).fixedSize(horizontal: false, vertical: true)
+        .onExitCommand { answer(false) }
+    }
+
+    static func present(replacing: Bool) async -> AgentsMapDirectSendService.Confirmation {
+        guard !Task.isCancelled else { return .refused(.connectionDenied) }
+        let panel = AppOversightConfirmation.reviewPanel(title: Self.name)
+        let (answers, sender) = AsyncStream<Bool>.makeStream()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(120))
+        let host = NSHostingView(rootView: Self(replacing: replacing) { sender.yield($0) })
+        panel.contentView = host
+        panel.setContentSize(host.fittingSize)
+        panel.center()
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+        let expiry = Task {
+            try await Task.sleep(until: deadline, clock: .continuous)
+            sender.finish()
+        }
+        defer {
+            expiry.cancel()
+            panel.orderOut(nil)
+        }
+        for await accepted in answers where ContinuousClock.now < deadline {
+            return accepted ? .approved : .refused(.declined)
+        }
+        return .refused(.confirmationExpired)
     }
 }
 

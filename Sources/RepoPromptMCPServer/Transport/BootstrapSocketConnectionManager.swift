@@ -67,7 +67,11 @@ package actor BootstrapSocketConnectionManager: MCPServerConnection {
     private var healthMonitoringTask: Task<Void, Never>?
     private var closeWatchTask: Task<Void, Never>?
     private var state: ConnectionStateSnapshot = .connecting
-    private var isClosing = false
+    private var cancelConfirmation: (@Sendable () -> Void)?
+    private var isClosing = false {
+        didSet { cancelConfirmation?() }
+    }
+
     private var handshakeComplete = false
     private var clientCapabilities: MCP.Client.Capabilities?
     private var startupFailureTransportSnapshot: MCPTransportCloseSnapshot?
@@ -123,6 +127,7 @@ package actor BootstrapSocketConnectionManager: MCPServerConnection {
         closeWatchTask = Task { [weak self] in
             guard let self else { return }
             for await closeSnapshot in await transport.closed() {
+                cancelConfirmation?()
                 let id = connectionID
                 let ingressSnapshot = await transport.ingressSnapshot()
                 mcpConnectionLog("BootstrapSocketConnectionManager: transport closed for \(id)")
@@ -177,6 +182,17 @@ package actor BootstrapSocketConnectionManager: MCPServerConnection {
 
     package func startupFailureTransportCloseSnapshot() -> MCPTransportCloseSnapshot? {
         startupFailureTransportSnapshot
+    }
+
+    /// Bind a native confirmation to this socket without competing for the transport's close stream.
+    package func confirmWhileConnected<T: Sendable>(_ present: @escaping @Sendable () async -> T) async -> T? {
+        guard await transport.closeSnapshot() == nil, hasApprovedInitialization(), cancelConfirmation == nil else { return nil }
+        let confirmation = Task { await present() }
+        cancelConfirmation = { confirmation.cancel() }
+        defer { cancelConfirmation = nil }
+        let answer = await withTaskCancellationHandler { await confirmation.value } onCancel: { confirmation.cancel() }
+        guard await transport.closeSnapshot() == nil, hasApprovedInitialization(), !confirmation.isCancelled else { return nil }
+        return answer
     }
 
     package func supportsFormElicitation() -> Bool {
@@ -235,7 +251,7 @@ package actor BootstrapSocketConnectionManager: MCPServerConnection {
                    idle > TimeInterval(hardIdleSec)
                 {
                     let hasInFlight = await parentManager.hasInFlightCalls(for: connectionID)
-                    if !hasInFlight {
+                    if !hasInFlight, cancelConfirmation == nil {
                         mcpConnectionLog("Bootstrap connection \(connectionID) idle \(Int(idle))s (> \(hardIdleSec)s). Terminating.")
                         await parentManager.terminateConnection(connectionID, reason: .idleTimeout, message: "Connection idle for \(Int(idle))s")
                         break
