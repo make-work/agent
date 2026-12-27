@@ -299,7 +299,7 @@ struct ChatMessagesView: View {
                         isLatestMessage: message.id == latestMessageID,
                         actionPolicy: actionPolicy,
                         oracleElapsedSeconds: oracleResult?.completedElapsedSeconds(for: message),
-                        editor: viewModel.ephemeralState.editor(for: message.id, in: renderedSessionID)
+                        editor: viewModel.editor(for: message.id, in: renderedSessionID)
                     )
                     .id(message.id)
                 }
@@ -311,7 +311,7 @@ struct ChatMessagesView: View {
                         Button("Dismiss") { viewModel.setSessionOperationError(nil) }
                     }
                 }
-                ForEach(viewModel.ephemeralState.unmatchedEditors(in: renderedSessionID, rows: messages)) { editor in
+                ForEach(viewModel.unmatchedEditors(in: renderedSessionID, rows: messages)) { editor in
                     UnsentEdit(editor: editor)
                 }
             }
@@ -321,13 +321,13 @@ struct ChatMessagesView: View {
     }
 
     private struct UnsentEdit: View {
-        @ObservedObject var editor: EphemeralMessageState.Editor
+        @ObservedObject var editor: OracleViewModel.Editor
 
         var body: some View {
             if editor.isEditing, editor.submission == nil {
-                Text("Unsent edit · Original message no longer available").font(.caption)
+                Text("Recovered text · Missing from the saved chat").font(.caption)
                 Text(verbatim: editor.text).textSelection(.enabled)
-                Button("Discard edit", action: editor.cancel)
+                Button("Discard recovered text", action: editor.cancel)
             }
         }
     }

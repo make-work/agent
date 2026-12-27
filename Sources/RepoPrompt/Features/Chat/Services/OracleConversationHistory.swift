@@ -263,7 +263,8 @@ struct OracleConversationHistory {
     func save(_ session: ChatSession, ticket: OracleHistoryAdmission.Ticket, requireCurrent: @MainActor @Sendable () async throws -> Void) async throws -> ChatSession {
         try requireOwner(session)
         try await requireCurrent()
-        let copy = try await data.saveOracleSession(session, for: workspace, requireCurrent: requireCurrent, requireHistory: {
+        let write = try OracleHistoryAdmission.shared.captureWrite(workspaceID: workspace.id, sessionID: session.id)
+        let copy = try await data.saveOracleSession(session, for: workspace, writeTicket: write, requireCurrent: requireCurrent, requireHistory: {
             try OracleHistoryAdmission.shared.require(ticket, sessionID: session.id, groupID: session.oracleGroupID)
         })
         if OracleHistoryAdmission.shared.isCurrent(ticket, sessionID: session.id, groupID: session.oracleGroupID) {

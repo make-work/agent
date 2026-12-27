@@ -320,7 +320,7 @@ struct MessageBubble: View {
     @State private var isHoveringFork = false // Add state for fork button hover
     @State private var isHoveringEdit = false // Add state for edit button hover
 
-    @ObservedObject var editor: EphemeralMessageState.Editor
+    @ObservedObject var editor: OracleViewModel.Editor
 
     /// For adaptive colors
     @Environment(\.colorScheme) private var colorScheme

@@ -54,7 +54,8 @@ class OracleViewModel: ObservableObject {
     var streamIDsByQueryId: [UUID: ChatStreamID] = [:]
 
     /// Stores ephemeral message state that persists even when messages array is cleared
-    let ephemeralState = EphemeralMessageState()
+    var ephemeralState = EphemeralMessageState()
+    var messageEditors: [UUID: [UUID: Editor]] = [:]
 
     /// Gradual message cleanup to prevent UI stalls
     let messageReaper = MessageReaper()
@@ -615,12 +616,10 @@ class OracleViewModel: ObservableObject {
         await switchToSession(sessionID, setActiveForTab: setActiveForTab)
     }
 
-    @MainActor
     func pinSession(_ sessionID: UUID) {
         pinnedSessionRefCounts[sessionID, default: 0] += 1
     }
 
-    @MainActor
     func unpinSession(_ sessionID: UUID) {
         let newCount = (pinnedSessionRefCounts[sessionID] ?? 0) - 1
         if newCount <= 0 {
@@ -631,7 +630,6 @@ class OracleViewModel: ObservableObject {
         unloadNonCurrentSessions()
     }
 
-    @MainActor
     func isSessionPinned(_ sessionID: UUID) -> Bool {
         (pinnedSessionRefCounts[sessionID] ?? 0) > 0
     }
