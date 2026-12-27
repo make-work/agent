@@ -4244,7 +4244,11 @@ final class AgentsMapDirectSendTests: XCTestCase {
         XCTAssertFalse(valid)
     }
 
-    func testAgentsMapLosingSocketCancelsOpenConsent() async throws {
+    func testAgentsMapLosingSocketAfterApprovalPreservesExistingConnection() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let connection = AgentsMapConnection(recordURL: url)
+        let service = AgentsMapDirectSendService(connection: connection)
         var descriptors = [Int32](repeating: -1, count: 2)
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors) == 0 else { return XCTFail("socketpair") }
         let id = UUID(), token = UUID().uuidString
@@ -4256,25 +4260,41 @@ final class AgentsMapDirectSendTests: XCTestCase {
         try await server.start { _ in true }
         let client = Client(name: "consent-test", version: "1")
         _ = try await client.connect(transport: transport)
-        let opened = expectation(description: "Confirmation opened")
+        let committed = await server.confirmWhileConnected {
+            let result = await service.handle(.connect(id: id)) { _ in .approved }
+            withUnsafeCurrentTask { $0?.cancel() }
+            return result
+        }
+        guard case let .connect(_, payload?, nil)? = committed else { return XCTFail("Lost a committed result") }
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(payload)) as? [String: Any])
+        let token = try XCTUnwrap(fields["token"] as? String)
+        let before = try Data(contentsOf: url)
+        let approved = expectation(description: "Approved, issuance paused")
         let dismissed = expectation(description: "Socket loss dismissed confirmation")
         let (stream, sender) = AsyncStream<Void>.makeStream()
-        defer { sender.finish() }
         let waiting = Task {
             let answer = await server.confirmWhileConnected {
-                opened.fulfill()
-                for await _ in stream {}
-                return true
+                await service.handle(.connect(id: id)) { _ in
+                    let decision = AgentsMapDirectSendService.Confirmation.approved
+                    approved.fulfill()
+                    for await _ in stream {}
+                    return decision
+                }
             }
-            XCTAssertNil(answer)
+            XCTAssertEqual(answer, .connect(id: id, connection: nil, reason: .init(.connectionDenied)))
             dismissed.fulfill()
         }
-        await fulfillment(of: [opened], timeout: 3)
+        await fulfillment(of: [approved], timeout: 3)
         await client.disconnect()
         await transport.disconnect()
         await fulfillment(of: [dismissed], timeout: 3)
         waiting.cancel()
+        sender.finish()
+        await waiting.value
         await server.stop()
+        XCTAssertEqual(try Data(contentsOf: url), before)
+        let stillValid = await connection.accepts(token)
+        XCTAssertTrue(stillValid)
     }
 
     func testConnectedAgentsMapTokenAuthorizationLedgerAndRevoke() async throws {

@@ -184,15 +184,21 @@ package actor BootstrapSocketConnectionManager: MCPServerConnection {
         startupFailureTransportSnapshot
     }
 
-    /// Bind a native confirmation to this socket without competing for the transport's close stream.
-    package func confirmWhileConnected<T: Sendable>(_ present: @escaping @Sendable () async -> T) async -> T? {
-        guard await transport.closeSnapshot() == nil, hasApprovedInitialization(), cancelConfirmation == nil else { return nil }
-        let confirmation = Task { await present() }
+    package func canConfirm() async -> Bool {
+        await transport.closeSnapshot() == nil && hasApprovedInitialization()
+    }
+
+    /// Keep cancellation attached through issuance. Only the operation knows when it has committed.
+    package func confirmWhileConnected<T: Sendable>(busy: T? = nil, _ operation: @escaping @Sendable () async -> T) async -> T? {
+        guard await canConfirm(), !Task.isCancelled else { return nil }
+        guard cancelConfirmation == nil else { return busy }
+        let confirmation = Task { await operation() }
         cancelConfirmation = { confirmation.cancel() }
         defer { cancelConfirmation = nil }
-        let answer = await withTaskCancellationHandler { await confirmation.value } onCancel: { confirmation.cancel() }
-        guard await transport.closeSnapshot() == nil, hasApprovedInitialization(), !confirmation.isCancelled else { return nil }
-        return answer
+        return await withTaskCancellationHandler {
+            if await transport.closeSnapshot() != nil { confirmation.cancel() }
+            return await confirmation.value
+        } onCancel: { confirmation.cancel() }
     }
 
     package func supportsFormElicitation() -> Bool {

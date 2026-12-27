@@ -115,15 +115,17 @@ package actor AgentsMapConnection {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let recordBytes = try encoder.encode(record)
-        try DomainPersistenceLock.atomicWrite(recordBytes, to: recordURL)
         let id = Self.tokenID(for: digestData)
-        cachedTokenID = id
         let payload = AgentsMapDirectSend.ConnectPayload(
             token: token,
             tokenID: id,
             connectedAt: timestamp
         )
-        return try encoder.encode(payload)
+        let bytes = try encoder.encode(payload)
+        try Task.checkCancellation()
+        try DomainPersistenceLock.atomicWrite(recordBytes, to: recordURL)
+        cachedTokenID = id
+        return bytes
     }
 
     package func accepts(_ token: String) -> Bool {

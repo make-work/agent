@@ -153,9 +153,14 @@ extension ServerNetworkManager {
         guard let service = await admittedDirectSendService(connectionID: connectionID, clientName: AgentsMapDirectSend.clientName),
               let socket = connections[connectionID] as? BootstrapSocketConnectionManager
         else { return AgentsMapDirectSendService.refusal(document, status: .error, code: .unauthorized, unknown: document.refusalAcceptanceUnknown) }
-        return await service.handle(document) { replacing in
-            await socket.confirmWhileConnected { await AgentsMapConfirmation.present(replacing: replacing) } ?? .refused(.connectionDenied)
-        }
+        guard case .connect = document else { return await service.handle(document) }
+        let busy = AgentsMapDirectSendService.refusal(document, status: .busy, code: .confirmationOpen)
+        return await socket.confirmWhileConnected(busy: busy) {
+            await service.handle(document) { replacing in
+                let decision = await AgentsMapConfirmation.present(replacing: replacing)
+                return await socket.canConfirm() ? decision : .refused(.connectionDenied)
+            }
+        } ?? AgentsMapDirectSendService.refusal(document, status: .error, code: .connectionDenied)
     }
 
     private enum OperatorPresenceMethod: MCP.Method {

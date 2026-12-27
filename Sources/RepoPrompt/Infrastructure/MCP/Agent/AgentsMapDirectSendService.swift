@@ -137,12 +137,13 @@ actor AgentsMapDirectSendService {
             if case let .refused(refusal) = await confirm(connection.state() != .notConnected) {
                 return Self.refusal(document, status: .error, code: refusal)
             }
-            guard !Task.isCancelled else { return Self.refusal(document, status: .error, code: .connectionDenied) }
             do {
                 let bytes = try await connection.connect()
                 let payload = try JSONDecoder().decode(Wire.ConnectPayload.self, from: bytes)
                 await AgentsMapLiveStateProjection.flushConnectionChange()
                 return .connect(id: id, connection: payload, reason: nil)
+            } catch is CancellationError {
+                return Self.refusal(document, status: .error, code: .connectionDenied)
             } catch {
                 return Self.refusal(document, status: .error, code: .persistenceFailed)
             }
