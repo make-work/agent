@@ -865,13 +865,19 @@ extension APISettingsViewModel {
         validationFunc: @escaping () async throws -> Bool
     ) async throws -> Bool {
         let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isOn(provider.optionalFeature) else { return false }
+        let current = validationCheck(provider.optionalFeature) { [self] in
+            provider == .ollama ? [ollamaURL] : []
+        }
+        guard current(), provider != .ollama || ollamaURL == key else { return false }
         let isValid = try await validationFunc()
-        guard isOn(provider.optionalFeature) else { return false }
+        guard current() else { return false }
         if isValid {
-            // `validateOpenAIKey()` has saved the key, after checking its address.
-            if provider != .openAI { try await keyManager.saveAPIKey(trimmedKey, for: provider) }
-            guard isOn(provider.optionalFeature) else { return false }
+            // Optional API key validators save their tested credential themselves. Never
+            // write the caller's older copy over it after model discovery has suspended.
+            if provider == .ollama || (provider.optionalFeature == nil && provider != .openAI) {
+                try await keyManager.saveAPIKey(trimmedKey, for: provider)
+                guard current() else { return false }
+            }
 
             switch provider {
             case .anthropic:
@@ -890,53 +896,18 @@ extension APISettingsViewModel {
                 ollamaURL = trimmedKey
                 isOllamaURLValid = true
             case .openRouter:
-                openRouterApiKey = trimmedKey
-                isOpenRouterKeyValid = true
                 seedPreferredComposeModelIfMissing(AIModel.openrouterClaudeSonnet55, reason: "api_settings.validate_key.default_seed.openrouter")
-            case .azure:
-                azureBaseURL = ""
-                azureApiKey = ""
-                azureApiVersion = "2025-04-01-preview"
-                setAvailableAzureModels([])
-                isAzureKeyValid = false
-            case .customProvider:
-                customProviderApiKey = trimmedKey
-                isCustomProviderValid = true
             case .deepseek:
-                deepSeekApiKey = trimmedKey
-                isDeepSeekKeyValid = true
                 seedPreferredComposeModelIfMissing(AIModel.deepseekChat, reason: "api_settings.validate_key.default_seed.deepseek")
             case .fireworks:
-                fireworksApiKey = trimmedKey
-                isFireworksKeyValid = true
                 seedPreferredComposeModelIfMissing(AIModel.fireworksDeepseekV3p1Terminus, reason: "api_settings.validate_key.default_seed.fireworks")
             case .grok:
-                grokApiKey = trimmedKey
-                isGrokKeyValid = true
                 seedPreferredComposeModelIfMissing(AIModel.grokCodeFast1, reason: "api_settings.validate_key.default_seed.grok")
             case .groq:
-                groqApiKey = trimmedKey
-                isGroqKeyValid = true
                 seedPreferredComposeModelIfMissing(AIModel.groqKimi, reason: "api_settings.validate_key.default_seed.groq")
             case .zAI:
-                invalidateCompatibleBackendTestResult(for: .glmZAI)
-                hasStoredZAIKey = true
-                zaiApiKey = trimmedKey
-                isZaiKeyValid = true
-                availableZAIModels = defaultZAIModels
-                refreshClaudeCodeGLMAvailability()
                 seedPreferredComposeModelIfMissing(AIModel.zaiGLM52, reason: "api_settings.validate_key.default_seed.zai")
-            case .claudeCode:
-                break
-            case .codex:
-                break
-            case .openCode:
-                break
-            case .cursor:
-                break
-            case .grokBuild:
-                break
-            case .antigravity, .devin:
+            case .azure, .customProvider, .claudeCode, .codex, .openCode, .cursor, .grokBuild, .antigravity, .devin:
                 break
             }
 

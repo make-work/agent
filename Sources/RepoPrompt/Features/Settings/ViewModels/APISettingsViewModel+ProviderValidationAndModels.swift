@@ -12,6 +12,28 @@ import RepoPromptSettingsCore
 import SwiftUI
 
 extension APISettingsViewModel {
+    /// A second validation of the same key supersedes the first. Observe disconnects
+    /// synchronously, even if the provider is back on before the request resumes.
+    func validationCheck(
+        _ feature: OptionalFeature?, for provider: AIProviderType? = nil,
+        inputs: @escaping @MainActor () -> [String?]
+    ) -> @MainActor () -> Bool {
+        guard isOn(feature), !Task.isCancelled, !windowCloseRequested else { return { false } }
+        let original = inputs()
+        let id = UUID()
+        if let provider { latestKeyValidation[provider] = id }
+        var enabled = true
+        let observation = featureSettings.optionalFeatureChanges.sink { snapshot in
+            if let feature, !snapshot.isOn(feature) { enabled = false }
+        }
+        return { [self] in
+            withExtendedLifetime(observation) {
+                enabled && !Task.isCancelled && !windowCloseRequested && !hasPreparedForWindowClose
+                    && (provider.map { self.latestKeyValidation[$0] == id } ?? true) && inputs() == original
+            }
+        }
+    }
+
     func validateAnthropicKey() async throws -> Bool {
         let trimmedKey = anthropicApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let isValid = try await aiQueriesService.testAnthropicAPI(with: trimmedKey)
@@ -57,7 +79,6 @@ extension APISettingsViewModel {
     }
 
     // SEARCH-HELPER: OpenAI Base URL, Validate Base URL, Custom Endpoint
-    @MainActor
     func validateAndSaveOpenAIBaseURL() async throws -> Bool {
         // Parse base and optional version from the user input
         if !openAIBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -104,7 +125,6 @@ extension APISettingsViewModel {
     }
 
     // SEARCH-HELPER: Reset OpenAI Base URL, Clear Custom Endpoint
-    @MainActor
     func resetOpenAIBaseURL() async {
         UserDefaults.standard.removeObject(forKey: "customBaseURLOpenAI")
         UserDefaults.standard.removeObject(forKey: "customOpenAIVersionOverride")
@@ -116,8 +136,8 @@ extension APISettingsViewModel {
     }
 
     func validateOllamaURL() async throws -> Bool {
-        guard isOn(.otherHTTP) else { return false }
-        let address = ollamaURL
+        let current = validationCheck(.otherHTTP, for: .ollama) { [self] in [ollamaURL] }
+        guard current() else { return false }
         let baseURL = ollamaURL.hasSuffix("/v1") ? ollamaURL : (ollamaURL.hasSuffix("/") ? ollamaURL + "v1" : ollamaURL + "/v1")
 
         let provider = CustomOpenAIProvider(
@@ -130,7 +150,7 @@ extension APISettingsViewModel {
 
         do {
             let models = try await provider.getAvailableModels()
-            guard isOn(.otherHTTP), ollamaURL == address else { return false }
+            guard current() else { return false }
             availableLocalModels = models
             UserDefaults.standard.set(models, forKey: "OllamaLocalModels")
             ollamaModel = models.first ?? ""
@@ -138,7 +158,7 @@ extension APISettingsViewModel {
             validateOllamaModel()
             return true
         } catch {
-            guard isOn(.otherHTTP), ollamaURL == address else { throw error }
+            guard current() else { throw error }
             isOllamaURLValid = false
             isOllamaModelValid = false
             availableLocalModels = []
@@ -221,7 +241,8 @@ extension APISettingsViewModel {
     }
 
     func validateOpenRouterKey() async throws -> Bool {
-        guard isOn(.openRouter) else { return false }
+        let current = validationCheck(.openRouter, for: .openRouter) { [self] in [openRouterApiKey] }
+        guard current() else { return false }
         let trimmedKey = openRouterApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty else {
             isOpenRouterKeyValid = false
@@ -230,12 +251,12 @@ extension APISettingsViewModel {
             ])
         }
 
-        await fetchOpenRouterModels()
-        guard isOn(.openRouter), !Task.isCancelled, openRouterApiKey.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedKey else { return false }
+        await fetchOpenRouterModels(ifCurrent: current)
+        guard current() else { return false }
         isOpenRouterKeyValid = false
         guard !fetchedOpenRouterModels.isEmpty else { return false }
         try await keyManager.saveAPIKey(trimmedKey, for: .openRouter)
-        guard isOn(.openRouter) else { return false }
+        guard current() else { return false }
         isOpenRouterKeyValid = true
         return true
     }
@@ -282,12 +303,13 @@ extension APISettingsViewModel {
     /// NEW:
     func validateDeepSeekKey() async throws -> Bool {
         let trimmed = deepSeekApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isOn(.otherHTTP) else { return false }
+        let current = validationCheck(.otherHTTP, for: .deepseek) { [self] in [deepSeekApiKey] }
+        guard current() else { return false }
         let ok = try await aiQueriesService.testDeepSeekAPI(with: trimmed)
-        guard isOn(.otherHTTP) else { return false }
+        guard current() else { return false }
         if ok {
             try await keyManager.saveAPIKey(trimmed, for: .deepseek)
-            guard isOn(.otherHTTP) else { return false }
+            guard current() else { return false }
             deepSeekApiKey = trimmed
             isDeepSeekKeyValid = true
             await updateDeepSeekModels()
@@ -298,12 +320,13 @@ extension APISettingsViewModel {
     /// NEW: Fireworks
     func validateFireworksKey() async throws -> Bool {
         let trimmed = fireworksApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isOn(.otherHTTP) else { return false }
+        let current = validationCheck(.otherHTTP, for: .fireworks) { [self] in [fireworksApiKey] }
+        guard current() else { return false }
         let ok = try await aiQueriesService.testFireworksAPI(with: trimmed)
-        guard isOn(.otherHTTP) else { return false }
+        guard current() else { return false }
         if ok {
             try await keyManager.saveAPIKey(trimmed, for: .fireworks)
-            guard isOn(.otherHTTP) else { return false }
+            guard current() else { return false }
             fireworksApiKey = trimmed
             isFireworksKeyValid = true
             await updateFireworksModels()
@@ -313,12 +336,13 @@ extension APISettingsViewModel {
 
     func validateGrokKey() async throws -> Bool {
         let trimmed = grokApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isOn(.otherHTTP) else { return false }
+        let current = validationCheck(.otherHTTP, for: .grok) { [self] in [grokApiKey] }
+        guard current() else { return false }
         let ok = try await aiQueriesService.testGrokAPI(with: trimmed)
-        guard isOn(.otherHTTP) else { return false }
+        guard current() else { return false }
         if ok {
             try await keyManager.saveAPIKey(trimmed, for: .grok)
-            guard isOn(.otherHTTP) else { return false }
+            guard current() else { return false }
             grokApiKey = trimmed
             isGrokKeyValid = true
             await updateGrokModels()
@@ -328,12 +352,13 @@ extension APISettingsViewModel {
 
     func validateGroqKey() async throws -> Bool {
         let trimmed = groqApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isOn(.otherHTTP) else { return false }
+        let current = validationCheck(.otherHTTP, for: .groq) { [self] in [groqApiKey] }
+        guard current() else { return false }
         let ok = try await aiQueriesService.testGroqAPI(with: trimmed)
-        guard isOn(.otherHTTP) else { return false }
+        guard current() else { return false }
         if ok {
             try await keyManager.saveAPIKey(trimmed, for: .groq)
-            guard isOn(.otherHTTP) else { return false }
+            guard current() else { return false }
             groqApiKey = trimmed
             isGroqKeyValid = true
             await updateGroqModels()
@@ -343,12 +368,13 @@ extension APISettingsViewModel {
 
     func validateZAIKey() async throws -> Bool {
         let trimmed = zaiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isOn(.otherHTTP) else { return false }
+        let current = validationCheck(.otherHTTP, for: .zAI) { [self] in [zaiApiKey] }
+        guard current() else { return false }
         let ok = try await aiQueriesService.testZAIAPI(with: trimmed)
-        guard isOn(.otherHTTP) else { return false }
+        guard current() else { return false }
         if ok {
             try await keyManager.saveAPIKey(trimmed, for: .zAI)
-            guard isOn(.otherHTTP) else { return false }
+            guard current() else { return false }
             invalidateCompatibleBackendTestResult(for: .glmZAI)
             publish(.found(trimmed), for: .zAI)
             await updateAvailableModels()
@@ -361,18 +387,22 @@ extension APISettingsViewModel {
 
     func validateZAICodingPlanKey() async throws -> Bool {
         let trimmed = zaiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isOn(.compatibleBackends) else { return false }
+        let current = validationCheck(.compatibleBackends, for: .zAI) { [self] in [zaiApiKey] }
+        guard current() else { return false }
         let ok: Bool
         do {
-            ok = try await aiQueriesService.testZAICodingPlanAPI(with: trimmed)
+            ok = try await aiQueriesService.testZAICodingPlanAPI(with: trimmed, settings: featureSettings) {
+                await current()
+            }
         } catch {
+            guard current() else { return false }
             await markZAIValidationUnavailable()
             throw error
         }
-        guard isOn(.compatibleBackends) else { return false }
+        guard current() else { return false }
         if ok {
             try await keyManager.saveAPIKey(trimmed, for: .zAI)
-            guard isOn(.compatibleBackends) else { return false }
+            guard current() else { return false }
             invalidateCompatibleBackendTestResult(for: .glmZAI)
             publish(.found(trimmed), for: .zAI)
             await updateAvailableModels()
@@ -424,8 +454,18 @@ extension APISettingsViewModel {
 
     // MARK: - Custom Provider (OpenAI-compatible)
 
-    func validateCustomProvider() async throws -> Bool {
-        guard isOn(.customEndpoint) else { return false }
+    func validateCustomProvider(httpClient: any RepoPromptFoundation.HTTPClient = DefaultHTTPClient.aiClient) async throws -> Bool {
+        let current = validationCheck(.customEndpoint, for: .customProvider) { [self] in
+            [
+                customProviderURL,
+                customProviderApiKey,
+                customProviderHTTPConsentEndpoint,
+                customProviderUserModel,
+                customProviderMaxTokensString,
+                String(customProviderIncludeContentType)
+            ]
+        }
+        guard current() else { return false }
         // 0️⃣ Basic validation --------------------------------------------------
         let trimmedURL = customProviderURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedURL.isEmpty else {
@@ -499,7 +539,7 @@ extension APISettingsViewModel {
                 defaultModel: "gpt-4o",
                 defaultTemperature: 0.7,
                 apiVersion: detectedVersion,
-                httpCredentialConsentEndpoint: consentEndpoint
+                httpCredentialConsentEndpoint: consentEndpoint, httpClient: httpClient
             )
 
             do {
@@ -516,8 +556,7 @@ extension APISettingsViewModel {
             }
         }
 
-        guard isOn(.customEndpoint) else { return false }
-        availableCustomModels = fetchedModels
+        guard current() else { return false }
 
         // 3️⃣ Decide default / preferred model
         let defaultModelToSave: String
@@ -555,7 +594,8 @@ extension APISettingsViewModel {
         )
         try await CustomProviderConfiguration.save(config, apiKey: apiKey, keyManager: keyManager)
 
-        guard isOn(.customEndpoint) else { return false }
+        guard current() else { return false }
+        availableCustomModels = fetchedModels
         setCustomEnabledModelSet(config.enabledModels)
         customProviderApiKey = apiKey
         customProviderUserModel = userModel
@@ -571,7 +611,10 @@ extension APISettingsViewModel {
     }
 
     func validateAzureSettings() async throws -> Bool {
-        guard isOn(.azure) else { return false }
+        let current = validationCheck(.azure, for: .azure) { [self] in
+            [azureBaseURL, azureApiKey, azureApiVersion, azureHTTPConsentEndpoint, azureCustomModel]
+        }
+        guard current() else { return false }
         let trimmedBase = azureBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedKey = azureApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedVersion = azureApiVersion.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -606,7 +649,7 @@ extension APISettingsViewModel {
             httpCredentialConsentEndpoint: consentEndpoint,
             host: AzureOpenAIAppHost()
         )
-        guard isOn(.azure) else { return false }
+        guard current() else { return false }
         let resolvedAPIVersion = trimmedVersion
         AzureOpenAIProvider.debug("Retrieved \(models.count) Azure deployments")
 
@@ -646,7 +689,7 @@ extension APISettingsViewModel {
         AzureOpenAIProvider.debug("Testing Azure credentials against deployment \(selectedDescriptor.id) (base model: \(selectedDescriptor.baseModelID ?? "unknown"))")
 
         let validationPassed = try await aiQueriesService.testAzureOpenAIAPI(configuration: finalConfig)
-        guard isOn(.azure) else { return false }
+        guard current() else { return false }
         guard validationPassed else {
             throw NSError(domain: "AzureValidation", code: -1, userInfo: [
                 NSLocalizedDescriptionKey: "Azure deployment \(selectedDescriptor.id) did not respond as expected during final validation."
@@ -663,7 +706,7 @@ extension APISettingsViewModel {
 
         try await keyManager.saveAPIKey(jsonString, for: .azure)
 
-        guard isOn(.azure) else { return false }
+        guard current() else { return false }
         azureBaseURL = normalizedURL.absoluteString
         azureApiKey = trimmedKey
         azureApiVersion = resolvedAPIVersion
@@ -706,7 +749,6 @@ extension APISettingsViewModel {
         return url
     }
 
-    @MainActor
     func updateAzureModels(httpClient: (any RepoPromptFoundation.HTTPClient)? = nil) async {
         let trimmedKey = azureApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isOn(.azure),
@@ -824,15 +866,12 @@ extension APISettingsViewModel {
         }
     }
 
-    func fetchOpenRouterModels() async {
-        guard isOn(.openRouter), !openRouterApiKey.isEmpty else {
-            return
-        }
-
-        await MainActor.run {
-            isFetchingOpenRouterModels = true
-            lastErrorMessage = nil
-        }
+    func fetchOpenRouterModels(ifCurrent check: (@MainActor () -> Bool)? = nil) async {
+        let current = check ?? validationCheck(.openRouter) { [self] in [openRouterApiKey] }
+        guard current(), !openRouterApiKey.isEmpty else { return }
+        isFetchingOpenRouterModels = true
+        lastErrorMessage = nil
+        defer { isFetchingOpenRouterModels = false }
 
         do {
             let provider = CustomOpenAIProvider(
@@ -846,18 +885,12 @@ extension APISettingsViewModel {
                 ]
             )
             let models = try await provider.getAvailableModels()
-            await MainActor.run {
-                self.isFetchingOpenRouterModels = false
-                guard isOn(.openRouter), !Task.isCancelled else { return }
-                self.fetchedOpenRouterModels = Array(Set(models)).sorted()
-            }
+            guard current() else { return }
+            fetchedOpenRouterModels = Array(Set(models)).sorted()
         } catch {
-            await MainActor.run {
-                self.isFetchingOpenRouterModels = false
-                guard isOn(.openRouter), !Task.isCancelled else { return }
-                self.lastErrorMessage = "Failed to fetch OpenRouter models: \(error.localizedDescription)"
-                self.fetchedOpenRouterModels = []
-            }
+            guard current() else { return }
+            lastErrorMessage = "Failed to fetch OpenRouter models: \(error.localizedDescription)"
+            fetchedOpenRouterModels = []
         }
     }
 
@@ -894,7 +927,8 @@ extension APISettingsViewModel {
     }
 
     func updateDeepSeekModels() async {
-        guard isDeepSeekKeyValid else { return }
+        let current = validationCheck(.otherHTTP) { [self] in [deepSeekApiKey] }
+        guard current(), isDeepSeekKeyValid else { return }
         do {
             let provider = CustomOpenAIProvider(
                 host: CustomOpenAIAppHost(), baseURL: "https://api.deepseek.com/v1",
@@ -903,15 +937,18 @@ extension APISettingsViewModel {
                 defaultTemperature: 0.7
             )
             let models = try await provider.getAvailableModels()
-            await MainActor.run { availableDeepSeekModels = models }
+            guard current() else { return }
+            availableDeepSeekModels = models
         } catch {
-            await MainActor.run { availableDeepSeekModels = [] }
+            guard current() else { return }
+            availableDeepSeekModels = []
         }
         await updateAvailableModels()
     }
 
     func updateFireworksModels() async {
-        guard isFireworksKeyValid else { return }
+        let current = validationCheck(.otherHTTP) { [self] in [fireworksApiKey] }
+        guard current(), isFireworksKeyValid else { return }
         do {
             let provider = CustomOpenAIProvider(
                 host: CustomOpenAIAppHost(), baseURL: "https://api.fireworks.ai/inference/v1",
@@ -920,9 +957,11 @@ extension APISettingsViewModel {
                 defaultTemperature: 0.7
             )
             let models = try await provider.getAvailableModels()
-            await MainActor.run { availableFireworksModels = models }
+            guard current() else { return }
+            availableFireworksModels = models
         } catch {
-            await MainActor.run { availableFireworksModels = [] }
+            guard current() else { return }
+            availableFireworksModels = []
         }
         await updateAvailableModels()
     }
@@ -1000,7 +1039,8 @@ extension APISettingsViewModel {
     #endif
 
     func updateGrokModels() async {
-        guard isGrokKeyValid else { return }
+        let current = validationCheck(.otherHTTP) { [self] in [grokApiKey] }
+        guard current(), isGrokKeyValid else { return }
         do {
             // GrokProvider inherits from OpenAIProvider, so CustomOpenAIProvider can be used for model listing
             // if Grok's /models endpoint is OpenAI-compatible.
@@ -1011,16 +1051,19 @@ extension APISettingsViewModel {
                 defaultTemperature: 0.7
             )
             let models = try await provider.getAvailableModels()
-            await MainActor.run { availableGrokModels = models }
+            guard current() else { return }
+            availableGrokModels = models
         } catch {
-            await MainActor.run { availableGrokModels = [] }
+            guard current() else { return }
+            availableGrokModels = []
             print("Error fetching Grok models: \(error.asFriendlyString())")
         }
         await updateAvailableModels()
     }
 
     func updateGroqModels() async {
-        guard isGroqKeyValid else { return }
+        let current = validationCheck(.otherHTTP) { [self] in [groqApiKey] }
+        guard current(), isGroqKeyValid else { return }
         do {
             // GroqProvider inherits from OpenAIProvider, so CustomOpenAIProvider can be used for model listing
             // if Groq's /models endpoint is OpenAI-compatible.
@@ -1031,9 +1074,11 @@ extension APISettingsViewModel {
                 defaultTemperature: 0.7
             )
             let models = try await provider.getAvailableModels()
-            await MainActor.run { availableGroqModels = models }
+            guard current() else { return }
+            availableGroqModels = models
         } catch {
-            await MainActor.run { availableGroqModels = [] }
+            guard current() else { return }
+            availableGroqModels = []
             print("Error fetching Groq models: \(error.asFriendlyString())")
         }
         await updateAvailableModels()
