@@ -24,7 +24,7 @@ enum OracleExecutionAuthority: String, Codable {
     case frozen
 }
 
-struct ChatSession: Codable, Identifiable {
+struct ChatSession: Codable, Identifiable, Equatable {
     let id: UUID
     var workspaceID: UUID?
     var composeTabID: UUID?

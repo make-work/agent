@@ -747,17 +747,16 @@ extension OracleViewModel {
 
     /// Forks the current chat session from the specified message ID.
     @MainActor
-    func forkChatSession(from messageId: UUID) async {
-        guard let originalSession = currentSession else {
-            print("Error: No current session to fork from.")
-            return
-        }
+    @discardableResult
+    func forkChatSession(from messageId: UUID, in sessionID: UUID) async -> UUID? {
+        let generation = sessionSwitchGeneration
+        guard isCurrentEditTarget(sessionID, generation: generation), let originalSession = currentSession,
+              deferredEditSaves[sessionID] == nil else { return nil }
 
         // Find the index of the message to fork from
         let liveMessages = messageStore[originalSession.id] ?? messages
         guard let forkMessageIndex = liveMessages.firstIndex(where: { $0.id == messageId }) else {
-            print("Error: Could not find the message to fork from in the current session.")
-            return
+            return nil
         }
 
         // Ensure the original session is saved before forking
@@ -768,22 +767,8 @@ extension OracleViewModel {
             // Continue anyway, but log the warning
         }
 
-        // Create the list of messages for the new session (up to and including the fork point)
-        let messagesToCopy = Array(liveMessages.prefix(through: forkMessageIndex)).map { msg in
-            StoredMessage(
-                id: msg.id,
-                isUser: msg.isUser,
-                rawText: msg.content,
-                timestamp: Date(),
-                sequenceIndex: msg.sequenceIndex,
-                allowedFilePaths: msg.allowedFilePaths.isEmpty ? nil : msg.allowedFilePaths,
-                fileAttachments: msg.fileAttachments.isEmpty ? nil : msg.fileAttachments,
-                promptTokens: msg.promptTokens,
-                completionTokens: msg.completionTokens,
-                cost: msg.cost,
-                modelName: msg.modelName
-            )
-        }
+        guard isCurrentEditTarget(sessionID, generation: generation) else { return nil }
+        let messagesToCopy = liveMessages.prefix(through: forkMessageIndex).map(Self.storedMessage)
 
         // Determine a unique name for the forked session
         // First, extract the base name by removing any existing fork indicators
@@ -838,8 +823,9 @@ extension OracleViewModel {
         sessions.append(newSession)
         await switchToSession(newSession.id)
 
-        // Trigger an autosave for the newly created session
-        autosaveChatHistory() // This will save the *new* current session
+        guard isCurrentEditTarget(newSession.id, generation: generation + 1) else { return nil }
+        autosaveChatHistory()
+        return newSession.id
     }
 
     @MainActor
@@ -1194,6 +1180,7 @@ extension OracleViewModel {
             }
         }
 
+        guard deferredEditSaves[session.id] == nil else { throw CancellationError() }
         return try await chatData.saveChatSession(sessionToSave, for: ws)
     }
 
@@ -1204,6 +1191,15 @@ extension OracleViewModel {
     @MainActor
     func loadSessionsFromWorkspace() async {
         await handleWorkspaceSwitched(to: workspaceManager.activeWorkspace)
+    }
+
+    nonisolated static func storedMessage(_ msg: AIChatMessage) -> StoredMessage {
+        StoredMessage(
+            id: msg.id, isUser: msg.isUser, rawText: msg.content, timestamp: Date(), sequenceIndex: msg.sequenceIndex,
+            allowedFilePaths: msg.allowedFilePaths.isEmpty ? nil : msg.allowedFilePaths,
+            fileAttachments: msg.fileAttachments.isEmpty ? nil : msg.fileAttachments,
+            promptTokens: msg.promptTokens, completionTokens: msg.completionTokens, cost: msg.cost, modelName: msg.modelName
+        )
     }
 
     // MARK: - Autosave
@@ -1257,7 +1253,6 @@ extension OracleViewModel {
     func autosaveChatHistory(
         for sessionID: UUID,
         force: Bool = false,
-        proposed: [AIChatMessage]? = nil,
         completion: ((Bool) -> Void)? = nil
     ) {
         // ------------------------------------------------------------------
@@ -1267,7 +1262,11 @@ extension OracleViewModel {
             completion?(false)
             return
         }
-        guard let liveMessages = proposed ?? messageStore[sessionID] ?? (sessionID == currentSessionID ? messages : nil) else {
+        if deferredEditSaves[sessionID] != nil {
+            deferredEditSaves[sessionID]?.append(completion)
+            return
+        }
+        guard let liveMessages = messageStore[sessionID] ?? (sessionID == currentSessionID ? messages : nil) else {
             completion?(false)
             return
         }
@@ -1352,21 +1351,7 @@ extension OracleViewModel {
         // ------------------------------------------------------------------
         // 2️⃣  Build StoredMessage array from live messages
         // ------------------------------------------------------------------
-        let storedMessages: [StoredMessage] = liveMessages.map { msg in
-            StoredMessage(
-                id: msg.id,
-                isUser: msg.isUser,
-                rawText: msg.content,
-                timestamp: Date(),
-                sequenceIndex: msg.sequenceIndex,
-                allowedFilePaths: msg.allowedFilePaths.isEmpty ? nil : msg.allowedFilePaths,
-                fileAttachments: msg.fileAttachments.isEmpty ? nil : msg.fileAttachments,
-                promptTokens: msg.promptTokens,
-                completionTokens: msg.completionTokens,
-                cost: msg.cost,
-                modelName: msg.modelName
-            )
-        }
+        let storedMessages = liveMessages.map(Self.storedMessage)
 
         // ------------------------------------------------------------------
         // 5️⃣  Capture current selections & preferred model

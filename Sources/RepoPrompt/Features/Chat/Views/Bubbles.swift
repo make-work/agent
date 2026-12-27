@@ -321,6 +321,7 @@ struct MessageBubble: View {
     @State private var isHoveringEdit = false // Add state for edit button hover
 
     // Edit mode state
+    @State private var isSubmittingEdit = false
     @State private var isEditingMessage = false
     @State private var editedText = ""
 
@@ -365,16 +366,6 @@ struct MessageBubble: View {
                             }
                             .keyboardShortcut(.escape, modifiers: [])
                             .hidden()
-
-                            Button("") {
-                                if !editedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    Task {
-                                        await viewModel.editAndResendMessage(messageId: message.id, newContent: editedText)
-                                    }
-                                }
-                            }
-                            .keyboardShortcut(.return, modifiers: .command)
-                            .hidden()
                         }
 
                         // Submit and Cancel buttons
@@ -392,8 +383,13 @@ struct MessageBubble: View {
                             .buttonStyle(CustomButtonStyle())
 
                             Button {
+                                guard let sessionID, !isSubmittingEdit else { return }
+                                isSubmittingEdit = true
                                 Task {
-                                    await viewModel.editAndResendMessage(messageId: message.id, newContent: editedText)
+                                    defer { isSubmittingEdit = false }
+                                    if await viewModel.editAndResendMessage(messageId: message.id, newContent: editedText, in: sessionID) {
+                                        isEditingMessage = false
+                                    }
                                 }
                             } label: {
                                 HStack(spacing: 4) {
@@ -403,9 +399,11 @@ struct MessageBubble: View {
                                 }
                             }
                             .buttonStyle(CustomButtonStyle())
+                            .keyboardShortcut(.return, modifiers: .command)
                             .disabled(editedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                     }
+                    .disabled(isSubmittingEdit)
                 } else {
                     // Normal view mode
                     VStack(alignment: .trailing, spacing: 6) {
@@ -452,7 +450,7 @@ struct MessageBubble: View {
                             isEditingMessage: $isEditingMessage,
                             editedText: $editedText,
                             messageContent: message.content,
-                            isDisabled: viewModel.isSessionStreaming(viewModel.currentSessionID)
+                            isDisabled: sessionID != viewModel.currentSessionID || viewModel.isSessionStreaming(sessionID)
                         )
 
                         DeleteButtonOverlay(
@@ -516,6 +514,7 @@ struct MessageBubble: View {
                     if actionPolicy.allowsMutatingActions {
                         ForkButtonOverlay(
                             message: message,
+                            sessionID: sessionID,
                             viewModel: viewModel,
                             isHoveringFork: $isHoveringFork
                         )
@@ -569,13 +568,14 @@ struct MessageBubble: View {
 /// Add the new ForkButtonOverlay struct
 private struct ForkButtonOverlay: View {
     let message: AIChatMessage
+    let sessionID: UUID?
     let viewModel: OracleViewModel
     @Binding var isHoveringFork: Bool
 
     var body: some View {
         Button(action: {
             Task {
-                await viewModel.forkChatSession(from: message.id)
+                if let sessionID { await viewModel.forkChatSession(from: message.id, in: sessionID) }
             }
         }) {
             Image(systemName: "arrow.triangle.branch") // Fork icon
@@ -589,6 +589,7 @@ private struct ForkButtonOverlay: View {
             }
         }
         .hoverTooltip("Fork chat from this message")
+        .disabled(sessionID != viewModel.currentSessionID)
     }
 }
 

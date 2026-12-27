@@ -392,6 +392,7 @@ actor ChatDataService {
     func saveOracleSession(
         _ session: ChatSession,
         for workspace: WorkspaceModel,
+        edit: (original: ChatSession, publish: @MainActor @Sendable (ChatSession) -> Void)? = nil,
         requireCurrent: @MainActor @Sendable () async throws -> Void,
         requireHistory: @MainActor @Sendable () throws -> Void = {}
     ) async throws -> ChatSession {
@@ -409,10 +410,16 @@ actor ChatDataService {
             // decoding, then compare again under the queue when installing this version.
             expectedFileNumber = try Self.fileNumber(destination)
             let prior = try Self.loadChatSessionStubFromDisk(from: destination)
-            guard prior.id == session.id, prior.savedAt == session.savedAt,
-                  prior.workspaceID == nil || prior.workspaceID == workspace.id
-            else {
+            guard prior.id == session.id, prior.workspaceID == nil || prior.workspaceID == workspace.id else {
                 throw ChatToolError.invalidParams("Oracle conversation changed during execution")
+            }
+            if prior.savedAt != session.savedAt {
+                // Legacy autosaves timestamp their disk copy independently of the displayed session.
+                guard var expected = edit?.original else { throw ChatToolError.invalidParams("Oracle conversation changed during execution") }
+                expected.savedAt = prior.savedAt
+                guard try await loadChatSession(from: destination) == expected else {
+                    throw ChatToolError.invalidParams("Oracle conversation changed during execution")
+                }
             }
         } else { expectedFileNumber = nil }
 
@@ -421,7 +428,11 @@ actor ChatDataService {
         copy.fileURL = destination
         defer { try? FileManager.default.removeItem(at: staged) }
         try JSONEncoder().encode(copy).write(to: staged, options: .withoutOverwriting)
-        try await Self.publishOracleSession(staged, to: destination, location: location, replacing: expectedFileNumber, requireCurrent: requireCurrent, requireHistory: requireHistory)
+        let committed = copy
+        try await Self.publishOracleSession(
+            staged, to: destination, location: location, replacing: expectedFileNumber,
+            requireCurrent: requireCurrent, requireHistory: requireHistory, didCommit: { edit?.publish(committed) }
+        )
         return copy
     }
 
@@ -439,7 +450,8 @@ actor ChatDataService {
         location: WorkspaceSessionLocation,
         replacing number: NSNumber?,
         requireCurrent: @MainActor @Sendable () async throws -> Void,
-        requireHistory: @MainActor @Sendable () throws -> Void
+        requireHistory: @MainActor @Sendable () throws -> Void,
+        didCommit: @MainActor @Sendable () -> Void
     ) async throws {
         try await requireCurrent()
         try Task.checkCancellation()
@@ -454,6 +466,8 @@ actor ChatDataService {
                 try FileManager.default.moveItem(at: staged, to: destination)
             }
         }
+        // Publish the matching transcript before another main-actor operation can observe the rename.
+        didCommit()
     }
 
     /// Save a ChatSession for a given workspace, returning the file URL on success.

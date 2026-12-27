@@ -241,6 +241,8 @@ class OracleViewModel: ObservableObject {
     }
 
     var autosaveTasksByWorkspaceID: [UUID: [UUID: TrackedAutosave]] = [:]
+    // A pending edit owns the next write. Coalesce autosaves without capturing the old transcript.
+    var deferredEditSaves: [UUID: [((Bool) -> Void)?]] = [:]
     var physicalOracleWork: [UUID: PhysicalOracleWork] = [:]
 
     /// Store Combine cancellables
@@ -803,6 +805,7 @@ class OracleViewModel: ObservableObject {
             stream: AsyncThrowingStream<ChatStreamOutput, Error>
         )
 
+        var beforeEditPublicationForTesting: (@MainActor () async -> Void)?
         var oracleImageThumbnailsForTesting: (@MainActor ([OracleAttachment]) async throws -> [AIChatFileAttachment])?
 
         var oracleReviewPackagingTraceObserverForTesting:
