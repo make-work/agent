@@ -422,7 +422,10 @@ class OwnerParityTests(unittest.TestCase):
                     self.assertEqual(getattr(identity, field), owned(name), field)
                 self.assertEqual(f"{identity.socket_stem}-7.sock", owned("bootstrapSocketName"))
                 # CE's debug bundle carries a flavor its own interface never shows.
-                self.assertEqual(identity.display_name, owned("applicationStateDirectoryName"))
+                display = owned("productDisplayName")
+                if product == product_identity.REPOPROMPT_CE and flavor == "debug":
+                    display += " Debug"
+                self.assertEqual(identity.display_name, display)
                 self.assertEqual(identity.swift_condition, "" if product == product_identity.REPOPROMPT_CE else "MINIBRAIN_AGENT")
                 self.assertFalse(identity.debug_app.startswith(f"{identity.state_directory}/") and product == product_identity.MINIBRAIN_AGENT)
 
@@ -470,7 +473,8 @@ class OwnerParityTests(unittest.TestCase):
         import makework_artifact as mw
 
         self.assertEqual(mw.BUNDLE, self.owner("launchBundleIdentifier", "minibrainAgent"))
-        self.assertEqual(mw.FINAL, self.owner("productDisplayName", "minibrainAgent") + ".app")
+        self.assertEqual(mw.PRODUCT, self.owner("productDisplayName", "minibrainAgent"))
+        self.assertEqual(mw.FINAL, self.owner("applicationSupportDirectoryName", "minibrainAgent") + ".app")
         self.assertEqual(mw.CASK, self.owner("pathCLICommandName", "minibrainAgent"))
         signer = (ROOT / "Scripts/sign_staged_release.sh").read_text(encoding="utf-8")
         self.assertIn(f"BUNDLE_ID='{mw.BUNDLE}'", signer)

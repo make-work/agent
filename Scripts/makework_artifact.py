@@ -44,7 +44,7 @@ BUILD = Path('.build/release')
 DEBUG_SYMBOLS = Path('.build/debug-symbols/release')
 APP = BUILD / f'{STAGE}.app'
 PRODUCT = AGENT.display_name
-FINAL = f'{PRODUCT}.app'
+FINAL = f'{AGENT.support_directory}.app'
 # An unsigned candidate must not run as the product, so it carries an identifier no build accepts.
 CANDIDATE_BUNDLE = BUNDLE + '.candidate'
 CASK = 'minibrain-agent'
@@ -68,9 +68,12 @@ def plist_identity(product, configuration):
     """Product registrations in Info.plist that no build setting supplies."""
     identity = product_identity.IDENTITIES[product, configuration]
     # Release and debug builds of RepoPrompt CE share these names.
-    name = 'RepoPrompt CE' if product == product_identity.REPOPROMPT_CE else identity.display_name
-    return {'__PRODUCT_NAME__': name, '__URL_NAME__': identity.url_name, '__URL_SCHEME__': identity.url_scheme,
-            '__DOCUMENT_TYPE__': identity.document_type, '__UPDATE_FEED__': product_feed(product)}
+    ce = product == product_identity.REPOPROMPT_CE
+    name = 'RepoPrompt CE' if ce else identity.display_name
+    update_name = 'Minibrain Agent' if ce else name  # Preserve the existing CE template value.
+    return {'__PRODUCT_NAME__': name, '__SENTENCE_NAME__': name if ce else 'Agent',
+            '__URL_NAME__': identity.url_name, '__URL_SCHEME__': identity.url_scheme,
+            '__DOCUMENT_TYPE__': identity.document_type, '__UPDATE_FEED__': product_feed(product), '__UPDATE_NAME__': update_name}
 
 
 def product_feed(product):
@@ -90,7 +93,7 @@ def render_info_plist(template, fields, product=product_identity.REPOPROMPT_CE, 
     info = plistlib.loads(text.encode())
     del info['NSBonjourServices']
     info['NSLocalNetworkUsageDescription'] = (
-        f"{info['CFBundleDisplayName']} uses the local network when you turn on Remote, so your paired devices can connect directly.")
+        "Agent uses the local network when you turn on Remote, so your paired devices can connect directly.")
     return plistlib.dumps(info).decode()
 
 
@@ -106,11 +109,13 @@ def canonical(value, size):
     return value
 
 
-def policy(info, feed=FEED):
+def policy(info, product=product_identity.MINIBRAIN_AGENT, configuration='release'):
+    identity = plist_identity(product, configuration)
+    feed = identity['__UPDATE_FEED__']
     upstream = json.loads((SCRIPTS / 'apple_identity_policy.json').read_bytes())['sparkle'].values()
     require(canonical(PUBLIC_KEY, 32) not in upstream and feed not in upstream, 'upstream Sparkle policy')
     require(len(set(base64.b64decode(PUBLIC_KEY))) > 1, 'degenerate Sparkle key')
-    expected = dict(SUFeedURL=feed, SUPublicEDKey=PUBLIC_KEY, SUBundleName=PRODUCT, LSMinimumSystemVersion=MIN_OS,
+    expected = dict(SUFeedURL=feed, SUPublicEDKey=PUBLIC_KEY, SUBundleName=identity['__UPDATE_NAME__'], LSMinimumSystemVersion=MIN_OS,
                     SUVerifyUpdateBeforeExtraction=True, SURequireSignedFeed=True, SUSignedFeedFailureExpirationInterval=0,
                     SUEnableAutomaticChecks=False, SUAutomaticallyUpdate=False, SUAllowsAutomaticUpdates=False)
     require(all(type(info.get(k)) is type(v) and info[k] == v for k, v in expected.items()), 'Sparkle policy')
@@ -513,7 +518,7 @@ if __name__ == '__main__':
         template, product = Path(args[0]), args[1]
         fields = dict.fromkeys(re.findall('__[A-Z0-9_]+__', template.read_text(encoding='utf-8')), 'preflight')
         for configuration in ('release', 'debug'):
-            policy(plistlib.loads(render_info_plist(template, fields, product, configuration).encode()), product_feed(product))
+            policy(plistlib.loads(render_info_plist(template, fields, product, configuration).encode()), product, configuration)
     elif command == 'render-plist':
         template, destination, product, configuration, *fields = args
         rendered = render_info_plist(Path(template), dict(field.split('=', 1) for field in fields), product, configuration)

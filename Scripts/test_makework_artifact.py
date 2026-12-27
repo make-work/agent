@@ -26,7 +26,8 @@ import setup_makework_signing as setup
 import write_app_artifact_manifest as manifest
 
 
-TEMPLATE = {**plistlib.loads((mw.ROOT / 'AppBundle/Info.plist.template').read_bytes()), 'SUFeedURL': mw.FEED}
+TEMPLATE = plistlib.loads((mw.ROOT / 'AppBundle/Info.plist.template').read_bytes()
+                          .replace(b'__UPDATE_NAME__', mw.PRODUCT.encode()).replace(b'__UPDATE_FEED__', mw.FEED.encode()))
 
 
 def candidate_info(**changes):
@@ -49,9 +50,9 @@ class DistributionNameTests(unittest.TestCase):
     DEBUG = {'__BUNDLE_NAME__': 'RepoPromptDebug', '__DISPLAY_NAME__': 'RepoPrompt CE Debug', '__EXECUTABLE_NAME__': 'RepoPromptDebug',
              '__ICON_NAME__': 'AppIconDebug', '__BUNDLE_ID__': 'com.repoprompt.ce.debug'}
 
-    AGENT = {'__BUNDLE_NAME__': 'Minibrain Agent', '__DISPLAY_NAME__': 'Minibrain Agent', '__EXECUTABLE_NAME__': 'MinibrainAgent',
+    AGENT = {'__BUNDLE_NAME__': 'minibrain Agent', '__DISPLAY_NAME__': 'minibrain Agent', '__EXECUTABLE_NAME__': 'MinibrainAgent',
              '__ICON_NAME__': 'AppIcon', '__BUNDLE_ID__': 'dev.minibrain.agent.candidate'}
-    AGENT_DEBUG = {'__BUNDLE_NAME__': 'Minibrain Agent Debug', '__DISPLAY_NAME__': 'Minibrain Agent Debug', '__EXECUTABLE_NAME__': 'MinibrainAgentDebug',
+    AGENT_DEBUG = {'__BUNDLE_NAME__': 'minibrain Agent Debug', '__DISPLAY_NAME__': 'minibrain Agent Debug', '__EXECUTABLE_NAME__': 'MinibrainAgentDebug',
                    '__ICON_NAME__': 'AppIconDebug', '__BUNDLE_ID__': 'dev.minibrain.agent.debug'}
 
     def test_rendered_minibrain_plists(self):
@@ -73,7 +74,10 @@ class DistributionNameTests(unittest.TestCase):
             values = json.dumps([value for key, value in info.items() if key != 'RepoPromptIdentityMigrationAnchorRelativePath'])
             self.assertNotRegex(values.replace('REPOPROMPT_LAUNCH_SOURCE', ''), r'(?i)repoprompt|pvncher')
             self.assertEqual(info['SUFeedURL'], 'https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/stable/appcast.xml')
-            mw.policy(info)
+            self.assertEqual(info['SUBundleName'], name)
+            for key in ('NSAppleEventsUsageDescription', 'NSLocalNetworkUsageDescription'):
+                self.assertTrue(info[key].startswith('Agent uses '))
+            mw.policy(info, configuration=configuration)
 
     def test_rendered_plists_are_unchanged(self):
         template = mw.ROOT / 'AppBundle/Info.plist.template'
@@ -101,7 +105,7 @@ class DistributionNameTests(unittest.TestCase):
             self.assertEqual(info['SUBundleName'], 'Minibrain Agent')
             # Neither product may be offered the other's updates.
             self.assertEqual(info['SUFeedURL'], 'https://raw.githubusercontent.com/make-work/agent-updates/main/stable/appcast.xml')
-            mw.policy(info, mw.product_feed('repoprompt-ce'))
+            mw.policy(info, 'repoprompt-ce')
             with self.assertRaisesRegex(SystemExit, 'Sparkle policy'):
                 mw.policy(info)
         with self.assertRaisesRegex(SystemExit, 'unresolved Info.plist fields.*__BUNDLE_ID__'):
@@ -115,7 +119,7 @@ class DistributionNameTests(unittest.TestCase):
     def test_distribution_names(self):
         self.assertEqual((mw.STAGE, str(mw.APP), mw.MANIFEST),
                          ('RepoPrompt', '.build/release/RepoPrompt.app', 'RepoPrompt-artifact-manifest.json'))
-        self.assertEqual((mw.EXECUTABLE, mw.HELPER, mw.PRODUCT, mw.FINAL), ('MinibrainAgent', 'repoprompt-mcp', 'Minibrain Agent', 'Minibrain Agent.app'))
+        self.assertEqual((mw.EXECUTABLE, mw.HELPER), ('MinibrainAgent', 'repoprompt-mcp'))
         self.assertEqual(mw.CANDIDATE_BUNDLE, 'dev.minibrain.agent.candidate')
         self.assertIn('BUNDLE_ID="$BUNDLE_ID.candidate"', (mw.SCRIPTS / 'package_app.sh').read_text())
         self.assertIn('install_product_app_icon', (mw.SCRIPTS / 'package_app.sh').read_text())
@@ -148,9 +152,10 @@ class DistributionNameTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn('MAKEWORK_PRODUCT must be one of', result.stderr)
 
-    def test_feed_and_cask(self):
+    def test_display_name_changes_leave_app_file_and_cask_token_intact(self):
+        self.assertEqual((mw.PRODUCT, mw.FINAL, mw.CASK), ('minibrain Agent', 'Minibrain Agent.app', 'minibrain-agent'))
         feed = up.body('v1.10.0-b67-abcdabcd', 67, 123, base64.b64encode(b's' * 64).decode(), '1.10.0', 'Tue, 22 Dec 2026 00:00:00 GMT').decode()
-        self.assertIn('<channel><title>Minibrain Agent</title><item>\n<title>Minibrain Agent 1.10.0 (67)</title>\n', feed)
+        self.assertIn('<channel><title>minibrain Agent</title><item>\n<title>minibrain Agent 1.10.0 (67)</title>\n', feed)
         self.assertIn('url="https://github.com/make-work/agent/releases/download/v1.10.0-b67-abcdabcd/MakeWork-signed.zip"', feed)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -162,8 +167,8 @@ class DistributionNameTests(unittest.TestCase):
   sha256 "{sha}"
 
   url "https://github.com/make-work/agent/releases/download/#{{version}}/Minibrain-Agent-arm64.dmg"
-  name "Minibrain Agent"
-  desc "Minibrain Agent for Apple Silicon"
+  name "minibrain Agent"
+  desc "minibrain Agent for Apple Silicon"
   homepage "https://github.com/make-work/agent"
 
   auto_updates true
@@ -229,9 +234,9 @@ class SigningTests(unittest.TestCase):
                 mw.policy(dict(TEMPLATE, SUPublicEDKey=pin))
 
     def test_update_dialog_name_is_not_the_bundle_filename(self):
-        self.assertEqual(TEMPLATE['SUBundleName'], 'Minibrain Agent')
+        self.assertEqual(TEMPLATE['SUBundleName'], 'minibrain Agent')
         mw.policy(TEMPLATE)
-        for bad in ('RepoPrompt CE.app', 'RepoPrompt CE', 'Make Work Agent', 'Minibrain Agent.app', '', None):
+        for bad in ('Minibrain Agent', 'RepoPrompt CE.app', 'RepoPrompt CE', 'Make Work Agent', 'Minibrain Agent.app', '', None):
             with self.subTest(name=bad), self.assertRaisesRegex(SystemExit, 'Sparkle policy'):
                 mw.policy({**TEMPLATE, 'SUBundleName': bad})
         with self.assertRaisesRegex(SystemExit, 'Sparkle policy'):
@@ -520,6 +525,7 @@ class SigningTests(unittest.TestCase):
                 self.assertEqual(args[0], Path(mw.FINAL))
                 args[1].mkdir()
             if tool == 'hdiutil':
+                self.assertEqual(args[args.index('-volname') + 1], 'minibrain Agent')
                 payload = args[args.index('-srcfolder') + 1]
                 self.assertEqual({p.name for p in payload.iterdir()}, {'Minibrain Agent.app', 'Applications'})
                 self.assertEqual(os.readlink(payload / 'Applications'), '/Applications')
@@ -567,7 +573,7 @@ class SigningTests(unittest.TestCase):
             self.assertEqual(cask, mw.render_cask(root, 'v1.0_test-1'))
             for line in ('auto_updates true', 'version "v1.0_test-1"', f'sha256 "{sha}"', 'depends_on arch: :arm64',
                          'https://github.com/make-work/agent/releases/download/#{version}/Minibrain-Agent-arm64.dmg',
-                         'name "Minibrain Agent"', 'app "Minibrain Agent.app"'):
+                         'name "minibrain Agent"', 'app "Minibrain Agent.app"'):
                 self.assertIn(line, cask)
             # Uninstalling must never remove user data or anything RepoPrompt CE owns.
             self.assertNotRegex(cask, r'zap|uninstall|preflight|postflight|RepoPrompt')
@@ -884,7 +890,7 @@ class UpdateTests(unittest.TestCase):
     def test_appcast_titles(self):
         feed = up.body('v1', 51, 1, base64.b64encode(bytes(64)).decode(), '1.0', 'Thu, 01 Jan 1970 00:00:00 GMT')
         channel = up.ElementTree.fromstring(feed).find('channel')
-        self.assertEqual((channel.findtext('title'), channel.findtext('item/title')), ('Minibrain Agent', 'Minibrain Agent 1.0 (51)'))
+        self.assertEqual((channel.findtext('title'), channel.findtext('item/title')), ('minibrain Agent', 'minibrain Agent 1.0 (51)'))
 
     def test_publish_steps(self):
         with self.release_inputs() as (_, snapshot), patch.object(up, 'source') as source, patch.object(up, 'metadata') as metadata:
@@ -1209,7 +1215,7 @@ class UpdateTests(unittest.TestCase):
             interrupt = True
             with self.assertRaises(OSError): publish('resume')
             interrupt, draft = False, drafts[0]
-            self.assertEqual(draft['name'], 'Minibrain Agent v1')
+            self.assertEqual(draft['name'], 'minibrain Agent v1')
             drafts.append(draft)
             with self.assertRaises(SystemExit): publish('resume')
             drafts.pop()

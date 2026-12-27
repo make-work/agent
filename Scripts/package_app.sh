@@ -128,10 +128,10 @@ if [[ "$IDENTITY_PRODUCT" != repoprompt-ce ]]; then
     PACKAGED_APP_EXECUTABLE="$IDENTITY_EXECUTABLE"
     if (( IS_RELEASE )); then
         # Only the Make Work workflow signs a release. The app refuses to open its data under this identifier.
-        [[ -z "${SIGN_IDENTITY:-}" ]] && ! truthy "${LOCAL_SELF_SIGNED_RELEASE:-}" || fail "$DISPLAY_NAME releases are signed by the Make Work workflow"
+        [[ -z "${SIGN_IDENTITY:-}" ]] && ! truthy "${LOCAL_SELF_SIGNED_RELEASE:-}" || fail "Agent releases are signed by the Make Work workflow"
         BUNDLE_ID="$BUNDLE_ID.candidate"
     else
-        [[ "${DEBUG_SECURE_STORAGE_BACKEND:-alternate-in-memory}" == alternate-in-memory ]] || fail "$DISPLAY_NAME keeps secrets in memory only"
+        [[ "${DEBUG_SECURE_STORAGE_BACKEND:-alternate-in-memory}" == alternate-in-memory ]] || fail "Agent keeps secrets in memory only"
         DEBUG_SECURE_STORAGE_BACKEND=alternate-in-memory
     fi
 fi
@@ -315,7 +315,7 @@ else
     APP_BUNDLE="${REPOPROMPT_DEBUG_APP_BUNDLE:-$HOME/Library/Application Support/$IDENTITY_DEBUG_APP}"
 fi
 COMPAT_APP_BUNDLE="$ROOT_DIR/.build/$CONF/$APP_NAME.app"
-if [[ "$IDENTITY_PRODUCT" != repoprompt-ce ]] && (( ! IS_RELEASE )); then COMPAT_APP_BUNDLE="$SWIFT_SCRATCH/$DISPLAY_NAME.app"; fi
+if [[ "$IDENTITY_PRODUCT" != repoprompt-ce ]] && (( ! IS_RELEASE )); then COMPAT_APP_BUNDLE="$SWIFT_SCRATCH/$IDENTITY_SUPPORT_DIRECTORY.app"; fi
 CLI_PATH="$BUILD_DIR/repoprompt-mcp"
 printf 'BUILD_DIR=%s\nAPP_BUNDLE=%s\nCOMPAT_APP_BUNDLE=%s\nCLI_PATH=%s\nAD_HOC_SIGNING=%s\nARCHITECTURE_POLICY=%s\n' "$BUILD_DIR" "$APP_BUNDLE" "$COMPAT_APP_BUNDLE" "$CLI_PATH" "$USE_ADHOC_SIGNING" "$ARCHITECTURE_POLICY"
 

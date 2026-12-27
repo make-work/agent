@@ -33,8 +33,8 @@
   <key>SUEnableAutomaticChecks</key><false/>
   <key>SUAutomaticallyUpdate</key><false/>
   <key>SUAllowsAutomaticUpdates</key><false/>
-  <key>SUBundleName</key><string>Minibrain Agent</string>
-  <key>NSAppleEventsUsageDescription</key><string>__PRODUCT_NAME__ uses Apple Events to connect to the Computer Use companion for actions you request.</string>
+  <key>SUBundleName</key><string>__UPDATE_NAME__</string>
+  <key>NSAppleEventsUsageDescription</key><string>__SENTENCE_NAME__ uses Apple Events to connect to the Computer Use companion for actions you request.</string>
   <key>NSLocalNetworkUsageDescription</key><string>__PRODUCT_NAME__ needs local network access to enable MCP server functionality, allowing external tools to connect and interact with your workspace.</string>
   <key>NSBonjourServices</key><array><string>_preflight_check._tcp</string><string>_mcp._tcp</string></array>
 </dict>

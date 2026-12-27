@@ -48,13 +48,13 @@ IDENTITIES = {
         'com.pvncher.repoprompt.ce.document', 'rpce-cli-debug', 'RepoPrompt CLI', 'RepoPrompt CE', 'RepoPrompt CE Debug',
         'repoprompt-ce-mcp', 'repoprompt-ce-D', 'repoprompt-ce-socket-identity-v1', 'RepoPrompt CE/DebugApps/RepoPrompt.app'),
     (MINIBRAIN_AGENT, 'release'): Identity(
-        'Minibrain Agent', 'MinibrainAgent', 'dev.minibrain.agent', 'dev.minibrain.agent', 'minibrain-agent',
+        'minibrain Agent', 'MinibrainAgent', 'dev.minibrain.agent', 'dev.minibrain.agent', 'minibrain-agent',
         'dev.minibrain.agent.document', 'minibrain-agent', 'Minibrain Agent CLI', 'Minibrain Agent', 'Minibrain Agent',
         'minibrain-agent-mcp', 'minibrain-agent', 'minibrain-agent-socket-identity-v1',
         'Minibrain Agent Debug Apps/Minibrain Agent Debug.app', 'MINIBRAIN_AGENT',
         'AppBundle/AppIconMinibrainAgent.icns'),
     (MINIBRAIN_AGENT, 'debug'): Identity(
-        'Minibrain Agent Debug', 'MinibrainAgentDebug', 'dev.minibrain.agent.debug', 'dev.minibrain.agent.debug', 'minibrain-agent-debug',
+        'minibrain Agent Debug', 'MinibrainAgentDebug', 'dev.minibrain.agent.debug', 'dev.minibrain.agent.debug', 'minibrain-agent-debug',
         'dev.minibrain.agent.debug.document', 'minibrain-agent-debug', 'Minibrain Agent Debug CLI', 'Minibrain Agent Debug', 'Minibrain Agent Debug',
         'minibrain-agent-mcp-d', 'minibrain-agent-D', 'minibrain-agent-debug-socket-identity-v1',
         'Minibrain Agent Debug Apps/Minibrain Agent Debug.app', 'MINIBRAIN_AGENT',
