@@ -988,8 +988,8 @@ private struct ProvidersStepView: View {
                         icon: "terminal",
                         description: "Devin CLI — Agent Mode with your existing Devin sign-in",
                         isConnected: viewModel.devinConnected,
-                        isLoading: false,
-                        errorText: nil,
+                        isLoading: viewModel.isLoadingDevin,
+                        errorText: viewModel.devinError,
                         setupHint: "Installed on this Mac",
                         isRecommended: false,
                         requiresPro: false,
@@ -1009,6 +1009,11 @@ private struct ProvidersStepView: View {
                     requiresPro: false,
                     onTest: { viewModel.testAntigravity() }
                 )
+            }
+            if viewModel.hasDisabledCLIs {
+                Button("Find Other Installed CLIs") {
+                    Task { await viewModel.findInstalledProviders(includeDisabled: true) }
+                }
             }
         }
         .task { await viewModel.findInstalledProviders() }

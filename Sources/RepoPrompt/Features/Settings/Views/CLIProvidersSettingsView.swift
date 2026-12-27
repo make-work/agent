@@ -68,6 +68,7 @@ struct CLIProvidersSettingsView: View {
     @State var isLoadingOpenCode = false
     @State var isLoadingCursor = false
     @State var isLoadingGrokBuild = false
+    @State var isLoadingDevin = false
     @State var isLoadingAntigravity = false
     @State var isAntigravityExpanded = false
     @State var isLoadingZAI = false

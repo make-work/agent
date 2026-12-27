@@ -467,7 +467,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         XCTAssertFalse(settings.reads().contains(.groqAPI))
     }
 
-    func testTurningOnACompatibleBackendTurnsItsProviderOn() throws {
+    func testEditingACompatibleBackendPreservesTheFamilyOptOut() throws {
         preserveDefaults([ClaudeCodeCompatibleBackendStore.configsDefaultsKey])
         let settings = try makeSettings()
         var backend = ClaudeCodeCompatibleBackendID.custom.defaultPreset
@@ -477,10 +477,9 @@ final class ProviderFeatureSwitchTests: XCTestCase {
 
         backend.isEnabled = true
         settings.model.saveCompatibleBackendConfig(backend)
-        XCTAssertEqual(settings.store.storedFeatureChoice(.compatibleBackends), true)
+        XCTAssertEqual(settings.store.storedFeatureChoice(.compatibleBackends), false)
+        XCTAssertTrue(settings.model.compatibleBackendConfig(for: .custom).isEnabled)
 
-        // Later edits must not undo a switch the user turned off in the list.
-        settings.store.setFeatures([.compatibleBackends: false])
         backend.displayName = "Renamed"
         settings.model.saveCompatibleBackendConfig(backend)
         XCTAssertEqual(settings.store.storedFeatureChoice(.compatibleBackends), false)
@@ -499,6 +498,10 @@ final class ProviderFeatureSwitchTests: XCTestCase {
             AgentOnboardingWizardViewModel.installedProviders(environment: ["PATH": directory.path], additionalPaths: []),
             [.cursor, .devin]
         )
+        XCTAssertEqual(
+            AgentOnboardingWizardViewModel.installedProviders(environment: ["PATH": directory.path], additionalPaths: [], candidates: [.cursor]),
+            [.cursor]
+        )
     }
 
     func testDevinIsLookedForOnlyWhileOn() throws {
@@ -513,21 +516,102 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         XCTAssertEqual(diskChecks.value, 1)
     }
 
-    func testEnablingACompatibleBackendTurnsTheFamilyOn() throws {
-        let configKey = ClaudeCodeCompatibleBackendStore.configsDefaultsKey
-        preserveDefaults([configKey])
-        UserDefaults.standard.removeObject(forKey: configKey)
+    func testDevinNeedsAnExplicitConnectionAndRollsBackWhenMissing() async throws {
+        turn(.devin, on: false) // Keep the shared discovery worker stopped.
+        let checks = Counter()
+        let settings = try makeSettings(devinInstalled: {
+            checks.add()
+            return false
+        })
+        XCTAssertEqual(checks.value, 0)
+        do {
+            try await settings.model.connectDevin()
+            XCTFail("A missing installation cannot connect")
+        } catch AIProviderError.invalidConfiguration {}
+        XCTAssertGreaterThan(checks.value, 0)
+        XCTAssertFalse(settings.model.isOn(.devin))
+    }
+
+    func testSharedKeyDoesNotEnableCompatibleBackendsOrDirectAPIs() async throws {
         let settings = try makeSettings()
-        var config = settings.model.compatibleBackendConfig(for: .custom)
-        XCTAssertFalse(config.isEnabled)
+        try await settings.model.saveCompatibleBackendSecret("fixture", for: .glmZAI)
+        XCTAssertFalse(settings.model.isOn(.compatibleBackends))
+        XCTAssertFalse(settings.model.isOn(.otherHTTP))
+        XCTAssertFalse(settings.model.canTestCompatibleBackend(.glmZAI))
+        XCTAssertTrue(settings.model.hasStoredZAIKey)
+    }
 
-        config.displayName = "Mine"
-        settings.model.saveCompatibleBackendConfig(config)
-        XCTAssertFalse(settings.store.optionalFeatures().isOn(.compatibleBackends), "Editing is not enabling")
+    private struct CursorProbe: CursorACPModelDiscoveryClient {
+        let check: @Sendable () async throws -> Void
 
-        config.isEnabled = true
-        settings.model.saveCompatibleBackendConfig(config)
-        XCTAssertTrue(settings.store.optionalFeatures().isOn(.compatibleBackends))
+        func service() -> CursorACPModelPollingService {
+            CursorACPModelPollingService(
+                client: self,
+                registry: .init(update: { _ in false }, snapshot: { nil }, snapshotAfterWarm: { nil }),
+                isSuspended: true
+            )
+        }
+
+        func discoverModels(workspacePath _: String?) async throws -> ACPDiscoveredSessionModels? {
+            try await check()
+            return nil // Cursor's successful Auto fallback.
+        }
+    }
+
+    func testCursorReconnectRestoresOffOnFailureAndKeepsSavedConnection() async throws {
+        preserveDefaults(["CursorCLIConnected"])
+        UserDefaults.standard.set(true, forKey: "CursorCLIConnected")
+        let service = CursorProbe { throw URLError(.notConnectedToInternet) }.service()
+        let settings = try makeSettings(cursor: service)
+        let model = settings.model
+        XCTAssertTrue(model.isCursorConnected)
+        XCTAssertFalse(model.directConnectedCLIProviders.contains(.cursor))
+        do {
+            _ = try await model.testCursorConnection()
+            XCTFail("The fake connection should fail")
+        } catch is URLError {}
+        XCTAssertFalse(model.isOn(.cursor))
+        XCTAssertTrue(model.isCursorConnected)
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: "CursorCLIConnected"))
+        XCTAssertNil(model.cursorModelsTask)
+        await service.shutdown()
+    }
+
+    func testCursorConnectThenDisconnectClosesTheProviderGate() async throws {
+        preserveDefaults(["CursorCLIConnected"])
+        UserDefaults.standard.set(false, forKey: "CursorCLIConnected")
+        let service = CursorProbe {}.service()
+        let settings = try makeSettings(cursor: service)
+        let model = settings.model
+        let connected = try await model.testCursorConnection()
+        XCTAssertTrue(connected)
+        XCTAssertTrue(model.isOn(.cursor))
+        XCTAssertTrue(model.isCursorConnected)
+        model.disconnectCursor()
+        XCTAssertFalse(model.isOn(.cursor))
+        XCTAssertFalse(model.isCursorConnected)
+        XCTAssertNil(model.cursorModelsTask)
+        await service.shutdown()
+    }
+
+    func testCancelledCLIConnectionRespectsTheLatestChoice() async throws {
+        preserveDefaults(["OpenCodeCLIConnected"])
+        UserDefaults.standard.set(false, forKey: "OpenCodeCLIConnected")
+        let settings = try makeSettings()
+        for reenabled in [false, true] {
+            do {
+                try await settings.model.checkCLIConnection(.openCode) {
+                    XCTAssertTrue(settings.model.isOn(.openCode))
+                    if reenabled {
+                        settings.store.setFeatures([.openCode: false])
+                        settings.store.setFeatures([.openCode: true])
+                    }
+                    throw CancellationError()
+                }
+                XCTFail("Cancellation must reach the caller")
+            } catch is CancellationError {}
+            XCTAssertEqual(settings.model.isOn(.openCode), reenabled)
+        }
     }
 
     // MARK: - Fixtures
@@ -712,6 +796,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         values: [SecureStorageAccount: String] = [:],
         keyManager: KeyManager? = nil,
         queries: (KeyManager) -> AIQueriesService = { AIQueriesService(keyManager: $0) },
+        cursor: CursorACPModelPollingService = .shared,
         devinInstalled: @escaping @MainActor () -> Bool = { false }
     ) throws -> Settings {
         // Loading the Z.AI key updates GLM's flag. A saved custom endpoint would be contacted.
@@ -730,6 +815,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
             aiQueriesService: queries(keys),
             keyManager: keys,
             loadStoredDataOnInit: false,
+            cursorModelPollingService: cursor,
             antigravityRuntimeInstalledProvider: { false },
             antigravityCLIInstalledProvider: { false },
             devinRuntimeInstalledProvider: devinInstalled,
