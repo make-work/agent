@@ -252,6 +252,7 @@ public class APISettingsViewModel: ObservableObject {
     var hasLoadedStoredData = false
     var isLoadingStoredData = false
     var hasStoredZAIKey = false
+    var latestKeyValidation: [AIProviderType: UUID] = [:]
     /// Providers whose stored keys and subscriptions this view model has loaded.
     var appliedProviders: Set<OptionalFeature> = []
     /// Switches flipped while stored keys load are applied when the load ends.

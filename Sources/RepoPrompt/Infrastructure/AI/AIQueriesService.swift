@@ -3,6 +3,7 @@ import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptHTTPProviders
+import RepoPromptSettingsCore
 
 /// Per-stream identifier for cancellation.
 public typealias ChatStreamID = UUID
@@ -669,20 +670,29 @@ public class AIQueriesService {
         return try await withTimeout(seconds: 30) { try await provider.testAPIKey() }
     }
 
-    func testZAICodingPlanAPI(with apiKey: String? = nil) async throws -> Bool {
-        let key: String = if let apiKey {
-            apiKey
-        } else {
-            try await keyManager.getAPIKey(for: .zAI) ?? ""
-        }
-        let provider = ZAIProvider(host: OpenAIProviderAppHost(), apiKey: key, endpoint: .codingPlan)
-        let hasCodingPlanAccess = try await withTimeout(seconds: 30) { try await provider.testAPIKey(model: .zaiGLM47) }
-        if hasCodingPlanAccess {
-            return true
-        }
+    func probeZAIKey(_ key: String, endpoint: ZAIProvider.Endpoint) async throws -> Bool {
+        let provider = ZAIProvider(host: OpenAIProviderAppHost(), apiKey: key, endpoint: endpoint)
+        return try await provider.testAPIKey(model: endpoint == .codingPlan ? .zaiGLM47 : .zaiGLM45)
+    }
 
-        let generalProvider = ZAIProvider(host: OpenAIProviderAppHost(), apiKey: key, endpoint: .generalAPI)
-        let hasGeneralAccess = try await withTimeout(seconds: 30) { try await generalProvider.testAPIKey() }
+    func testZAICodingPlanAPI(
+        with key: String, settings: GlobalSettingsStore, isCurrent: @escaping @Sendable () async -> Bool
+    ) async throws -> Bool {
+        let initial = settings.optionalFeatures()
+        let hasCodingPlanAccess = try await withTimeout(seconds: 30) { [self] in
+            guard await isCurrent(), !Task.isCancelled else { return false }
+            return try await probeZAIKey(key, endpoint: .codingPlan)
+        }
+        try Task.checkCancellation()
+        if hasCodingPlanAccess { return true }
+
+        // The diagnostic sends the same secret to a separate, optional service.
+        guard initial.isOn(.otherHTTP) else { return false }
+        let hasGeneralAccess = try await withTimeout(seconds: 30) { [self] in
+            guard await isCurrent(), !Task.isCancelled, settings.optionalFeatures() == initial else { return false }
+            return try await probeZAIKey(key, endpoint: .generalAPI)
+        }
+        try Task.checkCancellation()
         if hasGeneralAccess {
             throw AIProviderError.invalidConfiguration(
                 detail: "This Z.ai API key is valid, but it does not have an active GLM Coding Plan. CC Zai in Agent Mode requires a Z.ai GLM Coding Plan subscription."

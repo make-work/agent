@@ -33,12 +33,26 @@ final class ProviderFeatureSwitchTests: XCTestCase {
     private final class StubbedQueries: AIQueriesService {
         var testResult: () -> Bool = { false }
 
+        var pending: HeldResponse?
+        let generalProbes = Counter()
+
         override func testGroqAPI(with _: String? = nil) async throws -> Bool {
             testResult()
         }
 
-        override func testZAICodingPlanAPI(with _: String? = nil) async throws -> Bool {
-            testResult()
+        override func testZAIAPI(with _: String? = nil) async throws -> Bool {
+            guard let pending else { return false }
+            await pending.wait()
+            return true
+        }
+
+        override func probeZAIKey(_ key: String, endpoint: ZAIProvider.Endpoint) async throws -> Bool {
+            if endpoint == .generalAPI {
+                generalProbes.add()
+                return false
+            }
+            await pending?.wait()
+            return testResult()
         }
 
         override func testOpenAIAPI(
@@ -435,6 +449,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
 
     func testDisconnectDuringAPIValidationPreservesSavedCredential() async throws {
         let settings = try makeSettings(on: [.otherHTTP], values: [.ollamaURL: "http://saved.test"])
+        settings.model.ollamaURL = "http://replacement.test"
         let saved = try await settings.model.validateAndSaveKey(key: "http://replacement.test", for: .ollama) {
             settings.store.setFeatures([.otherHTTP: false])
             return true
@@ -458,6 +473,83 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         XCTAssertFalse(settings.model.isZaiKeyValid)
         XCTAssertTrue(settings.model.availableZAIModels.isEmpty)
         XCTAssertEqual(settings.store.storedFeatureChoice(.otherHTTP), false)
+    }
+
+    func testStaleKeyValidationCannotReplaceSavedCredential() async throws {
+        enum Change: CaseIterable { case disconnectAndReenable, edit, supersede, close, cancel }
+        for change in Change.allCases {
+            let reply = HeldResponse()
+            let settings = try makeSettings(on: [.otherHTTP], values: [.zAIAPI: "old"], queries: {
+                let queries = StubbedQueries(keyManager: $0)
+                queries.pending = reply
+                return queries
+            })
+            settings.model.zaiApiKey = "replacement"
+            let check = Task { try await settings.model.validateZAIKey() }
+            await fulfillment(of: [reply.started], timeout: 5)
+            switch change {
+            case .disconnectAndReenable:
+                settings.store.setFeatures([.otherHTTP: false])
+                settings.store.setFeatures([.otherHTTP: true])
+            case .edit: settings.model.zaiApiKey = "changed"
+            case .supersede:
+                let queries = try XCTUnwrap(settings.model.aiQueriesService as? StubbedQueries)
+                queries.pending = nil
+                let newer = try await settings.model.validateZAIKey()
+                XCTAssertFalse(newer)
+            case .close: settings.model.prepareForWindowClose()
+            case .cancel: check.cancel()
+            }
+            reply.answer.finish()
+            let saved = try await check.value
+            XCTAssertFalse(saved, "\(change)")
+            XCTAssertTrue(settings.model.isOn(.otherHTTP))
+            XCTAssertEqual(settings.storage.value(for: .zAIAPI), "old", "\(change)")
+        }
+    }
+
+    func testCustomProbeCannotPublishAKeyForAnotherEndpoint() async throws {
+        let settings = try makeSettings(on: [.customEndpoint], values: [.customProviderAPI: "old"])
+        let model = settings.model
+        model.customProviderURL = "https://first.invalid"
+        model.customProviderApiKey = "replacement"
+        model.customProviderUserModel = ""
+        let reply = HeldResponse()
+        let check = Task { try await model.validateCustomProvider(httpClient: reply) }
+        await fulfillment(of: [reply.started], timeout: 5)
+        model.customProviderURL = "https://second.invalid"
+        reply.answer.finish()
+        let saved = try await check.value
+        XCTAssertFalse(saved)
+        XCTAssertEqual(settings.storage.value(for: .customProviderAPI), "old")
+        XCTAssertEqual(model.customProviderApiKey, "replacement")
+        XCTAssertTrue(model.availableCustomModels.isEmpty)
+        XCTAssertNil(try? CustomProviderConfiguration.load())
+    }
+
+    func testCodingPlanDiagnosticRequiresContinuousGeneralAPIConsent() async throws {
+        enum Scenario: CaseIterable { case off, disabledDuringProbe, reenabled, codingPlanOff, cancelled, enabled }
+        for scenario in Scenario.allCases {
+            let reply = HeldResponse()
+            let settings = try makeSettings(on: scenario == .off ? [.compatibleBackends] : [.compatibleBackends, .otherHTTP], queries: {
+                let queries = StubbedQueries(keyManager: $0)
+                queries.pending = reply
+                return queries
+            })
+            let queries = try XCTUnwrap(settings.model.aiQueriesService as? StubbedQueries)
+            settings.model.zaiApiKey = "fixture"
+            let check = Task { try await settings.model.validateZAICodingPlanKey() }
+            await fulfillment(of: [reply.started], timeout: 5)
+            if scenario == .disabledDuringProbe || scenario == .reenabled { settings.store.setFeatures([.otherHTTP: false]) }
+            if scenario == .reenabled { settings.store.setFeatures([.otherHTTP: true]) }
+            if scenario == .codingPlanOff { settings.store.setFeatures([.compatibleBackends: false]) }
+            if scenario == .cancelled { check.cancel() }
+            reply.answer.finish()
+            let saved = try await check.value
+            XCTAssertFalse(saved)
+            XCTAssertEqual(queries.generalProbes.value, scenario == .enabled ? 1 : 0)
+            XCTAssertNil(settings.storage.value(for: .zAIAPI))
+        }
     }
 
     // MARK: - Switching while the app runs
@@ -492,7 +584,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         let settings = try makeSettings(on: [.azure], values: [.azureAPI: json])
         await settings.model.loadAllKeys()
         XCTAssertTrue(settings.model.isAzureKeyValid)
-        let client = HeldAzureClient()
+        let client = HeldResponse()
         let lookup = Task { await settings.model.updateAzureModels(httpClient: client) }
         settings.model.azureModelsTask = lookup
         await fulfillment(of: [client.started], timeout: 5)
@@ -604,8 +696,8 @@ final class ProviderFeatureSwitchTests: XCTestCase {
 
     // MARK: - Fixtures
 
-    /// Answers with one deployment, even when the lookup was cancelled meanwhile.
-    private final class HeldAzureClient: RepoPromptFoundation.HTTPClient, @unchecked Sendable {
+    /// Hold a provider reply across a switch or input change without a real request.
+    private final class HeldResponse: RepoPromptFoundation.HTTPClient, @unchecked Sendable {
         let started = XCTestExpectation(description: "lookup starts")
         let answer: AsyncStream<Void>.Continuation
         private let answered: AsyncStream<Void>
@@ -614,9 +706,13 @@ final class ProviderFeatureSwitchTests: XCTestCase {
             (answered, answer) = AsyncStream<Void>.makeStream()
         }
 
-        func data(for request: URLRequest) async throws -> RepoPromptFoundation.HTTPResponse {
+        func wait() async {
             started.fulfill()
             for await _ in answered {}
+        }
+
+        func data(for request: URLRequest) async throws -> RepoPromptFoundation.HTTPResponse {
+            await wait()
             let url = try XCTUnwrap(request.url)
             let http = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
             return RepoPromptFoundation.HTTPResponse(data: Data(#"{"data":[{"id":"late","model":"gpt-4o","status":"succeeded"}]}"#.utf8), http: http)
