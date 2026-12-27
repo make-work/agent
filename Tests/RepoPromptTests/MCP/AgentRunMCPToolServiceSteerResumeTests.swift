@@ -4174,8 +4174,12 @@ final class AgentsMapDirectSendTests: XCTestCase {
             let saved = AgentExternalInputMetadata(origin: origin, clientLabel: "Agents Map")
             XCTAssertEqual(AgentMessageBubble.externalClientLabel(saved), "From minibrain Map")
         }
-        let other = AgentExternalInputMetadata(origin: .externalClient, clientLabel: "Agents Map")
-        XCTAssertEqual(AgentMessageBubble.externalClientLabel(other), "From Agents Map")
+        for name in ["minibrain Map", "Agents Map", "  MINIBRAIN map ", " aGeNtS mAP "] {
+            let other = AgentExternalInputMetadata(origin: .externalClient, clientLabel: name)
+            XCTAssertEqual(AgentMessageBubble.externalClientLabel(other), "Local client")
+        }
+        let distinct = AgentExternalInputMetadata(origin: .externalClient, clientLabel: "Agents Map Editor")
+        XCTAssertEqual(AgentMessageBubble.externalClientLabel(distinct), "From Agents Map Editor")
     }
 
     func testExternalReadPayloadEmitsIdentityFreeSourceAndContext() throws {

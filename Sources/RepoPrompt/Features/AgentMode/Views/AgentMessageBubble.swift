@@ -228,10 +228,14 @@ struct AgentMessageBubble: View {
     }
 
     static func externalClientLabel(_ metadata: AgentExternalInputMetadata) -> String {
-        switch metadata.origin {
-        case .agentsMap, .connectedAgentsMap: "From \(AgentsMapDirectSend.displayName)"
-        default: metadata.clientLabel.map { "From \($0)" } ?? "Local client"
+        if metadata.origin == .agentsMap || metadata.origin == .connectedAgentsMap {
+            return "From \(AgentsMapDirectSend.displayName)"
         }
+        guard let label = metadata.clientLabel else { return "Local client" }
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reserved = [AgentsMapDirectSend.displayName, AgentsMapDirectSend.storedClientLabel]
+        if reserved.contains(where: { trimmed.caseInsensitiveCompare($0) == .orderedSame }) { return "Local client" }
+        return "From \(label)"
     }
 
     private func externalClientBadge(_ metadata: AgentExternalInputMetadata) -> some View {
