@@ -193,7 +193,7 @@ actor ChatDataService {
         if let base {
             // Only replace the transcript this writer actually observed, including assistant replies.
             let prior = try JSONDecoder().decode(ChatSession.self, from: data)
-            guard base.fileURL != nil, base.isListStub ? prior.savedAt == base.savedAt : prior.messages == base.messages else {
+            guard base.fileURL != nil, base.isListStub ? prior.savedAt == base.savedAt : prior.hasSameTranscript(as: base) else {
                 throw ChatDataError.transcriptChanged
             }
             owner = FileOwner(id: prior.id, workspaceID: prior.workspaceID)
@@ -446,8 +446,10 @@ actor ChatDataService {
             if prior.savedAt != session.savedAt {
                 // Legacy autosaves timestamp their disk copy independently of the displayed session.
                 guard var expected = original else { throw ChatToolError.invalidParams("Oracle conversation changed during execution") }
+                let current = try await loadChatSession(from: destination)
                 expected.savedAt = prior.savedAt
-                guard try await loadChatSession(from: destination) == expected else {
+                if current.hasSameTranscript(as: expected) { expected.messages = current.messages }
+                guard current == expected else {
                     throw ChatToolError.invalidParams("Oracle conversation changed during execution")
                 }
             }
