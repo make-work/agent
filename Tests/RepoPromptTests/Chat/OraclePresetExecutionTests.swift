@@ -283,6 +283,13 @@ final class OraclePresetExecutionTests: XCTestCase {
                     agentEndpoint = endpoint
                     let policy = await fixture.networkManager.debugConnectionPolicyState(for: endpoint.connectionID)
                     XCTAssertEqual(policy.purpose, .agentModeRun)
+                    func listTools() async throws -> MCP.Response<ListTools> {
+                        let response = try await endpoint.client.request(method: "tools/list", params: [:])
+                        let decoded = try JSONDecoder().decode(MCP.Response<ListTools>.self, from: Data(response.rawJSON.utf8))
+                        guard decoded.id == .number(response.id) else { throw PersistentMCPTestSocketClient.ClientError.invalidResponse }
+                        return decoded
+                    }
+                    var didRetry = false
                     for refresh in [false, true] {
                         if refresh {
                             let route = fixture.contextA.window.mcpServer.routeResources
@@ -303,9 +310,23 @@ final class OraclePresetExecutionTests: XCTestCase {
                         for definition in catalog.definitions {
                             try assertFlatRoot(definition.inputSchema, name: "app catalog/\(definition.name)")
                         }
-                        let response = try await endpoint.client.request(method: "tools/list", params: [:])
-                        let object = try MCPExportWatchdogIntegrationTests.responseObject(from: response)
-                        let result = try JSONDecoder().decode(ListTools.Result.self, from: JSONSerialization.data(withJSONObject: XCTUnwrap(object["result"])))
+                        var response = try await listTools()
+                        if !didRetry, case let .failure(.internalError(detail)) = response.result,
+                           detail == "Tool catalog not ready. Please retry."
+                        {
+                            let mappedRun = await fixture.networkManager.debugCachedRunID(for: endpoint.connectionID)
+                            let route = await fixture.networkManager.cachedModelRunRoute(connectionID: endpoint.connectionID)
+                            let sameSession = await AgentSessionActor.run { session.activeAgentSessionID == sessionID && session.runID == runID }
+                            guard sameSession, mappedRun == runID, route.map({ $0.runID == runID }) ?? true else {
+                                throw PersistentMCPTestSocketClient.ClientError.invalidResponse
+                            }
+                            try Task.checkCancellation()
+                            didRetry = true
+                            let retry = try await listTools()
+                            XCTAssertNotEqual(retry.id, response.id)
+                            response = retry
+                        }
+                        let result = try response.result.get()
                         XCTAssertFalse(result.tools.isEmpty)
                         for tool in result.tools {
                             try assertFlatRoot(tool.inputSchema, name: "socket/\(tool.name)")
@@ -681,6 +702,7 @@ final class OraclePresetExecutionTests: XCTestCase {
         let composition = WindowStateCompositionFactory.make(
             windowID: -9322,
             sharedMCPService: MCPService(),
+            deferWindowTools: true,
             loadStoredAPISettingsDataOnInit: false,
             automaticProviderModelDiscoveryEnabled: false
         )
@@ -770,7 +792,9 @@ final class OraclePresetExecutionTests: XCTestCase {
         defer {
             if let groupIDForCleanup {
                 addTeardownBlock {
+                    print("Two-lane preset phase: teardown load")
                     if let retained = try await store.load(groupID: groupIDForCleanup, owner: owner) {
+                        print("Two-lane preset phase: teardown delete")
                         try await store.delete(
                             groupID: retained.group.id,
                             owner: owner,
@@ -781,6 +805,7 @@ final class OraclePresetExecutionTests: XCTestCase {
             }
         }
 
+        print("Two-lane preset phase: start")
         let started = try await composition.oracleViewModel.tool_chatSendWithConfiguredRoster(
             args: [
                 "message": .string("First"),
@@ -810,6 +835,7 @@ final class OraclePresetExecutionTests: XCTestCase {
             })
         )
         let primaryURL = try XCTUnwrap(primarySession.fileURL)
+        print("Two-lane preset phase: read primary")
         let persistedPrimary = try await composition.oracleViewModel.chatData.loadChatSession(from: primaryURL)
         XCTAssertEqual(persistedPrimary.preferredAIModel, AIModel.gpt54Mini.rawValue)
         XCTAssertEqual(persistedPrimary.selectedChatPresetID, chatPreset.id)
@@ -820,6 +846,7 @@ final class OraclePresetExecutionTests: XCTestCase {
             additionalOracleModelRaws: [],
             oracleReconciliationGuidance: continuationGuidance
         )
+        print("Two-lane preset phase: continuation")
         let continued = try await composition.oracleViewModel.tool_chatSendWithConfiguredRoster(
             args: [
                 "message": .string("Second"),
@@ -840,17 +867,28 @@ final class OraclePresetExecutionTests: XCTestCase {
         XCTAssertEqual(capturedMessages.count, 4)
         XCTAssertTrue(capturedMessages.allSatisfy { $0.systemPrompt.contains(promptMarker) })
 
-        let groupSessionIDs = composition.oracleViewModel.sessions
-            .filter { $0.oracleGroupID == groupUUID }
-            .map(\.id)
-        for sessionID in groupSessionIDs {
-            let index = try XCTUnwrap(composition.oracleViewModel.sessions.firstIndex(where: { $0.id == sessionID }))
-            var legacyProjection = composition.oracleViewModel.sessions[index]
+        // Unpinned catalog entries can be stubs. Change only the saved execution settings.
+        await composition.oracleViewModel.drainTrackedAutosaves(for: workspace.id)
+        let groupSessions = composition.oracleViewModel.sessions.filter { $0.oracleGroupID == groupUUID }
+        XCTAssertEqual(groupSessions.count, 2)
+        let chatData = composition.oracleViewModel.chatData
+        for session in groupSessions {
+            print("Two-lane preset phase: load legacy source")
+            let url = try XCTUnwrap(session.fileURL)
+            var legacyProjection = try await chatData.loadChatSession(from: url)
+            guard legacyProjection.id == session.id, legacyProjection.oracleGroupID == groupUUID,
+                  legacyProjection.messages.map(\.isUser) == [true, false, true, false]
+            else { return XCTFail("Expected the saved lane with both complete turns") }
             legacyProjection.preferredAIModel = AIModel.gpt54.rawValue
             legacyProjection.selectedChatPresetID = ChatPreset.BuiltIn.chat.id
             legacyProjection.oracleExecutionAuthority = nil
-            _ = try await composition.oracleViewModel.chatData.saveChatSession(legacyProjection, for: workspace)
-            composition.oracleViewModel.purgeSessionStorage(sessionID)
+            print("Two-lane preset phase: save legacy metadata")
+            _ = try await chatData.saveChatSession(legacyProjection, for: workspace)
+            print("Two-lane preset phase: verify legacy rows")
+            let retained = try await chatData.loadChatSession(from: url)
+            XCTAssertTrue(retained.messages == legacyProjection.messages, "Legacy conversion changed the saved transcript")
+            XCTAssertNil(retained.oracleExecutionAuthority)
+            composition.oracleViewModel.purgeSessionStorage(session.id)
         }
         composition.oracleViewModel.sessions = []
         composition.oracleViewModel.currentSessionID = nil
@@ -868,6 +906,7 @@ final class OraclePresetExecutionTests: XCTestCase {
                 .review: chatPreset
             ]
         )
+        print("Two-lane preset phase: legacy upgrade")
         let upgradedLegacyGroup = try await composition.oracleViewModel.tool_chatSendWithConfiguredRoster(
             args: [
                 "message": .string("Legacy group upgrade"),
@@ -885,7 +924,8 @@ final class OraclePresetExecutionTests: XCTestCase {
         XCTAssertEqual(Set(capturedModels.suffix(2).map(\.rawValue)), Set(preset.modelStrings))
         XCTAssertTrue(capturedMessages.suffix(2).allSatisfy { $0.systemPrompt.contains(promptMarker) })
         await composition.oracleViewModel.drainTrackedAutosaves(for: workspace.id)
-        for sessionID in groupSessionIDs {
+        print("Two-lane preset phase: verify upgrade")
+        for sessionID in groupSessions.map(\.id) {
             let session = try XCTUnwrap(composition.oracleViewModel.sessions.first(where: { $0.id == sessionID }))
             let persisted = try await composition.oracleViewModel.chatData.loadChatSession(from: XCTUnwrap(session.fileURL))
             let laneIndex = try XCTUnwrap(persisted.oracleLaneIndex)
@@ -910,6 +950,7 @@ final class OraclePresetExecutionTests: XCTestCase {
                 .review: ChatPreset.BuiltIn.review
             ]
         )
+        print("Two-lane preset phase: frozen continuation")
         _ = try await composition.oracleViewModel.tool_chatSendWithConfiguredRoster(
             args: [
                 "message": .string("Frozen group continuation"),
