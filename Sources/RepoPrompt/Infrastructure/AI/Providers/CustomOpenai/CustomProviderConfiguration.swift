@@ -105,7 +105,11 @@ struct CustomProviderConfiguration: Codable, Equatable {
         UserDefaults.standard.set(data, forKey: "CustomProviderConfig")
     }
 
-    static func revokeHTTPConsent(defaults: UserDefaults = .standard) throws {
+    static func revokeHTTPConsent(keyManager: isolated KeyManager) throws {
+        try revokeHTTPConsent(defaults: .standard)
+    }
+
+    static func revokeHTTPConsent(defaults: UserDefaults) throws {
         guard let data = defaults.data(forKey: "CustomProviderConfig") else { return }
         var config = try JSONDecoder().decode(CustomProviderConfiguration.self, from: data)
         config.httpCredentialConsentEndpoint = nil
@@ -117,12 +121,27 @@ struct CustomProviderConfiguration: Codable, Equatable {
         UserDefaults.standard.removeObject(forKey: "CustomProviderConfig")
     }
 
-    mutating func updateModelSettings(model: String, isEnabled: Bool) {
-        if isEnabled {
-            enabledModels.insert(model)
-        } else {
-            enabledModels.remove(model)
+    enum MetadataEdit {
+        case maxTokens(Int?)
+        case toggleModel(String)
+    }
+
+    /// Edit the latest record on the same actor as key replacement, never a window's saved copy.
+    static func update(_ edit: MetadataEdit, address: String, keyManager: isolated KeyManager) throws -> Self {
+        try Task.checkCancellation()
+        var config = try load()
+        let typed = OpenAIURLHelper.splitBaseURLAndVersion(address)
+        let saved = OpenAIURLHelper.splitBaseURLAndVersion(config.address)
+        guard let base = typed.base, base == saved.base, typed.version == saved.version else {
+            throw AIProviderError.providerNotConfigured
         }
+        switch edit {
+        case let .maxTokens(limit): config.maxTokens = limit
+        case let .toggleModel(model):
+            if config.enabledModels.remove(model) == nil { config.enabledModels.insert(model) }
+        }
+        try save(config)
+        return config
     }
 
     func toProvider(apiKey: String) -> CustomOpenAIProvider {

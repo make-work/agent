@@ -424,8 +424,8 @@ extension APISettingsViewModel {
         openAIHTTPConsentEndpoint = endpoint
     }
 
-    func setCustomProviderHTTPConsent(_ endpoint: String?) throws {
-        if endpoint == nil { try CustomProviderConfiguration.revokeHTTPConsent() }
+    func setCustomProviderHTTPConsent(_ endpoint: String?) async throws {
+        if endpoint == nil { try await CustomProviderConfiguration.revokeHTTPConsent(keyManager: keyManager) }
         customProviderHTTPConsentEndpoint = endpoint
     }
 
@@ -816,41 +816,26 @@ extension APISettingsViewModel {
     // MARK: - Stand-alone Custom-Provider settings
 
     func saveCustomProviderMaxTokens() async throws {
-        // Accept blank → nil  (model default)
-        let trimmed = customProviderMaxTokensString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let config = try? CustomProviderConfiguration.load() else {
-            throw AIProviderError.providerNotConfigured
-        }
-        var newConfig = config
-        if let intVal = Int(trimmed), intVal > 0 {
-            newConfig.maxTokens = intVal
-        } else {
-            newConfig.maxTokens = nil // 0 or invalid ⇒ use provider default
-        }
-        try CustomProviderConfiguration.save(newConfig)
-        // No need to hit the network – just update cached string so UI stays in sync
-        await MainActor.run {
-            self.customProviderMaxTokensString = trimmed.isEmpty ? "" : trimmed
-        }
+        let input = customProviderMaxTokensString
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let limit = Int(trimmed).flatMap { $0 > 0 ? $0 : nil }
+        _ = try await editCustomProvider(.maxTokens(limit))
+        if customProviderMaxTokensString == input { customProviderMaxTokensString = trimmed }
     }
 
-    func toggleCustomModel(_ modelName: String) {
+    private func editCustomProvider(_ edit: CustomProviderConfiguration.MetadataEdit) async throws -> CustomProviderConfiguration {
+        let current = endpointCheck(for: .customProvider, revision: SecureKeysService.changes(in: .customProviderAPI))
+        guard current() else { throw AIProviderError.providerNotConfigured }
+        let config = try await CustomProviderConfiguration.update(edit, address: customProviderURL, keyManager: keyManager)
+        guard current() else { throw AIProviderError.providerNotConfigured }
+        return config
+    }
+
+    func toggleCustomModel(_ modelName: String) async {
         do {
-            var config = try CustomProviderConfiguration.load()
-            let isEnabled = !config.enabledModels.contains(modelName)
-            config.updateModelSettings(model: modelName, isEnabled: isEnabled)
-            try CustomProviderConfiguration.save(config)
-
-            // Keep the in-memory cache in sync
-            if isEnabled {
-                insertCustomEnabledModel(modelName)
-            } else {
-                removeCustomEnabledModel(modelName)
-            }
-
-            Task {
-                await updateAvailableModels()
-            }
+            let config = try await editCustomProvider(.toggleModel(modelName))
+            setCustomEnabledModelSet(config.enabledModels)
+            await updateAvailableModels()
         } catch {
             print("Error toggling custom model: \(error)")
         }
