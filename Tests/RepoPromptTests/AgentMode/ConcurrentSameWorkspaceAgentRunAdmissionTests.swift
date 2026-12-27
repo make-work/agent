@@ -1479,6 +1479,9 @@ import XCTest
                 }
             }
             projection.draft.text = paneDraft
+            var deliveries = 0
+            let observation = projection.draft.$text.dropFirst().sink { _ in deliveries += 1 }
+            defer { observation.cancel() }
             if closesPane {
                 reader.beginClose()
                 await reader.tearDown()
@@ -1497,6 +1500,8 @@ import XCTest
                     XCTAssertEqual(session.composerState.recoveredQueue.map(\.text), ["B\nC\nC\nwriter draft"])
                 }
             } else {
+                try await waitUntil("queued inputs returned to the pane") { @MainActor in deliveries >= capturedInputs.count }
+                XCTAssertEqual(deliveries, capturedInputs.count)
                 XCTAssertEqual(projection.draft.text, paneDraft.isEmpty ? "B\nC\nC" : "B\nC\nC\npane draft")
                 let writerDraft = await AgentSessionActor.run { session.draftText }
                 XCTAssertEqual(writerDraft, "writer draft")
