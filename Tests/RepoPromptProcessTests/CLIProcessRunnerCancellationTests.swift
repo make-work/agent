@@ -114,6 +114,28 @@ final class CLIProcessRunnerCancellationTests: XCTestCase {
         XCTAssertEqual(events.values, ["started", "exited", "drain"])
     }
 
+    func testLaunchCanBeRevokedDuringEnvironmentResolution() async throws {
+        let events = LifetimeEvents()
+        let runner = CLIProcessRunner(config: CLIProcessConfiguration(
+            command: "/nonexistent/rpce-missing-command", processPurpose: .tool, shellLookupMode: .disabled
+        ))
+        do {
+            _ = try await runner.run(
+                args: [], stdin: nil, outputMode: .none, timeout: 2,
+                environmentFilter: { environment, _ in
+                    events.append("environment")
+                    return environment
+                },
+                validateBeforeSpawn: {
+                    events.append("revoked")
+                    throw CancellationError()
+                }
+            )
+            XCTFail("A revoked command cannot run")
+        } catch is CancellationError {}
+        XCTAssertEqual(events.values, ["environment", "revoked"])
+    }
+
     func testNonStreamingLifetimeHooksSkippedWhenSpawnFails() async {
         let events = LifetimeEvents()
         let runner = CLIProcessRunner(

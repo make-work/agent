@@ -150,6 +150,94 @@ enum ClaudeCompatibleBackendTestResult: Equatable {
     }
 }
 
+enum ClaudeCodeCLIDiagnostics {
+    static func binaryUnavailableMessage(from result: CLIProcessRunner.Result) -> String {
+        if result.timedOut {
+            return "Claude Code CLI did not respond to `claude --version` before the timeout. Check that the installed `claude` command can run from Terminal."
+        }
+        let stderr = String(data: result.stderr.prefix(800), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let stdout = String(data: result.stdout.prefix(800), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let detail = stderr.isEmpty ? stdout : stderr
+        guard !detail.isEmpty else {
+            return "Claude Code CLI exited with status \(result.status) while running `claude --version`. Check that the installed `claude` command is runnable."
+        }
+        return "Claude Code CLI is installed but could not run `claude --version` (exit \(result.status)): \(detail)"
+    }
+
+    static func binaryUnavailableMessage(from error: Error) -> String {
+        if let runnerError = error as? CLIProcessRunnerError {
+            switch runnerError {
+            case .commandNotFound:
+                return "Claude Code CLI isn't installed or isn't on PATH."
+            case let .spawnFailed(message):
+                return "Claude Code CLI couldn't be launched: \(message)"
+            case let .waitFailed(message):
+                return "Claude Code CLI couldn't be verified: \(message)"
+            case .inputEncodingFailed, .inputWriteFailed:
+                return "Claude Code CLI couldn't be verified. Check that the installed `claude` command is runnable."
+            }
+        }
+        let message = friendlyErrorMessage(error)
+        let lower = message.lowercased()
+        if lower.contains("permission denied") {
+            return "Permission denied while launching Claude Code CLI. Ensure the `claude` executable is runnable."
+        }
+        if lower.contains("no such file or directory") || lower.contains("command not found") || lower.contains("not installed") || lower.contains("not in path") {
+            return "Claude Code CLI isn't installed or isn't on PATH."
+        }
+        return "Claude Code CLI couldn't be verified: \(message)"
+    }
+
+    static func compatibleBackendTestResult(from error: Error) -> ClaudeCompatibleBackendTestResult {
+        let message = friendlyErrorMessage(error)
+        let lower = message.lowercased()
+        if looksLikeMissingBinary(error) || lower.contains("not installed") || lower.contains("not in path") {
+            return .binaryMissing(message: binaryUnavailableMessage(from: error))
+        }
+        if lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") || lower.contains("forbidden") || lower.contains("invalid api key") || lower.contains("authentication") || lower.contains("auth") {
+            return .backendAuthRejected(message: "Backend rejected the API key. Check the key and auth header style.")
+        }
+        if lower.contains("404") || lower.contains("not found") || lower.contains("model") && lower.contains("missing") || lower.contains("model_not_found") {
+            return .modelNotFound(message: "Backend could not find the configured model. Check the slot mapping or backend model settings.")
+        }
+        if lower.contains("network") || lower.contains("timed out") || lower.contains("timeout") || lower.contains("cannot connect") || lower.contains("cannot find host") || lower.contains("econnreset") || lower.contains("unreachable") {
+            return .networkError(message: "Network error while reaching backend: \(message)")
+        }
+        return .failed(message: message)
+    }
+
+    static func looksLikeMissingBinary(_ error: Error) -> Bool {
+        if let runnerError = error as? CLIProcessRunnerError,
+           case .commandNotFound = runnerError
+        {
+            return true
+        }
+        let message = friendlyErrorMessage(error).lowercased()
+        return message.contains("command not found")
+            || message.contains("no such file or directory")
+            || message.contains("not installed")
+            || message.contains("not in path")
+            || message.contains("permission denied")
+            || message.contains("not executable")
+            || message.contains("couldn't be launched")
+            || message.contains("could not be launched")
+    }
+
+    private static func friendlyErrorMessage(_ error: Error) -> String {
+        if let providerError = error as? AIProviderError {
+            switch providerError {
+            case let .invalidConfiguration(detail), let .invalidResponse(detail):
+                return detail
+            case let .apiError(source):
+                return source?.localizedDescription ?? providerError.localizedDescription
+            default:
+                return providerError.localizedDescription
+            }
+        }
+        return error.localizedDescription
+    }
+}
+
 struct APIKeychainAccessDiagnostic: Identifiable, Equatable {
     enum Operation: Equatable {
         case loadAPIKey
