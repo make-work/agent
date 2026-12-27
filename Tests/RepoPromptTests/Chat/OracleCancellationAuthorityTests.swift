@@ -1017,6 +1017,581 @@ final class OracleCancellationAuthorityTests: XCTestCase {
         }
     }
 
+    func testRefusedEditLeavesRepliesIntact() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let scope = OracleHistoryAdmission.Scope.session(chat.workspaceID, chat.id)
+            XCTAssertTrue(OracleHistoryAdmission.shared.close(scope))
+            defer { OracleHistoryAdmission.shared.reopen(scope) }
+            await oracle.editAndResendMessage(messageId: chat.messages[0].id, newContent: "Edited", in: chat.id)
+            try await self.assertOriginalChat(oracle, chat, url)
+        }
+    }
+
+    func testCancelledEditLeavesRepliesIntact() async throws {
+        try await withEditableChat { oracle, chat, url in
+            await Task { @MainActor in
+                withUnsafeCurrentTask { $0?.cancel() }
+                await oracle.editAndResendMessage(messageId: chat.messages[0].id, newContent: "Edited", in: chat.id)
+            }.value
+            try await self.assertOriginalChat(oracle, chat, url)
+        }
+    }
+
+    func testFailedEditSaveLeavesRepliesIntact() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let workspace = try XCTUnwrap(oracle.workspaceManager.activeWorkspace)
+            var replaced = false
+            oracle.beforeEditPublicationForTesting = {
+                // A competing atomic write changes the file identity after staging.
+                do {
+                    _ = try await oracle.chatData.saveChatSession(chat, for: workspace)
+                    replaced = true
+                } catch { XCTFail("\(error)") }
+            }
+            let accepted = await oracle.editAndResendMessage(messageId: chat.messages[0].id, newContent: "Edited", in: chat.id)
+            XCTAssertFalse(accepted)
+            XCTAssertTrue(replaced)
+            try await self.assertOriginalChat(oracle, chat, url)
+        }
+    }
+
+    func testCancellationDuringStagedEditKeepsOriginalFile() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let workspace = try XCTUnwrap(oracle.workspaceManager.activeWorkspace)
+            let ids = oracle.sessions.map(\.id)
+            let files = try await oracle.chatData.chatSessionFiles(for: workspace)
+            for index in [0, 2] {
+                let staged = self.expectation(description: "Edit staged for publication")
+                let fence = TestReleaseFence(name: "Hold edit before rename")
+                oracle.beforeEditPublicationForTesting = {
+                    staged.fulfill()
+                    await fence.enterAndWait()
+                }
+                let editor = oracle.ephemeralState.editor(for: chat.messages[index].id, in: chat.id)
+                editor.begin(chat.messages[index].rawText)
+                editor.text = "Draft"
+                editor.submit(oracle, messageID: chat.messages[index].id, sessionID: chat.id, policy: .standard)
+                let task = try XCTUnwrap(editor.submission)
+                await self.fulfillment(of: [staged], timeout: 5)
+                XCTAssertEqual(oracle.sessions.map(\.id), ids)
+                var deferredSave: Bool?
+                oracle.autosaveChatHistory(for: chat.id, force: true) { deferredSave = $0 }
+                XCTAssertNil(deferredSave)
+                editor.begin("Pencil pressed again")
+                editor.cancel()
+                fence.release()
+                await task.value
+                XCTAssertTrue(task.isCancelled)
+                XCTAssertEqual(deferredSave, true)
+                XCTAssertNil(oracle.deferredEditSaves[chat.id])
+                XCTAssertFalse(oracle.isSessionPinnedForTesting(chat.id))
+                XCTAssertTrue(editor.isEditing)
+                XCTAssertEqual(editor.text, "Draft")
+                XCTAssertEqual(oracle.sessions.map(\.id), ids)
+                XCTAssertEqual(oracle.currentSessionID, chat.id)
+                let remaining = try await oracle.chatData.chatSessionFiles(for: workspace)
+                XCTAssertEqual(Set(remaining), Set(files))
+                try await self.assertOriginalChat(oracle, chat, url)
+            }
+        }
+    }
+
+    func testEditRevokedInsideFileQueueNeverReplacesOriginal() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let workspace = try XCTUnwrap(oracle.workspaceManager.activeWorkspace)
+            let scope = OracleHistoryAdmission.Scope.session(workspace.id, chat.id)
+            let destination = WorkspaceModel(name: "Destination", repoPaths: [])
+            oracle.workspaceManager.workspaces.append(destination)
+            enum Revocation { case history, cancellation, workspace }
+            for reason in [Revocation.history, .cancellation, .workspace] {
+                let reached = self.expectation(description: "Validated file identity for \(reason)")
+                let release = DispatchSemaphore(value: 0)
+                await oracle.chatData.setBeforeEditRenameForTesting {
+                    XCTAssertFalse(Thread.isMainThread)
+                    reached.fulfill()
+                    XCTAssertEqual(release.wait(timeout: .now() + 10), .success)
+                }
+                let submit = Task { await oracle.editAndResendMessage(messageId: chat.messages[0].id, newContent: "Rejected", in: chat.id) }
+                await self.fulfillment(of: [reached], timeout: 5)
+                switch reason {
+                case .history: XCTAssertTrue(OracleHistoryAdmission.shared.close(scope))
+                case .cancellation: submit.cancel()
+                case .workspace: oracle.workspaceManager.activeWorkspace = destination
+                }
+                release.signal()
+                let accepted = await submit.value
+                await oracle.chatData.setBeforeEditRenameForTesting(nil)
+                if reason == .history { OracleHistoryAdmission.shared.reopen(scope) }
+                if reason == .workspace { oracle.workspaceManager.activeWorkspace = workspace }
+                XCTAssertFalse(accepted)
+                let persisted = try await oracle.chatData.loadChatSession(from: url)
+                XCTAssertEqual(persisted.messages, chat.messages)
+                XCTAssertNil(oracle.activeQueryId(for: chat.id))
+            }
+        }
+    }
+
+    func testLosingEditThenRenamePreservesWinningTranscriptWithoutDeferredSave() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let workspace = try XCTUnwrap(oracle.workspaceManager.activeWorkspace)
+            var winner = chat
+            winner.messages = [StoredMessage(isUser: true, rawText: "Winner", sequenceIndex: 0)]
+            oracle.beforeEditPublicationForTesting = {
+                _ = try await oracle.chatData.saveChatSession(winner, for: workspace)
+            }
+            let editor = oracle.ephemeralState.editor(for: chat.messages[0].id, in: chat.id)
+            editor.begin("Original")
+            editor.text = "Rejected"
+            editor.submit(oracle, messageID: chat.messages[0].id, sessionID: chat.id, policy: .standard)
+            await editor.submission?.value
+            XCTAssertTrue(editor.isEditing)
+            XCTAssertEqual(oracle.messages.map(\.content), ["Winner"])
+            oracle.renameSession(id: chat.id, newName: "Renamed after conflict")
+            await oracle.drainTrackedAutosaves(for: workspace.id)
+            await oracle.loadChatSession(from: url)
+            XCTAssertEqual(oracle.currentSession?.name, "Renamed after conflict")
+            XCTAssertEqual(oracle.messages.map(\.id), winner.messages.map(\.id))
+            XCTAssertEqual(oracle.messages.map(\.content), ["Winner"])
+            let drafts = oracle.ephemeralState.unmatchedEditors(in: chat.id, rows: oracle.messages)
+            XCTAssertEqual(drafts.map(\.text), ["Rejected"])
+            drafts.first?.cancel()
+            XCTAssertTrue(oracle.ephemeralState.unmatchedEditors(in: chat.id, rows: oracle.messages).isEmpty)
+        }
+    }
+
+    func testSourceReservationExcludesSecondForkAndDeleteUntilReleased() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let ids = oracle.sessions.map(\.id)
+            var attempts = 0
+            oracle.beforeEditPublicationForTesting = {
+                attempts += 1
+                guard attempts == 1 else { throw CancellationError() }
+                let overlap = await oracle.editAndResendMessage(messageId: chat.messages[2].id, newContent: "Second", in: chat.id)
+                XCTAssertFalse(overlap)
+                await oracle.removeMessage(chat.messages[1].id, from: chat.id)
+                XCTAssertEqual(oracle.messages.map(\.id), chat.messages.map(\.id))
+                throw CancellationError()
+            }
+            let accepted = await oracle.editAndResendMessage(messageId: chat.messages[2].id, newContent: "First", in: chat.id)
+            XCTAssertFalse(accepted)
+            XCTAssertEqual(attempts, 1)
+            XCTAssertEqual(oracle.sessions.map(\.id), ids)
+            try await self.assertOriginalChat(oracle, chat, url)
+            await oracle.removeMessage(chat.messages[1].id, from: chat.id)
+            await oracle.drainTrackedAutosaves(for: try XCTUnwrap(chat.workspaceID))
+            let disk = try await oracle.chatData.loadChatSession(from: url)
+            XCTAssertEqual(disk.messages.map(\.rawText), ["Original", "Follow-up", "Last answer"])
+        }
+    }
+
+    func testTrailingEditProtectsPreparedHistoryUntilDispatch() async throws {
+        try await withEditableChat { oracle, chat, url in
+            await oracle.removeMessage(chat.messages[3].id, from: chat.id)
+            await oracle.drainTrackedAutosaves(for: try XCTUnwrap(chat.workspaceID))
+            let staged = self.expectation(description: "Trailing edit ready to rename")
+            let release = DispatchSemaphore(value: 0)
+            await oracle.chatData.setBeforeEditRenameForTesting {
+                staged.fulfill()
+                XCTAssertEqual(release.wait(timeout: .now() + 10), .success)
+            }
+            oracle.setOraclePostPackagingTransportOverrideForTesting { message, _ in
+                XCTAssertTrue(message.conversationMessages.contains { $0.content.contains("First answer") })
+                return (UUID(), AsyncThrowingStream { response in
+                    response.yield(.init(text: "Reply", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+                    response.finish()
+                })
+            }
+            let submit = Task { await oracle.editAndResendMessage(messageId: chat.messages[2].id, newContent: "Replacement", in: chat.id) }
+            await self.fulfillment(of: [staged], timeout: 5)
+            await oracle.removeMessage(chat.messages[1].id, from: chat.id)
+            XCTAssertEqual(oracle.messages.map(\.content), ["Original", "First answer", "Follow-up"])
+            release.signal()
+            let accepted = await submit.value
+            await oracle.chatData.setBeforeEditRenameForTesting(nil)
+            XCTAssertTrue(accepted)
+            if let query = oracle.activeQueryId(for: chat.id) { try await oracle.waitForOracleTurnFinalization(query) }
+            await oracle.loadChatSession(from: url)
+            XCTAssertEqual(oracle.messages.map(\.content), ["Original", "First answer", "Replacement", "Reply"])
+        }
+    }
+
+    func testDeferredAutosaveCannotOverwriteCompetingTranscript() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let workspace = try XCTUnwrap(oracle.workspaceManager.activeWorkspace)
+            var winner = chat
+            winner.messages = [StoredMessage(isUser: true, rawText: "Competing writer", sequenceIndex: 0)]
+            var replay: Bool?
+            oracle.beforeEditPublicationForTesting = {
+                oracle.autosaveChatHistory(for: chat.id, force: true) { replay = $0 }
+                _ = try await oracle.chatData.saveChatSession(winner, for: workspace)
+            }
+            let accepted = await oracle.editAndResendMessage(messageId: chat.messages[0].id, newContent: "Rejected", in: chat.id)
+            XCTAssertFalse(accepted)
+            await oracle.drainTrackedAutosaves(for: workspace.id)
+            XCTAssertEqual(replay, false)
+            let disk = try await oracle.chatData.loadChatSession(from: url)
+            XCTAssertEqual(disk.messages.map(\.rawText), ["Competing writer"])
+            XCTAssertEqual(oracle.messages.map(\.content), ["Competing writer"])
+        }
+    }
+
+    func testNoncurrentRenameSurvivesRejectedEdit() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let other = ChatSession(workspaceID: chat.workspaceID, composeTabID: chat.composeTabID)
+            oracle.sessions.append(other)
+            let outgoingPrompt = UUID()
+            let rowID = chat.messages[0].id
+            oracle.beforeEditPublicationForTesting = {
+                oracle.promptViewModel.selectedPromptIDsForChat = [outgoingPrompt]
+                await oracle.switchToSession(other.id)
+                oracle.promptViewModel.selectedPromptIDsForChat = [UUID()]
+                oracle.renameSession(id: chat.id, newName: "Renamed in background")
+            }
+            let editor = oracle.ephemeralState.editor(for: rowID, in: chat.id)
+            editor.begin("Original")
+            editor.text = "Rejected"
+            editor.submit(oracle, messageID: rowID, sessionID: chat.id, policy: .standard)
+            await editor.submission?.value
+            XCTAssertTrue(editor.isEditing)
+            XCTAssertNil(OracleHistoryAdmission.shared.activeTurn(for: chat.id))
+            XCTAssertNil(oracle.deferredEditSaves[chat.id])
+            XCTAssertFalse(oracle.isSessionPinnedForTesting(chat.id))
+            let disk = try await oracle.chatData.loadChatSession(from: url)
+            XCTAssertEqual(disk.name, "Renamed in background")
+            XCTAssertEqual(disk.selectedPromptIDs, [outgoingPrompt])
+            XCTAssertEqual(disk.messages.map(\.id), chat.messages.map(\.id))
+            XCTAssertEqual(oracle.currentSessionID, other.id)
+            XCTAssertFalse(oracle.ephemeralState.editor(for: rowID, in: other.id).isEditing)
+            await oracle.switchToSession(chat.id)
+            let recovered = oracle.ephemeralState.editor(for: rowID, in: chat.id)
+            XCTAssertTrue(recovered.isEditing)
+            XCTAssertEqual(recovered.text, "Rejected")
+            recovered.cancel()
+            XCTAssertFalse(oracle.ephemeralState.editor(for: rowID, in: chat.id).isEditing)
+        }
+    }
+
+    func testWorkspaceSwitchAfterEditCommitDoesNotDispatch() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let source = oracle.workspaceManager.activeWorkspace
+            let destination = WorkspaceModel(name: "Destination", repoPaths: [])
+            oracle.workspaceManager.workspaces.append(destination)
+            defer { oracle.workspaceManager.activeWorkspace = source }
+            oracle.afterEditCommitForTesting = { oracle.workspaceManager.activeWorkspace = destination }
+            let accepted = await oracle.editAndResendMessage(messageId: chat.messages[0].id, newContent: "Committed", in: chat.id)
+            XCTAssertTrue(accepted)
+            XCTAssertEqual(oracle.workspaceManager.activeWorkspaceID, destination.id)
+            XCTAssertNil(oracle.activeQueryId(for: chat.id))
+            XCTAssertNil(OracleHistoryAdmission.shared.activeTurn(for: chat.id))
+            let disk = try await oracle.chatData.loadChatSession(from: url)
+            XCTAssertEqual(disk.messages.map(\.rawText), ["Committed"])
+        }
+    }
+
+    func testMiddleEditRefusesUnavailableSavedModelBeforeFork() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let index = try XCTUnwrap(oracle.sessions.firstIndex { $0.id == chat.id })
+            let ids = oracle.sessions.map(\.id)
+            oracle.sessions[index].preferredAIModel = AIModel.claude4Sonnet.rawValue
+            XCTAssertFalse(oracle.promptViewModel.isModelAvailable(.claude4Sonnet))
+            XCTAssertTrue(oracle.promptViewModel.isModelAvailable(oracle.promptViewModel.preferredAIModel))
+            let accepted = await oracle.editAndResendMessage(messageId: chat.messages[2].id, newContent: "Edited", in: chat.id)
+            XCTAssertFalse(accepted)
+            XCTAssertEqual(oracle.sessions.map(\.id), ids)
+            XCTAssertEqual(oracle.currentSessionID, chat.id)
+            try await self.assertOriginalChat(oracle, chat, url)
+        }
+    }
+
+    func testRenameDuringEditPreservesNameAndOriginalTranscript() async throws {
+        try await withEditableChat { oracle, chat, url in
+            oracle.beforeEditPublicationForTesting = { oracle.renameSession(id: chat.id, newName: "Renamed") }
+            let accepted = await oracle.editAndResendMessage(messageId: chat.messages[0].id, newContent: "Edited", in: chat.id)
+            XCTAssertFalse(accepted)
+            await oracle.drainTrackedAutosaves(for: try XCTUnwrap(chat.workspaceID))
+            try await self.assertOriginalChat(oracle, chat, url)
+            let persisted = try await oracle.chatData.loadChatSession(from: url)
+            XCTAssertEqual(persisted.name, "Renamed")
+            XCTAssertEqual(oracle.currentSession?.name, "Renamed")
+        }
+    }
+
+    func testWorkspaceSwitchAtPublicationRejectsEditBeforeTransport() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let original = try XCTUnwrap(oracle.workspaceManager.activeWorkspace)
+            var destination = WorkspaceModel(name: "Other", repoPaths: [])
+            var otherTab = ComposeTabState(id: UUID())
+            otherTab.selection = StoredSelection(selectedPaths: ["/other/Destination.swift"])
+            destination.composeTabs = [otherTab]
+            destination.activeComposeTabID = otherTab.id
+            oracle.workspaceManager.workspaces.append(destination)
+            let sourcePrompt = UUID()
+            let destinationPrompt = UUID()
+            oracle.promptViewModel.updateComposeTabSelectionPresentation(StoredSelection(selectedPaths: [url.path]), forTabID: try XCTUnwrap(chat.composeTabID))
+            oracle.promptViewModel.selectedPromptIDsForChat = [sourcePrompt]
+            oracle.beforeEditPublicationForTesting = {
+                oracle.workspaceManager.activeWorkspace = destination
+                oracle.promptViewModel.loadComposeTabsFromWorkspace(destination)
+                oracle.promptViewModel.selectedPromptIDsForChat = [destinationPrompt]
+            }
+            defer { oracle.workspaceManager.activeWorkspace = original }
+            let accepted = await oracle.editAndResendMessage(messageId: chat.messages[0].id, newContent: "Edited", in: chat.id)
+            XCTAssertFalse(accepted)
+            XCTAssertEqual(oracle.promptViewModel.selectedPromptIDsForChat, [destinationPrompt])
+            let persisted = try await oracle.chatData.loadChatSession(from: url)
+            XCTAssertEqual(persisted.messages.map(\.id), chat.messages.map(\.id))
+            XCTAssertFalse(persisted.selectedPromptIDs.contains(destinationPrompt))
+            XCTAssertFalse(persisted.selectedFilePaths.contains("/other/Destination.swift"))
+        }
+    }
+
+    func testPinnedEditCannotTargetFocusedChatWithSharedMessageIDs() async throws {
+        try await withEditableChat { oracle, chat, url in
+            oracle.pinSession(chat.id)
+            defer { oracle.unpinSession(chat.id) }
+            let other = ChatSession(workspaceID: chat.workspaceID, composeTabID: chat.composeTabID, messages: chat.messages)
+            oracle.sessions.append(other)
+            await oracle.switchToSession(other.id)
+            let accepted = await oracle.editAndResendMessage(messageId: chat.messages[2].id, newContent: "Edited", in: chat.id)
+            XCTAssertFalse(accepted)
+            XCTAssertEqual(oracle.currentSessionID, other.id)
+            XCTAssertEqual(oracle.messages.map(\.content), chat.messages.map(\.rawText))
+            XCTAssertEqual(oracle.messagesSnapshot(for: chat.id).map(\.id), chat.messages.map(\.id))
+            let persisted = try await oracle.chatData.loadChatSession(from: url)
+            XCTAssertEqual(persisted.messages.map(\.id), chat.messages.map(\.id))
+        }
+    }
+
+    func testForkOutgoingSelectionCannotOverwriteNewerSource() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let workspace = try XCTUnwrap(oracle.workspaceManager.activeWorkspace)
+            var winner = chat
+            winner.name = "Other window"
+            winner.messages = [chat.messages[0], StoredMessage(isUser: false, rawText: "Newer original", sequenceIndex: 1)]
+            oracle.beforeEditPublicationForTesting = {
+                oracle.promptViewModel.selectedPromptIDsForChat = [UUID()]
+                _ = try await oracle.chatData.saveChatSession(winner, for: workspace)
+            }
+            oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in
+                (UUID(), AsyncThrowingStream { response in
+                    response.yield(.init(text: "Fork reply", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+                    response.finish()
+                })
+            }
+            // The original is still actionable in another popover after the fork takes focus.
+            oracle.pinSession(chat.id)
+            let conflict = TestReleaseFence(name: "Outgoing source save lost the file revision")
+            oracle.beforeDeferredEditReconciliationForTesting = { await conflict.enterAndWait() }
+            var returned = false
+            let submit = Task { @MainActor in
+                defer { returned = true }
+                return await oracle.editAndResendMessage(messageId: chat.messages[2].id, newContent: "Edited", in: chat.id)
+            }
+            await conflict.waitUntilEntered()
+            XCTAssertFalse(returned)
+            XCTAssertNotNil(OracleHistoryAdmission.shared.activeTurn(for: chat.id)?.edit)
+            XCTAssertNotEqual(oracle.currentSessionID, chat.id)
+            await oracle.removeMessage(chat.messages[1].id, from: chat.id)
+            XCTAssertEqual(oracle.messagesSnapshot(for: chat.id).map(\.id), chat.messages.map(\.id))
+            var competingSave: Bool?
+            oracle.autosaveChatHistory(for: chat.id, force: true) { competingSave = $0 }
+            oracle.renameSession(id: chat.id, newName: "Stale rename")
+            let queued = oracle.scheduleTrackedAutosave(for: chat) { XCTFail("Stale snapshot scheduled during reconciliation") }
+            XCTAssertFalse(queued)
+            XCTAssertEqual(competingSave, false)
+            XCTAssertEqual(oracle.sessions.first { $0.id == chat.id }?.name, chat.name)
+            conflict.release()
+            let accepted = await submit.value
+            oracle.beforeDeferredEditReconciliationForTesting = nil
+            XCTAssertTrue(accepted)
+            XCTAssertNil(OracleHistoryAdmission.shared.activeTurn(for: chat.id))
+            XCTAssertNil(oracle.deferredEditSaves[chat.id])
+            XCTAssertTrue(oracle.isSessionPinnedForTesting(chat.id))
+            oracle.unpinSession(chat.id)
+            XCTAssertFalse(oracle.isSessionPinnedForTesting(chat.id))
+            let fork = try XCTUnwrap(oracle.currentSessionID)
+            XCTAssertNotEqual(fork, chat.id)
+            if let query = oracle.activeQueryId(for: fork) { try await oracle.waitForOracleTurnFinalization(query) }
+            await oracle.drainTrackedAutosaves(for: workspace.id)
+            XCTAssertEqual(oracle.messages.map(\.content), ["Original", "First answer", "Edited", "Fork reply"])
+            XCTAssertEqual(oracle.sessionIDByMessageId[chat.messages[0].id], fork)
+            XCTAssertEqual(oracle.sessionIDByMessageId[chat.messages[1].id], fork)
+            XCTAssertEqual(oracle.messagesSnapshot(for: chat.id).map(\.id), winner.messages.map(\.id))
+            await oracle.loadChatSession(from: url)
+            XCTAssertEqual(oracle.currentSession?.name, winner.name)
+            XCTAssertEqual(oracle.messages.map(\.content), ["Original", "Newer original"])
+            XCTAssertEqual(oracle.currentSession?.selectedPromptIDs, winner.selectedPromptIDs)
+            await oracle.removeMessage(winner.messages[1].id, from: chat.id)
+            await oracle.drainTrackedAutosaves(for: workspace.id, sessionID: chat.id)
+            let afterDelete = try await oracle.chatData.loadChatSession(from: url)
+            XCTAssertEqual(afterDelete.messages.map(\.id), [winner.messages[0].id])
+        }
+    }
+
+    func testForkConflictReportsRejectedSourceRename() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let workspace = try XCTUnwrap(oracle.workspaceManager.activeWorkspace)
+            var winner = chat
+            winner.name = "Other window"
+            winner.messages = [StoredMessage(isUser: true, rawText: "Newer original")]
+            oracle.beforeEditPublicationForTesting = {
+                _ = try await oracle.chatData.saveChatSession(winner, for: workspace)
+                oracle.renameSession(id: chat.id, newName: "Local name")
+            }
+            let accepted = await oracle.editAndResendMessage(messageId: chat.messages[2].id, newContent: "Edited", in: chat.id)
+            XCTAssertFalse(accepted)
+            await oracle.drainTrackedAutosaves(for: workspace.id)
+            XCTAssertTrue(oracle.sessionOperationError?.contains("Local name") == true)
+            XCTAssertEqual(oracle.currentSession?.name, winner.name)
+            let persisted = try await oracle.chatData.loadChatSession(from: url)
+            XCTAssertEqual(persisted.name, winner.name)
+            XCTAssertEqual(persisted.messages, winner.messages)
+        }
+    }
+
+    func testGeneratedAnswerDoesNotExposeOrSubmitRetainedEdit() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let row = chat.messages[0]
+            let editor = oracle.ephemeralState.editor(for: row.id, in: chat.id)
+            editor.begin(row.rawText)
+            editor.text = "Private draft"
+            let reopened = oracle.ephemeralState.editor(for: row.id, in: chat.id)
+            let policy = AgentOraclePillLogic.transcriptActionPolicy(for: .generatedAnswerReadOnly)
+            XCTAssertFalse(reopened.isVisible(in: policy))
+            reopened.submit(oracle, messageID: row.id, sessionID: chat.id, policy: policy)
+            XCTAssertNil(reopened.submission)
+            XCTAssertTrue(editor.isVisible(in: .standard))
+            XCTAssertEqual(editor.text, "Private draft")
+            try await self.assertOriginalChat(oracle, chat, url)
+        }
+    }
+
+    func testMiddleEditConfirmsForkAndPreservesPinnedSource() async throws {
+        try await withEditableChat { oracle, chat, url in
+            oracle.pinSession(chat.id)
+            defer { oracle.unpinSession(chat.id) }
+            let ids = oracle.sessions.map(\.id)
+            let editor = oracle.ephemeralState.editor(for: chat.messages[2].id, in: chat.id)
+            editor.begin(chat.messages[2].rawText)
+            editor.text = "Edited"
+            let staged = self.expectation(description: "Fork ready for write")
+            let fence = TestReleaseFence(name: "Hold fork before write failure")
+            oracle.beforeEditPublicationForTesting = {
+                staged.fulfill()
+                await fence.enterAndWait()
+                throw CocoaError(.fileWriteOutOfSpace)
+            }
+            editor.submit(oracle, messageID: chat.messages[2].id, sessionID: chat.id, policy: .standard)
+            await self.fulfillment(of: [staged], timeout: 5)
+            editor.begin("Do not reset draft")
+            XCTAssertEqual(oracle.sessions.map(\.id), ids)
+            fence.release()
+            await editor.submission?.value
+            XCTAssertTrue(editor.isEditing)
+            XCTAssertEqual(editor.text, "Edited")
+            XCTAssertEqual(oracle.sessions.map(\.id), ids)
+            XCTAssertEqual(oracle.currentSessionID, chat.id)
+            try await self.assertOriginalChat(oracle, chat, url)
+            oracle.beforeEditPublicationForTesting = nil
+            oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in
+                (UUID(), AsyncThrowingStream { response in
+                    response.yield(.init(text: "New answer", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+                    response.finish()
+                })
+            }
+            editor.submit(oracle, messageID: chat.messages[2].id, sessionID: chat.id, policy: .standard)
+            await editor.submission?.value
+            XCTAssertFalse(editor.isEditing)
+            XCTAssertEqual(oracle.sessions.count, ids.count + 1)
+            let fork = try XCTUnwrap(oracle.currentSessionID)
+            XCTAssertNotEqual(fork, chat.id)
+            if let query = oracle.activeQueryId(for: fork) { try await oracle.waitForOracleTurnFinalization(query) }
+            XCTAssertEqual(oracle.messages.map(\.content), ["Original", "First answer", "Edited", "New answer"])
+            XCTAssertEqual(oracle.messagesSnapshot(for: chat.id).map(\.id), chat.messages.map(\.id))
+            let persisted = try await oracle.chatData.loadChatSession(from: url)
+            XCTAssertEqual(persisted.messages.map(\.id), chat.messages.map(\.id))
+        }
+    }
+
+    func testAcceptedEditPersistsReplacementBeforeAnswer() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let (stream, response) = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+            defer { response.finish() }
+            oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in (UUID(), stream) }
+            oracle.autosaveChatHistory(for: chat.id, force: true)
+            var competingSave: Bool?
+            oracle.beforeEditPublicationForTesting = {
+                oracle.autosaveChatHistory(for: chat.id, force: true) { competingSave = $0 }
+            }
+            let accepted = await oracle.editAndResendMessage(messageId: chat.messages[0].id, newContent: "Edited", in: chat.id)
+            XCTAssertTrue(accepted)
+            let query = try XCTUnwrap(oracle.activeQueryId(for: chat.id))
+            await oracle.drainTrackedAutosaves(for: try XCTUnwrap(chat.workspaceID))
+            XCTAssertEqual(competingSave, true)
+            let pending = try await oracle.chatData.loadChatSession(from: url)
+            XCTAssertEqual(pending.messages.map(\.rawText), ["Edited"])
+            XCTAssertEqual(pending.messages.first?.allowedFilePaths, ["Source.swift"])
+            XCTAssertEqual(pending.messages.first?.fileAttachments, chat.messages[0].fileAttachments)
+            XCTAssertEqual(oracle.messages.first?.fileAttachments, chat.messages[0].fileAttachments)
+            XCTAssertEqual(oracle.messages.map(\.content), ["Edited", ""])
+            XCTAssertTrue(chat.messages.allSatisfy { oracle.sessionIDByMessageId[$0.id] == nil })
+            response.yield(.init(text: "New answer", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+            response.finish()
+            try await oracle.waitForOracleTurnFinalization(query)
+            let saved = try await oracle.chatData.loadChatSession(from: url)
+            XCTAssertEqual(oracle.messages.map(\.content), ["Edited", "New answer"])
+            XCTAssertEqual(saved.messages.map(\.rawText), ["Edited", "New answer"])
+            await oracle.loadChatSession(from: url)
+            XCTAssertEqual(oracle.messages.map(\.content), ["Edited", "New answer"])
+            XCTAssertEqual(oracle.messages.first?.allowedFilePaths, ["Source.swift"])
+            XCTAssertEqual(oracle.messages.first?.fileAttachments, chat.messages[0].fileAttachments)
+        }
+    }
+
+    private func assertOriginalChat(_ oracle: OracleViewModel, _ chat: ChatSession, _ url: URL) async throws {
+        XCTAssertNil(OracleHistoryAdmission.shared.activeTurn(for: chat.id))
+        XCTAssertEqual(oracle.messages.map(\.id), chat.messages.map(\.id))
+        XCTAssertEqual(oracle.messages.map(\.content), chat.messages.map(\.rawText))
+        XCTAssertTrue(chat.messages.allSatisfy { oracle.sessionIDByMessageId[$0.id] == chat.id })
+        let saved = try await oracle.chatData.loadChatSession(from: url)
+        XCTAssertEqual(saved.messages.map(\.id), chat.messages.map(\.id))
+        XCTAssertEqual(saved.messages.map(\.rawText), chat.messages.map(\.rawText))
+    }
+
+    private func withEditableChat(_ body: (OracleViewModel, ChatSession, URL) async throws -> Void) async throws {
+        try await withCatalogFixture { composition, workspace, tab in
+            let oracle = composition.oracleViewModel
+            oracle.disableActiveComposeTabChangedListenerForTesting()
+            composition.apiSettingsViewModel.openAIApiKey = "test-key"
+            composition.apiSettingsViewModel.isOpenAIKeyValid = true
+            oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in
+                XCTFail("Rejected edit reached transport")
+                throw CancellationError()
+            }
+            defer {
+                oracle.beforeEditPublicationForTesting = nil
+                oracle.afterEditCommitForTesting = nil
+                oracle.beforeDeferredEditReconciliationForTesting = nil
+                oracle.setOraclePostPackagingTransportOverrideForTesting(nil)
+            }
+            let preview = AIChatFileAttachment(thumbnailData: Data([1, 2, 3]), fileName: "preview.jpg")
+            let rows = ["Original", "First answer", "Follow-up", "Last answer"].enumerated().map { index, text in
+                StoredMessage(
+                    isUser: index.isMultiple(of: 2), rawText: text, sequenceIndex: index,
+                    allowedFilePaths: index == 0 ? ["Source.swift"] : nil, fileAttachments: index == 0 ? [preview] : nil
+                )
+            }
+            let chat = ChatSession(
+                workspaceID: workspace.id, composeTabID: tab.id, messages: rows,
+                preferredAIModel: AIModel.gpt54.rawValue, selectedChatPresetID: ChatPreset.BuiltIn.manual.id
+            )
+            let url = try await oracle.chatData.saveChatSession(chat, for: workspace)
+            await oracle.loadChatSession(from: url)
+            XCTAssertEqual(oracle.currentSessionID, chat.id)
+            try await body(oracle, chat, url)
+        }
+    }
+
     private func withCatalogFixture(
         _ body: (WindowStateComposition, WorkspaceModel, ComposeTabState) async throws -> Void
     ) async throws {

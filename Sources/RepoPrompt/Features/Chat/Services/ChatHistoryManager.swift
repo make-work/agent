@@ -386,12 +386,19 @@ actor ChatDataService {
 
     // MARK: - Public API
 
-    /// Encode off the main actor and outside the commit queue. The final rename shares the
-    /// legacy save/delete queue and the admitting actor turn, so a stale writer cannot
-    /// publish a queued response after Stop or switch to a new writer with the same ID.
+    #if DEBUG
+        private var beforeEditRenameForTesting: (@Sendable () -> Void)?
+        func setBeforeEditRenameForTesting(_ hook: (@Sendable () -> Void)?) {
+            beforeEditRenameForTesting = hook
+        }
+    #endif
+
+    /// Stage on the storage actor, then serialize the identity check and rename with legacy writers.
     func saveOracleSession(
         _ session: ChatSession,
         for workspace: WorkspaceModel,
+        matching original: ChatSession? = nil,
+        editPermit: OracleHistoryAdmission.EditPermit? = nil,
         requireCurrent: @MainActor @Sendable () async throws -> Void,
         requireHistory: @MainActor @Sendable () throws -> Void = {}
     ) async throws -> ChatSession {
@@ -409,10 +416,16 @@ actor ChatDataService {
             // decoding, then compare again under the queue when installing this version.
             expectedFileNumber = try Self.fileNumber(destination)
             let prior = try Self.loadChatSessionStubFromDisk(from: destination)
-            guard prior.id == session.id, prior.savedAt == session.savedAt,
-                  prior.workspaceID == nil || prior.workspaceID == workspace.id
-            else {
+            guard prior.id == session.id, prior.workspaceID == nil || prior.workspaceID == workspace.id else {
                 throw ChatToolError.invalidParams("Oracle conversation changed during execution")
+            }
+            if prior.savedAt != session.savedAt {
+                // Legacy autosaves timestamp their disk copy independently of the displayed session.
+                guard var expected = original else { throw ChatToolError.invalidParams("Oracle conversation changed during execution") }
+                expected.savedAt = prior.savedAt
+                guard try await loadChatSession(from: destination) == expected else {
+                    throw ChatToolError.invalidParams("Oracle conversation changed during execution")
+                }
             }
         } else { expectedFileNumber = nil }
 
@@ -421,7 +434,30 @@ actor ChatDataService {
         copy.fileURL = destination
         defer { try? FileManager.default.removeItem(at: staged) }
         try JSONEncoder().encode(copy).write(to: staged, options: .withoutOverwriting)
-        try await Self.publishOracleSession(staged, to: destination, location: location, replacing: expectedFileNumber, requireCurrent: requireCurrent, requireHistory: requireHistory)
+        // Let prior writes drain before validating UI ownership. Only storage waits on the queue.
+        await withCheckedContinuation { continuation in
+            Self.fileSaveQueue.async { continuation.resume() }
+        }
+        try await requireCurrent()
+        try await requireHistory()
+        try Task.checkCancellation()
+        try Self.fileSaveQueue.sync {
+            try location.validate(folder: "Chats", filename: destination.lastPathComponent)
+            try AppProfileLocations.current.validateMetadataFile(destination)
+            if let expectedFileNumber, try Self.fileNumber(destination) != expectedFileNumber {
+                throw ChatToolError.invalidParams("Oracle conversation changed during execution")
+            }
+            #if DEBUG
+                if editPermit != nil { beforeEditRenameForTesting?() }
+            #endif
+            try Task.checkCancellation()
+            try editPermit?.claim()
+            if expectedFileNumber != nil {
+                _ = try FileManager.default.replaceItemAt(destination, withItemAt: staged)
+            } else {
+                try FileManager.default.moveItem(at: staged, to: destination)
+            }
+        }
         return copy
     }
 
@@ -430,30 +466,6 @@ actor ChatDataService {
             throw ChatToolError.invalidParams("Cannot verify Oracle history file identity")
         }
         return number
-    }
-
-    @MainActor
-    private static func publishOracleSession(
-        _ staged: URL,
-        to destination: URL,
-        location: WorkspaceSessionLocation,
-        replacing number: NSNumber?,
-        requireCurrent: @MainActor @Sendable () async throws -> Void,
-        requireHistory: @MainActor @Sendable () throws -> Void
-    ) async throws {
-        try await requireCurrent()
-        try Task.checkCancellation()
-        try requireHistory()
-        try fileSaveQueue.sync {
-            try location.validate(folder: "Chats", filename: destination.lastPathComponent)
-            try AppProfileLocations.current.validateMetadataFile(destination)
-            if let number {
-                guard try fileNumber(destination) == number else { throw ChatToolError.invalidParams("Oracle conversation changed during execution") }
-                _ = try FileManager.default.replaceItemAt(destination, withItemAt: staged)
-            } else {
-                try FileManager.default.moveItem(at: staged, to: destination)
-            }
-        }
     }
 
     /// Save a ChatSession for a given workspace, returning the file URL on success.

@@ -241,6 +241,12 @@ class OracleViewModel: ObservableObject {
     }
 
     var autosaveTasksByWorkspaceID: [UUID: [UUID: TrackedAutosave]] = [:]
+    struct DeferredEditSave {
+        var controls: ChatSession?
+        var completions: [((Bool) -> Void)?] = []
+    }
+
+    var deferredEditSaves: [UUID: DeferredEditSave] = [:]
     var physicalOracleWork: [UUID: PhysicalOracleWork] = [:]
 
     /// Store Combine cancellables
@@ -803,6 +809,9 @@ class OracleViewModel: ObservableObject {
             stream: AsyncThrowingStream<ChatStreamOutput, Error>
         )
 
+        var beforeEditPublicationForTesting: (@MainActor () async throws -> Void)?
+        var afterEditCommitForTesting: (@MainActor () async -> Void)?
+        var beforeDeferredEditReconciliationForTesting: (@MainActor () async -> Void)?
         var oracleImageThumbnailsForTesting: (@MainActor ([OracleAttachment]) async throws -> [AIChatFileAttachment])?
 
         var oracleReviewPackagingTraceObserverForTesting:

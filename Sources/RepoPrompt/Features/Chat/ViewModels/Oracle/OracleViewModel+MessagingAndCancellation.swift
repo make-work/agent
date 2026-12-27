@@ -51,6 +51,10 @@ extension OracleViewModel {
             guard await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil,
                   !Task.isCancelled, stillDisplayed(), messageStore[sessionID]?.last?.id == messageId else { return }
         }
+        guard OracleHistoryAdmission.shared.activeTurn(for: sessionID)?.edit == nil else {
+            setSessionOperationError("Wait for the edit to finish before deleting a message.")
+            return
+        }
         withSessionMessages(sessionID) { msgs in
             msgs.removeAll { $0.id == messageId }
         }
@@ -65,59 +69,145 @@ extension OracleViewModel {
         autosaveChatHistory(for: sessionID)
     }
 
-    /// Edits a user message and resends the conversation from that point.
-    /// If the message being edited is not the last user message, forks the chat.
-    @MainActor
-    func editAndResendMessage(messageId: UUID, newContent: String) async {
-        guard !newContent.isEmpty else { return }
-        guard let session = currentSession,
-              await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: session.id) == nil else { return }
-        let liveMessages = messageStore[session.id] ?? messages
+    struct CommittedEdit {
+        let prompt: AIMessage
+        let rowID: UUID
+        let generation: Int
+        let selectedPaths: [String]
+    }
 
-        // Find the message to edit
-        guard let messageIndex = liveMessages.firstIndex(where: { $0.id == messageId }) else {
-            print("Error: Could not find message to edit")
-            return
+    func isCurrentEditTarget(_ sessionID: UUID, generation: Int) -> Bool {
+        guard let session = currentSession, session.id == sessionID else { return false }
+        return !Task.isCancelled && sessionSwitchGeneration == generation && sessionSwitchInProgressID == nil
+            && workspaceManager.activeWorkspaceID == session.workspaceID && promptViewModel.activeComposeTabID == session.composeTabID
+    }
+
+    @discardableResult
+    func editAndResendMessage(messageId: UUID, newContent: String, in sessionID: UUID) async -> Bool {
+        let generation = sessionSwitchGeneration
+        guard !newContent.isEmpty, await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil,
+              isCurrentEditTarget(sessionID, generation: generation), let rows = messageStore[sessionID],
+              let index = rows.firstIndex(where: { $0.id == messageId && $0.isUser }) else { return false }
+        guard let workspace = workspaceManager.activeWorkspace else { return false }
+        await drainTrackedAutosaves(for: workspace.id, sessionID: sessionID)
+        guard isCurrentEditTarget(sessionID, generation: generation), let source = currentSession,
+              source.workspaceID == workspace.id, messageStore[sessionID] == rows else { return false }
+
+        // A middle edit has no visible fork until the complete edited transcript is durable.
+        let forks = index > 0 && index < rows.count - 1
+        var target = forks ? makeFork(of: source) : source
+        if !forks {
+            target.selectedPromptIDs = Array(promptViewModel.selectedPromptIDsForChat)
+            target.preferredAIModel = promptViewModel.preferredModel
+            target.selectedChatPresetID = promptViewModel.selectedChatPresetID
         }
-
-        let messageToEdit = liveMessages[messageIndex]
-        guard messageToEdit.isUser else {
-            print("Error: Can only edit user messages")
-            return
+        let preset = target.selectedChatPresetID.map { PromptViewModel.resolvedWorkspaceChatPreset(for: $0) } ?? promptViewModel.currentChatPreset()
+        let preferred = target.preferredAIModel ?? promptViewModel.currentAgentModelsProfile().preferredComposeModelRaw ?? ""
+        let model = promptViewModel.modelFromChatPreset(preset) ?? AIModel.fromModelName(preferred) ?? .claude4Sonnet
+        guard promptViewModel.isModelAvailable(model) else {
+            setSessionOperationError("The selected model is unavailable. Check its provider settings before editing.")
+            return false
         }
-
-        // Check if there are messages after this one
-        let hasSubsequentMessages = messageIndex < liveMessages.count - 1
-        // A fork has its own conversation. An in-place edit needs this transcript to be idle.
-        if !hasSubsequentMessages || messageIndex == 0 {
-            guard OracleHistoryAdmission.shared.activeTurn(for: session.id) == nil else { return }
+        let admission = OracleHistoryAdmission.shared
+        guard let sourceTurn = try? beginPhysicalOracleTurn(sessionID: sessionID, workspaceID: workspace.id) else { return false }
+        defer { if forks { admission.finishTurn(sourceTurn) } }
+        let destination = forks ? (try? beginPhysicalOracleTurn(sessionID: target.id, workspaceID: workspace.id)) : sourceTurn
+        guard let turn = destination else { return false }
+        let permit = OracleHistoryAdmission.EditPermit()
+        admission.setEditPermit(permit, for: sourceTurn)
+        if forks { admission.setEditPermit(permit, for: turn) }
+        var dispatched = false
+        defer {
+            if dispatched { admission.setEditPermit(nil, for: turn) }
+            else { admission.finishTurn(turn) }
         }
-
-        if hasSubsequentMessages {
-            if messageIndex == 0 {
-                // If editing the first message, just remove it and all subsequent messages
-                // No need to fork - we're essentially restarting the chat
-                let removedIds = messageStore[session.id]?.map(\.id) ?? []
-                withSessionMessages(session.id) { $0.removeAll() }
-                for id in removedIds {
-                    sessionIDByMessageId.removeValue(forKey: id)
-                }
-            } else {
-                // Fork to the message BEFORE the one we're editing
-                // This way the forked chat will end right before the message we want to replace
-                let previousMessageId = liveMessages[messageIndex - 1].id
-                await forkChatSession(from: previousMessageId)
+        let old = rows[index]
+        let edited = AIChatMessage(
+            content: newContent, isUser: true, sequenceIndex: old.sequenceIndex,
+            allowedFilePaths: old.allowedFilePaths, fileAttachments: old.fileAttachments
+        )
+        let replacement = Array(rows.prefix(index)) + [edited]
+        target.messages = replacement.map(Self.storedMessage)
+        target.messageCount = nil
+        target.selectedFilePaths = promptViewModel.fileManager.selectedFiles.map(\.fullPath)
+        // Keep the source pinned and reserved until its outgoing save has either committed or reconciled.
+        pinSession(sessionID)
+        defer { unpinSession(sessionID) }
+        deferredEditSaves[sessionID] = DeferredEditSave()
+        var committed: (session: ChatSession, prompt: AIMessage)?
+        setSessionOperationError(nil)
+        do {
+            let prompt = try await promptViewModel.packagePrompt(
+                conversation: replacement.map { ConversationEntry(role: $0.isUser ? .user : .assistant, content: $0.content) },
+                overrideModel: model, overrideChatPreset: preset
+            )
+            guard isCurrentEditTarget(sessionID, generation: generation), currentSession == source else { throw CancellationError() }
+            let proposed = target
+            let saved = try await withTaskCancellationHandler {
+                try await saveEdit(
+                    proposed, replacing: source, rows: rows, replacement: replacement, workspace: workspace,
+                    turn: turn, permit: permit, generation: generation, model: model
+                )
+            } onCancel: { permit.revoke() }
+            committed = (saved, prompt)
+            #if DEBUG
+                await afterEditCommitForTesting?()
+            #endif
+            if forks, workspaceManager.activeWorkspaceID == workspace.id {
+                try admission.requirePublication(sourceTurn)
+                try admission.requirePublication(turn)
+                if !sessions.contains(where: { $0.id == saved.id }) { sessions.append(saved) }
+                if isCurrentEditTarget(sessionID, generation: generation) { await switchToSession(saved.id) }
             }
-        } else {
-            // Just editing the last message - remove it so we can replace it
-            withSessionMessages(session.id) { msgs in
-                msgs.removeAll { $0.id == messageId }
-            }
-            sessionIDByMessageId.removeValue(forKey: messageId)
+        } catch {
+            if !(error is CancellationError), sessionOperationError == nil { setSessionOperationError(error.asFriendlyString()) }
         }
+        if committed == nil, await reconcileEditConflict(base: source, rows: rows, workspace: workspace) {
+            deferredEditSaves.removeValue(forKey: sessionID)?.completions.forEach { $0?(false) }
+        } else if let pending = deferredEditSaves.removeValue(forKey: sessionID), !pending.completions.isEmpty {
+            let base = forks ? source : (committed?.session ?? source)
+            autosaveChatHistory(for: sessionID, force: true, matching: base, controls: pending.controls) { saved in
+                pending.completions.forEach { $0?(saved) }
+            }
+            await drainTrackedAutosaves(for: workspace.id, sessionID: sessionID)
+        }
+        guard let (saved, prompt) = committed else { return false }
+        // A durable edit remains successful even if generation can no longer start.
+        guard workspaceManager.activeWorkspaceID == workspace.id, (try? admission.requirePublication(sourceTurn)) != nil,
+              (try? admission.requirePublication(turn)) != nil else { return true }
+        let edit = CommittedEdit(prompt: prompt, rowID: edited.id, generation: generation + (forks ? 1 : 0), selectedPaths: saved.selectedFilePaths)
+        dispatched = await sendMessage(newContent, sessionID: saved.id, edit: edit, overrideModel: model, reservedTurn: turn) != nil
+        return true
+    }
 
-        // Send the edited message (this creates a new user message and gets AI response)
-        await sendMessage(newContent)
+    private func saveEdit(
+        _ target: ChatSession, replacing source: ChatSession, rows: [AIChatMessage], replacement: [AIChatMessage], workspace: WorkspaceModel,
+        turn: OracleHistoryAdmission.Turn, permit: OracleHistoryAdmission.EditPermit, generation: Int, model: AIModel
+    ) async throws -> ChatSession {
+        let id = target.id
+        let inPlace = id == source.id
+        // These subscriptions exist only while the staged write can still be revoked.
+        let focus = Publishers.Merge4(
+            $currentSessionID.removeDuplicates().dropFirst(), $sessionSwitchInProgressID.removeDuplicates().dropFirst(),
+            workspaceManager.$activeWorkspaceID.removeDuplicates().dropFirst(), promptViewModel.$activeComposeTabID.removeDuplicates().dropFirst()
+        ).sink { _ in permit.revoke() }
+        defer { focus.cancel() }
+        let saved = try await chatData.saveOracleSession(target, for: workspace, matching: inPlace ? source : nil, editPermit: permit, requireCurrent: {
+            #if DEBUG
+                try await self.beforeEditPublicationForTesting?()
+            #endif
+        }, requireHistory: {
+            try OracleHistoryAdmission.shared.requirePublication(turn)
+            guard self.isCurrentEditTarget(source.id, generation: generation), self.currentSession == source,
+                  self.messageStore[source.id] == rows, self.promptViewModel.isModelAvailable(model) else { throw CancellationError() }
+        })
+        if inPlace, let index = sessions.firstIndex(where: { $0.id == id }) {
+            var updated = saved
+            updated.name = sessions[index].name
+            sessions[index] = updated
+            installSessionMessages(replacement, for: id, shouldAffectDisplayed: currentSessionID == id)
+        }
+        return saved
     }
 
     func validatedOverrideAIMessage(
@@ -185,6 +275,7 @@ extension OracleViewModel {
     func sendMessage(
         _ newUserMessage: String,
         sessionID: UUID? = nil,
+        edit: CommittedEdit? = nil,
         overrideModel: AIModel? = nil,
         overrideChatPresetID: UUID? = nil,
         oraclePromptConfiguration: OraclePromptConfiguration? = nil,
@@ -221,7 +312,7 @@ extension OracleViewModel {
         if backgroundJob == nil, await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: targetSessionID) != nil { return nil }
         let admission = OracleHistoryAdmission.shared
         if let incumbent = admission.activeTurn(for: targetSessionID), incumbent.queryID != reservedTurn?.queryID {
-            guard incumbent.origin == .physical(ObjectIdentifier(self)), physicalOracleWork[incumbent.queryID] != nil else { return nil }
+            guard edit == nil, incumbent.origin == .physical(ObjectIdentifier(self)), physicalOracleWork[incumbent.queryID] != nil else { return nil }
             if finalizingAIResponses.contains(incumbent.queryID) || activeQueryId(for: targetSessionID) != incumbent.queryID {
                 try? await waitForOracleTurnFinalization(incumbent.queryID)
             } else {
@@ -282,29 +373,24 @@ extension OracleViewModel {
         defer {
             if !publishedQuery, reservedTurn == nil { admission.finishTurn(turn) }
         }
-        if overrideModel == nil {
-            clearMCPSessionUIState(for: targetSessionID)
+        let model = overrideModel ?? promptViewModel.modelFromCurrentChatPreset() ?? promptViewModel.preferredAIModel
+        let userId = edit?.rowID ?? UUID()
+        let selectedPaths: [String]
+        if let edit {
+            guard isCurrentEditTarget(targetSessionID, generation: edit.generation), currentSession?.workspaceID == turn.workspaceID,
+                  messageStore[targetSessionID]?.last?.id == edit.rowID, promptViewModel.isModelAvailable(model) else { return nil }
+            selectedPaths = edit.selectedPaths
+        } else {
+            selectedPaths = selectionOverride?.selectedPaths ?? promptViewModel.fileManager.selectedFiles.map(\.fullPath)
+            let userMessage = AIChatMessage(
+                id: userId, content: newUserMessage, isUser: true,
+                sequenceIndex: nextSequenceIndex(for: targetSessionID), fileAttachments: fileAttachments
+            )
+            withSessionMessages(targetSessionID) { $0.append(userMessage) }
+            registerMessage(userId, sessionID: targetSessionID)
         }
-        let userId = UUID()
-        let userMessage = AIChatMessage(
-            id: userId,
-            content: newUserMessage,
-            isUser: true,
-            sequenceIndex: nextSequenceIndex(for: targetSessionID),
-            fileAttachments: fileAttachments
-        )
-        withSessionMessages(targetSessionID) { msgs in
-            msgs.append(userMessage)
-        }
-        registerMessage(userId, sessionID: targetSessionID)
-
-        let conversation = buildConversationEntries(for: targetSessionID)
-
-        // Gather currently selected file paths
-        let selectedPaths = selectionOverride?.selectedPaths ?? promptViewModel.fileManager.selectedFiles.map(\.fullPath)
-
-        let presetModel = promptViewModel.modelFromCurrentChatPreset()
-        let model = overrideModel ?? presetModel ?? promptViewModel.preferredAIModel
+        if overrideModel == nil || edit != nil { clearMCPSessionUIState(for: targetSessionID) }
+        let conversation = edit == nil ? buildConversationEntries(for: targetSessionID) : []
 
         // Check if the selected model is actually available (provider configured)
         #if DEBUG
@@ -312,7 +398,7 @@ extension OracleViewModel {
         #endif
         // A revoked lane adds no error turn: it falls through to the bind below, which refuses and
         // rolls back the user turn.
-        if !promptViewModel.isModelAvailable(model), contextBuilderScope?.isLive != false {
+        if edit == nil, !promptViewModel.isModelAvailable(model), contextBuilderScope?.isLive != false {
             // Show error in chat instead of silently falling back
             let errorMessage = AIChatMessage(
                 id: turn.queryID,
@@ -420,7 +506,9 @@ extension OracleViewModel {
                 }
 
                 var aiMessage: AIMessage
-                if let overrideAIMessage = overrideAIMessage.flatMap({
+                if let edit {
+                    aiMessage = edit.prompt
+                } else if let overrideAIMessage = overrideAIMessage.flatMap({
                     self.validatedOverrideAIMessage(
                         $0,
                         newUserMessage: newUserMessage,
@@ -461,6 +549,10 @@ extension OracleViewModel {
                 }
                 guard await shouldContinueStreaming() else {
                     throw CancellationError()
+                }
+                if let edit {
+                    guard self.isCurrentEditTarget(targetSessionID, generation: edit.generation), self.currentSession?.workspaceID == turn.workspaceID else { throw CancellationError() }
+                    try admission.requirePublication(turn)
                 }
                 #if DEBUG
                     OracleReviewPackagingDiagnostics.recordSubmission(aiMessage)
@@ -1381,6 +1473,10 @@ extension OracleViewModel {
     @MainActor
     func renameSession(id: UUID, newName: String) {
         guard !W25OracleSingleReservationMirror.isReserved(id) else { return }
+        guard deferredEditSaves[id] != nil || OracleHistoryAdmission.shared.activeTurn(for: id)?.edit == nil else {
+            setSessionOperationError("Wait for the edit to finish before renaming the chat.")
+            return
+        }
         guard !newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             print("Cannot rename session to an empty name.")
             return
@@ -1406,9 +1502,8 @@ extension OracleViewModel {
 
         // Persist the rename: use the appropriate save method based on whether
         // this is the current session or not.
-        if id == currentSessionID {
-            // Current session: autosaveChatHistory updates from live messages
-            autosaveChatHistory(force: true)
+        if id == currentSessionID || deferredEditSaves[id] != nil {
+            autosaveChatHistory(for: id, force: true)
         } else {
             // Non-current session: explicitly save it (stub-safe via autosaveSession)
             let sessionToSave = sessions[index]

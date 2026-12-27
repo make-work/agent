@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptDomainRuntime
 
 /// Main-actor ordering makes generation checks atomic with transcript publication.
@@ -30,6 +31,19 @@ final class OracleHistoryAdmission {
         }
     }
 
+    /// Revocation and the storage queue's final claim are ordered without holding a lock across I/O.
+    final class EditPermit: Sendable {
+        private let available = OSAllocatedUnfairLock(initialState: true)
+
+        func revoke() { available.withLock { $0 = false } }
+        func claim() throws {
+            try available.withLock { valid in
+                guard valid else { throw CancellationError() }
+                valid = false
+            }
+        }
+    }
+
     struct Turn {
         enum Origin: Equatable {
             case shared
@@ -42,6 +56,7 @@ final class OracleHistoryAdmission {
         let origin: Origin
         fileprivate let storage: Storage?
         fileprivate var canPublish = true
+        fileprivate(set) var edit: EditPermit?
     }
 
     private var turns: [UUID: Turn] = [:]
@@ -87,9 +102,14 @@ final class OracleHistoryAdmission {
         return turn
     }
 
+    func setEditPermit(_ permit: EditPermit?, for turn: Turn) {
+        guard turns[turn.sessionID]?.queryID == turn.queryID else { return }
+        turns[turn.sessionID]?.edit = permit
+    }
+
     func finishTurn(_ turn: Turn) {
         guard turns[turn.sessionID]?.queryID == turn.queryID else { return }
-        turns.removeValue(forKey: turn.sessionID)
+        turns.removeValue(forKey: turn.sessionID)?.edit?.revoke()
     }
 
     func requirePublication(_ turn: Turn) throws {
@@ -165,8 +185,10 @@ final class OracleHistoryAdmission {
             let workspaceID = turn.workspaceID ?? turn.storage?.workspaceID
             switch scope {
             case let .workspace(id) where workspaceID == id:
+                turn.edit?.revoke()
                 turns[sessionID]?.canPublish = false
             case let .session(id, target) where sessionID == target && (id == nil || workspaceID == id):
+                turn.edit?.revoke()
                 turns[sessionID]?.canPublish = false
             default: break
             }

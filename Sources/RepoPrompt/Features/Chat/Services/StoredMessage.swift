@@ -1,7 +1,7 @@
 import Foundation
 
 /// Minimal storage for one message's raw text, plus metadata.
-struct StoredMessage: Codable {
+struct StoredMessage: Codable, Equatable {
     let id: UUID
     let isUser: Bool
 

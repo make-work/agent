@@ -163,6 +163,62 @@ enum ChatMode: String, Codable {
 /// Stores ephemeral message state that shouldn't be cleared when the messages array is cleared
 @MainActor
 class EphemeralMessageState {
+    @MainActor
+    final class Editor: ObservableObject, Identifiable {
+        @Published var text = ""
+        @Published private(set) var submission: Task<Void, Never>?
+        @Published private(set) var isEditing = false {
+            didSet { retainEditor(isEditing ? self : nil) }
+        }
+
+        private let retainEditor: (Editor?) -> Void
+
+        init(retainEditor: @escaping (Editor?) -> Void = { _ in }) {
+            self.retainEditor = retainEditor
+        }
+
+        func begin(_ content: String) {
+            guard !isEditing else { return }
+            text = content
+            isEditing = true
+        }
+
+        func isVisible(in policy: ChatTranscriptActionPolicy) -> Bool {
+            policy.allowsMutatingActions && isEditing
+        }
+
+        func submit(_ viewModel: OracleViewModel, messageID: UUID, sessionID: UUID, policy: ChatTranscriptActionPolicy) {
+            guard isVisible(in: policy), submission == nil else { return }
+            submission = Task {
+                defer { submission = nil }
+                if await viewModel.editAndResendMessage(messageId: messageID, newContent: text, in: sessionID) {
+                    isEditing = false
+                }
+            }
+        }
+
+        func cancel() {
+            if let submission { submission.cancel() } else { isEditing = false }
+        }
+    }
+
+    // Forks can share row IDs. Retain only active editors across lazy row and chat changes.
+    private var edits: [UUID: [UUID: Editor]] = [:]
+
+    func unmatchedEditors(in session: UUID, rows: [AIChatMessage]) -> [Editor] {
+        guard let active = edits[session] else { return [] }
+        return active.compactMap { id, editor in rows.contains { $0.id == id && $0.isUser } ? nil : editor }
+    }
+
+    func editor(for row: UUID, in session: UUID?) -> Editor {
+        guard let session else { return Editor() }
+        if let active = edits[session]?[row] { return active }
+        return Editor { [weak self] editor in
+            self?.edits[session, default: [:]][row] = editor
+            if self?.edits[session]?.isEmpty == true { self?.edits[session] = nil }
+        }
+    }
+
     /// Maps message IDs to their reasoning content
     private var reasoningContentMap: [UUID: String] = [:]
 
