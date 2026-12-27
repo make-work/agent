@@ -146,8 +146,11 @@ extension AgentModeRunService {
                     withdrawQueuedManagedACPSteering(id: revoked.id, session: session, stopFence: flushStopFence)
                     continue
                 }
+                // A Map message must pass its own window check without holding or revoking sibling input.
+                let firstFence = session.pendingACPSteeringInstructions.first?.runtimeInputAdmission?.externalInputFence
                 let queuedBatch = Array(session.pendingACPSteeringInstructions.prefix(while: {
                     $0.targetRunID == runID && $0.targetRunAttemptID == runAttemptID
+                        && $0.runtimeInputAdmission?.externalInputFence === firstFence
                         && $0.skipsSlashExpansion == session.pendingACPSteeringInstructions.first?.skipsSlashExpansion
                 }))
                 guard !queuedBatch.isEmpty else { continue }
@@ -336,7 +339,10 @@ extension AgentModeRunService {
                             ledger: ledger,
                             writeReceipt: writeReceipt,
                             inputResourcesAreCurrent: inputResourcesAreCurrent,
-                            validateInputResources: augmentedSteeringText.validateResources,
+                            validateInputResources: {
+                                guard await augmentedSteeringText.validateResources?() ?? true else { return false }
+                                return await firstFence?.revalidate?() ?? true
+                            },
                             onContentRefusal: { message in
                                 taskContentRefused = true
                                 taskRefusalMessage = message
@@ -482,6 +488,11 @@ extension AgentModeRunService {
                             hooks.persistence.scheduleSave(session)
                         }
                         return
+                    }
+                    // A direct send cannot roll over without its window proof. Leave other senders in place.
+                    if firstFence != nil {
+                        withdrawManagedACPSteering(steeringBatch, session: session, stopFence: flushStopFence)
+                        continue
                     }
                     // If the run already ended in failure/cancel OR the predecessor was actually
                     // cancelled (whose abandoned `.cancelled` terminal will not trigger a
@@ -725,22 +736,26 @@ extension AgentModeRunService {
             hooks.queuedWorkRecovery.isCurrentSessionBinding(session, $0)
         } ?? true
         var removedRow = false
+        var returned = Set<UUID>()
         for instruction in instructions {
             guard let managed = instruction.managed else { continue }
-            if mayMutateOriginalBinding, instruction.runtimeInputAdmission?.ownsCleanup() != false,
-               let index = session.items.firstIndex(where: { $0.id == managed.attributedItemID })
-            {
-                session.retireRequestTurn(managed.attributedItemID)
-                _ = session.removeItem(at: index)
-                removedRow = true
+            let ownsCleanup = instruction.runtimeInputAdmission?.ownsCleanup() != false
+            if mayMutateOriginalBinding, ownsCleanup {
+                if instruction.runtimeInputAdmission?.externalInputFence != nil {
+                    returned.insert(managed.attributedItemID)
+                } else if let index = session.items.firstIndex(where: { $0.id == managed.attributedItemID }) {
+                    session.retireRequestTurn(managed.attributedItemID)
+                    _ = session.removeItem(at: index)
+                    removedRow = true
+                }
             }
-            if instruction.runtimeInputAdmission?.ownsCleanup() == false {
+            if !ownsCleanup {
                 managed.sink.resolve(.unconfirmed(message: "The originating ACP writer changed before input settlement."))
             } else {
                 managed.sink.resolve(.notAccepted(message: "The ACP steer was withdrawn before the provider accepted it."))
             }
         }
-        if removedRow {
+        if session.withdrawUnsentRows(returned, recoveringWith: hooks.queuedWorkRecovery) || removedRow {
             session.isDirty = true
             hooks.bindingObservation.updateBindings(session)
             hooks.persistence.scheduleSave(session)

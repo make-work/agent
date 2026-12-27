@@ -36,6 +36,17 @@ struct AgentRunInteractionUISnapshot: Equatable {
         runState == .running
     }
 
+    func runningIndicatorText(in transcript: AgentTranscriptPresentationSnapshot) -> String {
+        // A completed tool call or visible reply doesn't close the provider's prompt.
+        if selectedAgent == .antigravity, runningStatusText == nil || runningStatusText == "Thinking…",
+           transcript.tabID == currentTabID, let last = transcript.workingRows.last,
+           last.kind == .assistant, !last.text.isEmpty
+        {
+            return "Antigravity turn still open"
+        }
+        return runningStatusText ?? "Thinking…"
+    }
+
     /// The visible card, when it is a question. Only questions take focus: an approval's action
     /// is bound to Return, so focusing it could approve by accident.
     var pendingQuestionFocusKey: String? {

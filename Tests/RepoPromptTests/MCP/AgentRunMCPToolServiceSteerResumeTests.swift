@@ -5040,6 +5040,139 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
         }
 
+        func testConnectedMapSteersFourTimesWithoutInterruptingAntigravity() async throws {
+            try await exerciseMapSteering(.fourSends)
+        }
+
+        func testConnectedMapPartialSteerWriteIsNeverReportedSentOrReplayed() async throws {
+            try await exerciseMapSteering(.partialWrite)
+        }
+
+        func testConnectedMapStopBeforeWriteRestoresInputOnceAfterRestart() async throws {
+            try await exerciseMapSteering(.stopBeforeWrite)
+        }
+
+        private enum MapSteering { case fourSends, partialWrite, stopBeforeWrite }
+
+        private func exerciseMapSteering(_ scenario: MapSteering) async throws {
+            let directory = try makeDirectory()
+            let script = try AgentSessionLinkACPServerScript.write(to: directory)
+            let scheduler = try AgentSessionLinkACPPromptScheduler(directory: directory)
+            var environment = ["ACP_DEFER_PROMPTS": "1", "ACP_CONTROL_FIFO": scheduler.fifoPath, "ACP_TEST_ANTIGRAVITY_PROMPT": "1"]
+            if scenario == .partialWrite {
+                environment["ACP_TEST_PROMPT_PADDING"] = "262144"
+                environment["ACP_DROP_PROMPT_AFTER_PARTIAL_READ"] = "1"
+            }
+            let provider = AgentSessionLinkCapturingACPProvider(providerID: .antigravity, commandPath: script.path, environment: environment)
+            let fixture = try await makeFixture(directory: directory, provider: provider)
+            let window = try await openIdleSession(fixture, agent: .antigravity)
+            let session = try fixture.liveSession()
+            let token = try await fixture.connectToken()
+            let target = try await resolveReady(fixture)
+            XCTAssertEqual(target.windowID, window.windowID)
+            let first = try await submitStartingProvider(.submit(id: UUID(), target: target, text: "Original"), in: fixture)
+            guard case .receipt(_, .sent, true, true, true, _?, target, nil) = first else {
+                return XCTFail("Expected first prompt, got \(first)")
+            }
+            _ = try await scheduler.waitForPrompt(1)
+            try await AsyncTestWait.waitUntil("First prompt ready for steering") {
+                await AgentSessionActor.run { session.acpSteeringAttemptLedger?.isReady == true }
+            }
+            let attempt = await AgentSessionActor.run { session.activeRunAttemptID }
+            if scenario == .stopBeforeWrite {
+                // Existing dispatch owns the input slot until Stop takes the unwritten steer.
+                await AgentSessionActor.run { session.isMCPInstructionDispatchInProgress = true }
+                let request = Wire.Document.request(.submit(id: UUID(), target: target, text: "Unsent"), bearerToken: token)
+                let send = Task { await fixture.service.handle(request) }
+                try await AsyncTestWait.waitUntil("Map steer awaiting dispatch") {
+                    await AgentSessionActor.run { !session.pendingACPSteeringInstructions.isEmpty }
+                }
+                await window.agentModeViewModel.cancelAgentRun(tabID: session.tabID, completion: .terminalTeardownCompleted)
+                let response = await send.value
+                guard case .receipt(_, .error, false, false, false, _, _, _) = response else {
+                    return XCTFail("Stop must not acknowledge delivery, got \(response)")
+                }
+                XCTAssertFalse(scheduler.hasPrompt(2))
+                try await assertAgentsMapRecoveryAfterRestart("Unsent", in: session)
+                return
+            }
+            let release = await AgentSessionLinkStopSignal<Void>()
+            let host = try fixture.liveHost()
+            addTeardownBlock { await release.finish(()) }
+            await AgentSessionActor.run {
+                host.scope.installedProviderInput?.test_afterProviderInputAugmentation = { await release.value() }
+            }
+            var sends: [(UUID, String, Wire.Document, Task<Wire.Response, Never>)] = []
+            for index in 1 ... (scenario == .partialWrite ? 1 : 4) {
+                let id = UUID()
+                let text = "Follow-up \(index)"
+                let request = Wire.Document.request(.submit(id: id, target: target, text: text), bearerToken: token)
+                sends.append((id, text, request, Task { await fixture.service.handle(request) }))
+                try await AsyncTestWait.waitUntil("Steer \(index) admitted before the first write") {
+                    await AgentSessionActor.run {
+                        session.acpSteeringAttemptLedger?.inFlight != nil && session.pendingACPSteeringInstructions.count == index - 1
+                    }
+                }
+                let pending = await fixture.service.handle(request)
+                guard case let .receipt(_, .error, false, false, false, nil, _, reason) = pending else {
+                    return XCTFail("No receipt before the write, got \(pending)")
+                }
+                XCTAssertEqual(reason?.code, .inProgress)
+            }
+            await AgentSessionActor.run {
+                host.scope.installedProviderInput?.test_afterProviderInputAugmentation = nil
+                release.finish(())
+            }
+            for (offset, send) in sends.enumerated() {
+                let (id, text, request, task) = send
+                let reply = await task.value
+                let replay = await fixture.service.handle(request)
+                XCTAssertEqual(replay, reply)
+                if scenario == .partialWrite {
+                    guard case let .receipt(_, .error, false, false, false, _?, _, reason) = reply else {
+                        return XCTFail("Expected unconfirmed write, got \(reply)")
+                    }
+                    XCTAssertEqual(reason?.code, .outcomeUnknown)
+                    try await AsyncTestWait.waitUntil("Failed turn settled") {
+                        await AgentSessionActor.run { !session.runState.isActive }
+                    }
+                    await AgentSessionActor.run {
+                        XCTAssertEqual(session.items.count(where: { $0.externalInputMetadata?.requestId == id }), 1)
+                        XCTAssertTrue(session.draftText.isEmpty)
+                        XCTAssertFalse(session.hasDirectFollowUps)
+                    }
+                    XCTAssertEqual(provider.promptedMessages.count, 2)
+                    return
+                }
+                guard case .receipt(id, .sent, true, false, true, _?, target, nil) = reply else {
+                    return XCTFail("Expected dispatched steer, got \(reply)")
+                }
+                let prompt = try await scheduler.waitForPrompt(offset + 2)
+                XCTAssertTrue(prompt.text.contains(text))
+                await AgentSessionActor.run {
+                    XCTAssertEqual(session.activeRunAttemptID, attempt)
+                    XCTAssertEqual(session.items.count(where: { $0.externalInputMetadata?.requestId == id }), 1)
+                }
+            }
+            XCTAssertEqual(provider.promptedMessages.count, 5)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: "\(scheduler.fifoPath).cancel-1"))
+            let queued = await fixture.service.handle(.request(
+                .submit(id: UUID(), target: target, text: "Later", when: .afterTurn), bearerToken: token
+            ))
+            guard case .receipt(_, .queued, true, false, false, nil, target, nil) = queued else {
+                return XCTFail("Explicit queue must wait, got \(queued)")
+            }
+            let following = await fixture.service.handle(.request(
+                .submit(id: UUID(), target: target, text: "Last"), bearerToken: token
+            ))
+            guard case .receipt(_, .queued, true, false, false, nil, target, nil) = following else {
+                return XCTFail("A newer send cannot pass an earlier queued message")
+            }
+            await window.agentModeViewModel.cancelAgentRun(tabID: session.tabID, completion: .terminalTeardownCompleted)
+            XCTAssertFalse(scheduler.hasPrompt(6))
+            try await assertAgentsMapRecoveryAfterRestart("Later\nLast", in: session)
+        }
+
         func testBusyACPDirectSendFollowsTheHostWhileTheChatRemainsOpen() async throws {
             for change in WindowChange.allCases {
                 let directory = try makeDirectory()
@@ -5092,22 +5225,30 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
         }
 
-        private func openIdleSession(_ fixture: Fixture) async throws -> WindowState {
+        private func openIdleSession(_ fixture: Fixture, agent: AgentProviderKind = .openCode) async throws -> WindowState {
             _ = try await AgentSessionDataService.shared.saveAgentSession(
                 .init(
                     id: fixture.sessionID, workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Idle",
                     items: [AgentChatItemPersist(from: .user("Earlier prompt", sequenceIndex: 0))],
-                    agentKind: AgentProviderKind.openCode.rawValue
+                    agentKind: agent.rawValue
                 ),
                 for: fixture.workspace
             )
             let window = try await openWindow(fixture)
-            window.apiSettingsViewModel.isOpenCodeConnected = true
+            if agent == .antigravity {
+                window.apiSettingsViewModel.setIsAntigravityConnected(true)
+            } else {
+                window.apiSettingsViewModel.isOpenCodeConnected = true
+            }
             let model = window.agentModeViewModel
             let session = await model.ensureSessionReady(tabID: fixture.tabID)
             await AgentSessionActor.run {
                 XCTAssertEqual(session.activeAgentSessionID, fixture.sessionID)
-                session.selectedAgent = .openCode
+                session.selectedAgent = agent
+                if agent == .antigravity {
+                    session.selectedModelRaw = "model-a"
+                    session.permissionProfile = .providerOverride(.antigravity(.autoEdit))
+                }
                 session.oversight.autoWakeOnUpdates = false
             }
             fixture.host = model.runtimeHost

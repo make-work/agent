@@ -208,6 +208,7 @@ extension AgentSessionLinkExecutionRuntime {
             ) { withdrawManagedInput(command: command, session: session, row: row, rollback: rollback, turn: turn) }
         case .acpQueued:
             guard let service = owner.execution else { preconditionFailure("Admission requires an execution service") }
+            owner.drafts.keepCopy(row.agentsMapDraft, for: session)
             let steering = TabSession.ACPSteeringInstruction(
                 id: UUID(), targetRunID: session.runID, targetRunAttemptID: session.activeRunAttemptID,
                 providerText: wrapped,

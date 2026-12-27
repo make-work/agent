@@ -1291,6 +1291,11 @@ enum AgentSessionLinkACPServerScript {
                     while b"\n" in stdin_buf:
                         raw, stdin_buf = stdin_buf.split(b"\n", 1)
                         handle_rpc_line(raw.decode("utf-8", errors="replace"))
+                    if prompt_ordinal and len(stdin_buf) >= 16384 and os.environ.get("ACP_DROP_PROMPT_AFTER_PARTIAL_READ") == "1":
+                        # Keep the initial prompt open and sever the pipe during its first steer.
+                        import threading
+                        os.close(stdin_fd)
+                        threading.Event().wait()
                 if control_fd in readable:
                     try:
                         chunk = os.read(control_fd, 65536)

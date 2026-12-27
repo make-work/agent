@@ -1619,6 +1619,11 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
                        && $0.crossSessionAttribution == managed.attribution
                })
             {
+                // Controller disposal can precede the run service's Stop cleanup. Keep unwritten Map input for reopen.
+                if let draft = items[index].agentsMapDraft {
+                    composerState.recoveredQueue.append(draft)
+                    isDirty = true
+                }
                 retireRequestTurn(managed.attributedItemID)
                 _ = removeItem(at: index)
             }
