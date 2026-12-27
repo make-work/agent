@@ -177,7 +177,7 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         try FileManager.default.removeItem(at: record)
         let cached = await connection.cachedTokenID
         XCTAssertEqual(cached, previous)
-        try await connection.disconnect()
+        try await connection.disconnect(ifUnchanged: connection.snapshot())
         await AgentsMapLiveStateProjection.flushConnectionChange()
         XCTAssertTrue(try document()["connection_token_id"] is NSNull)
         writer.stop()

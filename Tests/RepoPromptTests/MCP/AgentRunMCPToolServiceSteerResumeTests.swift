@@ -4248,6 +4248,61 @@ final class AgentsMapDirectSendTests: XCTestCase {
         XCTAssertFalse(valid)
     }
 
+    func testAgentsMapApprovalCannotOverrideANewerConnectionOrRevocation() async throws {
+        let connection = makeTestConnection()
+        let service = AgentsMapDirectSendService(connection: connection)
+        for wasConnected in [false, true] {
+            let id = UUID()
+            let gate = Gate()
+            let pending = Task {
+                await service.handle(.connect(id: id)) { replacing in
+                    XCTAssertEqual(replacing, wasConnected)
+                    await gate.hold()
+                    return .approved
+                }
+            }
+            await gate.waitForAdmission()
+            let token = try await connectToken(connection)
+            await gate.release()
+            let reply = await pending.value
+            XCTAssertEqual(reply, .connect(id: id, connection: nil, reason: .init(.connectionDenied)))
+            let valid = await connection.accepts(token)
+            XCTAssertTrue(valid)
+        }
+
+        let token = try await connectToken(connection)
+        let id = UUID()
+        let reply = await service.handle(.connect(id: id)) { _ in
+            let revoked = await service.handle(.revoke(bearerToken: token))
+            XCTAssertEqual(revoked, .resolve(status: .revoked, target: nil, reason: nil))
+            return .approved
+        }
+        XCTAssertEqual(reply, .connect(id: id, connection: nil, reason: .init(.connectionDenied)))
+        let state = await connection.state()
+        XCTAssertEqual(state, .notConnected)
+    }
+
+    func testAgentsMapUnreadableRecordBlocksConsentAndIssuance() async throws {
+        let connection = makeTestConnection()
+        let service = AgentsMapDirectSendService(connection: connection)
+        _ = try await connectToken(connection)
+        let url = await connection.recordURL
+        let corrupt = Data("{".utf8)
+        let id = UUID()
+        let changed = await service.handle(.connect(id: id)) { replacing in
+            XCTAssertTrue(replacing)
+            do { try corrupt.write(to: url) } catch { XCTFail("Could not set up unreadable record") }
+            return .approved
+        }
+        XCTAssertEqual(changed, .connect(id: id, connection: nil, reason: .init(.connectionDenied)))
+        let blocked = await service.handle(.connect(id: id)) { _ in
+            XCTFail("Unreadable state must not prompt")
+            return .approved
+        }
+        XCTAssertEqual(blocked, .connect(id: id, connection: nil, reason: .init(.persistenceFailed)))
+        XCTAssertEqual(try Data(contentsOf: url), corrupt)
+    }
+
     func testAgentsMapLosingSocketAfterApprovalPreservesExistingConnection() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }
@@ -4478,7 +4533,7 @@ final class AgentsMapDirectSendTests: XCTestCase {
 
     func testAgentsMapConnectionClipboardWritesConnectJSONAndConcealedMarker() async throws {
         let connection = makeTestConnection()
-        let payload = try await connection.connect()
+        let payload = try await connection.connect(ifUnchanged: connection.snapshot())
         let expectedJSON = try XCTUnwrap(String(data: payload, encoding: .utf8))
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
@@ -4722,7 +4777,7 @@ final class AgentsMapDirectSendTests: XCTestCase {
     }
 
     private func connectToken(_ connection: AgentsMapConnection) async throws -> String {
-        let data = try await connection.connect()
+        let data = try await connection.connect(ifUnchanged: connection.snapshot())
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         return try XCTUnwrap(json["token"] as? String)
     }
@@ -6411,7 +6466,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
 
             func connectToken() async throws -> String {
-                let data = try await connection.connect()
+                let data = try await connection.connect(ifUnchanged: connection.snapshot())
                 let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
                 return try XCTUnwrap(json["token"] as? String)
             }
