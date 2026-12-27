@@ -4271,7 +4271,7 @@ final class AgentsMapDirectSendTests: XCTestCase {
         }
         guard case let .connect(_, payload?, nil)? = committed else { return XCTFail("Lost a committed result") }
         let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(payload)) as? [String: Any])
-        let token = try XCTUnwrap(fields["token"] as? String)
+        let issuedToken = try XCTUnwrap(fields["token"] as? String)
         let before = try Data(contentsOf: url)
         let approved = expectation(description: "Approved, issuance paused")
         let dismissed = expectation(description: "Socket loss dismissed confirmation")
@@ -4297,7 +4297,7 @@ final class AgentsMapDirectSendTests: XCTestCase {
         await waiting.value
         await server.stop()
         XCTAssertEqual(try Data(contentsOf: url), before)
-        let stillValid = await connection.accepts(token)
+        let stillValid = await connection.accepts(issuedToken)
         XCTAssertTrue(stillValid)
     }
 
