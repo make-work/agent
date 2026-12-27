@@ -9,7 +9,7 @@ import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
 struct OperatorPresencePreferences: Equatable {
-    enum Scope: String { case overseersAndOptedIn, optedInOnly }
+    enum Scope: String { case overseersAndOptedIn, allAgents }
     enum Mode: String, CaseIterable { case auto, on, off }
 
     static let scopeKey = "agentModeOperatorPresenceScope"
@@ -53,7 +53,7 @@ protocol OperatorPresenceReading: AnyObject {
     var state: String { get }
 }
 
-/// The one live presence owner. State belongs to an exact writer, not to the window showing it.
+/// The one live presence owner. Only targeted external commands override the shared status.
 /// It is informational: it grants nothing, and it is never persisted.
 @MainActor
 final class OperatorPresenceCoordinator: ObservableObject {
@@ -84,16 +84,34 @@ final class OperatorPresenceCoordinator: ObservableObject {
         case gone
     }
 
+    /// One shared deadline and sleeper. Targeted CLI commands get a private lease until the next global choice.
+    @MainActor
+    fileprivate final class Lease {
+        var lastActivity: ContinuousClock.Instant?
+        var deadline: ContinuousClock.Instant?
+        var timer: Task<Void, Never>?
+        private nonisolated let value = OSAllocatedUnfairLock<(here: Bool, deadline: ContinuousClock.Instant?)>(initialState: (false, nil))
+
+        deinit { timer?.cancel() }
+
+        func publish() {
+            value.withLock { $0 = (lastActivity != nil, deadline) }
+        }
+
+        nonisolated func state(at now: ContinuousClock.Instant) -> OperatorPresenceState {
+            value.withLock { status in
+                status.here && (status.deadline.map { now < $0 } ?? true) ? .here : .away
+            }
+        }
+    }
+
     @MainActor
     final class Record: OperatorPresenceReading {
         let carrier: Carrier
         let sessionID: UUID
         fileprivate let now: () -> ContinuousClock.Instant
-        fileprivate var isHere = false
-        fileprivate var lastActivity: ContinuousClock.Instant
-        fileprivate var deadline: ContinuousClock.Instant?
+        fileprivate var lease: Lease
         fileprivate(set) var generation: UInt64
-        fileprivate var timer: Task<Void, Never>?
         fileprivate var occupancy: AnyCancellable?
         fileprivate var scheduledOccupancyRevision: UInt64?
         fileprivate var outbound: Set<DomainAgentSessionLinkReference> = []
@@ -109,18 +127,16 @@ final class OperatorPresenceCoordinator: ObservableObject {
         fileprivate(set) var pending: AgentRunDispatchObservation?
         fileprivate var pendingSlot: (id: UUID, announcement: OperatorPresenceAnnouncement, isWithdrawn: Bool)?
 
-        fileprivate init(_ carrier: Carrier, generation: UInt64, now: @escaping () -> ContinuousClock.Instant) {
+        fileprivate init(_ carrier: Carrier, lease: Lease, generation: UInt64, now: @escaping () -> ContinuousClock.Instant) {
             self.carrier = carrier
             self.generation = generation
             self.now = now
             sessionID = carrier.endpoint.sessionID
-            lastActivity = now()
+            self.lease = lease
         }
 
-        deinit { timer?.cancel() }
-
         fileprivate var isOverdue: Bool {
-            isHere && deadline.map { now() >= $0 } ?? false
+            lease.deadline.map { now() >= $0 } ?? false
         }
 
         /// An elapsed Here reads Away. Reading never settles it.
@@ -129,17 +145,22 @@ final class OperatorPresenceCoordinator: ObservableObject {
         }
 
         fileprivate var current: OperatorPresenceState {
-            isHere && !isOverdue ? .here : .away
+            lease.state(at: now())
         }
     }
 
     /// Plain lock-backed presence value for one live chat, readable from any thread without
     /// hopping to the main actor. `OperatorPresenceCoordinator` is its sole writer.
     private struct PublishedEntry {
-        let tabID: UUID
-        let isHere: Bool
-        var lastActivity: ContinuousClock.Instant
-        var deadline: ContinuousClock.Instant?
+        let endpoint: Endpoint
+        let lease: Lease
+        weak var runtime: AgentSessionLinkExecutionRuntime?
+        let requiresRuntime: Bool
+
+        var isTopLevel: Bool {
+            !requiresRuntime || OperatorPresenceCoordinator.isTopLevelWriter(runtime, endpoint)
+        }
+
         let preferences: OperatorPresencePreferences
         let role: DomainAgentSessionLinkOutboundCommit?
         let hasActiveParkedLink: Bool
@@ -180,11 +201,17 @@ final class OperatorPresenceCoordinator: ObservableObject {
     private var sessionIDBySessionIdentity: [ObjectIdentifier: UUID] = [:]
     fileprivate var windows: [UUID: Set<Int>] = [:]
     fileprivate var presenters: [UUID: NSHashTable<WindowOperatorPresence>] = [:]
+    private var global = Lease()
+    fileprivate var globalState: OperatorPresenceState {
+        global.state(at: now())
+    }
+
     private var lastGeneration: UInt64 = 0
     private var isAsleep = false
     private(set) var observations: Set<AnyCancellable> = []
     private(set) var inputMonitor: Any?
-    private var queuedStarts: [(record: Record, deliver: @MainActor () async -> String)] = []
+    typealias Delivery = @MainActor () async -> String
+    private var queuedStarts: [(record: Record, deliver: Delivery)] = []
     private var activeStarts = 0
     /// Each Back whose windows are not settled, oldest first. Only the first one runs, because until it ends
     /// a window it withdraws still hides its project.
@@ -217,11 +244,14 @@ final class OperatorPresenceCoordinator: ObservableObject {
         preferences = .init(defaults)
         sessionModes = OperatorPresencePreferences.sessionModes(in: defaults)
         guard preferences != old || sessionModes != oldModes else { return }
+        expireGlobal()
+        schedule(global)
+        expireGlobal()
         for record in records.values {
             if !preferences.announcesAway { withdrawAutomatic(record) }
             reconcile(record, keepingResumable: true)
-            guard record.isHere, !settleIfOverdue(record) else { continue }
-            schedule(record)
+            guard record.lease !== global, record.lease.lastActivity != nil, !settleIfOverdue(record) else { continue }
+            schedule(record.lease, target: record)
             settleIfOverdue(record)
         }
     }
@@ -327,6 +357,8 @@ final class OperatorPresenceCoordinator: ObservableObject {
     func stop() {
         guard isActive else { return }
         isActive = false
+        global.timer?.cancel()
+        global = Lease()
         published.withLock {
             $0.isActive = false
             $0.entries.removeAll()
@@ -362,7 +394,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
         at now: ContinuousClock.Instant = .now
     ) -> OperatorPresenceState? {
         let (active, entry) = published.withLock { ($0.isActive, $0.entries[sessionID]) }
-        guard active, let entry, entry.isLive, tabID == nil || entry.tabID == tabID else { return nil }
+        guard active, let entry, entry.isLive, entry.isTopLevel, tabID == nil || entry.endpoint.tabID == tabID else { return nil }
         let stored = OperatorPresencePreferences(defaults)
         let modes = OperatorPresencePreferences.sessionModes(in: defaults)
         switch OperatorPresencePreferences.mode(for: sessionID, in: modes) {
@@ -371,12 +403,10 @@ final class OperatorPresenceCoordinator: ObservableObject {
         case .off, nil:
             return nil
         case .auto:
-            guard stored.scope == .overseersAndOptedIn,
-                  entry.role?.withLiveGrant({ true }) == true || entry.hasActiveParkedLink
+            guard stored.scope == .allAgents || entry.role?.withLiveGrant({ true }) == true || entry.hasActiveParkedLink
             else { return nil }
         }
-        let isOverdue = entry.isHere && entry.deadline.map { now >= $0 } ?? false
-        return entry.isHere && !isOverdue ? .here : .away
+        return entry.lease.state(at: now)
     }
 
     /// Readable from any thread via the shared coordinator's lock-backed value.
@@ -411,17 +441,16 @@ final class OperatorPresenceCoordinator: ObservableObject {
             return snapshot.entries.first {
                 $0.value.listedWindowID == windowID
                     && $0.value.listedWorkspaceID == workspaceID
-                    && $0.value.tabID == tabID
+                    && $0.value.endpoint.tabID == tabID
             }
         }
-        guard let (sessionID, entry) = match,
+        guard let (sessionID, entry) = match, entry.isTopLevel,
               let listedMode = entry.listedMode,
               entry.preferences == OperatorPresencePreferences(defaults),
               listedMode == OperatorPresencePreferences.mode(for: sessionID, in: OperatorPresencePreferences.sessionModes(in: defaults)),
-              listedMode == .on || entry.role?.withLiveGrant({ true }) == true
+              listedMode == .on || entry.preferences.scope == .allAgents || entry.role?.withLiveGrant({ true }) == true
         else { return nil }
-        let isRecent = entry.preferences.inactivityMinutes.map { now < entry.lastActivity.advanced(by: .seconds($0 * 60)) } ?? true
-        return (entry.isHere && isRecent ? OperatorPresenceState.here : .away).rawValue
+        return entry.lease.state(at: now).rawValue
     }
 
     /// Refreshes the session's lock-backed value and lists it only while exactly one unminimized window shows it.
@@ -442,10 +471,10 @@ final class OperatorPresenceCoordinator: ObservableObject {
                 nil
             }
         let entry = PublishedEntry(
-            tabID: record.carrier.endpoint.tabID,
-            isHere: record.isHere,
-            lastActivity: record.lastActivity,
-            deadline: record.deadline,
+            endpoint: record.carrier.endpoint,
+            lease: record.lease,
+            runtime: record.carrier.runtime,
+            requiresRuntime: customResolve == nil || record.carrier.runtime != nil,
             preferences: preferences,
             role: record.role,
             hasActiveParkedLink: parked,
@@ -505,6 +534,13 @@ final class OperatorPresenceCoordinator: ObservableObject {
         agent == .codexExec || agent.usesClaudeNativeRuntime || agent.acpProviderID != nil
     }
 
+    private nonisolated static func isTopLevelWriter(_ runtime: AgentSessionLinkExecutionRuntime?, _ endpoint: Endpoint) -> Bool {
+        guard let mirror = runtime?.w25LiveSessionMirror(forTabID: endpoint.tabID) else { return false }
+        return mirror.parentSessionID == nil && mirror.hasLoadedPersistedState && !mirror.bindingTransitionInProgress
+            && mirror.activeAgentSessionID == endpoint.sessionID && mirror.persistentBinding?.generation == endpoint.persistentBindingGeneration
+            && mirror.bindingTransitionGeneration == endpoint.bindingTransitionGeneration && supportsAgentKind(mirror.selectedAgent)
+    }
+
     private func resolve(_ sessionID: UUID) -> Resolution {
         if let customResolve { return customResolve(sessionID) }
         guard let manager, !manager.isTerminating else { return .gone }
@@ -555,7 +591,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
         applyResolvedRefresh(sessionID)
     }
 
-    /// One changed writer. A replacement always starts Away.
+    /// A replacement inherits global status, never the old writer's targeted override.
     func refresh(_ sessionID: UUID) {
         refresh([sessionID])
     }
@@ -591,7 +627,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
                 proveOpenTabIfHidden(record)
             } else {
                 drop(sessionID)
-                let record = Record(carrier, generation: nextGeneration(), now: now)
+                let record = Record(carrier, lease: global, generation: nextGeneration(), now: now)
                 records[sessionID] = record
                 if let identity = carrier.sessionIdentity {
                     sessionIDBySessionIdentity[identity] = sessionID
@@ -682,7 +718,9 @@ final class OperatorPresenceCoordinator: ObservableObject {
     /// Also stops an unwritten Away message, which `set` alone would let through.
     private func endSharing(_ record: Record) {
         withdrawPending(record)
-        set(.away, record)
+        record.generation = nextGeneration()
+        record.occupancy = nil
+        record.lease = global
     }
 
     private func withdrawPending(_ record: Record) {
@@ -702,6 +740,9 @@ final class OperatorPresenceCoordinator: ObservableObject {
     private func currentCarrier(_ record: Record) -> Carrier? {
         guard isActive, records[record.sessionID] === record, case let .live(carrier) = resolve(record.sessionID),
               carrier.writer == record.carrier.writer, carrier.endpoint == record.carrier.endpoint else { return nil }
+        if customResolve == nil || carrier.runtime != nil {
+            guard Self.isTopLevelWriter(carrier.runtime, carrier.endpoint) else { return nil }
+        }
         return carrier
     }
 
@@ -758,14 +799,12 @@ final class OperatorPresenceCoordinator: ObservableObject {
     fileprivate func setSharing(_ share: Bool, _ record: Record) {
         preferencesChanged()
         guard isLive(record), sessionModes != nil else { return publish(record.sessionID) }
-        let autoDefault = autoParticipates(record, preferences)
-        let targetMode: OperatorPresencePreferences.Mode = share == autoDefault ? .auto : (share ? .on : .off)
-        setMode(targetMode, record)
+        setMode(share ? .on : .off, record)
     }
 
     private func autoParticipates(_ record: Record, _ preferences: OperatorPresencePreferences) -> Bool {
-        preferences.scope == .overseersAndOptedIn
-            && (record.role?.withLiveGrant { true } == true || record.parkable.contains { isParked($0.key, $0.value) })
+        preferences.scope == .allAgents || record.role?.withLiveGrant { true } == true
+            || record.parkable.contains { isParked($0.key, $0.value) }
     }
 
     private func participates(_ record: Record) -> Bool {
@@ -877,64 +916,119 @@ final class OperatorPresenceCoordinator: ObservableObject {
         return presenceState(for: id, tabID: record.carrier.endpoint.tabID, at: now())
     }
 
+    /// Targeted v1 operations stay local to the writer.
     fileprivate func set(_ state: OperatorPresenceState, _ record: Record) {
         guard state == .away || shares(record) else { return }
-        if record.pendingSlot?.announcement.state != state { withdrawPending(record) }
-        let changed = record.current != state || (state == .away && record.isHere)
-        // Away outranks any composer submission already in flight, even when repeated.
+        if let slot = record.pendingSlot, slot.announcement.state != state { withdrawPending(record) }
+        let changed = record.current != state || (state == .away && record.lease.lastActivity != nil)
         if changed || state == .away { record.generation = nextGeneration() }
-        record.isHere = state == .here
-        if record.isHere {
-            record.lastActivity = now()
-            schedule(record)
-        } else {
-            record.timer?.cancel()
-            (record.timer, record.deadline, record.occupancy, record.scheduledOccupancyRevision) = (nil, nil, nil, nil)
-        }
-        list(record.sessionID)
-        if changed { publish(record.sessionID) }
+        if record.lease === global { record.lease = Lease() }
+        record.lease.lastActivity = state == .here ? now() : nil
+        schedule(record.lease, target: record)
+        if changed { publish(record.sessionID) } else { list(record.sessionID) }
     }
 
-    /// Later activity only moves the deadline; the one sleeper checks it again when it wakes.
-    private func schedule(_ record: Record) {
-        let previous = record.deadline
-        record.deadline = preferences.inactivityMinutes.map { record.lastActivity.advanced(by: .seconds($0 * 60)) }
-        published.withLock { [id = record.sessionID, time = record.lastActivity, deadline = record.deadline] in
-            $0.entries[id]?.lastActivity = time
-            $0.entries[id]?.deadline = deadline
+    private func setGlobal(_ state: OperatorPresenceState) {
+        let changed = globalState != state || state == .away
+        global.lastActivity = state == .here ? now() : nil
+        schedule(global)
+        for record in records.values {
+            if let slot = record.pendingSlot, slot.announcement.state != state { withdrawPending(record) }
+            if record.lease === global ? changed : (state == .away || record.current != state) {
+                record.generation = nextGeneration()
+            }
+            if record.lease !== global {
+                record.occupancy = nil
+                record.lease = global
+                list(record.sessionID)
+            }
+            record.scheduledOccupancyRevision = preferences.announcesAway && state == .here ? occupancy(record) : nil
         }
-        guard let deadline = record.deadline else {
-            record.timer?.cancel()
-            (record.timer, record.occupancy, record.scheduledOccupancyRevision) = (nil, nil, nil)
+        redrawWindows()
+    }
+
+    private func redrawWindows() {
+        for panes in presenters.values {
+            panes.allObjects.forEach { $0.objectWillChange.send() }
+        }
+    }
+
+    private func occupancy(_ record: Record) -> UInt64? {
+        record.carrier.runtime?.w25LiveSessionMirror(forTabID: record.carrier.endpoint.tabID)?.occupancyRevision
+    }
+
+    /// Later activity moves one deadline. The existing sleeper checks it again when it wakes.
+    private func schedule(_ lease: Lease, target: Record? = nil) {
+        let previous = lease.deadline
+        lease.deadline = preferences.inactivityMinutes.flatMap { minutes in
+            lease.lastActivity?.advanced(by: .seconds(minutes * 60))
+        }
+        lease.publish()
+        guard let deadline = lease.deadline else {
+            lease.timer?.cancel()
+            lease.timer = nil
+            target?.occupancy = nil
+            target?.scheduledOccupancyRevision = nil
             return
         }
-        let tabID = record.carrier.endpoint.tabID
-        record.scheduledOccupancyRevision = record.carrier.runtime?.w25LiveSessionMirror(forTabID: tabID)?.occupancyRevision
-        if record.occupancy == nil, let runtime = record.carrier.runtime {
-            // A blocker that changes after the deadline must not turn a late expiry into a message.
-            let task = Task { [weak self, weak record, runtime] in
-                let stream = await runtime.w25ObserveOccupancy(tabID: tabID)
-                for await _ in stream {
-                    guard !Task.isCancelled, let self, let record else { break }
-                    _ = settleIfOverdue(record)
+        if let record = target {
+            record.scheduledOccupancyRevision = occupancy(record)
+            if record.occupancy == nil, let runtime = record.carrier.runtime {
+                let tabID = record.carrier.endpoint.tabID
+                let task = Task { [weak self, weak record, runtime] in
+                    let stream = await runtime.w25ObserveOccupancy(tabID: tabID)
+                    for await _ in stream {
+                        guard !Task.isCancelled, let self, let record, record.lease !== global else { break }
+                        _ = settleIfOverdue(record)
+                    }
                 }
+                record.occupancy = AnyCancellable { task.cancel() }
             }
-            record.occupancy = AnyCancellable { task.cancel() }
         }
-        if record.timer != nil, let previous, previous <= deadline { return }
-        record.timer?.cancel()
-        record.timer = Task { [weak self, weak record, sleep] in
-            while let next = record?.deadline {
+        if lease.timer != nil, let previous, previous <= deadline { return }
+        lease.timer?.cancel()
+        lease.timer = Task { [weak self, weak lease, weak target, sleep] in
+            while let next = lease?.deadline {
                 do { try await sleep(next) } catch { return }
-                guard !Task.isCancelled, let self, let record else { return }
-                if record.isOverdue { return expire(record) }
+                guard !Task.isCancelled, let self, let lease, let current = lease.deadline else { return }
+                guard now() >= current else { continue }
+                lease.timer = nil
+                if let target, target.lease === lease {
+                    expire(target)
+                } else if global === lease {
+                    expireGlobal(announce: true)
+                }
+                return
             }
         }
+    }
+
+    private func expireGlobal(announce: Bool = false) {
+        guard let deadline = global.deadline, now() >= deadline else { return }
+        global.lastActivity = nil
+        schedule(global)
+        let minutes = announce ? automaticAwayMinutes : nil
+        for record in records.values where record.lease === global {
+            record.generation = nextGeneration()
+            withdrawPending(record)
+            guard let minutes, record.scheduledOccupancyRevision == occupancy(record), participates(record), isLive(record),
+                  record.pendingSlot == nil, record.pending == nil else { continue }
+            let deliver = beginAnnouncement(.away, origin: .inactivity(minutes: minutes), record)
+            queuedStarts.append((record, deliver))
+            startQueued()
+        }
+        redrawWindows()
+    }
+
+    private var automaticAwayMinutes: Int? {
+        preferences.announcesAway && !isAsleep && !GlobalSettingsStore.sharedSessionSettings().automaticWakesPaused
+            && preferences == OperatorPresencePreferences(defaults) ? preferences.inactivityMinutes : nil
     }
 
     @discardableResult
     fileprivate func settleIfOverdueOccupancyChanged(_ record: Record) -> Bool {
-        guard record.isOverdue,
+        // Global expiry filters each recipient independently. Reading one countdown must not silence the others.
+        guard record.lease !== global, record.isOverdue,
               let baseline = record.scheduledOccupancyRevision,
               let current = record.carrier.runtime?.w25LiveSessionMirror(forTabID: record.carrier.endpoint.tabID)?.occupancyRevision,
               current != baseline
@@ -944,11 +1038,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
 
     private func expire(_ record: Record) {
         if settleIfOverdueOccupancyChanged(record) { return }
-        // Stay silent if the stored preferences changed and that change is not applied yet.
-        let isCurrent = preferences == OperatorPresencePreferences(defaults)
-        let minutes = isCurrent && preferences.announcesAway && !isAsleep && !GlobalSettingsStore.sharedSessionSettings().automaticWakesPaused
-            ? preferences.inactivityMinutes : nil
-        record.timer = nil // This runs on that task; cancelling it would refuse the message below.
+        let minutes = automaticAwayMinutes
         set(.away, record)
         guard let minutes else { return }
         let deliver = beginAnnouncement(.away, origin: .inactivity(minutes: minutes), record)
@@ -958,17 +1048,21 @@ final class OperatorPresenceCoordinator: ObservableObject {
     @discardableResult
     private func settleIfOverdue(_ record: Record) -> Bool {
         guard record.isOverdue else { return false }
-        set(.away, record)
+        if record.lease === global { expireGlobal() } else { set(.away, record) }
         return true
     }
 
     func systemSleepChanged(_ asleep: Bool) {
         isAsleep = asleep
-        if !asleep { records.values.forEach { settleIfOverdue($0) } }
+        if !asleep {
+            expireGlobal()
+            records.values.forEach { settleIfOverdue($0) }
+        }
     }
 
     /// A deadline that passed while paused stays silent, even if its sleeper has not fired yet.
     func automaticWakePauseChanged(_ paused: Bool) {
+        if !paused { expireGlobal() }
         for record in records.values {
             if paused { withdrawAutomatic(record) } else { settleIfOverdue(record) }
         }
@@ -988,9 +1082,9 @@ final class OperatorPresenceCoordinator: ObservableObject {
 
     /// Renews a current Here. Activity alone never turns Away into Here.
     private func noteActivity(_ record: Record) {
-        guard record.isHere, !settleIfOverdue(record) else { return }
-        record.lastActivity = now()
-        schedule(record)
+        guard record.lease.lastActivity != nil, !settleIfOverdue(record), participates(record), isLive(record) else { return }
+        record.lease.lastActivity = now()
+        schedule(record.lease, target: record.lease === global ? nil : record)
     }
 
     private func nextGeneration() -> UInt64 {
@@ -1022,10 +1116,31 @@ final class OperatorPresenceCoordinator: ObservableObject {
         return presenceState(for: sessionID, tabID: tabID, at: clockForSampling()) == state
     }
 
+    /// Take one actor hop per preview. The immutable generations bound confirmation to these exact writers.
+    fileprivate func readyRecipients(for state: OperatorPresenceState, limitedTo confirmed: [UUID: UInt64]? = nil) async -> [UUID: UInt64] {
+        preferencesChanged()
+        let candidates = confirmed.map { snapshot in
+            snapshot.compactMap { id, generation in records[id].flatMap { $0.generation == generation ? $0 : nil } }
+        } ?? Array(records.values)
+        let probes = candidates.compactMap { record -> (Endpoint, UInt64, AgentSessionLinkExecutionRuntime)? in
+            guard record.current == state, record.pendingSlot == nil, record.pending == nil,
+                  participates(record), isLive(record), !record.awaitsFirstProof || isPresented(record), let runtime = record.carrier.runtime else { return nil }
+            return (record.carrier.endpoint, record.generation, runtime)
+        }
+        return await AgentSessionActor.run {
+            var ready: [UUID: UInt64] = [:]
+            for (endpoint, generation, runtime) in probes where runtime.operatorAnnouncementIsIdle(endpoint) {
+                ready[endpoint.sessionID] = generation
+            }
+            return ready
+        }
+    }
+
     /// Checks idleness and reserves now; the returned step launches. Busy never retries.
     func beginAnnouncement(
-        _ state: OperatorPresenceState, origin: OperatorPresenceAnnouncement.Origin, _ record: Record
-    ) -> @MainActor () async -> String {
+        _ state: OperatorPresenceState, origin: OperatorPresenceAnnouncement.Origin, _ record: Record,
+        source: Endpoint? = nil
+    ) -> Delivery {
         guard shares(record), let runtime = record.carrier.runtime else { return { "unavailable" } }
         // A withdrawn message that never left the queue has nothing to settle.
         if record.pendingSlot?.isWithdrawn == true, let index = queuedStarts.firstIndex(where: { $0.record === record }) {
@@ -1051,6 +1166,9 @@ final class OperatorPresenceCoordinator: ObservableObject {
                 published.withLock { _ = $0.withdrawnAnnouncementSlots.remove(slotID) }
             }
             guard record.pendingSlot?.id == slotID, record.pendingSlot?.isWithdrawn != true else { return "stale" }
+            if case let .inactivity(minutes) = origin, record.lease === global {
+                guard automaticAwayMinutes == minutes, record.scheduledOccupancyRevision == occupancy(record) else { return "stale" }
+            }
             let (pending, deliver) = await runtime.w25BeginOperatorAnnouncement(
                 announcement,
                 endpoint: endpoint,
@@ -1060,12 +1178,17 @@ final class OperatorPresenceCoordinator: ObservableObject {
                     return await revalidateOpenTabForAnnouncement(record)
                 },
                 stillCurrent: { [weak self] in
-                    self?.isAnnouncementSlotCurrent(
+                    guard let self else { return false }
+                    if let source {
+                        guard published.withLock({ $0.entries[source.sessionID]?.endpoint == source }),
+                              presenceState(for: source.sessionID, tabID: source.tabID, at: clockForSampling()) == state else { return false }
+                    }
+                    return isAnnouncementSlotCurrent(
                         slotID: slotID,
                         sessionID: endpoint.sessionID,
                         tabID: endpoint.tabID,
                         state: state
-                    ) ?? false
+                    )
                 }
             )
             if record.pendingSlot?.id == slotID {
@@ -1075,7 +1198,6 @@ final class OperatorPresenceCoordinator: ObservableObject {
                 pending?.withdrawSynchronously()
                 return "stale"
             }
-            guard pending != nil else { return await deliver() }
             return await deliver()
         }
     }
@@ -1126,33 +1248,38 @@ final class OperatorPresenceCoordinator: ObservableObject {
         let window: @MainActor () -> NSWindow?
     }
 
-    /// App UI actions: I'm Back wakes and shows sharing chats; I'm Away marks sharing chats Away
-    /// silently without waking idle agents.
+    /// Menu, shortcut and pill changes have no launch, restoration or window effects.
     @discardableResult
     func performUIAction(_ state: OperatorPresenceState) -> Task<Outcome, Never> {
-        switch state {
-        case .here:
-            perform(.here, announces: true, presents: true)
-        case .away:
-            perform(.away, announces: false, presents: false)
+        preferencesChanged()
+        guard isActive, manager?.isTerminating != true else { return Task { Outcome() } }
+        setGlobal(state)
+        var outcome = Outcome()
+        for record in records.values where participates(record) && isLive(record) {
+            outcome.wakes[record.sessionID] = "none"
         }
+        return Task { outcome }
     }
 
-    /// The one operation behind I'm Back, I'm Away and extended CLI requests. States and idle checks settle
-    /// before this returns. The task then finishes hidden chats whose open tab must be read first, and Back's windows.
+    /// External requests alone may combine a status change with an announcement or reveal.
     @discardableResult
     func perform(
         _ state: OperatorPresenceState, announces: Bool = true, presents: Bool = true, on exact: Set<UUID>? = nil
     ) -> Task<Outcome, Never> {
         preferencesChanged()
         guard isActive, manager?.isTerminating != true else { return Task { Outcome() } }
-        if let exact { refresh(exact) } else { refreshRetainedWriters() }
+        if let exact {
+            refresh(exact)
+        } else {
+            refreshRetainedWriters()
+            setGlobal(state)
+        }
         var outcome = Outcome()
         var shown: [Shown] = [], unproven: [(record: Record, generation: UInt64)] = []
         var immediateAnnounceRecords: [Record] = []
         for record in exact.map({ $0.compactMap { records[$0] } }) ?? Array(records.values) {
             // Away also reaches chats that do not share now, so no pending reveal or composer mark outlives it.
-            set(state, record)
+            if exact != nil { set(state, record) }
             if shares(record) {
                 if announces {
                     immediateAnnounceRecords.append(record)
@@ -1210,7 +1337,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
             for (record, generation) in unproven {
                 let initialRefusal = initialRefusals[record.sessionID]
                 guard await proveOpenTab(record), record.generation == generation, shares(record) else { continue }
-                set(state, record)
+                if exact != nil { set(state, record) }
                 // A chat that was busy at the click stays skipped.
                 if announces {
                     if let initialRefusal {
@@ -1291,7 +1418,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
             published.withLock { _ = $0.withdrawnAnnouncementSlots.remove(slotID) }
             return "stale"
         }
-        let wrappedDeliver: @MainActor () async -> String = { [weak self, weak record] in
+        let wrappedDeliver: Delivery = { [weak self, weak record] in
             defer {
                 if let record, record.pendingSlot?.id == slotID {
                     record.pendingSlot = nil
@@ -1506,6 +1633,10 @@ final class WindowOperatorPresence: ObservableObject, OperatorPresenceReading {
             && endpoint.persistentBindingGeneration == target.bindingGeneration ? record : nil
     }
 
+    var globalState: OperatorPresenceState {
+        index.globalState
+    }
+
     var state: String {
         record?.state ?? OperatorPresenceState.away.rawValue
     }
@@ -1518,7 +1649,7 @@ final class WindowOperatorPresence: ObservableObject, OperatorPresenceReading {
     var remaining: Duration? {
         guard let record else { return nil }
         index.settleIfOverdueOccupancyChanged(record)
-        return record.deadline.map { record.now().duration(to: $0) }
+        return record.lease.deadline.map { record.now().duration(to: $0) }
     }
 
     var isEligible: Bool {
@@ -1538,8 +1669,7 @@ final class WindowOperatorPresence: ObservableObject, OperatorPresenceReading {
         if let record { index.setMode(mode, record) }
     }
 
-    /// Stores `.auto` when the desired state matches this chat's `Auto` default, or an explicit
-    /// `.on`/`.off` override otherwise.
+    /// Explicit choices survive audience and role changes.
     func setSharing(_ share: Bool) {
         if let record { index.setSharing(share, record) }
     }
@@ -1627,13 +1757,13 @@ final class WindowOperatorPresence: ObservableObject, OperatorPresenceReading {
 
     func focusGained(userInitiated: Bool, autoHere: Bool, restoring: Bool, navigating: Bool) {
         guard userInitiated, autoHere, !restoring, !navigating, target != nil else { return }
-        setHere(true)
+        if participates { index.performUIAction(.here) }
     }
 
     /// A claim can still be blocked or withdrawn. Never let its eventual result override a later Away.
     func composerFinished(_ result: AgentModeViewModel.UserTurnSubmissionResult, manualGeneration: UInt64?) {
         guard result == .submitted, generation == manualGeneration else { return }
-        setHere(true)
+        if participates { index.performUIAction(.here) }
     }
 
     /// Repeating Here only renews it, so an already reserved launch stays valid.
@@ -1641,8 +1771,74 @@ final class WindowOperatorPresence: ObservableObject, OperatorPresenceReading {
         if let record { index.set(here ? .here : .away, record) }
     }
 
+    @MainActor
+    final class AnnouncementPreview {
+        let state: OperatorPresenceState
+        fileprivate let source: Target
+        fileprivate let generation: UInt64
+        fileprivate let recipients: [UUID: UInt64]
+        fileprivate var consumed = false
+
+        var thisChatCount: Int {
+            recipients[source.sessionID] == nil ? 0 : 1
+        }
+
+        var allCount: Int {
+            recipients.count
+        }
+
+        fileprivate init(_ state: OperatorPresenceState, source: Target, generation: UInt64, recipients: [UUID: UInt64]) {
+            self.state = state
+            self.source = source
+            self.generation = generation
+            self.recipients = recipients
+        }
+    }
+
+    private func isCurrent(_ preview: AnnouncementPreview) -> Bool {
+        target == preview.source && generation == preview.generation && globalState == preview.state
+            && record?.current == preview.state && participates
+    }
+
+    func announcementPreview() async -> AnnouncementPreview? {
+        guard let target, participates else { return nil }
+        let state = globalState, sourceGeneration = generation
+        let recipients = await index.readyRecipients(for: state)
+        let preview = AnnouncementPreview(state, source: target, generation: sourceGeneration, recipients: recipients)
+        return isCurrent(preview) ? preview : nil
+    }
+
+    func announce(_ preview: AnnouncementPreview, allSubscribers: Bool = false) async -> Int {
+        guard !preview.consumed else { return 0 }
+        preview.consumed = true
+        guard !Task.isCancelled, isCurrent(preview) else { return 0 }
+        let confirmed = allSubscribers ? preview.recipients : preview.recipients.filter { $0.key == preview.source.sessionID }
+        let ready = await index.readyRecipients(for: preview.state, limitedTo: confirmed)
+        return await withTaskGroup(of: Int.self) { group in
+            var sent = 0, active = 0
+            for (id, generation) in ready {
+                if active == 4 {
+                    if let count = await group.next() { sent += count }
+                    active -= 1
+                }
+                guard !Task.isCancelled, isCurrent(preview) else { break }
+                guard let recipient = index.records[id], recipient.generation == generation,
+                      recipient.current == preview.state, recipient.pendingSlot == nil, recipient.pending == nil else { continue }
+                let deliver = index.beginAnnouncement(
+                    preview.state, origin: allSubscribers ? .global : .window, recipient, source: record?.carrier.endpoint
+                )
+                group.addTask { await deliver() == "started" ? 1 : 0 }
+                active += 1
+            }
+            for await count in group {
+                sent += count
+            }
+            return sent
+        }
+    }
+
     /// Applies the state and checks idleness now. Run the returned step to launch.
-    func beginAnnouncement(_ state: OperatorPresenceState) -> @MainActor () async -> String {
+    func beginAnnouncement(_ state: OperatorPresenceState) -> OperatorPresenceCoordinator.Delivery {
         guard let record else { return { "unavailable" } }
         index.set(state, record)
         return index.beginAnnouncement(state, origin: .window, record)

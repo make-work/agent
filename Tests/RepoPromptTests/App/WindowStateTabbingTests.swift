@@ -727,7 +727,8 @@ final class WindowOperatorPresenceTests: XCTestCase {
 
     func testStatusPillShowsAnExcludedChatAsOffAndRejectsStaleActions() throws {
         let session = UUID()
-        let presence = try WindowOperatorPresence(index: makeIndex())
+        let index = try makeIndex()
+        let presence = WindowOperatorPresence(index: index)
         let pill = AgentOperatorPresencePill(presence: presence, tabID: tabID)
         var displayed: WindowOperatorPresence? = presence
         let lookup: @MainActor (Int) -> WindowOperatorPresence? = { $0 == 1 ? displayed : nil }
@@ -743,23 +744,25 @@ final class WindowOperatorPresenceTests: XCTestCase {
         excluded.perform { $0.setMode(.on) }
         let shared = try XCTUnwrap(pill.presentation(lookup: lookup))
         XCTAssertEqual(shared.status, "Away")
-        XCTAssertEqual(shared.systemImage, "moon.fill")
-        shared.perform { $0.setHere(true) }
+        XCTAssertEqual(shared.systemImage, "person.fill")
+        XCTAssertEqual(shared.indicator.label, "My presence · Away")
+        XCTAssertTrue(shared.indicator.showsSleepBadge)
+        shared.perform { _ in index.performUIAction(.here) }
         let here = try XCTUnwrap(pill.presentation(lookup: lookup))
         XCTAssertEqual(here.status, "Here")
         XCTAssertEqual(here.systemImage, "person.fill")
-        XCTAssertEqual(AgentOperatorPresencePill.countdown(.seconds(61)), "Away after 2 min without activity")
-        XCTAssertEqual(AgentOperatorPresencePill.countdown(nil), "Stays Here until you choose I'm Away")
+        XCTAssertEqual(here.indicator.label, "My presence · Here")
+        XCTAssertFalse(here.indicator.showsSleepBadge)
 
         displayed = nil
         XCTAssertNil(pill.presentation(lookup: lookup))
-        shared.perform { $0.setHere(false) }
+        shared.perform { _ in index.performUIAction(.away) }
         XCTAssertEqual(presence.state, "here", "A disabled or hidden pill cannot act")
         displayed = presence
         presence.install(windowID: 1, pane: pane(session))
-        XCTAssertEqual(presence.state, "away", "A replacement binding starts Away")
-        shared.perform { $0.setHere(true) }
-        XCTAssertEqual(presence.state, "away", "An old popover must not mark the replacement binding Here")
+        XCTAssertEqual(presence.state, "here", "A replacement binding inherits global status")
+        shared.perform { _ in index.performUIAction(.away) }
+        XCTAssertEqual(presence.state, "here", "An old popover cannot change global status")
         carriers[session] = nil
         XCTAssertNil(pill.presentation(lookup: lookup), "No writer, no control")
     }
@@ -860,7 +863,7 @@ final class WindowOperatorPresenceTests: XCTestCase {
         let shared = try await hereThroughALink()
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         for (key, value) in [
-            (OperatorPresencePreferences.scopeKey, "optedInOnly"), (OperatorPresencePreferences.inactivityKey, 5),
+            (OperatorPresencePreferences.scopeKey, "allAgents"), (OperatorPresencePreferences.inactivityKey, 5),
             (OperatorPresencePreferences.sessionModesKey, [shared.observer.uuidString: "off"])
         ] as [(String, Any)] {
             let old = defaults.object(forKey: key)
@@ -1098,30 +1101,77 @@ final class WindowOperatorPresenceTests: XCTestCase {
         .init(identity: .init(runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()))
     }
 
-    func testScopeChangeWhileAwayRepublishesThePillBothWays() async throws {
-        let observer = UUID(), peer = UUID()
-        let saved = await AgentSessionActor.run { AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference }
-        addTeardownBlock { await AgentSessionActor.run { AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference = saved } }
-        let authority = makeAuthority()
-        let index = try makeIndex(authority: authority)
+    func testScopeChangeWhileAwayRepublishesThePillBothWays() throws {
+        let index = try makeIndex()
         let presence = WindowOperatorPresence(index: index)
-        presence.install(windowID: 1, pane: pane(observer))
-        _ = pane(peer)
-        _ = try await link(observer, to: peer, scope: UUID(), revision: 1, in: authority, index: index)
-        try await AsyncTestWait.waitUntil("the live grant is sampled") { @MainActor in presence.participates }
-        let pill = AgentOperatorPresencePill(presence: presence, tabID: tabID)
+        presence.install(windowID: 1, pane: pane(UUID()))
+        XCTAssertFalse(presence.participates)
         var changes = 0
         let observation = presence.objectWillChange.sink { changes += 1 }
         defer { observation.cancel() }
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        for (scope, status) in [(OperatorPresencePreferences.Scope.optedInOnly, "Not shared"), (.overseersAndOptedIn, "Away")] {
+        for scope in [OperatorPresencePreferences.Scope.allAgents, .overseersAndOptedIn] {
             changes = 0
             defaults.set(scope.rawValue, forKey: OperatorPresencePreferences.scopeKey)
-            XCTAssertEqual(presence.participates, scope == .overseersAndOptedIn, "The stored scope applies at once")
+            XCTAssertEqual(presence.participates, scope == .allAgents, "The stored scope applies at once")
             index.preferencesChanged()
-            XCTAssertGreaterThan(changes, 0, "\(scope) must redraw the pill though the state stays Away")
-            XCTAssertEqual(pill.presentation { _ in presence }?.status, status)
+            XCTAssertGreaterThan(changes, 0)
+            XCTAssertEqual(presence.state, "away")
         }
+    }
+
+    func testGlobalPresenceUsesOneSleeperAcross300Chats35WindowsAnd10Links() async throws {
+        let saved = await AgentSessionActor.run { AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference }
+        addTeardownBlock { await AgentSessionActor.run { AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference = saved } }
+        let authority = makeAuthority()
+        let sleeps = OSAllocatedUnfairLock(initialState: 0)
+        let index = try makeIndex(sleep: { deadline in
+            sleeps.withLock { $0 += 1 }
+            try await ContinuousClock().sleep(until: deadline)
+        }, authority: authority)
+        defer { index.stop() }
+        let sessions = (0 ..< 300).map { _ in UUID() }
+        let windows = (0 ..< 35).map { _ in WindowOperatorPresence(index: index) }
+        for (offset, session) in sessions.enumerated() {
+            let target = pane(session, tabID: UUID())
+            if offset < windows.count {
+                windows[offset].install(windowID: offset + 1, pane: target)
+            } else {
+                index.refresh(session)
+            }
+        }
+        try await waitForProofs(265)
+        index.performUIAction(.here)
+        XCTAssertFalse(windows[0].participates)
+        for i in 0 ..< 10 {
+            _ = try await link(sessions[i], to: sessions[i + 35], scope: nil, revision: 1, in: authority, index: index)
+        }
+        try await AsyncTestWait.waitUntil("new overseers inherit Here") { @MainActor in
+            windows.prefix(10).allSatisfy { $0.participates && $0.state == "here" }
+        }
+        XCTAssertNil(index.presenceState(for: sessions[10]))
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.set("allAgents", forKey: OperatorPresencePreferences.scopeKey)
+        index.preferencesChanged()
+        XCTAssertTrue(sessions.allSatisfy { index.presenceState(for: $0) == .here })
+        windows[0].setHere(false)
+        XCTAssertEqual(windows[0].state, "away")
+        XCTAssertEqual(windows[1].state, "here")
+        let start = ContinuousClock.now
+        let result = index.performUIAction(.here)
+        let elapsed = start.duration(to: .now)
+        print("Presence global Here main actor (300 chats, 35 windows, 10 links) \(elapsed)")
+        let outcome = await result.value
+        XCTAssertEqual(outcome.wakes.count, 300)
+        XCTAssertEqual(windows[0].state, "here")
+        XCTAssertEqual(sleeps.withLock { $0 }, 1)
+        XCTAssertEqual(proofsRead, 265)
+        index.stop()
+        index.start(in: nil)
+        windows[0].install(windowID: 1, pane: pane(sessions[0]))
+        XCTAssertTrue(windows[0].participates)
+        XCTAssertEqual(windows[0].globalState, .away)
+        XCTAssertEqual(index.presenceState(for: sessions[0]), .away)
     }
 
     func testReplacedStoredChoicesApplyAtOnceAndAreNeverOverwritten() throws {
@@ -1701,40 +1751,21 @@ final class WindowOperatorPresenceTests: XCTestCase {
             let item = items()[position]
             _ = try XCTUnwrap(item.target as? NSObject).perform(XCTUnwrap(item.action), with: item)
         }
-        for ending in ["replaced", "stopped"] {
-            // Back waits for a hidden tab that Away no longer finds.
-            _ = pane(hidden, tabID: UUID())
-            var isHeld = true, finished = 0
-            carriers[hidden]?.openTab = {
-                while isHeld {
-                    await Task.yield()
-                }
-                finished += 1
-                return nil
-            }
-            index.refresh(hidden)
-            try choose(0)
-            for _ in 0 ..< 5 {
-                await Task.yield()
-            }
-            carriers[hidden] = nil
-            index.refresh(hidden)
-            if ending == "replaced" {
-                try choose(1)
-                try await AsyncTestWait.waitUntil("the newer result shows") { @MainActor in items().last?.title == "Away" }
-            } else {
-                controller.stop()
-            }
-            isHeld = false
-            try await AsyncTestWait.waitUntil("the older choice settles") { @MainActor in finished == 2 }
-            for _ in 0 ..< 10 {
-                await Task.yield()
-            }
-            XCTAssertEqual(items().last?.title, ending == "replaced" ? "Away" : "I'm Away", ending)
-        }
+        _ = pane(hidden, tabID: UUID())
+        proofIsHeld = true
+        index.refresh(hidden)
+        try choose(0)
+        XCTAssertEqual(presence.state, "here")
+        try choose(1)
+        XCTAssertEqual(presence.state, "away")
+        try await AsyncTestWait.waitUntil("the newest result shows without awaiting proof") { @MainActor in items().last?.title == "Away" }
+        controller.stop()
+        proofIsHeld = false
+        try await waitForProofs(1)
+        XCTAssertEqual(items().last?.title, "Set Away")
     }
 
-    func testOperatorPresenceSharingCheckboxUsesAutoForDefaultAndOverrideOtherwise() async throws {
+    func testOperatorPresenceSharingOverridesBothAudiences() async throws {
         let regular = UUID(), observer = UUID(), peer = UUID()
         let saved = await AgentSessionActor.run {
             AgentSessionLinkRuntimeBridge.shared.bookkeepingByReference
@@ -1760,48 +1791,35 @@ final class WindowOperatorPresenceTests: XCTestCase {
 
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
 
-        // Regular chat defaults to false under overseersAndOptedIn: checking saves .on, unchecking returns to .auto.
         XCTAssertFalse(regularPresence.participates)
-        XCTAssertEqual(regularPresence.mode, .auto)
+        XCTAssertTrue(observerPresence.participates)
         regularPresence.setSharing(true)
-        XCTAssertTrue(regularPresence.participates)
-        XCTAssertEqual(regularPresence.mode, .on)
-        XCTAssertEqual(OperatorPresencePreferences.sessionModes(in: defaults)?[regular.uuidString], "on")
+        observerPresence.setSharing(false)
+        for scope in [OperatorPresencePreferences.Scope.allAgents, .overseersAndOptedIn] {
+            defaults.set(scope.rawValue, forKey: OperatorPresencePreferences.scopeKey)
+            index.preferencesChanged()
+            XCTAssertTrue(regularPresence.participates)
+            XCTAssertFalse(observerPresence.participates)
+        }
         regularPresence.setSharing(false)
-        XCTAssertFalse(regularPresence.participates)
-        XCTAssertEqual(regularPresence.mode, .auto)
-        XCTAssertNil(OperatorPresencePreferences.sessionModes(in: defaults)?[regular.uuidString])
-
-        // Overseer defaults to true under overseersAndOptedIn: unchecking saves .off, re-checking returns to .auto.
-        XCTAssertTrue(observerPresence.participates)
-        XCTAssertEqual(observerPresence.mode, .auto)
-        observerPresence.setSharing(false)
-        XCTAssertFalse(observerPresence.participates)
-        XCTAssertEqual(observerPresence.mode, .off)
-        XCTAssertEqual(OperatorPresencePreferences.sessionModes(in: defaults)?[observer.uuidString], "off")
         observerPresence.setSharing(true)
-        XCTAssertTrue(observerPresence.participates)
-        XCTAssertEqual(observerPresence.mode, .auto)
-        XCTAssertNil(OperatorPresencePreferences.sessionModes(in: defaults)?[observer.uuidString])
-
-        // Because the overseer returned to .auto, changing global scope to optedInOnly disables it automatically.
-        defaults.set(OperatorPresencePreferences.Scope.optedInOnly.rawValue, forKey: OperatorPresencePreferences.scopeKey)
-        index.preferencesChanged()
-        XCTAssertFalse(observerPresence.participates)
-        observerPresence.setSharing(true)
+        XCTAssertEqual(regularPresence.mode, .off)
         XCTAssertEqual(observerPresence.mode, .on)
-        observerPresence.setSharing(false)
-        XCTAssertEqual(observerPresence.mode, .auto)
+        defaults.set("allAgents", forKey: OperatorPresencePreferences.scopeKey)
+        index.preferencesChanged()
+        XCTAssertFalse(regularPresence.participates)
+        XCTAssertTrue(observerPresence.participates)
+        XCTAssertEqual(OperatorPresencePreferences.sessionModes(in: defaults)?[regular.uuidString], "off")
     }
 
     func testOperatorPresenceShortcutsYieldToAnyAssignment() throws {
         let previous = KeyboardShortcuts.getShortcut(for: .stopAgentRun)
         defer { KeyboardShortcuts.setShortcut(previous, for: .stopAgentRun) }
         let chord = try XCTUnwrap(OperatorPresenceShortcut.shortcut(for: .here))
-        XCTAssertEqual(OperatorPresenceShortcut.title("I'm Back", .here), "I'm Back    \(chord)")
+        XCTAssertEqual(OperatorPresenceShortcut.title("Set Here", .here), "Set Here    \(chord)")
         KeyboardShortcuts.setShortcut(chord, for: .stopAgentRun)
         XCTAssertNil(OperatorPresenceShortcut.shortcut(for: .here))
-        XCTAssertEqual(OperatorPresenceShortcut.title("I'm Back", .here), "I'm Back")
+        XCTAssertEqual(OperatorPresenceShortcut.title("Set Here", .here), "Set Here")
         XCTAssertNotNil(OperatorPresenceShortcut.shortcut(for: .away))
     }
 
@@ -1892,8 +1910,10 @@ final class WindowOperatorPresenceTests: XCTestCase {
         let previousTarget = presence.target
         presence.install(windowID: 1, pane: pane(session))
         XCTAssertNotEqual(presence.target?.presentationGeneration, previousTarget?.presentationGeneration)
+        let replacementGeneration = presence.generation
         presence.composerFinished(.submitted, manualGeneration: beforeRebind)
-        XCTAssertEqual(presence.state, "away")
+        XCTAssertEqual(presence.generation, replacementGeneration)
+        XCTAssertEqual(presence.state, "here", "The new writer inherits global status, not a targeted Away")
         presence.clear()
         presence.setHere(true)
         XCTAssertNil(presence.target)

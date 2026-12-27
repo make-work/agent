@@ -1320,7 +1320,9 @@ extension AgentSessionRuntimeStore {
         case .conflicting, .unavailable:
             return .gone
         case let .unique(writer):
-            guard OperatorPresenceCoordinator.supportsAgentKind(writer.session.selectedAgent) else {
+            guard writer.session.parentSessionID == nil, writer.session.hasLoadedPersistedState,
+                  OperatorPresenceCoordinator.supportsAgentKind(writer.session.selectedAgent)
+            else {
                 return .gone
             }
             let tabID = writer.session.tabID
@@ -1685,7 +1687,8 @@ extension AgentSessionLinkExecutionRuntime {
     }
 
     func operatorPresence(for session: TabSession, dispatchID: AgentSessionLinkPromptDispatchID) -> OperatorPresenceState? {
-        guard commands.isAvailable(), !dispatchID.isHeadlessRun, sessions[session.tabID] === session,
+        guard commands.isAvailable(), !dispatchID.isHeadlessRun, session.parentSessionID == nil,
+              session.hasLoadedPersistedState, sessions[session.tabID] === session,
               let sessionID = session.activeAgentSessionID else { return nil }
         if let customOwner = customOperatorPresenceOwner {
             return customOwner()?.sample(sessionID: sessionID, tabID: session.tabID)
@@ -1701,8 +1704,17 @@ extension AgentSessionLinkExecutionRuntime {
             && agentSessionLinkPeriodicPreparationIsUnblocked(session)
     }
 
+    /// An announcement must never be the turn that tries to recover a disconnected Codex thread.
+    private func operatorAnnouncementIsReady(_ session: TabSession) -> Bool {
+        session.parentSessionID == nil && session.hasLoadedPersistedState && session.permitsBoundOperationAndSave
+            && OperatorPresenceCoordinator.supportsAgentKind(session.selectedAgent)
+            && session.pendingHandoff.providerSwitchDelivery == nil
+            && (session.selectedAgent != .codexExec || session.codexController?.hasActiveThread == true)
+    }
+
     func operatorAnnouncementIsIdle(_ endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
-        guard let session = sessions[endpoint.tabID] else { return false }
+        guard commands.isAvailable(), let session = admit(endpoint: endpoint)?.writer.session,
+              operatorAnnouncementIsReady(session) else { return false }
         return operatorAnnouncementIsUnblocked(session) && session.activeRunOwnership == nil
             && agentSessionLinkAutoWakeRoute(session) == .idleFollowUp && Self.agentSessionLinkPeriodicWakeSessionIsIdle(session)
     }
@@ -1748,7 +1760,7 @@ extension AgentSessionLinkExecutionRuntime {
         guard commands.isAvailable(), let command = admit(endpoint: endpoint), stillCurrent() else { return (nil, { "stale" }) }
         let session = command.writer.session
         let agent = session.selectedAgent
-        guard OperatorPresenceCoordinator.supportsAgentKind(agent), session.pendingHandoff.providerSwitchDelivery == nil else {
+        guard operatorAnnouncementIsReady(session) else {
             return (nil, { "unavailable" })
         }
         let stop = AgentRunStartStopFence(session: session)
@@ -1765,7 +1777,7 @@ extension AgentSessionLinkExecutionRuntime {
         }
         func current() -> Bool {
             !Task.isCancelled && !observation.isWithdrawn && command.isCurrent && stillCurrent() && session.selectedAgent == agent
-                && stop.permitsStart(of: session) && session.pendingHandoff.providerSwitchDelivery == nil
+                && stop.permitsStart(of: session) && operatorAnnouncementIsReady(session)
         }
         /// Before ownership transfers, repeat both idle gates. After transfer only our own
         /// active attempt is allowed; new composer work, interactions and wakes still win.
@@ -1825,7 +1837,7 @@ extension AgentSessionLinkExecutionRuntime {
         func isCurrent() -> Bool {
             !Task.isCancelled && !state.observation.isWithdrawn && state.command.isCurrent && state.stillCurrent()
                 && session.selectedAgent == state.agent && state.stop.permitsStart(of: session)
-                && session.pendingHandoff.providerSwitchDelivery == nil
+                && operatorAnnouncementIsReady(session)
         }
         let native = await startAgentRun(
             command: state.command, initialMessage: "", directStartOptions: state.options,
