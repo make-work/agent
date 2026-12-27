@@ -3,6 +3,7 @@ import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptCodexProvider
+import RepoPromptDomainRuntime
 import RepoPromptHTTPProviders
 import RepoPromptProcess
 import RepoPromptSecureStorage
@@ -136,7 +137,7 @@ extension APISettingsViewModel {
 
     func canTestCompatibleBackend(_ id: ClaudeCodeCompatibleBackendID) -> Bool {
         let config = compatibleBackendConfig(for: id)
-        return config.isEnabled && config.isValid && compatibleBackendHasSecret(id)
+        return isOn(.compatibleBackends) && config.isEnabled && config.isValid && compatibleBackendHasSecret(id)
     }
 
     @discardableResult
@@ -300,7 +301,6 @@ extension APISettingsViewModel {
         compatibleBackendStore.saveConfig(config)
         let latest = compatibleBackendStore.config(for: config.id)
         compatibleBackendConfigs[config.id] = latest
-        if !previous.isEnabled, latest.isEnabled { turnOn(.compatibleBackends) }
         let isActive = compatibleBackendIsActive(config.id)
         // Only refresh availability when the material state changed: enable toggle,
         // validity of base URL / slot mapping, or switching between no-model and slot mapping.
@@ -335,12 +335,10 @@ extension APISettingsViewModel {
             // Share the existing Z.ai API Provider key.
             try await keyManager.saveAPIKey(trimmed, for: .zAI)
             publish(trimmed.isEmpty ? .absent : .found(trimmed), for: .zAI)
-            if !trimmed.isEmpty { turnOn(.compatibleBackends) }
             await updateAvailableModels()
         } else {
             try await compatibleBackendStore.saveSecret(trimmed, for: id)
             compatibleBackendSecretPresence[id] = !trimmed.isEmpty
-            if !trimmed.isEmpty { turnOn(.compatibleBackends) }
             refreshAgentAvailability()
             await refreshClaudeFamilyModelAvailabilityIfNeeded(previousAvailability: previousAvailability)
         }
@@ -979,23 +977,66 @@ extension APISettingsViewModel {
         return url
     }
 
+    /// A second window must not race the first connection's rollback.
+    private static var connectingCLIs: Set<OptionalFeature> = []
+
+    func turnOffCLI(_ feature: OptionalFeature) {
+        featureSettings.setFeatures([feature: false])
+        applyProviderSwitches()
+    }
+
+    /// Discovery requires the central switch. Restore an opt-out before handling a failed
+    /// attempt so a previously saved connection stays intact.
+    func checkCLIConnection<Value>(_ feature: OptionalFeature, discover: () async throws -> Value) async throws -> Value {
+        guard !Task.isCancelled, !hasPreparedForWindowClose,
+              Self.connectingCLIs.insert(feature).inserted else { throw CancellationError() }
+        defer { Self.connectingCLIs.remove(feature) }
+        let wasOff = !isOn(feature)
+        if wasOff { turnOn(feature) }
+        // Even a quick off/on in another window supersedes this attempt.
+        var superseded = false
+        let observation = featureSettings.optionalFeatureChanges.first { !$0.isOn(feature) }.sink { _ in superseded = true }
+        defer { observation.cancel() }
+        do {
+            if feature != .devin { await CLIEnvironmentCache.shared.invalidate() }
+            guard !Task.isCancelled, !hasPreparedForWindowClose, !superseded else { throw CancellationError() }
+            let result = try await discover()
+            guard !Task.isCancelled, !hasPreparedForWindowClose, !superseded else { throw CancellationError() }
+            return result
+        } catch {
+            guard !superseded else { throw CancellationError() }
+            if wasOff { turnOffCLI(feature) }
+            throw error
+        }
+    }
+
+    /// Devin manages its own login. Only a user request may enable it after installation.
+    func connectDevin() async throws {
+        try await checkCLIConnection(.devin) {
+            guard await refreshDirectCLIProviderConnectionState(afterProviderChange: true) else { throw CancellationError() }
+            guard isDevinRuntimeInstalled else {
+                throw AIProviderError.invalidConfiguration(detail: "Install and authenticate Devin, then try again.")
+            }
+        }
+    }
+
     // MARK: - OpenCode CLI / ACP
 
     func testOpenCodeConnection() async throws -> Bool {
-        turnOn(.openCode)
-        await OpenCodeACPModelPollingService.shared.resume()
         let collector = CLIProcessLogCollector()
         collector.append("OpenCode CLI connection test started")
         openCodeLogCollector = collector
 
         collector.append("Refreshing login-shell environment cache")
-        await CLIEnvironmentCache.shared.invalidate()
         collector.append("Starting OpenCode ACP model discovery preflight")
 
         do {
-            let snapshot = try await OpenCodeACPModelPollingService.shared.discoverOnce(workspacePath: nil)
-            guard let snapshot else {
-                throw AIProviderError.invalidConfiguration(detail: "OpenCode ACP preflight completed but no model metadata was discovered.")
+            let snapshot = try await checkCLIConnection(.openCode) {
+                await OpenCodeACPModelPollingService.shared.resume()
+                guard let snapshot = try await OpenCodeACPModelPollingService.shared.discoverOnce(workspacePath: nil) else {
+                    throw AIProviderError.invalidConfiguration(detail: "OpenCode ACP preflight completed but no model metadata was discovered.")
+                }
+                return snapshot
             }
             collector.append("Discovered \(snapshot.models.options.count) OpenCode model option(s)")
             setAvailableOpenCodeModelOptions(snapshot.models.options)
@@ -1016,10 +1057,11 @@ extension APISettingsViewModel {
         } catch {
             collector.append("Connection test threw error: \(error.localizedDescription)")
             // Switched off during the test. That must not change the saved connection.
-            guard isOn(.openCode), !(error is CancellationError) else { throw error }
+            guard !(error is CancellationError), !hasPreparedForWindowClose else { throw error }
+            openCodeError = friendlyOpenCodeMessage(for: error)
+            guard isOn(.openCode) else { throw error }
             isOpenCodeConnected = false
             setContextBuilderProviderVerified(.openCode, verified: false)
-            openCodeError = friendlyOpenCodeMessage(for: error)
             UserDefaults.standard.set(false, forKey: "OpenCodeCLIConnected")
             stopOpenCodeModelsSubscription(clearModels: true)
             await updateAvailableModels()
@@ -1035,6 +1077,7 @@ extension APISettingsViewModel {
     }
 
     func disconnectOpenCode() {
+        turnOffCLI(.openCode)
         isOpenCodeConnected = false
         setContextBuilderProviderVerified(.openCode, verified: false)
         openCodeError = nil
@@ -1148,19 +1191,19 @@ extension APISettingsViewModel {
     }
 
     func testCursorConnection() async throws -> Bool {
-        turnOn(.cursor)
-        await cursorModelPollingService.resume()
         let collector = CLIProcessLogCollector()
         collector.append("Cursor Agent CLI connection test started")
         collector.append("Preferred Cursor model fallback: \(AgentModel.cursorAuto.rawValue)")
         cursorLogCollector = collector
 
         collector.append("Refreshing login-shell environment cache")
-        await CLIEnvironmentCache.shared.invalidate()
         collector.append("Starting Cursor ACP model discovery preflight")
 
         do {
-            let snapshot = try await cursorModelPollingService.discoverOnce(workspacePath: nil)
+            let snapshot = try await checkCLIConnection(.cursor) {
+                await cursorModelPollingService.resume()
+                return try await cursorModelPollingService.discoverOnce(workspacePath: nil)
+            }
             let cursorOptions = AgentModelCatalog.options(
                 for: .cursor,
                 availability: AgentModelCatalog.AvailabilityContext(cursorAvailable: true, zaiConfigured: false)
@@ -1198,10 +1241,11 @@ extension APISettingsViewModel {
         } catch {
             collector.append("Connection test threw error: \(error.localizedDescription)")
             // Switched off during the test. That must not change the saved connection.
-            guard isOn(.cursor), !(error is CancellationError) else { throw error }
+            guard !(error is CancellationError), !hasPreparedForWindowClose else { throw error }
+            cursorError = friendlyCursorMessage(for: error)
+            guard isOn(.cursor) else { throw error }
             isCursorConnected = false
             setContextBuilderProviderVerified(.cursor, verified: false)
-            cursorError = friendlyCursorMessage(for: error)
             UserDefaults.standard.set(false, forKey: "CursorCLIConnected")
             stopCursorModelsSubscription(clearModels: true)
             await updateAvailableModels()
@@ -1217,15 +1261,13 @@ extension APISettingsViewModel {
     }
 
     func disconnectCursor() {
+        turnOffCLI(.cursor)
         isCursorConnected = false
         setContextBuilderProviderVerified(.cursor, verified: false)
         cursorError = nil
         UserDefaults.standard.set(false, forKey: "CursorCLIConnected")
         stopCursorModelsSubscription(clearModels: true)
-        Task {
-            await updateAvailableModels()
-            resetPreferredModelIfNeeded(for: .cursor)
-        }
+        Task { await updateAvailableModels() }
         NotificationCenter.default.post(
             name: .cursorConnectionChanged,
             object: nil,
@@ -1317,18 +1359,18 @@ extension APISettingsViewModel {
     // MARK: - Grok Build CLI / ACP
 
     func testGrokBuildConnection() async throws -> Bool {
-        turnOn(.grokBuild)
-        await GrokBuildACPModelPollingService.shared.resume()
         let collector = CLIProcessLogCollector()
         collector.append("Grok Build CLI connection test started")
         grokBuildLogCollector = collector
 
         collector.append("Refreshing login-shell environment cache")
-        await CLIEnvironmentCache.shared.invalidate()
         collector.append("Starting Grok Build ACP model discovery preflight")
 
         do {
-            let snapshot = try await GrokBuildACPModelPollingService.shared.discoverOnce(workspacePath: nil)
+            let snapshot = try await checkCLIConnection(.grokBuild) {
+                await GrokBuildACPModelPollingService.shared.resume()
+                return try await GrokBuildACPModelPollingService.shared.discoverOnce(workspacePath: nil)
+            }
             let grokOptions = AgentModelCatalog.options(
                 for: .grokBuild,
                 availability: AgentModelCatalog.AvailabilityContext(grokBuildAvailable: true)
@@ -1357,10 +1399,11 @@ extension APISettingsViewModel {
         } catch {
             collector.append("Connection test threw error: \(error.localizedDescription)")
             // Switched off during the test. That must not change the saved connection.
-            guard isOn(.grokBuild), !(error is CancellationError) else { throw error }
+            guard !(error is CancellationError), !hasPreparedForWindowClose else { throw error }
+            grokBuildError = Self.friendlyGrokBuildMessage(for: error)
+            guard isOn(.grokBuild) else { throw error }
             isGrokBuildConnected = false
             setContextBuilderProviderVerified(.grokBuild, verified: false)
-            grokBuildError = Self.friendlyGrokBuildMessage(for: error)
             UserDefaults.standard.set(false, forKey: "GrokBuildCLIConnected")
             stopGrokBuildModelsSubscription(clearModels: true)
             await updateAvailableModels()
@@ -1376,6 +1419,7 @@ extension APISettingsViewModel {
     }
 
     func disconnectGrokBuild() {
+        turnOffCLI(.grokBuild)
         isGrokBuildConnected = false
         setContextBuilderProviderVerified(.grokBuild, verified: false)
         grokBuildError = nil

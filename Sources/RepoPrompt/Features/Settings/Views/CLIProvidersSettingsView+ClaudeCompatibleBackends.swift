@@ -3,6 +3,7 @@ import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptDesignSystem
+import RepoPromptDomainRuntime
 import RepoPromptProcess
 import SwiftUI
 
@@ -21,6 +22,7 @@ extension CLIProvidersSettingsView {
     /// immediately above. The header shows a compact summary badge (active count, or a
     /// prerequisite warning when the Claude CLI binary is missing).
     var claudeCompatibleBackendsSection: some View {
+        let enabled = viewModel.isOn(.compatibleBackends)
         let backends: [ClaudeCodeCompatibleBackendID] = [.glmZAI, .kimi, .custom]
         let activeCount = backends.count(where: { viewModel.compatibleBackendIsActive($0) })
         let claudeBinaryPresent = viewModel.isClaudeCodeBinaryPresent || !viewModel.claudeCodeCLIStatus.isKnownMissing
@@ -34,18 +36,30 @@ extension CLIProvidersSettingsView {
                     .font(.subheadline)
                     .fontWeight(.semibold)
                 Spacer()
-                claudeCompatibleBackendsStatusBadge(
-                    activeCount: activeCount,
-                    claudeBinaryPresent: claudeBinaryPresent
-                )
+                if enabled {
+                    claudeCompatibleBackendsStatusBadge(
+                        activeCount: activeCount,
+                        claudeBinaryPresent: claudeBinaryPresent
+                    )
+                }
             }
 
-            Text("Alternate providers that launch through the `claude` command with their own base URLs and API keys. A Claude account login is not required for these backends.")
+            Toggle("Enable Z.ai, Kimi Code and custom backend support", isOn: Binding(
+                get: { viewModel.isOn(.compatibleBackends) },
+                set: { on in
+                    if on {
+                        viewModel.turnOn(.compatibleBackends)
+                    } else {
+                        viewModel.turnOffCLI(.compatibleBackends)
+                    }
+                }
+            ))
+            Text("These backends use the `claude` command and their own API keys. Turning support on restores all configured backends. Turning it off keeps their keys and settings.")
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            VStack(alignment: .leading, spacing: 8) {
+            if enabled {
                 claudeCompatibleBackendCard(for: .glmZAI, isExpanded: $isClaudeCodeGLMExpanded)
                 claudeCompatibleBackendCard(for: .kimi, isExpanded: $isKimiCodeExpanded)
                 claudeCompatibleBackendCard(for: .custom, isExpanded: $isCustomCompatibleExpanded)
@@ -345,11 +359,12 @@ extension CLIProvidersSettingsView {
     }
 
     func glmKeySection(config: ClaudeCodeCompatibleBackendConfig) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let hasSecret = viewModel.compatibleBackendHasSecret(.glmZAI)
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Image(systemName: viewModel.isZaiKeyValid ? "checkmark.circle.fill" : "key.fill")
+                Image(systemName: hasSecret ? "checkmark.circle.fill" : "key.fill")
                     .font(.system(size: 12))
-                    .foregroundColor(viewModel.isZaiKeyValid ? .green : .secondary)
+                    .foregroundColor(hasSecret ? .green : .secondary)
                 Text("Z.ai API Key")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(.secondary)
@@ -358,7 +373,7 @@ extension CLIProvidersSettingsView {
                     ProgressView()
                         .scaleEffect(0.7)
                         .frame(height: 16)
-                } else if viewModel.isZaiKeyValid {
+                } else if hasSecret {
                     Text("Saved")
                         .font(.caption)
                         .foregroundColor(.green)
@@ -366,8 +381,8 @@ extension CLIProvidersSettingsView {
             }
 
             Text(
-                viewModel.isZaiKeyValid
-                    ? "Saved — CC Zai is active in Agent Mode pickers."
+                hasSecret
+                    ? "The shared Z.ai key is saved."
                     : "Enter your Z.ai API key to activate CC Zai in Agent Mode."
             )
             .font(.caption)
@@ -379,7 +394,7 @@ extension CLIProvidersSettingsView {
 
             HStack(spacing: 10) {
                 Button(action: validateAndSaveZAIKey) {
-                    Text(viewModel.isZaiKeyValid ? "Change" : "Validate & Save")
+                    Text(hasSecret ? "Change" : "Validate & Save")
                         .frame(maxWidth: .infinity)
                 }
                 .disabled(viewModel.zaiApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoadingZAI)
@@ -390,7 +405,7 @@ extension CLIProvidersSettingsView {
                         .frame(maxWidth: .infinity)
                 }
                 // Enabled whenever a stored key exists, regardless of the current editable text buffer.
-                .disabled(!viewModel.isZaiKeyValid || isLoadingZAI)
+                .disabled(!hasSecret || isLoadingZAI)
                 .buttonStyle(CustomButtonStyle())
             }
 

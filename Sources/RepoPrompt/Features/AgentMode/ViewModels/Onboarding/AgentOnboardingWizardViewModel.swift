@@ -78,6 +78,8 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
     @Published var isLoadingOpenCode = false
     @Published var isLoadingCursor = false
     @Published var isLoadingGrokBuild = false
+    @Published var isLoadingDevin = false
+    @Published var devinError: String?
 
     // MCP & CLI installers
     @Published var cliInstallStatus: CLIPathInstaller.InstallationStatus = .notInstalled
@@ -236,16 +238,27 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
         apiSettingsViewModel.map { $0.isOn(feature) && $0[keyPath: flag] } ?? false
     }
 
-    func findInstalledProviders() async {
+    private static let optionalCLIs: Set<OptionalFeature> = [.openCode, .cursor, .devin, .grokBuild]
+
+    var hasDisabledCLIs: Bool {
+        Self.optionalCLIs.contains { apiSettingsViewModel?.isOn($0) != true }
+    }
+
+    func findInstalledProviders(includeDisabled: Bool = false) async {
+        let candidates = Self.optionalCLIs.filter { includeDisabled || apiSettingsViewModel?.isOn($0) == true }
+        guard !candidates.isEmpty else { return }
         let environment = await CLIEnvironmentCache.shared.environment(enableLogging: false)
-        installedProviders = await Task.detached(priority: .utility) {
-            Self.installedProviders(environment: environment)
+        let found = await Task.detached(priority: .utility) {
+            Self.installedProviders(environment: environment, candidates: candidates)
         }.value
+        guard !Task.isCancelled else { return }
+        installedProviders = found
     }
 
     nonisolated static func installedProviders(
         environment: [String: String],
-        additionalPaths: [String]? = nil
+        additionalPaths: [String]? = nil,
+        candidates: Set<OptionalFeature>? = nil
     ) -> Set<OptionalFeature> {
         let profiles: [OptionalFeature: CLILaunchProfile] = [
             .openCode: CLILaunchProfiles.openCode,
@@ -254,7 +267,7 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
             .grokBuild: CLILaunchProfiles.grokBuild
         ]
         return Set(profiles.filter {
-            $0.value.installedCommand(environment: environment, additionalPaths: additionalPaths) != nil
+            candidates?.contains($0.key) != false && $0.value.installedCommand(environment: environment, additionalPaths: additionalPaths) != nil
         }.keys)
     }
 
@@ -370,9 +383,15 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
 
     /// Devin signs in by itself, so being installed and switched on is being connected.
     func connectDevin() {
-        apiSettingsViewModel?.turnOn(.devin)
+        isLoadingDevin = true
+        devinError = nil
         Task {
-            _ = await apiSettingsViewModel?.refreshCLIAvailability()
+            do {
+                try await apiSettingsViewModel?.connectDevin()
+            } catch {
+                devinError = error.localizedDescription
+            }
+            isLoadingDevin = false
             refreshProviderStatus()
         }
     }
