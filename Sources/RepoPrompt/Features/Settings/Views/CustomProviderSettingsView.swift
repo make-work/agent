@@ -76,10 +76,14 @@ struct CustomProviderSettingsView: View {
             ProviderHTTPConsentView(endpoint: viewModel.customProviderConsentURL, consentEndpoint: Binding(
                 get: { viewModel.customProviderHTTPConsentEndpoint },
                 set: { endpoint in
-                    do { try viewModel.setCustomProviderHTTPConsent(endpoint) }
-                    catch {
-                        alertMessage = "Could not update HTTP consent: \(error.localizedDescription)"
-                        showAlert = true
+                    isValidating = true
+                    Task {
+                        defer { isValidating = false }
+                        do { try await viewModel.setCustomProviderHTTPConsent(endpoint) }
+                        catch {
+                            alertMessage = "Could not update HTTP consent: \(error.localizedDescription)"
+                            showAlert = true
+                        }
                     }
                 }
             ))
@@ -200,7 +204,7 @@ struct CustomProviderSettingsView: View {
     private func modelRow(_ model: String) -> some View {
         HStack {
             Button(action: {
-                viewModel.toggleCustomModel(model)
+                Task { await viewModel.toggleCustomModel(model) }
             }) {
                 Image(systemName: viewModel.isCustomModelEnabled(model) ? "minus.circle.fill" : "plus.circle")
                     .foregroundColor(viewModel.isCustomModelEnabled(model) ? .red : .blue)

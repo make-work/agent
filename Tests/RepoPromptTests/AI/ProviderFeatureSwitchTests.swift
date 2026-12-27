@@ -631,6 +631,118 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         XCTAssertEqual(settings.model.ollamaURL, "http://ollama.test")
     }
 
+    func testCustomProviderRejectsAReadOvertakenByReplacement() async throws {
+        preserveDefaults(["CustomProviderConfig"])
+        turn(.customEndpoint, on: true)
+        let read = expectation(description: "old credential read")
+        let release = DispatchSemaphore(value: 0)
+        let storage = TestSecureStorageBackend(values: [.customProviderAPI: "old"])
+        storage.afterGet = {
+            read.fulfill()
+            XCTAssertEqual(release.wait(timeout: .now() + 5), .success)
+        }
+        let keys = KeyManager(secureService: SecureKeysService(secureStorage: storage))
+        let pool = DisposableProviderPool(keyManager: keys)
+        try CustomProviderConfiguration.save(.init(url: "https://old.invalid", defaultModel: "old", headers: [:], name: "Custom"))
+        let pending = Task { _ = try await pool.createProvider(for: .customProviderUser(name: "model")) }
+        await fulfillment(of: [read], timeout: 5)
+        let new = try CustomProviderConfiguration(url: "https://new.invalid", defaultModel: "new", headers: [:], name: "Custom")
+        try await CustomProviderConfiguration.save(new, apiKey: "replacement", keyManager: keys)
+        release.signal()
+        do {
+            try await pending.value
+            XCTFail("An old request must not move to the new endpoint")
+        } catch AIProviderError.providerNotConfigured {}
+        let fresh = try await pool.createProvider(for: .customProvider(name: "new", provider: "Custom", model: "new"))
+        assertCustomProvider(fresh, url: new.url, key: "replacement")
+    }
+
+    func testCustomMetadataCannotRestoreAnEndpointDuringReplacement() async throws {
+        turn(.customEndpoint, on: true)
+        let writing = expectation(description: "new key write admitted")
+        let release = DispatchSemaphore(value: 0)
+        let storage = TestSecureStorageBackend(values: [.customProviderAPI: "old"]) {
+            writing.fulfill()
+            XCTAssertEqual(release.wait(timeout: .now() + 5), .success)
+        }
+        let keys = KeyManager(secureService: SecureKeysService(secureStorage: storage))
+        let model = try makeSettings(on: [.customEndpoint], keyManager: keys).model
+        let old = try CustomProviderConfiguration(url: "https://old.invalid", defaultModel: "old", headers: [:], name: "Custom")
+        try CustomProviderConfiguration.save(old)
+        model.customProviderURL = old.url
+        model.customProviderMaxTokensString = "1024"
+        try await model.saveCustomProviderMaxTokens()
+        await model.toggleCustomModel("old")
+        XCTAssertEqual(try CustomProviderConfiguration.load().maxTokens, 1024)
+        XCTAssertEqual(try CustomProviderConfiguration.load().enabledModels, ["old"])
+
+        let new = try CustomProviderConfiguration(url: "https://new.invalid", defaultModel: "new", headers: [:], name: "Custom")
+        let save = Task { try await CustomProviderConfiguration.save(new, apiKey: "replacement", keyManager: keys) }
+        await fulfillment(of: [writing], timeout: 5)
+        let started = expectation(description: "metadata edit and provider creation started")
+        started.expectedFulfillmentCount = 2
+        let edit = Task {
+            started.fulfill()
+            try await model.saveCustomProviderMaxTokens()
+        }
+        let creation = Task {
+            started.fulfill()
+            let provider = try await AIProviderFactory.createProvider(for: .customProvider, keyManager: keys)
+            assertCustomProvider(provider, url: new.url, key: "replacement")
+        }
+        await fulfillment(of: [started], timeout: 5)
+        release.signal()
+        try await save.value
+        do {
+            try await edit.value
+            XCTFail("A stale window must not edit the replacement")
+        } catch AIProviderError.providerNotConfigured {}
+        await model.toggleCustomModel("old")
+        XCTAssertEqual(try CustomProviderConfiguration.load(), new)
+        try await creation.value
+    }
+
+    func testCustomFactoryPreservesKeylessAndLegacyHTTPBoundaries() async throws {
+        preserveDefaults(["CustomProviderConfig"])
+        turn(.customEndpoint, on: true)
+        let storage = TestSecureStorageBackend()
+        let keys = KeyManager(secureService: SecureKeysService(secureStorage: storage))
+        let pool = DisposableProviderPool(keyManager: keys)
+        let model = AIModel.customProviderUser(name: "fixture")
+        let url = "http://provider.invalid"
+        try CustomProviderConfiguration.save(.init(url: url, defaultModel: "fixture", headers: [:], name: "Custom"))
+        let keyless = try await pool.createProvider(for: model)
+        assertCustomProvider(keyless, url: url, key: "")
+        do {
+            _ = try await AIProviderFactory.createProvider(for: .customProvider, keyManager: keys)
+            XCTFail("The strict factory still requires a key")
+        } catch AIProviderError.missingAPIKey {}
+        for headers in [["X-Custom": "fixture"], [:]] {
+            if headers.isEmpty { try await keys.saveAPIKey("fixture", for: .customProvider) }
+            try CustomProviderConfiguration.save(.init(url: url + "/v1", defaultModel: "fixture", headers: headers, name: "Custom"))
+            do {
+                _ = try await pool.createProvider(for: model)
+                XCTFail("Legacy HTTP credentials require consent")
+            } catch ProviderEndpointConsent.ValidationError.consentRequired {}
+        }
+        let approved = try CustomProviderConfiguration(url: url + "/v1", defaultModel: "fixture", headers: [:], name: "Custom", httpCredentialConsentEndpoint: url)
+        try CustomProviderConfiguration.save(approved)
+        let legacy = try await pool.createProvider(for: model)
+        XCTAssertTrue(legacy is OpenAIProvider)
+        try await CustomProviderConfiguration.revokeHTTPConsent(keyManager: keys)
+        do {
+            _ = try await AIProviderFactory.createProvider(for: .customProvider, keyManager: keys)
+            XCTFail("A saved key cannot restore revoked consent")
+        } catch ProviderEndpointConsent.ValidationError.consentRequired {}
+    }
+
+    private func assertCustomProvider(_ provider: AIProvider, url: String, key: String) {
+        XCTAssertTrue(provider is CustomOpenAIProvider)
+        let fields = Mirror(reflecting: provider).children
+        XCTAssertEqual(fields.first { $0.label == "baseURL" }?.value as? String, url)
+        XCTAssertTrue(fields.first { $0.label == "apiKey" }?.value as? String == key)
+    }
+
     func testReenableInAnotherWindowDuringCustomKeySaveDiscoversOnlyTheNewPair() async throws {
         let writing = expectation(description: "key write admitted")
         let release = DispatchSemaphore(value: 0)

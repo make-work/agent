@@ -877,14 +877,6 @@ public class APISettingsViewModel: ObservableObject {
         customEnabledModelSet = models
     }
 
-    func insertCustomEnabledModel(_ modelName: String) {
-        customEnabledModelSet.insert(modelName)
-    }
-
-    func removeCustomEnabledModel(_ modelName: String) {
-        customEnabledModelSet.remove(modelName)
-    }
-
     func setAvailableModels(_ models: [AIModel]) {
         availableModels = models
     }
