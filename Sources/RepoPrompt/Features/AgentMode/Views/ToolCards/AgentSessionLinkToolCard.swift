@@ -258,7 +258,8 @@ struct AgentSessionLinkCardPresentation: Equatable {
         switch operation {
         case "message", "message_overseer":
             if isExplicitRefusal { return (.refused, "refused") }
-            if code == "accepted" || code == "queued" || acceptedFlag == true {
+            if let queued = queuedOutcome(deliveryState: deliveryState, code: code) { return queued }
+            if code == "accepted" || code == "sent" || acceptedFlag == true {
                 return (.messageSent, "sent")
             }
             return (nil, nil)
@@ -270,15 +271,7 @@ struct AgentSessionLinkCardPresentation: Equatable {
             return (nil, nil)
         case "steer":
             if isExplicitRefusal { return (.refused, "refused") }
-            if deliveryState == "queued_interrupt" {
-                return (.messageQueued, "queued (interrupt)")
-            }
-            if deliveryState == "queued_follow_up" {
-                return (.messageQueued, "queued (follow-up)")
-            }
-            if deliveryState == "queued" || code == "queued" {
-                return (.messageQueued, "queued")
-            }
+            if let queued = queuedOutcome(deliveryState: deliveryState, code: code) { return queued }
             if deliveryState == "run_started"
                 || deliveryState == "steered"
                 || deliveryState == "sent"
@@ -292,15 +285,7 @@ struct AgentSessionLinkCardPresentation: Equatable {
             return (nil, nil)
         case "send":
             if isExplicitRefusal { return (.refused, "refused") }
-            if deliveryState == "queued_interrupt" {
-                return (.messageQueued, "queued (interrupt)")
-            }
-            if deliveryState == "queued_follow_up" {
-                return (.messageQueued, "queued (follow-up)")
-            }
-            if deliveryState == "queued" || code == "queued" {
-                return (.messageQueued, "queued")
-            }
+            if let queued = queuedOutcome(deliveryState: deliveryState, code: code) { return queued }
             let framing = (result["framing"] as? String)?.lowercased()
             if framing == "user_delegated_management" || code == "task_assigned" {
                 return (.taskAssigned, "task assigned")
@@ -310,6 +295,19 @@ struct AgentSessionLinkCardPresentation: Equatable {
             if isExplicitRefusal { return (.refused, "refused") }
             return (nil, nil)
         }
+    }
+
+    private static func queuedOutcome(deliveryState: String?, code: String?) -> (OutcomeKind, String)? {
+        if deliveryState == "queued_interrupt" {
+            return (.messageQueued, "queued (interrupt)")
+        }
+        if deliveryState == "queued_follow_up" {
+            return (.messageQueued, "queued (follow-up)")
+        }
+        if deliveryState == "queued" || code == "queued" {
+            return (.messageQueued, "queued")
+        }
+        return nil
     }
 
     private static func targetReferences(in args: [String: Any], isWait: Bool) -> [UUID?] {
@@ -440,10 +438,14 @@ struct AgentSessionLinkToolCard: View {
                     subtitleAccessory: subtitleAccessory,
                     status: ToolResultStatusResolver.resolve(toolIsError: item.toolIsError, raw: item.toolResultJSON, fallback: .neutral),
                     timestamp: item.timestamp,
-                    isExpandable: hasMessage,
+                    isExpandable: hasMessage || toolResultHasPayload(item),
                     isExpanded: $isExpanded
                 ) {
-                    AgentSessionLinkMessageContent(argsJSON: item.toolArgsJSON)
+                    if hasMessage {
+                        AgentSessionLinkMessageContent(argsJSON: item.toolArgsJSON)
+                    } else {
+                        ToolMarkdownExpandedContent(item: item)
+                    }
                 }
             } else {
                 UnknownToolResultCard(item: item, title: title)

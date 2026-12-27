@@ -292,7 +292,7 @@ final class AgentSessionLinkToolCardPresentationTests: XCTestCase {
         }
     }
 
-    func testRowsWithoutMessageTextDoNotOfferDisclosure() throws {
+    func testRowsWithoutMessageTextUseResultDisclosureInstead() throws {
         for (args, label) in [
             (#"{"op":"read","session_id":"\#(firstID)"}"#, "read has no message"),
             (#"{"op":"message","session_id":"\#(firstID)"}"#, "message missing"),
@@ -306,6 +306,38 @@ final class AgentSessionLinkToolCardPresentationTests: XCTestCase {
         }
         XCTAssertNil(AgentSessionLinkCardPresentation.build(argsJSON: nil, resultJSON: #"{"status":"completed"}"#))
         XCTAssertNil(AgentSessionLinkCardPresentation.messageText(argsJSON: nil))
+
+        let readSuccess = AgentChatItem.toolResult(
+            name: "agent_session_link",
+            argsJSON: #"{"op":"read","session_id":"\#(firstID)"}"#,
+            resultJSON: #"{"session_id":"\#(firstID)","snapshot":{"items":[]}}"#,
+            isError: false
+        )
+        let readFailure = AgentChatItem.toolResult(
+            name: "agent_session_link",
+            argsJSON: #"{"op":"read","session_id":"\#(firstID)"}"#,
+            resultJSON: #"{"error":"link_revoked"}"#,
+            isError: true
+        )
+        let messageFailure = AgentChatItem.toolResult(
+            name: "agent_session_link",
+            argsJSON: #"{"op":"message","session_id":"\#(firstID)"}"#,
+            resultJSON: #"{"result":"message_pending","accepted":false}"#,
+            isError: false
+        )
+        let summaryOnly = AgentChatItem.toolResult(
+            name: "agent_session_link",
+            argsJSON: #"{"op":"read","session_id":"\#(firstID)"}"#,
+            resultJSON: #"{"status":"completed","summary_only":true}"#,
+            isError: false
+        )
+        for item in [readSuccess, readFailure, messageFailure] {
+            XCTAssertFalse(try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+                argsJSON: item.toolArgsJSON, resultJSON: item.toolResultJSON, toolIsError: item.toolIsError
+            )).hasMessage)
+            XCTAssertTrue(toolResultHasPayload(item), item.toolResultJSON ?? "")
+        }
+        XCTAssertFalse(toolResultHasPayload(summaryOnly))
     }
 
     func testMalformedOrMissingPayloadAndNameFallback() throws {
@@ -536,6 +568,28 @@ final class AgentSessionLinkToolCardPresentationTests: XCTestCase {
         XCTAssertEqual(sendQueuedPayload.outcomeKind, .messageQueued)
         XCTAssertEqual(sendQueuedPayload.outcomeLabel, "queued")
         XCTAssertEqual(sendQueuedPayload.subtitle(displayName: "Worker"), "send (queued) · Worker")
+
+        for op in ["message", "message_overseer"] {
+            let queuedMessage = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+                argsJSON: #"{"op":"\#(op)","session_id":"\#(firstID)","message":"next turn"}"#,
+                resultJSON: #"{"structuredContent":{"result":"queued","session_id":"\#(firstID)"}}"#
+            ))
+            XCTAssertEqual(queuedMessage.outcomeKind, .messageQueued, op)
+            XCTAssertEqual(queuedMessage.outcomeLabel, "queued", op)
+            XCTAssertFalse(queuedMessage.subtitle(displayName: "Worker").lowercased().contains("deliver"), op)
+            for (state, expectedLabel) in [
+                ("queued", "queued"),
+                ("queued_follow_up", "queued (follow-up)"),
+                ("queued_interrupt", "queued (interrupt)")
+            ] {
+                let stateQueued = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+                    argsJSON: #"{"op":"\#(op)","session_id":"\#(firstID)","message":"next turn"}"#,
+                    resultJSON: #"{"structuredContent":{"result":"accepted","delivery_state":"\#(state)"}}"#
+                ))
+                XCTAssertEqual(stateQueued.outcomeKind, .messageQueued, op + " " + state)
+                XCTAssertEqual(stateQueued.outcomeLabel, expectedLabel, op + " " + state)
+            }
+        }
 
         let steerQueuedWithDeliveredFalse = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
             argsJSON: #"{"op":"steer","session_id":"\#(firstID)","message":"follow up"}"#,
