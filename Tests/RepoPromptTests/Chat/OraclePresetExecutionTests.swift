@@ -772,10 +772,12 @@ final class OraclePresetExecutionTests: XCTestCase {
         composition.oracleViewModel.setOraclePostPackagingTransportOverrideForTesting { message, model in
             capturedMessages.append(message)
             capturedModels.append(model)
+            // Either lane can dispatch first within each turn.
+            let turn = (capturedMessages.count + 1) / 2
             let stream = AsyncThrowingStream<ChatStreamOutput, Error> { continuation in
                 continuation.yield(
                     ChatStreamOutput(
-                        text: "response-\(model.rawValue)",
+                        text: "response-\(turn)-\(model.rawValue)",
                         reasoning: nil,
                         tokens: ChatTokenInfo(),
                         terminalOutcome: .completed
@@ -921,10 +923,13 @@ final class OraclePresetExecutionTests: XCTestCase {
         XCTAssertEqual(upgradedLegacyGroup["oracle_group_id"]?.stringValue, groupID)
         let upgradedLanes = try XCTUnwrap(upgradedLegacyGroup["oracle_results"]?.arrayValue)
         XCTAssertEqual(upgradedLanes.compactMap { $0.objectValue?["model_id"]?.stringValue }, preset.modelStrings)
+        XCTAssertEqual(capturedMessages.count, 6)
+        XCTAssertEqual(capturedModels.count, 6)
         XCTAssertEqual(Set(capturedModels.suffix(2).map(\.rawValue)), Set(preset.modelStrings))
         XCTAssertTrue(capturedMessages.suffix(2).allSatisfy { $0.systemPrompt.contains(promptMarker) })
         await composition.oracleViewModel.drainTrackedAutosaves(for: workspace.id)
         print("Two-lane preset phase: verify upgrade")
+        var upgradedSessions = [ChatSession]()
         for sessionID in groupSessions.map(\.id) {
             let session = try XCTUnwrap(composition.oracleViewModel.sessions.first(where: { $0.id == sessionID }))
             let persisted = try await composition.oracleViewModel.chatData.loadChatSession(from: XCTUnwrap(session.fileURL))
@@ -932,6 +937,8 @@ final class OraclePresetExecutionTests: XCTestCase {
             XCTAssertEqual(persisted.preferredAIModel, preset.modelStrings[laneIndex])
             XCTAssertEqual(persisted.selectedChatPresetID, chatPreset.id)
             XCTAssertEqual(persisted.oracleExecutionAuthority, .frozen)
+            XCTAssertEqual(persisted.messages.count, 6)
+            upgradedSessions.append(persisted)
             composition.oracleViewModel.purgeSessionStorage(sessionID)
         }
 
@@ -951,7 +958,7 @@ final class OraclePresetExecutionTests: XCTestCase {
             ]
         )
         print("Two-lane preset phase: frozen continuation")
-        _ = try await composition.oracleViewModel.tool_chatSendWithConfiguredRoster(
+        let frozen = try await composition.oracleViewModel.tool_chatSendWithConfiguredRoster(
             args: [
                 "message": .string("Frozen group continuation"),
                 "mode": .string("review"),
@@ -962,9 +969,35 @@ final class OraclePresetExecutionTests: XCTestCase {
             capturedProfile: changedProfile,
             selectionSnapshotOverride: frozenSnapshot
         )
+        XCTAssertEqual(capturedMessages.count, 8)
+        XCTAssertEqual(capturedModels.count, 8)
         XCTAssertEqual(Set(capturedModels.suffix(2).map(\.rawValue)), Set(preset.modelStrings))
         XCTAssertTrue(capturedMessages.suffix(2).allSatisfy { $0.systemPrompt.contains(promptMarker) })
+        XCTAssertEqual(frozen["oracle_group_id"]?.stringValue, groupID)
+        let frozenLanes = try XCTUnwrap(frozen["oracle_results"]?.arrayValue)
+        XCTAssertEqual(frozenLanes.count, 2)
         await composition.oracleViewModel.drainTrackedAutosaves(for: workspace.id)
+        print("Two-lane preset phase: verify frozen transcripts")
+        for (index, model) in preset.modelStrings.enumerated() {
+            let prior = try XCTUnwrap(upgradedSessions.first { $0.oracleLaneIndex == index })
+            let lane = try XCTUnwrap(frozenLanes.first { $0.objectValue?["lane_index"]?.intValue == index }?.objectValue)
+            let answer = "response-4-\(model)"
+            XCTAssertEqual(lane["chat_id"]?.stringValue, prior.shortID)
+            XCTAssertEqual(lane["model_id"]?.stringValue, model)
+            XCTAssertEqual(lane["status"]?.stringValue, "completed")
+            XCTAssertEqual(lane["response"]?.stringValue, answer)
+
+            let reopened = try await chatData.loadChatSession(from: XCTUnwrap(prior.fileURL))
+            XCTAssertEqual(reopened.id, prior.id)
+            XCTAssertTrue(reopened.messages.starts(with: prior.messages), "Frozen continuation changed earlier rows")
+            XCTAssertEqual(reopened.messages.map(\.isUser), [true, false, true, false, true, false, true, false])
+            XCTAssertEqual(reopened.messages.map(\.rawText), [
+                "First", "response-1-\(model)",
+                "Second", "response-2-\(model)",
+                "Legacy group upgrade", "response-3-\(model)",
+                "Frozen group continuation", answer
+            ])
+        }
     }
 
     func testFiveLanePresetExecutesMaximumOrderedRosterWithMappedPrompt() async throws {
