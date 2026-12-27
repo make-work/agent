@@ -1457,7 +1457,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let gate = TestReleaseFence(name: "autosave before Chat file submission")
         oracle.scheduleTrackedAutosave(for: session) { previous in
             await gate.enterAndWait()
-            return try? await oracle.autosaveSession(previous ?? session)
+            return try? await oracle.autosaveSession(previous?.committed ?? session)
         }
         defer { gate.release() }
         XCTAssertNil(fixture.vm.captureUnavailableTabRemoval(for: missing), "Registration must precede the task's first turn")

@@ -1767,6 +1767,49 @@ final class OracleCancellationAuthorityTests: XCTestCase {
         }
     }
 
+    func testQueuedLiveControlsCanReturnToTheirOriginalValues() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let workspaceID = try XCTUnwrap(chat.workspaceID)
+            let prompt = oracle.promptViewModel
+            let selection = UUID()
+            let path = url.deletingLastPathComponent().appendingPathComponent("Selection.swift").path
+            XCTAssertTrue(chat.selectedPromptIDs.isEmpty)
+            XCTAssertTrue(chat.selectedFilePaths.isEmpty)
+            prompt.fileManager.selectPath(path, kind: nil)
+            prompt.selectedChatPresetID = ChatPreset.BuiltIn.chat.id
+            prompt.restorePreferredModelForSession(AIModel.gpt54Mini.rawValue)
+            prompt.selectedPromptIDsForChat = [selection]
+            let written = TestReleaseFence(name: "Live controls written before catalog refresh")
+            await oracle.chatData.setAfterChatWriteForTesting { await written.enterAndWait() }
+            defer { written.release() }
+            oracle.autosaveChatHistory(for: chat.id, force: true)
+            let entered = await written.waitUntilEntered()
+            await oracle.chatData.setAfterChatWriteForTesting(nil)
+            XCTAssertTrue(entered)
+            let first = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(first.selectedPromptIDs, [selection])
+            XCTAssertEqual(first.selectedFilePaths, [(path as NSString).standardizingPath])
+            XCTAssertEqual(first.preferredAIModel, AIModel.gpt54Mini.rawValue)
+            XCTAssertEqual(first.selectedChatPresetID, ChatPreset.BuiltIn.chat.id)
+            prompt.fileManager.deselectPath(path, kind: nil)
+            prompt.selectedChatPresetID = chat.selectedChatPresetID
+            prompt.restorePreferredModelForSession(chat.preferredAIModel)
+            prompt.selectedPromptIDsForChat = []
+            var saved: Bool?
+            oracle.autosaveChatHistory(for: chat.id, force: true) { saved = $0 }
+            written.release()
+            await oracle.drainTrackedAutosaves(for: workspaceID)
+            XCTAssertEqual(saved, true)
+            let final = try await ChatDataService().loadChatSession(from: url)
+            XCTAssertEqual(final.selectedPromptIDs, [])
+            XCTAssertEqual(final.selectedFilePaths, [])
+            XCTAssertEqual(final.preferredAIModel, chat.preferredAIModel)
+            XCTAssertEqual(final.selectedChatPresetID, chat.selectedChatPresetID)
+            XCTAssertEqual(oracle.currentSession, final)
+            XCTAssertTrue(prompt.selectedPromptIDsForChat.isEmpty)
+        }
+    }
+
     func testExplicitRenameBackToOriginalWhileFirstSaveIsHeld() async throws {
         try await withEditableChat { oracle, chat, url in
             let workspaceID = try XCTUnwrap(chat.workspaceID)

@@ -1212,10 +1212,10 @@ extension OracleViewModel {
     func scheduleMetadataSave(for session: ChatSession, observed: ChatSession) {
         scheduleTrackedAutosave(for: session) { [weak self] previous in
             guard let self else { return nil }
-            var proposal = previous ?? session
+            var proposal = previous?.committed ?? session
             proposal.copyNameAndOwnership(from: session, changedSince: observed)
             do {
-                return try await autosaveSession(proposal, observed: previous ?? observed)
+                return try await autosaveSession(proposal, observed: previous?.committed ?? observed)
             } catch {
                 setSessionOperationError("Couldn’t save changes to “\(session.name)”. Reopen the chat and try again.")
                 return nil
@@ -1227,8 +1227,9 @@ extension OracleViewModel {
     func scheduleTrackedAutosave(
         for session: ChatSession,
         matching base: ChatSession? = nil,
+        submittedControls: ChatSession? = nil,
         onInvalidation: @escaping () -> Void = {},
-        operation: @escaping @MainActor (ChatSession?) async -> ChatSession?
+        operation: @escaping @MainActor (TrackedAutosave.Snapshot?) async -> ChatSession?
     ) -> Bool {
         // Reject stale snapshots at capture, even if the task wouldn't start until the edit releases its turn.
         guard let workspaceID = session.workspaceID,
@@ -1241,17 +1242,18 @@ extension OracleViewModel {
         }
         // A follow-up mutation may have been captured before the preceding write updated the catalog.
         let previous = autosaveTasksByWorkspaceID[workspaceID]?[session.id]?.task
-        let task = Task<ChatSession?, Never> { [weak self] in
+        let task = Task<TrackedAutosave.Snapshot?, Never> { [weak self] in
             defer {
                 if let tabID = session.composeTabID { OracleHistoryAdmission.shared.endTabWork(tabID) }
                 self?.finishTrackedAutosave(workspaceID: workspaceID, sessionID: session.id, taskID: taskID)
             }
-            let committed = await previous?.value
+            let prior = await previous?.value
             guard OracleHistoryAdmission.shared.isCurrent(ticket, sessionID: session.id, groupID: session.oracleGroupID) else {
                 onInvalidation()
                 return nil
             }
-            return await operation(committed) ?? committed
+            guard let saved = await operation(prior) else { return prior }
+            return (saved, submittedControls ?? prior?.submittedControls)
         }
         autosaveTasksByWorkspaceID[workspaceID, default: [:]][session.id] = TrackedAutosave(id: taskID, task: task)
         return true
@@ -1348,9 +1350,12 @@ extension OracleViewModel {
         let captured = observed ?? session
         let generation = sessionSwitchGeneration
 
-        let scheduled = scheduleTrackedAutosave(for: sessionCopy, matching: base, onInvalidation: { completion?(false) }) { [weak self] previous in
+        let submitted = usesPromptSelections || controls != nil ? sessionCopy.listStub() : nil
+        let scheduled = scheduleTrackedAutosave(
+            for: sessionCopy, matching: base, submittedControls: submitted, onInvalidation: { completion?(false) }
+        ) { [weak self] previous in
             guard let self else { return nil }
-            let original = previous ?? captured
+            let original = previous?.committed ?? captured
             do {
                 var updated = sessionCopy
                 if let base {
@@ -1358,7 +1363,11 @@ extension OracleViewModel {
                     let ticket = try OracleHistoryAdmission.shared.captureWrite(workspaceID: workspaceID, sessionID: sessionID)
                     updated = try await chatData.saveOracleSession(sessionCopy, for: workspace, matching: base, writeTicket: ticket, requireCurrent: {})
                 } else {
-                    updated = try await autosaveSession(sessionCopy, basedOn: original, observed: captured)
+                    var intent = captured
+                    if submitted != nil, let prior = previous?.submittedControls, prior.composeTabID == captured.composeTabID {
+                        intent.observeSubmittedControls(prior)
+                    }
+                    updated = try await autosaveSession(sessionCopy, basedOn: original, observed: intent)
                 }
                 let committed = updated
                 if let idx = sessions.firstIndex(where: { $0.id == sessionCopy.id }) {

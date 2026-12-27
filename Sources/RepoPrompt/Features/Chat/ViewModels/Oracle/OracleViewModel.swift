@@ -233,8 +233,9 @@ class OracleViewModel: ObservableObject {
     var latestTokenCountsTask: Task<Void, Never>?
     var upcomingTokenEstimateTask: Task<Void, Never>?
     struct TrackedAutosave {
+        typealias Snapshot = (committed: ChatSession, submittedControls: ChatSession?)
         let id: UUID
-        let task: Task<ChatSession?, Never>
+        let task: Task<Snapshot?, Never>
     }
 
     struct PhysicalOracleWork {

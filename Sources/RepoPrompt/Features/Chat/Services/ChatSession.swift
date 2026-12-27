@@ -216,6 +216,18 @@ extension ChatSession {
         if originalControls == nil { originalControls = Controls(name: name, model: preferredAIModel, preset: selectedChatPresetID) }
     }
 
+    /// Live control changes can be queued before the catalog sees the preceding save.
+    /// Compare them with that submission, leaving name and ownership observations intact.
+    mutating func observeSubmittedControls(_ submitted: ChatSession) {
+        selectedFilePaths = submitted.selectedFilePaths
+        selectedPromptIDs = submitted.selectedPromptIDs
+        preferredAIModel = submitted.preferredAIModel
+        selectedChatPresetID = submitted.selectedChatPresetID
+        if let originalControls {
+            self.originalControls = Controls(name: originalControls.name, model: preferredAIModel, preset: selectedChatPresetID)
+        }
+    }
+
     mutating func markSaved() {
         savedAt = Date()
         originalControls = nil
