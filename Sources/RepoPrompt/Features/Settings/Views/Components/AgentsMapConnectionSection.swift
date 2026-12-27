@@ -55,15 +55,18 @@ struct AgentsMapConnectionSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
-                if let snapshot, case .connected = snapshot.state {
-                    Label("Connected", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                if let snapshot, snapshot.state != .notConnected {
+                    if snapshot.state == .unreadable {
+                        Text("The saved connection can’t be read. Disconnect first, then connect again.")
+                    } else {
+                        Label("Connected", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                    }
                     Spacer()
                     Button("Disconnect") { performDisconnect(snapshot) }
                 } else {
-                    Text(snapshot?.state == .unreadable ? "The saved connection can't be read. Connect again to replace it." : "Not connected")
+                    Text("Not connected")
                     Spacer()
                     Button("Connect \(AgentsMapDirectSend.displayName)", action: openMap).buttonStyle(.borderedProminent)
-                    if let snapshot, snapshot.state == .unreadable { Button("Disconnect") { performDisconnect(snapshot) } }
                 }
             }
             DisclosureGroup("Connect an older \(AgentsMapDirectSend.shortName)") {
