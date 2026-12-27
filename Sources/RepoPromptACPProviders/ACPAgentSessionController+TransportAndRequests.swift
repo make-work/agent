@@ -1081,6 +1081,13 @@ extension ACPAgentSessionController {
                 throw ControllerError.invalidState(expected: "active steering replacement token", actual: state)
             }
         }
+        // The session may not have consumed approvalRequested yet. Earlier overlapping prompts
+        // can still own a permission on this same ACP session.
+        if provider.providerID == .antigravity, dispatch.overlaps, dispatch.receipt?.requiresNoPendingPermission == true,
+           pendingPermissionRequests.values.contains(where: { $0.request.threadID == sessionID })
+        {
+            throw ControllerError.invalidState(expected: "no pending permission for this session", actual: state)
+        }
         if let receipt = dispatch.receipt, !receipt.tryClaimWriteAdmission() {
             throw ControllerError.invalidState(expected: "unrevoked prompt write receipt", actual: state)
         }

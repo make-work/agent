@@ -466,6 +466,8 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             request_id = request.get("id")
             if method == "session/new":
                 send(id=request_id, result={"sessionId": "fixture"})
+            elif method is None:
+                continue  # response to a permission request
             elif method == "session/prompt":
                 prompts.append(request_id)
                 ordinal = len(prompts)
@@ -511,6 +513,10 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                 return
             }
 
+            // An ordinary interactive steer can supersede the first prompt while its permission is pending.
+            await controller.handlePermissionRequest(id: .int(901), params: [
+                "sessionId": "fixture", "toolCall": ["toolCallId": "timer", "status": "in_progress"]
+            ])
             let steer1Written = XCTestExpectation(description: "Steer 1 written")
             let receipt1 = ACPAgentSessionController.PromptWriteReceipt { steer1Written.fulfill() }
             let second = Task {
@@ -525,8 +531,25 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                 return
             }
 
+            // The first prompt is still live. A connected Map send must not pass its approval.
+            let blocked = ACPAgentSessionController.PromptWriteReceipt(requiresNoPendingPermission: true)
+            do {
+                try await controller.preparePromptWrite(
+                    .init(turnID: UUID(), overlaps: true, receipt: blocked, replacementToken: nil), requestKey: "blocked"
+                )
+                XCTFail("Admitted a write past an earlier prompt's permission")
+                await controller.shutdown()
+                return
+            } catch {
+                XCTAssertFalse(blocked.hasWriteAdmission)
+            }
+            await controller.cancelPendingPermissionRequestsLocally()
+            // A pending request for a different session does not block this one.
+            await controller.handlePermissionRequest(id: .int(902), params: [
+                "sessionId": "other", "toolCall": ["toolCallId": "foreign", "status": "in_progress"]
+            ])
             let steer2Written = XCTestExpectation(description: "Steer 2 written")
-            let receipt2 = ACPAgentSessionController.PromptWriteReceipt { steer2Written.fulfill() }
+            let receipt2 = ACPAgentSessionController.PromptWriteReceipt(requiresNoPendingPermission: true) { steer2Written.fulfill() }
             let third = Task {
                 try await controller.prompt(
                     AgentMessage(systemPrompt: "", userMessage: "Steer 2"),
@@ -539,6 +562,7 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                 return
             }
 
+            await controller.cancelPendingPermissionRequestsLocally()
             let receipt3 = ACPAgentSessionController.PromptWriteReceipt()
             let fourth = Task {
                 try await controller.prompt(

@@ -3,7 +3,7 @@ import Combine
 import Foundation
 import MCP
 import os
-import RepoPromptACPProviders
+@testable import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -5119,7 +5119,13 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             try await exerciseMapSteering(.approvalDuringDispatch)
         }
 
-        private enum MapSteering { case fourSends, partialWrite, stopBeforeWrite, revokeDuringProof, revokeDuringPlacement, approvalDuringDispatch }
+        func testConnectedMapCannotWriteBeforeTheSessionConsumesAnApproval() async throws {
+            try await exerciseMapSteering(.controllerApproval)
+        }
+
+        private enum MapSteering {
+            case fourSends, partialWrite, stopBeforeWrite, revokeDuringProof, revokeDuringPlacement, approvalDuringDispatch, controllerApproval
+        }
 
         private func exerciseMapSteering(_ scenario: MapSteering) async throws {
             let directory = try makeDirectory()
@@ -5172,7 +5178,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             let host = try fixture.liveHost()
             addTeardownBlock { await release.finish(()) }
             let duringPlacement = scenario == .revokeDuringPlacement
-            let blocked = duringPlacement || scenario == .revokeDuringProof || scenario == .approvalDuringDispatch
+            let blocked = duringPlacement || scenario == .revokeDuringProof || scenario == .approvalDuringDispatch || scenario == .controllerApproval
                 ? expectation(description: "Suspended Map dispatch") : nil
             await AgentSessionActor.run {
                 if let blocked {
@@ -5206,9 +5212,26 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 }
                 XCTAssertEqual(reason?.code, .inProgress)
             }
+            var heldApproval: (id: UUID, release: AgentSessionLinkStopSignal<Void>, receipt: ACPAgentSessionController.PromptWriteReceipt)?
             if let blocked {
                 await fulfillment(of: [blocked], timeout: 5)
-                if scenario == .approvalDuringDispatch {
+                if scenario == .controllerApproval {
+                    let entered = expectation(description: "Controller recorded approval before session consumption")
+                    let approvalID = OSAllocatedUnfairLock<UUID?>(initialState: nil)
+                    let resume = await AgentSessionLinkStopSignal<Void>()
+                    addTeardownBlock { await resume.finish(()) }
+                    let receipt = await AgentSessionActor.run {
+                        session.acpSteeringAttemptLedger?.test_beforeApprovalConsumption = { id in
+                            approvalID.withLock { $0 = id }
+                            entered.fulfill()
+                            await resume.value()
+                        }
+                        return session.acpSteeringAttemptLedger?.inFlight?.writeReceipt
+                    }
+                    scheduler.requestPermission(1)
+                    await fulfillment(of: [entered], timeout: 5)
+                    heldApproval = try (XCTUnwrap(approvalID.withLock { $0 }), resume, XCTUnwrap(receipt))
+                } else if scenario == .approvalDuringDispatch {
                     scheduler.requestPermission(1)
                     try await AsyncTestWait.waitUntil("Approval while the first Map send is suspended") {
                         await AgentSessionActor.run { session.pendingApproval != nil && session.runState == .waitingForApproval }
@@ -5246,7 +5269,25 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                     }
                 }
                 XCTAssertFalse(scheduler.hasPrompt(2))
-                if scenario == .approvalDuringDispatch {
+                if let heldApproval {
+                    XCTAssertFalse(heldApproval.receipt.hasWriteAdmission)
+                    let controller = await session.acpController
+                    let pending = await controller?.permissionStorageKeyByApprovalID
+                    XCTAssertEqual(pending?.count, 1)
+                    await AgentSessionActor.run {
+                        XCTAssertEqual(session.runState, .running)
+                        XCTAssertNil(session.pendingApproval)
+                        session.acpSteeringAttemptLedger?.test_beforeApprovalConsumption = nil
+                        heldApproval.release.finish(())
+                    }
+                    try await AsyncTestWait.waitUntil("The same approval reaches the session") {
+                        await AgentSessionActor.run {
+                            guard let approval = session.pendingApproval, case let .acp(id) = approval.requestID else { return false }
+                            return approval.id == heldApproval.id && pending?[id] != nil
+                        }
+                    }
+                }
+                if scenario == .approvalDuringDispatch || scenario == .controllerApproval {
                     await AgentSessionActor.run {
                         XCTAssertNotNil(session.pendingApproval)
                         XCTAssertEqual(session.runState, .waitingForApproval)

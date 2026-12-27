@@ -27,8 +27,10 @@ package actor ACPAgentSessionController {
         }
 
         private let state: OSAllocatedUnfairLock<ReceiptState>
+        let requiresNoPendingPermission: Bool
 
-        package init(onWritten: (@Sendable () -> Void)? = nil) {
+        package init(requiresNoPendingPermission: Bool = false, onWritten: (@Sendable () -> Void)? = nil) {
+            self.requiresNoPendingPermission = requiresNoPendingPermission
             state = OSAllocatedUnfairLock(initialState: ReceiptState(onWritten: onWritten))
         }
 

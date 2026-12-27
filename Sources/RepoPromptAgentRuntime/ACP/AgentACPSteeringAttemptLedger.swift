@@ -12,6 +12,7 @@ import RepoPromptDomainRuntime
 package final class AgentACPSteeringAttemptLedger {
     #if DEBUG
         package var test_beforeProviderInputProof: (@AgentSessionActor () async -> Void)?
+        package var test_beforeApprovalConsumption: (@AgentSessionActor (UUID) async -> Void)?
     #endif
 
     /// The startup task owns this input after installation. Only a completed producer

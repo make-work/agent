@@ -214,10 +214,10 @@ extension AgentSessionLinkExecutionRuntime {
                 providerText: wrapped,
                 attachments: [], taggedFileAttachments: [], draftText: "", optimisticUserItemID: row.id,
                 createdAt: Date(), managed: .init(
-                    sink: turn.sink,
-                    attributedItemID: row.id,
+                    sink: turn.sink, attributedItemID: row.id,
                     endpoint: turn.endpoint,
                     attribution: turn.attribution,
+                    externalInputOrigin: turn.externalInputMetadata?.origin,
                     liveness: turn.liveness
                 ),
                 runtimeInputAdmission: inputAdmission

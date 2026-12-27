@@ -211,7 +211,9 @@ extension AgentModeRunService {
                 // subsequent steers can deliver mid-turn without waiting for the RPC to settle.
                 let consumeFiles = hooks.attachments.steerFilesConsumer(steeringBatch.flatMap(\.attachments), session, ownership)
                 let writePhaseSignal = cancelFirst ? nil : ACPNonCancellingWritePhaseSignal()
-                let writeReceipt = ACPAgentSessionController.PromptWriteReceipt { [weak ledger, writePhaseSignal] in
+                let writeReceipt = ACPAgentSessionController.PromptWriteReceipt(
+                    requiresNoPendingPermission: steeringBatch.first?.managed?.externalInputOrigin == .connectedAgentsMap
+                ) { [weak ledger, writePhaseSignal] in
                     Task { @AgentSessionActor in
                         consumeFiles()
                         steeringBatch.forEach { $0.managed?.sink.resolve(.delivered(.providerPromptWritten)) }
