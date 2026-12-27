@@ -241,8 +241,12 @@ class OracleViewModel: ObservableObject {
     }
 
     var autosaveTasksByWorkspaceID: [UUID: [UUID: TrackedAutosave]] = [:]
-    // A pending edit owns the next write. Coalesce autosaves without capturing the old transcript.
-    var deferredEditSaves: [UUID: [((Bool) -> Void)?]] = [:]
+    struct DeferredEditSave {
+        var controls: ChatSession?
+        var completions: [((Bool) -> Void)?] = []
+    }
+
+    var deferredEditSaves: [UUID: DeferredEditSave] = [:]
     var physicalOracleWork: [UUID: PhysicalOracleWork] = [:]
 
     /// Store Combine cancellables

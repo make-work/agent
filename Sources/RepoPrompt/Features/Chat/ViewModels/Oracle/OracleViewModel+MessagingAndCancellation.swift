@@ -51,6 +51,10 @@ extension OracleViewModel {
             guard await OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil,
                   !Task.isCancelled, stillDisplayed(), messageStore[sessionID]?.last?.id == messageId else { return }
         }
+        guard OracleHistoryAdmission.shared.activeTurn(for: sessionID)?.edit == nil else {
+            setSessionOperationError("Wait for the edit to finish before deleting a message.")
+            return
+        }
         withSessionMessages(sessionID) { msgs in
             msgs.removeAll { $0.id == messageId }
         }
@@ -104,9 +108,19 @@ extension OracleViewModel {
             setSessionOperationError("The selected model is unavailable. Check its provider settings before editing.")
             return false
         }
-        guard let turn = try? beginPhysicalOracleTurn(sessionID: target.id, workspaceID: workspace.id) else { return false }
+        let admission = OracleHistoryAdmission.shared
+        guard let sourceTurn = try? beginPhysicalOracleTurn(sessionID: sessionID, workspaceID: workspace.id) else { return false }
+        defer { if forks { admission.finishTurn(sourceTurn) } }
+        let destination = forks ? (try? beginPhysicalOracleTurn(sessionID: target.id, workspaceID: workspace.id)) : sourceTurn
+        guard let turn = destination else { return false }
+        let permit = OracleHistoryAdmission.EditPermit()
+        admission.setEditPermit(permit, for: sourceTurn)
+        if forks { admission.setEditPermit(permit, for: turn) }
         var dispatched = false
-        defer { if !dispatched { OracleHistoryAdmission.shared.finishTurn(turn) } }
+        defer {
+            if dispatched { admission.setEditPermit(nil, for: turn) }
+            else { admission.finishTurn(turn) }
+        }
         let old = rows[index]
         let edited = AIChatMessage(
             content: newContent, isUser: true, sequenceIndex: old.sequenceIndex,
@@ -125,7 +139,13 @@ extension OracleViewModel {
             )
             await drainTrackedAutosaves(for: workspace.id, sessionID: sessionID)
             guard isCurrentEditTarget(sessionID, generation: generation), currentSession == source else { return false }
-            saved = try await saveEdit(target, replacing: source, rows: rows, replacement: replacement, workspace: workspace, turn: turn, generation: generation, model: model)
+            let proposed = target
+            saved = try await withTaskCancellationHandler {
+                try await saveEdit(
+                    proposed, replacing: source, rows: rows, replacement: replacement, workspace: workspace,
+                    turn: turn, permit: permit, generation: generation, model: model
+                )
+            } onCancel: { permit.revoke() }
         } catch {
             if !(error is CancellationError) { setSessionOperationError(error.asFriendlyString()) }
             return false
@@ -136,7 +156,7 @@ extension OracleViewModel {
             await afterEditCommitForTesting?()
         #endif
         guard workspaceManager.activeWorkspaceID == workspace.id,
-              (try? OracleHistoryAdmission.shared.requirePublication(turn)) != nil else { return true }
+              (try? admission.requirePublication(sourceTurn)) != nil, (try? admission.requirePublication(turn)) != nil else { return true }
         if forks, !sessions.contains(where: { $0.id == saved.id }) { sessions.append(saved) }
         guard isCurrentEditTarget(sessionID, generation: generation) else { return true }
         if forks { await switchToSession(saved.id) }
@@ -147,32 +167,48 @@ extension OracleViewModel {
 
     private func saveEdit(
         _ target: ChatSession, replacing source: ChatSession, rows: [AIChatMessage], replacement: [AIChatMessage], workspace: WorkspaceModel,
-        turn: OracleHistoryAdmission.Turn, generation: Int, model: AIModel
+        turn: OracleHistoryAdmission.Turn, permit: OracleHistoryAdmission.EditPermit, generation: Int, model: AIModel
     ) async throws -> ChatSession {
         let id = target.id
         let inPlace = id == source.id
         var base = source
         if inPlace {
             pinSession(id)
-            deferredEditSaves[id] = []
+            deferredEditSaves[id] = DeferredEditSave()
         }
         defer {
             if inPlace {
-                if let requests = deferredEditSaves.removeValue(forKey: id), !requests.isEmpty {
-                    autosaveChatHistory(for: id, force: true, matching: base) { saved in requests.forEach { $0?(saved) } }
+                if let pending = deferredEditSaves.removeValue(forKey: id), !pending.completions.isEmpty {
+                    autosaveChatHistory(for: id, force: true, matching: base, controls: pending.controls) { saved in
+                        pending.completions.forEach { $0?(saved) }
+                    }
                 }
                 unpinSession(id)
             }
         }
-        let saved = try await chatData.saveOracleSession(target, for: workspace, matching: inPlace ? source : nil, requireCurrent: {
-            #if DEBUG
-                try await self.beforeEditPublicationForTesting?()
-            #endif
-        }, requireHistory: {
-            try OracleHistoryAdmission.shared.requirePublication(turn)
-            guard self.isCurrentEditTarget(source.id, generation: generation), self.currentSession == source,
-                  self.messageStore[source.id] == rows, self.promptViewModel.isModelAvailable(model) else { throw CancellationError() }
-        })
+        // These subscriptions exist only while the staged write can still be revoked.
+        let focus = Publishers.Merge4(
+            $currentSessionID.removeDuplicates().dropFirst(), $sessionSwitchInProgressID.removeDuplicates().dropFirst(),
+            workspaceManager.$activeWorkspaceID.removeDuplicates().dropFirst(), promptViewModel.$activeComposeTabID.removeDuplicates().dropFirst()
+        ).sink { _ in permit.revoke() }
+        defer { focus.cancel() }
+        let saved: ChatSession
+        do {
+            saved = try await chatData.saveOracleSession(target, for: workspace, matching: inPlace ? source : nil, editPermit: permit, requireCurrent: {
+                #if DEBUG
+                    try await self.beforeEditPublicationForTesting?()
+                #endif
+            }, requireHistory: {
+                try OracleHistoryAdmission.shared.requirePublication(turn)
+                guard self.isCurrentEditTarget(source.id, generation: generation), self.currentSession == source,
+                      self.messageStore[source.id] == rows, self.promptViewModel.isModelAvailable(model) else { throw CancellationError() }
+            })
+        } catch {
+            if inPlace, await reconcileEditConflict(base: source, rows: rows, workspace: workspace) {
+                deferredEditSaves.removeValue(forKey: id)?.completions.forEach { $0?(false) }
+            }
+            throw error
+        }
         if inPlace, let index = sessions.firstIndex(where: { $0.id == id }) {
             base = saved
             var updated = saved

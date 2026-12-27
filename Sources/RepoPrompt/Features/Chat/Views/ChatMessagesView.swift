@@ -298,13 +298,31 @@ struct ChatMessagesView: View {
                         viewModel: viewModel,
                         isLatestMessage: message.id == latestMessageID,
                         actionPolicy: actionPolicy,
-                        oracleElapsedSeconds: oracleResult?.completedElapsedSeconds(for: message)
+                        oracleElapsedSeconds: oracleResult?.completedElapsedSeconds(for: message),
+                        editor: viewModel.ephemeralState.editor(for: message.id, in: renderedSessionID)
                     )
                     .id(message.id)
                 }
             }
+            if actionPolicy.allowsMutatingActions, let renderedSessionID {
+                ForEach(viewModel.ephemeralState.unmatchedEditors(in: renderedSessionID, rows: messages)) { editor in
+                    UnsentEdit(editor: editor)
+                }
+            }
             bottomTarget
             versionedBottomSentinel
+        }
+    }
+
+    private struct UnsentEdit: View {
+        @ObservedObject var editor: EphemeralMessageState.Editor
+
+        var body: some View {
+            if editor.isEditing, editor.submission == nil {
+                Text("Unsent edit · Original message no longer available").font(.caption)
+                Text(verbatim: editor.text).textSelection(.enabled)
+                Button("Discard edit", action: editor.cancel)
+            }
         }
     }
 

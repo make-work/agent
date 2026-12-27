@@ -386,11 +386,19 @@ actor ChatDataService {
 
     // MARK: - Public API
 
+    #if DEBUG
+        private var beforeEditRenameForTesting: (@Sendable () -> Void)?
+        func setBeforeEditRenameForTesting(_ hook: (@Sendable () -> Void)?) {
+            beforeEditRenameForTesting = hook
+        }
+    #endif
+
     /// Stage on the storage actor, then serialize the identity check and rename with legacy writers.
     func saveOracleSession(
         _ session: ChatSession,
         for workspace: WorkspaceModel,
         matching original: ChatSession? = nil,
+        editPermit: OracleHistoryAdmission.EditPermit? = nil,
         requireCurrent: @MainActor @Sendable () async throws -> Void,
         requireHistory: @MainActor @Sendable () throws -> Void = {}
     ) async throws -> ChatSession {
@@ -436,12 +444,17 @@ actor ChatDataService {
         try Self.fileSaveQueue.sync {
             try location.validate(folder: "Chats", filename: destination.lastPathComponent)
             try AppProfileLocations.current.validateMetadataFile(destination)
-            if let expectedFileNumber {
-                guard try Self.fileNumber(destination) == expectedFileNumber else { throw ChatToolError.invalidParams("Oracle conversation changed during execution") }
-                try Task.checkCancellation()
+            if let expectedFileNumber, try Self.fileNumber(destination) != expectedFileNumber {
+                throw ChatToolError.invalidParams("Oracle conversation changed during execution")
+            }
+            #if DEBUG
+                if editPermit != nil { beforeEditRenameForTesting?() }
+            #endif
+            try Task.checkCancellation()
+            try editPermit?.claim()
+            if expectedFileNumber != nil {
                 _ = try FileManager.default.replaceItemAt(destination, withItemAt: staged)
             } else {
-                try Task.checkCancellation()
                 try FileManager.default.moveItem(at: staged, to: destination)
             }
         }

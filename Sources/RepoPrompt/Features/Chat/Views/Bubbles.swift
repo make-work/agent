@@ -320,34 +320,7 @@ struct MessageBubble: View {
     @State private var isHoveringFork = false // Add state for fork button hover
     @State private var isHoveringEdit = false // Add state for edit button hover
 
-    @StateObject private var editor = Editor()
-
-    @MainActor
-    final class Editor: ObservableObject {
-        @Published var text = ""
-        @Published private(set) var isEditing = false
-        @Published private(set) var submission: Task<Void, Never>?
-
-        func begin(_ content: String) {
-            guard !isEditing else { return }
-            text = content
-            isEditing = true
-        }
-
-        func submit(_ viewModel: OracleViewModel, messageID: UUID, sessionID: UUID) {
-            guard isEditing, submission == nil else { return }
-            submission = Task {
-                defer { submission = nil }
-                if await viewModel.editAndResendMessage(messageId: messageID, newContent: text, in: sessionID) {
-                    isEditing = false
-                }
-            }
-        }
-
-        func cancel() {
-            if let submission { submission.cancel() } else { isEditing = false }
-        }
-    }
+    @ObservedObject var editor: EphemeralMessageState.Editor
 
     /// For adaptive colors
     @Environment(\.colorScheme) private var colorScheme

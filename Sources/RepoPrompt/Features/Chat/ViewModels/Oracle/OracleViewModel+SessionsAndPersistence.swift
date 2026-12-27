@@ -751,7 +751,7 @@ extension OracleViewModel {
     func forkChatSession(from messageId: UUID, in sessionID: UUID) async -> UUID? {
         let generation = sessionSwitchGeneration
         guard isCurrentEditTarget(sessionID, generation: generation), let originalSession = currentSession,
-              deferredEditSaves[sessionID] == nil else { return nil }
+              OracleHistoryAdmission.shared.activeTurn(for: sessionID)?.edit == nil else { return nil }
 
         // Find the index of the message to fork from
         let liveMessages = messageStore[originalSession.id] ?? messages
@@ -1201,6 +1201,18 @@ extension OracleViewModel {
         )
     }
 
+    // Reconcile even when no autosave was deferred. A later rename must see the winning transcript.
+    func reconcileEditConflict(base: ChatSession, rows: [AIChatMessage], workspace: WorkspaceModel) async -> Bool {
+        guard let winner = try? await chatData.oracleSession(id: base.id, workspace: workspace),
+              let index = sessions.firstIndex(where: { $0.id == base.id }), messageStore[base.id] == rows else { return false }
+        var expected = base
+        expected.savedAt = winner.savedAt
+        guard winner != expected else { return false }
+        sessions[index] = winner
+        installSessionMessages(winner.messages.map(Self.parseSingleRawMessage), for: base.id, shouldAffectDisplayed: currentSessionID == base.id)
+        return true
+    }
+
     // MARK: - Autosave
 
     func scheduleTrackedAutosave(
@@ -1253,27 +1265,15 @@ extension OracleViewModel {
         for sessionID: UUID,
         force: Bool = false,
         matching base: ChatSession? = nil,
+        controls: ChatSession? = nil,
         completion: ((Bool) -> Void)? = nil
     ) {
-        // ------------------------------------------------------------------
-        // 0️⃣  Preconditions
-        // ------------------------------------------------------------------
-        guard let session = sessions.first(where: { $0.id == sessionID }), session.workspaceID != nil else {
-            completion?(false)
-            return
-        }
-        if deferredEditSaves[sessionID] != nil {
-            deferredEditSaves[sessionID]?.append(completion)
-            return
-        }
-        guard let liveMessages = messageStore[sessionID] ?? (sessionID == currentSessionID ? messages : nil) else {
+        guard let session = sessions.first(where: { $0.id == sessionID }), session.workspaceID != nil,
+              let liveMessages = messageStore[sessionID] ?? (sessionID == currentSessionID ? messages : nil) else {
             completion?(false)
             return
         }
 
-        // ------------------------------------------------------------------
-        // 1️⃣  Fast‑path: detect "no changes" and bail early
-        // ------------------------------------------------------------------
         let isOracleControlled = oracleControlledResponseIDs.contains {
             sessionIDByMessageId[$0] == sessionID
         }
@@ -1283,100 +1283,44 @@ extension OracleViewModel {
             sessionComposeTabID: session.composeTabID,
             activeComposeTabID: promptViewModel.activeComposeTabID
         )
-        let selectedFilePaths = usesPromptSelections
-            ? promptViewModel.fileManager.selectedFiles.map(\.fullPath)
-            : session.selectedFilePaths
-        let selectedPromptIDs = usesPromptSelections
-            ? Array(promptViewModel.selectedPromptIDsForChat)
-            : session.selectedPromptIDs
+        var sessionCopy = session
+        if let controls {
+            sessionCopy.selectedFilePaths = controls.selectedFilePaths
+            sessionCopy.selectedPromptIDs = controls.selectedPromptIDs
+            sessionCopy.preferredAIModel = controls.preferredAIModel
+            sessionCopy.selectedChatPresetID = controls.selectedChatPresetID
+        } else if usesPromptSelections {
+            sessionCopy.selectedFilePaths = promptViewModel.fileManager.selectedFiles.map(\.fullPath)
+            sessionCopy.selectedPromptIDs = Array(promptViewModel.selectedPromptIDsForChat)
+            sessionCopy.preferredAIModel = promptViewModel.preferredModel
+            sessionCopy.selectedChatPresetID = promptViewModel.selectedChatPresetID
+        }
+        if deferredEditSaves[sessionID] != nil {
+            // Capture controls before the outgoing tab loses focus. A later rename only changes the name.
+            if usesPromptSelections { deferredEditSaves[sessionID]?.controls = sessionCopy.listStub() }
+            deferredEditSaves[sessionID]?.completions.append(completion)
+            return
+        }
 
-        // Did the last message itself change?
-        let lastStored = session.messages.last
-        let lastLive = liveMessages.last
-        let lastMessageUnchanged: Bool = {
-            guard let stored = lastStored,
-                  let live = lastLive
-            else { return true } // no messages → treat as unchanged
-            return stored.id == live.id &&
-                stored.rawText == live.content
-        }()
-
-        // NEW ▶︎ catch changes to the session‑level preferred model
-        // Handle optional vs non-optional comparison properly
-        let sessionModel = session.preferredAIModel ?? ""
-        let modelChanged = usesPromptSelections
-            ? sessionModel != promptViewModel.preferredModel
-            : false
-
-        // NEW: Chat preset change detection
-        let presetChanged = usesPromptSelections
-            ? session.selectedChatPresetID != promptViewModel.selectedChatPresetID
-            : false
-
-        // Compare file paths and prompt IDs as sets to ignore order
-        let filePathsChanged = Set(session.selectedFilePaths) != Set(selectedFilePaths)
-        let promptIDsChanged = Set(session.selectedPromptIDs) != Set(selectedPromptIDs)
-
-        let shouldSkipChangeCheck = sessionID != currentSessionID || session.isListStub
-        let nothingChanged =
-            session.messages.count == liveMessages.count &&
-            !filePathsChanged &&
-            !promptIDsChanged &&
-            lastMessageUnchanged &&
-            !modelChanged && // ← NEW guard
-            !presetChanged // ← NEW guard for preset
-
-        /*
-                 print("""
-         Change Detection:
-         - Message count changed: \(currentSession.messages.count != messages.count) (\(currentSession.messages.count) → \(messages.count))
-         - File paths changed: \(filePathsChanged)
-           - Current session files (\(currentSession.selectedFilePaths.count)): \(currentSession.selectedFilePaths)
-           - New selected files (\(selectedFilePaths.count)): \(selectedFilePaths)
-           - Added files: \(Set(selectedFilePaths).subtracting(Set(currentSession.selectedFilePaths)))
-           - Removed files: \(Set(currentSession.selectedFilePaths).subtracting(Set(selectedFilePaths)))
-         - Prompt IDs changed: \(promptIDsChanged)
-         - Last message changed: \(!lastMessageUnchanged)
-         - Model changed: \(modelChanged) (\(String(describing: currentSession.preferredAIModel)) → \(String(describing: promptViewModel.preferredModel)))
-         - Nothing changed: \(nothingChanged)
-         """)
-                 */
-
-        if !force && !shouldSkipChangeCheck && nothingChanged {
+        if !force, sessionID == currentSessionID, !session.isListStub,
+           session.messages.count == liveMessages.count,
+           session.messages.last?.id == liveMessages.last?.id,
+           session.messages.last?.rawText == liveMessages.last?.content,
+           (session.preferredAIModel ?? "") == (sessionCopy.preferredAIModel ?? ""),
+           session.selectedChatPresetID == sessionCopy.selectedChatPresetID,
+           Set(session.selectedFilePaths) == Set(sessionCopy.selectedFilePaths),
+           Set(session.selectedPromptIDs) == Set(sessionCopy.selectedPromptIDs)
+        {
             oracleViewModelDebugLog("autosaveChatHistory -> skipped (no meaningful changes)")
             completion?(true)
             return
         }
 
-        // ------------------------------------------------------------------
-        // 2️⃣  Build StoredMessage array from live messages
-        // ------------------------------------------------------------------
-        let storedMessages = liveMessages.map(Self.storedMessage)
-
-        // ------------------------------------------------------------------
-        // 5️⃣  Capture current selections & preferred model
-        // ------------------------------------------------------------------
-        let sessionSelectedFilePaths = selectedFilePaths
-        let sessionSelectedPromptIDs = selectedPromptIDs
-        let selectedModelName = usesPromptSelections ? promptViewModel.preferredModel : session.preferredAIModel
-        let selectedChatPresetId = usesPromptSelections ? promptViewModel.selectedChatPresetID : session.selectedChatPresetID
-
-        // ------------------------------------------------------------------
-        // 6️⃣  Build an updated copy of the session
-        // ------------------------------------------------------------------
-        var sessionCopy = session
-        sessionCopy.messages = storedMessages
+        sessionCopy.messages = liveMessages.map(Self.storedMessage)
         // An empty live transcript after deleting the last row is not an unloaded stub.
         if !session.isListStub { sessionCopy.messageCount = nil }
         sessionCopy.savedAt = Date()
-        sessionCopy.selectedFilePaths = sessionSelectedFilePaths
-        sessionCopy.selectedPromptIDs = sessionSelectedPromptIDs
-        sessionCopy.preferredAIModel = selectedModelName
-        sessionCopy.selectedChatPresetID = selectedChatPresetId
 
-        // ------------------------------------------------------------------
-        // 7️⃣  Persist to disk
-        // ------------------------------------------------------------------
         scheduleTrackedAutosave(for: sessionCopy) { [weak self] in
             guard let self else { return }
             do {
@@ -1399,13 +1343,8 @@ extension OracleViewModel {
                 workspaceManager.pollAndSaveState()
                 completion?(true)
             } catch {
-                // A deferred save may have lost to another writer. Never retry the stale snapshot.
-                if let base, let workspaceID = base.workspaceID, let workspace = workspaceManager.workspace(withID: workspaceID),
-                   let winner = try? await chatData.oracleSession(id: sessionID, workspace: workspace), winner.messages != base.messages,
-                   let index = sessions.firstIndex(where: { $0.id == sessionID }), messageStore[sessionID] == liveMessages
-                {
-                    sessions[index] = winner
-                    installSessionMessages(winner.messages.map(Self.parseSingleRawMessage), for: sessionID, shouldAffectDisplayed: currentSessionID == sessionID)
+                if let base, let workspace = workspaceForOracleAdmission(base.workspaceID) {
+                    _ = await reconcileEditConflict(base: base, rows: liveMessages, workspace: workspace)
                 }
                 print("Autosave failed: \(error)")
                 completion?(false)
