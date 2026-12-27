@@ -1354,6 +1354,60 @@ final class OracleCancellationAuthorityTests: XCTestCase {
         }
     }
 
+    func testForkOutgoingSelectionCannotOverwriteNewerSource() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let workspace = try XCTUnwrap(oracle.workspaceManager.activeWorkspace)
+            var winner = chat
+            winner.name = "Other window"
+            winner.messages = [chat.messages[0], StoredMessage(isUser: false, rawText: "Newer original", sequenceIndex: 1)]
+            oracle.beforeEditPublicationForTesting = {
+                oracle.promptViewModel.selectedPromptIDsForChat = [UUID()]
+                _ = try await oracle.chatData.saveChatSession(winner, for: workspace)
+            }
+            oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in
+                (UUID(), AsyncThrowingStream { response in
+                    response.yield(.init(text: "Fork reply", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+                    response.finish()
+                })
+            }
+            let accepted = await oracle.editAndResendMessage(messageId: chat.messages[2].id, newContent: "Edited", in: chat.id)
+            XCTAssertTrue(accepted)
+            let fork = try XCTUnwrap(oracle.currentSessionID)
+            XCTAssertNotEqual(fork, chat.id)
+            if let query = oracle.activeQueryId(for: fork) { try await oracle.waitForOracleTurnFinalization(query) }
+            await oracle.drainTrackedAutosaves(for: workspace.id)
+            XCTAssertEqual(oracle.messages.map(\.content), ["Original", "First answer", "Edited", "Fork reply"])
+            XCTAssertEqual(oracle.sessionIDByMessageId[chat.messages[0].id], fork)
+            XCTAssertEqual(oracle.sessionIDByMessageId[chat.messages[1].id], fork)
+            XCTAssertEqual(oracle.messagesSnapshot(for: chat.id).map(\.id), winner.messages.map(\.id))
+            await oracle.loadChatSession(from: url)
+            XCTAssertEqual(oracle.currentSession?.name, winner.name)
+            XCTAssertEqual(oracle.messages.map(\.content), ["Original", "Newer original"])
+            XCTAssertEqual(oracle.currentSession?.selectedPromptIDs, winner.selectedPromptIDs)
+        }
+    }
+
+    func testForkConflictReportsRejectedSourceRename() async throws {
+        try await withEditableChat { oracle, chat, url in
+            let workspace = try XCTUnwrap(oracle.workspaceManager.activeWorkspace)
+            var winner = chat
+            winner.name = "Other window"
+            winner.messages = [StoredMessage(isUser: true, rawText: "Newer original")]
+            oracle.beforeEditPublicationForTesting = {
+                _ = try await oracle.chatData.saveChatSession(winner, for: workspace)
+                oracle.renameSession(id: chat.id, newName: "Local name")
+            }
+            let accepted = await oracle.editAndResendMessage(messageId: chat.messages[2].id, newContent: "Edited", in: chat.id)
+            XCTAssertFalse(accepted)
+            await oracle.drainTrackedAutosaves(for: workspace.id)
+            XCTAssertTrue(oracle.sessionOperationError?.contains("Local name") == true)
+            XCTAssertEqual(oracle.currentSession?.name, winner.name)
+            let persisted = try await oracle.chatData.loadChatSession(from: url)
+            XCTAssertEqual(persisted.name, winner.name)
+            XCTAssertEqual(persisted.messages, winner.messages)
+        }
+    }
+
     func testMiddleEditConfirmsForkAndPreservesPinnedSource() async throws {
         try await withEditableChat { oracle, chat, url in
             oracle.pinSession(chat.id)

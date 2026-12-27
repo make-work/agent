@@ -305,6 +305,12 @@ struct ChatMessagesView: View {
                 }
             }
             if actionPolicy.allowsMutatingActions, let renderedSessionID {
+                if renderedSessionID == viewModel.currentSessionID, let error = viewModel.sessionOperationError {
+                    HStack {
+                        Text(verbatim: error)
+                        Button("Dismiss") { viewModel.setSessionOperationError(nil) }
+                    }
+                }
                 ForEach(viewModel.ephemeralState.unmatchedEditors(in: renderedSessionID, rows: messages)) { editor in
                     UnsentEdit(editor: editor)
                 }

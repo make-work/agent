@@ -132,6 +132,7 @@ extension OracleViewModel {
         target.selectedFilePaths = promptViewModel.fileManager.selectedFiles.map(\.fullPath)
         let prompt: AIMessage
         let saved: ChatSession
+        setSessionOperationError(nil)
         do {
             prompt = try await promptViewModel.packagePrompt(
                 conversation: replacement.map { ConversationEntry(role: $0.isUser ? .user : .assistant, content: $0.content) },
@@ -139,6 +140,18 @@ extension OracleViewModel {
             )
             await drainTrackedAutosaves(for: workspace.id, sessionID: sessionID)
             guard isCurrentEditTarget(sessionID, generation: generation), currentSession == source else { return false }
+            // Switching to a fork can save the outgoing selection. Keep that write on the source revision.
+            var base = source
+            pinSession(sessionID)
+            deferredEditSaves[sessionID] = DeferredEditSave()
+            defer {
+                if let pending = deferredEditSaves.removeValue(forKey: sessionID), !pending.completions.isEmpty {
+                    autosaveChatHistory(for: sessionID, force: true, matching: base, controls: pending.controls) { saved in
+                        pending.completions.forEach { $0?(saved) }
+                    }
+                }
+                unpinSession(sessionID)
+            }
             let proposed = target
             saved = try await withTaskCancellationHandler {
                 try await saveEdit(
@@ -146,20 +159,21 @@ extension OracleViewModel {
                     turn: turn, permit: permit, generation: generation, model: model
                 )
             } onCancel: { permit.revoke() }
+            if !forks { base = saved }
+
+            // A committed edit remains successful even if focus or publication authority changed during I/O.
+            #if DEBUG
+                await afterEditCommitForTesting?()
+            #endif
+            guard workspaceManager.activeWorkspaceID == workspace.id,
+                  (try? admission.requirePublication(sourceTurn)) != nil, (try? admission.requirePublication(turn)) != nil else { return true }
+            if forks, !sessions.contains(where: { $0.id == saved.id }) { sessions.append(saved) }
+            guard isCurrentEditTarget(sessionID, generation: generation) else { return true }
+            if forks { await switchToSession(saved.id) }
         } catch {
-            if !(error is CancellationError) { setSessionOperationError(error.asFriendlyString()) }
+            if !(error is CancellationError), sessionOperationError == nil { setSessionOperationError(error.asFriendlyString()) }
             return false
         }
-
-        // A committed edit remains successful even if focus or publication authority changed during I/O.
-        #if DEBUG
-            await afterEditCommitForTesting?()
-        #endif
-        guard workspaceManager.activeWorkspaceID == workspace.id,
-              (try? admission.requirePublication(sourceTurn)) != nil, (try? admission.requirePublication(turn)) != nil else { return true }
-        if forks, !sessions.contains(where: { $0.id == saved.id }) { sessions.append(saved) }
-        guard isCurrentEditTarget(sessionID, generation: generation) else { return true }
-        if forks { await switchToSession(saved.id) }
         let edit = CommittedEdit(prompt: prompt, rowID: edited.id, generation: generation + (forks ? 1 : 0), selectedPaths: saved.selectedFilePaths)
         dispatched = await sendMessage(newContent, sessionID: saved.id, edit: edit, overrideModel: model, reservedTurn: turn) != nil
         return true
@@ -171,21 +185,6 @@ extension OracleViewModel {
     ) async throws -> ChatSession {
         let id = target.id
         let inPlace = id == source.id
-        var base = source
-        if inPlace {
-            pinSession(id)
-            deferredEditSaves[id] = DeferredEditSave()
-        }
-        defer {
-            if inPlace {
-                if let pending = deferredEditSaves.removeValue(forKey: id), !pending.completions.isEmpty {
-                    autosaveChatHistory(for: id, force: true, matching: base, controls: pending.controls) { saved in
-                        pending.completions.forEach { $0?(saved) }
-                    }
-                }
-                unpinSession(id)
-            }
-        }
         // These subscriptions exist only while the staged write can still be revoked.
         let focus = Publishers.Merge4(
             $currentSessionID.removeDuplicates().dropFirst(), $sessionSwitchInProgressID.removeDuplicates().dropFirst(),
@@ -204,19 +203,17 @@ extension OracleViewModel {
                       self.messageStore[source.id] == rows, self.promptViewModel.isModelAvailable(model) else { throw CancellationError() }
             })
         } catch {
-            if inPlace, await reconcileEditConflict(base: source, rows: rows, workspace: workspace) {
-                deferredEditSaves.removeValue(forKey: id)?.completions.forEach { $0?(false) }
+            if await reconcileEditConflict(base: source, rows: rows, workspace: workspace) {
+                deferredEditSaves.removeValue(forKey: source.id)?.completions.forEach { $0?(false) }
             }
             throw error
         }
         if inPlace, let index = sessions.firstIndex(where: { $0.id == id }) {
-            base = saved
             var updated = saved
             updated.name = sessions[index].name
             sessions[index] = updated
             installSessionMessages(replacement, for: id, shouldAffectDisplayed: currentSessionID == id)
         }
-        setSessionOperationError(nil)
         return saved
     }
 

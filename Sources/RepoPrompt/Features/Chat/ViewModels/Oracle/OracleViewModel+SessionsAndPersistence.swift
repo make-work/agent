@@ -1208,8 +1208,17 @@ extension OracleViewModel {
         var expected = base
         expected.savedAt = winner.savedAt
         guard winner != expected else { return false }
+        if sessions[index].name != base.name, sessions[index].name != winner.name {
+            setSessionOperationError("Couldn’t rename “\(base.name)” to “\(sessions[index].name)” because the chat changed in another window. Review it and try again.")
+        }
         sessions[index] = winner
         installSessionMessages(winner.messages.map(Self.parseSingleRawMessage), for: base.id, shouldAffectDisplayed: currentSessionID == base.id)
+        // Replacing the source must leave shared message IDs routed to the displayed fork.
+        if let currentSessionID, currentSessionID != base.id, let current = messageStore[currentSessionID] {
+            for message in current where sessionIDByMessageId[message.id] != currentSessionID {
+                registerMessage(message.id, sessionID: currentSessionID)
+            }
+        }
         return true
     }
 
@@ -1295,14 +1304,8 @@ extension OracleViewModel {
             sessionCopy.preferredAIModel = promptViewModel.preferredModel
             sessionCopy.selectedChatPresetID = promptViewModel.selectedChatPresetID
         }
-        if deferredEditSaves[sessionID] != nil {
-            // Capture controls before the outgoing tab loses focus. A later rename only changes the name.
-            if usesPromptSelections { deferredEditSaves[sessionID]?.controls = sessionCopy.listStub() }
-            deferredEditSaves[sessionID]?.completions.append(completion)
-            return
-        }
 
-        if !force, sessionID == currentSessionID, !session.isListStub,
+        if !force, sessionID == currentSessionID, !session.isListStub, deferredEditSaves[sessionID]?.controls == nil,
            session.messages.count == liveMessages.count,
            session.messages.last?.id == liveMessages.last?.id,
            session.messages.last?.rawText == liveMessages.last?.content,
@@ -1313,6 +1316,13 @@ extension OracleViewModel {
         {
             oracleViewModelDebugLog("autosaveChatHistory -> skipped (no meaningful changes)")
             completion?(true)
+            return
+        }
+
+        if deferredEditSaves[sessionID] != nil {
+            // Capture controls before the outgoing tab loses focus. A later rename only changes the name.
+            if usesPromptSelections { deferredEditSaves[sessionID]?.controls = sessionCopy.listStub() }
+            deferredEditSaves[sessionID]?.completions.append(completion)
             return
         }
 
