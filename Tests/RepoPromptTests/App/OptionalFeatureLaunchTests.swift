@@ -188,6 +188,35 @@ final class AgentsMapLiveStateProjectionTests: XCTestCase {
         XCTAssertEqual(count, after)
     }
 
+    func testAgentsMapFailedConnectionWriteSchedulesAnotherCaptureWithoutSessionActivity() async throws {
+        let dir = try makeTempDirectory()
+        let file = dir.appendingPathComponent("live-state.json")
+        let connection = AgentsMapConnection(recordURL: dir.appendingPathComponent("connection.json"))
+        let service = AgentsMapDirectSendService(connection: connection)
+        // A directory at the destination prevents the forced atomic write. Clear it on the next capture.
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+        let captures = OSAllocatedUnfairLock(initialState: 0)
+        let writer = AgentsMapLiveStateProjection(fileURL: file, debounceNanoseconds: 0) {
+            guard let id = await connection.cachedTokenID else { return nil }
+            let attempt = captures.withLock { count in
+                count += 1
+                return count
+            }
+            if attempt == 2 { XCTAssertNoThrow(try FileManager.default.removeItem(at: file)) }
+            return .init(connectionTokenID: id, windows: [], sessions: [:])
+        }
+        writer.start()
+        defer { writer.stop() }
+        _ = await writer.flushNow() // Drain the initial capture before connecting.
+        let reply = await service.handle(.connect(id: UUID())) { _ in .approved }
+        guard case .connect(_, .some, nil) = reply else { return XCTFail("Live status failure blocked approval") }
+        try await AsyncTestWait.waitUntil("rescheduled live status write", timeout: 5) { await writer.recordedWriteCount() == 1 }
+        let document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        let expected = await connection.cachedTokenID
+        XCTAssertEqual(document["connection_token_id"] as? String, expected)
+        XCTAssertEqual(captures.withLock { $0 }, 2)
+    }
+
     func testLiveStateTimestampsKeepUTCMilliseconds() {
         let cases: [(TimeInterval, String)] = [
             (-0.125, "1969-12-31T23:59:59.875Z"),

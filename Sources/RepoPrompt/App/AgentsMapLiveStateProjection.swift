@@ -31,8 +31,8 @@ actor AgentsMapLiveStateProjection {
     }
 
     static func flushConnectionChange() async {
-        let active = activeState.withLock { $0.projection }
-        _ = await active?.flushNow(onlyIfStarted: true)
+        guard let active = activeState.withLock({ $0.projection }) else { return }
+        if await !active.flushNow(onlyIfStarted: true) { active.markDirty() }
     }
 
     static func registerActive(_ projection: AgentsMapLiveStateProjection?) {
