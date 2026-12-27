@@ -2264,6 +2264,16 @@ final class OracleCancellationAuthorityTests: XCTestCase {
         }
     }
 
+    func testNewBlankChatSupersedesPendingTabAssignment() async throws {
+        let blankID = UUID()
+        try await checkTabAssignmentFocus(expectedBlankID: blankID) { oracle, _, _ in
+            let created = await oracle.startNewChatSession(id: blankID, reuseBlankSession: false)
+            XCTAssertEqual(created, blankID)
+            XCTAssertEqual(oracle.currentSessionID, blankID)
+            XCTAssertNil(oracle.sessionSwitchInProgressID)
+        }
+    }
+
     func testUserTabSelectionSupersedesPendingAssignment() async throws {
         try await checkTabAssignmentFocus { oracle, current, _ in
             await oracle.handleActiveComposeTabChanged(tabID: current.composeTabID, userInitiated: true)
@@ -2279,6 +2289,7 @@ final class OracleCancellationAuthorityTests: XCTestCase {
     }
 
     private func checkTabAssignmentFocus(
+        expectedBlankID: UUID? = nil,
         whileHeld: (OracleViewModel, ChatSession, inout ComposeTabState) async -> Void
     ) async throws {
         try await withEditableChat { oracle, current, _ in
@@ -2325,9 +2336,11 @@ final class OracleCancellationAuthorityTests: XCTestCase {
                 await whileHeld(oracle, current, &tab)
                 fence.release()
                 await pending.value
-                XCTAssertEqual(oracle.currentSessionID, current.id)
+                let expectedID = expectedBlankID ?? current.id
+                XCTAssertEqual(oracle.currentSessionID, expectedID)
                 XCTAssertEqual(oracle.promptViewModel.activeComposeTabID, tabID)
-                XCTAssertEqual(oracle.messages.map(\.id), current.messages.map(\.id))
+                XCTAssertEqual(manager.activeChatSessionID(forTabID: tabID), expectedID)
+                XCTAssertEqual(oracle.messages.map(\.id), expectedBlankID == nil ? current.messages.map(\.id) : [])
                 XCTAssertEqual(oracle.editor(for: row.id, in: current.id).text, "Unsent edit")
                 let retained = try XCTUnwrap(manager.composeTab(with: destination))
                 XCTAssertEqual(retained.promptText, tab.promptText)
