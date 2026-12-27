@@ -1283,6 +1283,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     let callLimiters = MCPDomainConnectionCallAdmissionRegistry()
 
     nonisolated let codeStructureSettlementRegistry = MCPCodeStructureSettlementRegistry()
+    nonisolated let withdrawalBudget = MCPToolProviderAdmission.Budget()
     nonisolated let toolCardOwnershipLedger = MCPToolCardOwnershipLedger()
 
     /// The outer observer path owns this indexed key until its callbacks have been enqueued.

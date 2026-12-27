@@ -6,6 +6,8 @@ import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import RepoPromptShared
 
+package typealias MCPProviderEntry = @Sendable () throws -> Void
+
 /// Supervises the one host invocation; permits and settlement remain domain-owned.
 package struct MCPToolExecutionSupervisor: Sendable {
     private let toolName: String
@@ -17,6 +19,7 @@ package struct MCPToolExecutionSupervisor: Sendable {
     private let fence: MCPToolDispatchFence
     private let effects: MCPToolExecutionEffects
     private let codeStructureSettlementRegistry: MCPCodeStructureSettlementRegistry
+    private let withdrawalBudget: MCPToolProviderAdmission.Budget
     private let executionWatchdogEnvironment: MCPToolExecutionWatchdogEnvironment
     private let executionSink: any MCPToolExecutionEventSink
     private let handlerPhaseRecorder: any MCPToolExecutionHandlerPhaseRecording
@@ -37,6 +40,7 @@ package struct MCPToolExecutionSupervisor: Sendable {
         fence: MCPToolDispatchFence,
         effects: MCPToolExecutionEffects,
         codeStructureSettlementRegistry: MCPCodeStructureSettlementRegistry,
+        withdrawalBudget: MCPToolProviderAdmission.Budget,
         executionWatchdogEnvironment: MCPToolExecutionWatchdogEnvironment,
         executionSink: any MCPToolExecutionEventSink,
         handlerPhaseRecorder: any MCPToolExecutionHandlerPhaseRecording,
@@ -56,6 +60,7 @@ package struct MCPToolExecutionSupervisor: Sendable {
         self.fence = fence
         self.effects = effects
         self.codeStructureSettlementRegistry = codeStructureSettlementRegistry
+        self.withdrawalBudget = withdrawalBudget
         self.executionWatchdogEnvironment = executionWatchdogEnvironment
         self.executionSink = executionSink
         self.handlerPhaseRecorder = handlerPhaseRecorder
@@ -68,7 +73,7 @@ package struct MCPToolExecutionSupervisor: Sendable {
     }
 
     package func dispatch(
-        _ operation: @escaping @Sendable (PromptExportProviderEntryBridge?, ToolInvocationContext) async throws -> Value,
+        _ operation: @escaping @Sendable (MCPProviderEntry?, ToolInvocationContext) async throws -> Value,
         invocationContext: ToolInvocationContext
     ) async throws -> Value {
         try await fence.validate(invocationContext.dispatchAuthorization)
@@ -177,7 +182,7 @@ package struct MCPToolExecutionSupervisor: Sendable {
             )
         )
 
-        let tracedOperation: @Sendable (PromptExportProviderEntryBridge?) async throws -> Value = { providerEntryBridge in
+        let tracedOperation: @Sendable (MCPProviderEntry?) async throws -> Value = { providerEntry in
             try await fence.validate(invocationContext.dispatchAuthorization)
             return try await MCPToolExecutionHandlerPhaseContext.$recorder.withValue(handlerPhaseRecorder) {
                 let executeOperation = {
@@ -185,7 +190,7 @@ package struct MCPToolExecutionSupervisor: Sendable {
                     return try await EditFlowPerf.measure(
                         EditFlowPerf.Stage.MCPToolCall.resolvedProviderDispatch,
                         EditFlowPerf.Dimensions(toolName: toolName),
-                        operation: { try await operation(providerEntryBridge, invocationContext) }
+                        operation: { try await operation(providerEntry, invocationContext) }
                     )
                 }
                 guard let promptExportMutationObservation else {
@@ -314,7 +319,9 @@ package struct MCPToolExecutionSupervisor: Sendable {
                 let cleanupNotAfter: Duration?
                 let operationCompletionInstant: @Sendable () -> Duration?
                 let watchdogOperation: @Sendable () async throws -> Value
+                let providerAdmission: MCPToolProviderAdmission?
                 if isPromptExport {
+                    providerAdmission = nil
                     // Host validation runs in one task before the watchdog supervises
                     // that same task from the exact provider-entry instant. Outer-envelope
                     // cleanup policy remains absent for explicit client timeout modes.
@@ -337,7 +344,7 @@ package struct MCPToolExecutionSupervisor: Sendable {
                                 debugHostCompletion?(connectionID, toolName, completionInstant)
                             #endif
                         }
-                        return try await tracedOperation(providerEntryBridge)
+                        return try await tracedOperation { try providerEntryBridge.providerWillEnter() }
                     }
                     let initialEvent = await withTaskCancellationHandler {
                         await providerEntryBridge.waitForInitialEvent()
@@ -381,7 +388,14 @@ package struct MCPToolExecutionSupervisor: Sendable {
                     watchdogEnvironment = executionWatchdogEnvironment
                     cleanupNotAfter = nil
                     operationCompletionInstant = { nil }
-                    watchdogOperation = { try await tracedOperation(nil) }
+                    if contract.cleanupDisposition == .forceDisconnect {
+                        let admission = MCPToolProviderAdmission(budget: withdrawalBudget, connectionID: connectionID)
+                        providerAdmission = admission
+                        watchdogOperation = { try await tracedOperation { try admission.claim() } }
+                    } else {
+                        providerAdmission = nil
+                        watchdogOperation = { try await tracedOperation(nil) }
+                    }
                 }
 
                 return try await MCPToolExecutionWatchdog.execute(
@@ -390,6 +404,7 @@ package struct MCPToolExecutionSupervisor: Sendable {
                     cleanupNotAfter: cleanupNotAfter,
                     cleanupDisposition: settlementAdmission.cleanupDisposition ?? .forceDisconnect,
                     settlementSlot: settlementAdmission.slot,
+                    providerAdmission: providerAdmission,
                     environment: watchdogEnvironment,
                     onEvent: { event in
                         switch event {

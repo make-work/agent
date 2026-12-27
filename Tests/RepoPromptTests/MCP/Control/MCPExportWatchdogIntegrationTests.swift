@@ -3907,6 +3907,7 @@ import XCTest
                             connectionID: endpoint.connectionID
                         )
                         XCTAssertTrue(isTerminal)
+                        XCTAssertEqual(manager.withdrawalBudget.count(for: endpoint.connectionID), 0)
 
                         await afterWriteGate.release()
                         let settled = await Self.waitUntil {
@@ -3941,6 +3942,193 @@ import XCTest
                         await fixture.cleanup()
                         throw error
                     }
+                }
+            }
+        }
+
+        private func withPromptWatchdog(
+            gates: [MCPExecutionIgnoringCancellationGate],
+            _ body: @MainActor (PersistentMCPTestFixture, PersistentMCPTestEndpoint, MCPExportWatchdogManualClock) async throws -> Void
+        ) async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let runtime = AppDomainRuntimeComposition.shared.runtime
+                let fixture = try await PersistentMCPTestFixture.make(lease: lease, domainRuntime: runtime)
+                let endpoint = try fixture.endpointA()
+                let manager = fixture.networkManager
+                let clock = MCPExportWatchdogManualClock()
+                let baseline = await runtime.domainHost.snapshot().activeInvocationCount
+                var failure: Error?
+                do {
+                    try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint)
+                    MCPLifecycleDiagnostics.shared.beginCapture(connectionID: endpoint.connectionID)
+                    await manager.debugSetToolExecutionWatchdogEnvironment(clock.environment)
+                    try await body(fixture, endpoint, clock)
+                } catch { failure = error }
+                await runtime.domainHost.debugSetBeforeProviderActivationForTesting(nil)
+                await manager.debugSetBeforeToolResultFormattingForTesting(nil)
+                await manager.debugSetResolvedToolOperationOverride(toolName: MCPWindowToolName.prompt, operation: nil)
+                for gate in gates { await gate.release() }
+                let settled = await Self.waitUntil {
+                    let active = await runtime.domainHost.snapshot().activeInvocationCount
+                    return active == baseline && manager.withdrawalBudget.count(for: endpoint.connectionID) == 0
+                }
+                XCTAssertTrue(settled)
+                MCPLifecycleDiagnostics.shared.endCapture(connectionID: endpoint.connectionID)
+                await manager.debugResetToolExecutionWatchdogEnvironment()
+                await manager.debugSetDomainPeerIdentityForTesting(connectionID: endpoint.connectionID, identity: nil)
+                await fixture.cleanup()
+                try await fixture.assertCleanedUp()
+                if let failure { throw failure }
+            }
+        }
+
+        private func expirePrompt(
+            _ endpoint: PersistentMCPTestEndpoint,
+            clock: MCPExportWatchdogManualClock,
+            gate: MCPExecutionIgnoringCancellationGate,
+            entryCount: Int = 1,
+            alreadyEntered: Bool = false
+        ) async throws -> PersistentMCPTestRPCResponse {
+            if !alreadyEntered {
+                let id = endpoint.connectionID
+                await AppDomainRuntimeComposition.shared.runtime.domainHost.debugSetBeforeProviderActivationForTesting { connection, tool, _ in
+                    if connection == id, tool == MCPWindowToolName.prompt { await gate.enterAndWait() }
+                }
+            }
+            let request = Task {
+                try await endpoint.callTool(name: MCPWindowToolName.prompt, arguments: ["op": "set", "text": "forbidden-late-write", "_rawJSON": true])
+            }
+            defer { request.cancel() }
+            try await gate.waitUntilEntered(count: entryCount)
+            for duration in [MCPTimeoutPolicy.boundedToolExecutionDeadline, MCPTimeoutPolicy.boundedToolCancellationCleanupGrace] {
+                try await clock.waitForSleeper(expected: duration)
+                try await clock.advanceSleeper(expected: duration)
+            }
+            return try await request.value
+        }
+
+        func testWithdrawalKeepsPipelinedSiblingAndSocketAliveWithoutLateEffects() async throws {
+            let gate = MCPExecutionIgnoringCancellationGate()
+            let siblingGate = MCPExecutionIgnoringCancellationGate()
+            try await withPromptWatchdog(gates: [gate, siblingGate]) { fixture, endpoint, clock in
+                let manager = fixture.networkManager
+                let id = endpoint.connectionID
+                await manager.debugSetBeforeToolResultFormattingForTesting { connection, tool in
+                    if connection == id, tool == MCPWindowToolName.readFile { await siblingGate.enterAndWait() }
+                }
+                let sibling = Task {
+                    try await endpoint.callTool(name: MCPWindowToolName.readFile, arguments: ["path": fixture.contextA.fileURL.path])
+                }
+                defer { sibling.cancel() }
+                try await siblingGate.waitUntilEntered(count: 1)
+                let response = try await self.expirePrompt(endpoint, clock: clock, gate: gate)
+                let result = try XCTUnwrap(Self.responseObject(from: response)["result"] as? [String: Any])
+                XCTAssertEqual(result["isError"] as? Bool, true)
+                let error = try Self.toolResultObject(response)
+                XCTAssertEqual(error["code"] as? String, "tool_execution_not_started")
+                XCTAssertEqual(error["retryable"] as? Bool, true)
+                XCTAssertEqual(error["mutation_state"] as? String, "not_applied")
+                XCTAssertEqual(error["settlement"] as? String, "not_started")
+                let events = MCPLifecycleDiagnostics.shared.snapshot(connectionID: id)
+                let withdrawn = try XCTUnwrap(events.first { $0.phase == .deadlineCancellation }?.invocationID)
+                await siblingGate.release()
+                let read = try await sibling.value
+                XCTAssertTrue(try Self.toolResultText(read).contains(fixture.contextA.sentinel))
+
+                // Reuse the exact mutation lane and window lease before the old host task returns.
+                await AppDomainRuntimeComposition.shared.runtime.domainHost.debugSetBeforeProviderActivationForTesting(nil)
+                let third = try await endpoint.callTool(name: MCPWindowToolName.prompt, arguments: ["op": "set", "text": "surviving-prompt"])
+                XCTAssertFalse(third.rawJSON.contains("\"isError\":true"), third.rawJSON)
+                let admitted = await manager.debugExecutionWatchdogAdmittedCallCount(connectionID: id)
+                XCTAssertEqual(admitted, 0)
+                XCTAssertEqual(manager.withdrawalBudget.count(for: id), 1)
+                await gate.release()
+                try await AsyncTestWait.waitUntil("withdrawn host returned") { manager.withdrawalBudget.count(for: id) == 0 }
+                // The fixture closes on any duplicate reply. A fresh read also witnesses the final value.
+                let current = try await endpoint.callTool(name: MCPWindowToolName.prompt, arguments: ["op": "get"])
+                XCTAssertTrue(try Self.toolResultText(current).contains("surviving-prompt"), current.rawJSON)
+                let phases = MCPLifecycleDiagnostics.shared.snapshot(connectionID: id).filter { $0.invocationID == withdrawn }.map(\.phase)
+                XCTAssertFalse(phases.contains(.providerEntered))
+                XCTAssertEqual(phases.filter { $0 == .handlerReturning }.count, 1)
+            }
+        }
+
+        func testWithdrawnCallCannotAnswerReusedIDAfterReconnect() async throws {
+            let gate = MCPExecutionIgnoringCancellationGate()
+            let successor = MCPExecutionIgnoringCancellationGate()
+            try await withPromptWatchdog(gates: [gate, successor]) { fixture, endpoint, clock in
+                let old = try await self.expirePrompt(endpoint, clock: clock, gate: gate)
+                XCTAssertEqual(try Self.toolResultObject(old)["code"] as? String, "tool_execution_not_started")
+                endpoint.client.close()
+                let manager = fixture.networkManager
+                let fresh = try await PersistentMCPTestEndpoint.make(label: "withdrawal-reconnect", networkManager: manager)
+                var failure: Error?
+                do {
+                    try await Self.prepareProtectedExportFixture(fixture, endpoint: fresh)
+                    XCTAssertEqual(fresh.client.nextRequestIDForTesting(), old.id)
+                    let freshID = fresh.connectionID
+                    await manager.debugSetBeforeToolResultFormattingForTesting { connection, _ in
+                        if connection == freshID { await successor.enterAndWait() }
+                    }
+                    let request = Task {
+                        try await fresh.callTool(name: MCPWindowToolName.readFile, arguments: ["path": fixture.contextA.fileURL.path])
+                    }
+                    defer { request.cancel() }
+                    try await successor.waitUntilEntered(count: 1)
+                    await gate.release()
+                    try await AsyncTestWait.waitUntil("old host returned") { manager.withdrawalBudget.count(for: endpoint.connectionID) == 0 }
+                    await successor.release()
+                    let read = try await request.value
+                    XCTAssertEqual(read.id, old.id)
+                    XCTAssertTrue(try Self.toolResultText(read).contains(fixture.contextA.sentinel))
+                    _ = try await fresh.client.request(method: "tools/list", params: [:])
+                } catch { failure = error }
+                await successor.release()
+                await manager.debugSetDomainPeerIdentityForTesting(connectionID: fresh.connectionID, identity: nil)
+                await Self.cleanupEndpoint(fresh, manager: manager)
+                if let failure { throw failure }
+            }
+        }
+
+        func testWithdrawalCapacityRecoversOnReturnAndFifthOutstandingCallAborts() async throws {
+            let first = MCPExecutionIgnoringCancellationGate()
+            let rest = MCPExecutionIgnoringCancellationGate()
+            try await withPromptWatchdog(gates: [first, rest]) { fixture, endpoint, clock in
+                let budget = fixture.networkManager.withdrawalBudget
+                let id = endpoint.connectionID
+                for index in 0 ... 4 {
+                    if index == 4 {
+                        await first.release()
+                        try await AsyncTestWait.waitUntil("one withdrawal reclaimed") { budget.count(for: id) == 3 }
+                    }
+                    let response = try await self.expirePrompt(endpoint, clock: clock, gate: index == 0 ? first : rest, entryCount: max(1, index))
+                    XCTAssertEqual(try Self.toolResultObject(response)["code"] as? String, "tool_execution_not_started")
+                    XCTAssertEqual(budget.count(for: id), min(index + 1, 4))
+                }
+                let overflow = try await self.expirePrompt(endpoint, clock: clock, gate: rest, entryCount: 5)
+                XCTAssertEqual(try Self.watchdogTerminalError(from: overflow)["code"] as? Int, -32000)
+                XCTAssertEqual(budget.count(for: id), 4)
+                await rest.release()
+                try await AsyncTestWait.waitUntil("withdrawals reclaimed after abort and overflow settled") {
+                    budget.count(for: id) == 0 && MCPLifecycleDiagnostics.shared.snapshot(connectionID: id).contains { $0.phase == .forceDisconnectedSettlement }
+                }
+                XCTAssertFalse(MCPLifecycleDiagnostics.shared.snapshot(connectionID: id).contains { $0.phase == .providerEntered })
+            }
+        }
+
+        func testClaimedNonExportStillAbortsWhenProviderIgnoresCancellation() async throws {
+            let gate = MCPExecutionIgnoringCancellationGate()
+            try await withPromptWatchdog(gates: [gate]) { fixture, endpoint, clock in
+                await fixture.networkManager.debugSetResolvedToolOperationOverride(toolName: MCPWindowToolName.prompt) {
+                    await gate.enterAndWait()
+                    return .string("late")
+                }
+                let response = try await self.expirePrompt(endpoint, clock: clock, gate: gate, alreadyEntered: true)
+                XCTAssertEqual(try Self.watchdogTerminalError(from: response)["code"] as? Int, -32000)
+                XCTAssertEqual(fixture.networkManager.withdrawalBudget.count(for: endpoint.connectionID), 0)
+                await gate.release()
+                try await AsyncTestWait.waitUntil("claimed call settled after abort") {
+                    MCPLifecycleDiagnostics.shared.snapshot(connectionID: endpoint.connectionID).contains { $0.phase == .forceDisconnectedSettlement }
                 }
             }
         }
