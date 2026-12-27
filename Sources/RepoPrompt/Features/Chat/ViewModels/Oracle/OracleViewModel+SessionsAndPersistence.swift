@@ -1142,18 +1142,16 @@ extension OracleViewModel {
         }
         // Must have a workspace
         guard let wsId = session.workspaceID,
-              var ws = workspaceManager.workspaces.first(where: { $0.id == wsId })
+              let ws = workspaceManager.workspaces.first(where: { $0.id == wsId })
         else {
             throw ChatSessionError.invalidFilename("Session is missing a valid workspaceID.")
         }
 
         let ticket = try OracleHistoryAdmission.shared.captureWrite(workspaceID: wsId, sessionID: session.id)
         guard OracleHistoryAdmission.shared.activeTurn(for: session.id)?.edit == nil else { throw CancellationError() }
-        if workspaceManager.isPreparingForWindowClose, let tabs = workspaceManager.workspaceActivityCoordinator.currentComposeTabs(for: ws) {
-            ws.composeTabs = tabs
-        }
+        let turn = OracleHistoryAdmission.shared.physicalTurn(for: session.id, in: ws)
         let captured = observed ?? session
-        let saved = try await chatData.saveChatSession(session, for: ws, basedOn: original ?? captured, observed: captured, writeTicket: ticket)
+        let saved = try await chatData.saveChatSession(session, for: ws, basedOn: original ?? captured, observed: captured, turn: turn, writeTicket: ticket)
         if original == nil, let index = sessions.firstIndex(where: { $0.id == session.id && $0.savedAt == session.savedAt }) {
             var updated = sessions[index].isListStub ? saved.listStub() : saved
             updated.copyNameAndOwnership(from: sessions[index], changedSince: session)
@@ -1348,6 +1346,7 @@ extension OracleViewModel {
         // An empty live transcript after deleting the last row is not an unloaded stub.
         if !session.isListStub { sessionCopy.messageCount = nil }
         let captured = observed ?? session
+        let generation = sessionSwitchGeneration
 
         let scheduled = scheduleTrackedAutosave(for: sessionCopy, matching: base, onInvalidation: { completion?(false) }) { [weak self] previous in
             guard let self else { return nil }
@@ -1370,6 +1369,14 @@ extension OracleViewModel {
                     }
                     updated.copyNameAndOwnership(from: sessions[idx], changedSince: session)
                     sessions[idx] = updated
+                    // An unchanged live selection would otherwise revert the merge on the next save.
+                    if usesPromptSelections, controls == nil, generation == sessionSwitchGeneration, sessionSwitchInProgressID == nil,
+                       currentSessionID == sessionID, workspaceManager.activeWorkspaceID == workspaceID, !workspaceManager.isPreparingForWindowClose,
+                       updated.composeTabID == session.composeTabID, promptViewModel.activeComposeTabID == updated.composeTabID,
+                       updated.selectedPromptIDs != sessionCopy.selectedPromptIDs,
+                       promptViewModel.selectedPromptIDsForChat == Set(sessionCopy.selectedPromptIDs) {
+                        promptViewModel.restoreChatPromptSelectionFromSession(updated.selectedPromptIDs)
+                    }
                 }
                 unloadNonCurrentSessions()
                 workspaceManager.pollAndSaveState()

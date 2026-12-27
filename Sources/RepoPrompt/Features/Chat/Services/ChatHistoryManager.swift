@@ -444,7 +444,7 @@ actor ChatDataService {
             guard prior.id == session.id, prior.workspaceID == nil || prior.workspaceID == workspace.id else {
                 throw ChatToolError.invalidParams("Oracle conversation changed during execution")
             }
-            if let original, !prior.canContinueHistory(of: original, in: workspace) || prior.composeTabID != original.composeTabID {
+            if let original, !prior.canContinueHistory(of: original, in: workspace) {
                 throw ChatToolError.invalidParams("Oracle conversation ownership changed during execution")
             }
             if prior.savedAt != session.savedAt {
@@ -507,7 +507,7 @@ actor ChatDataService {
 
     func saveChatSession(
         _ session: ChatSession, for workspace: WorkspaceModel, basedOn base: ChatSession?, observed: ChatSession? = nil,
-        writeTicket: OracleHistoryAdmission.Ticket?
+        turn: OracleHistoryAdmission.Turn? = nil, writeTicket: OracleHistoryAdmission.Ticket?
     ) async throws -> ChatSession {
         guard session.workspaceID == nil || session.workspaceID == workspace.id else { throw WorkspaceSessionLocation.Failure.unavailable }
         // 1) Get "Chats" folder
@@ -533,7 +533,9 @@ actor ChatDataService {
                         // The preceding commit validates the rows. Only the caller's changes
                         // relative to what it saw may replace the latest saved metadata.
                         let captured = observed ?? base
-                        guard prior.canContinueHistory(of: base, in: workspace), prior.canContinueHistory(of: captured, in: workspace),
+                        let assignedTab = turn?.committedTab.withLock { $0?.file == fileURL ? $0?.id : nil }
+                        guard prior.canContinueHistory(of: base, in: workspace, assignedTab: assignedTab),
+                              prior.canContinueHistory(of: captured, in: workspace, assignedTab: assignedTab),
                               prior.composeTabID == captured.composeTabID || session.canContinueHistory(of: captured, in: workspace),
                               session.isListStub || (base.isListStub ? prior.savedAt == base.savedAt : prior.hasSameTranscript(as: base))
                         else { throw ChatDataError.transcriptChanged }
@@ -549,6 +551,11 @@ actor ChatDataService {
                     let data = try JSONEncoder().encode(copy)
                     try writeTicket?.publication.claim()
                     try data.write(to: fileURL, options: .atomic)
+                    if let turn, let prior, copy.composeTabID != prior.composeTabID {
+                        let tab = workspace.composeTabs.first { $0.id == copy.composeTabID }?.id
+                        let allowed = copy.canContinueHistory(of: prior, in: workspace, assignedTab: tab)
+                        turn.committedTab.withLock { $0 = allowed ? tab.map { (fileURL, $0) } : nil }
+                    }
                     return copy
                 }
                 continuation.resume(with: outcome)
