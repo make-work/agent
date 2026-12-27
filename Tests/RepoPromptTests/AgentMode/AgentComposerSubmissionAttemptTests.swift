@@ -639,12 +639,20 @@ extension AgentComposerSubmissionAttemptTests {
         XCTAssertEqual(editor.textView.string, "Next draft")
         XCTAssertTrue(editor.undoManager.canUndo)
         XCTAssertEqual(vm.ui.composer.pendingSubmissions.count, 1)
-        // Return registers its producer in the draft queue. Join it before checking both sides of the handoff.
+
+        // Observe the real handoff without running the draft queue on the test's behalf.
+        let handedOff = expectation(description: "Pending submission cleared")
+        let observation = vm.ui.composer.$pendingSubmissions.first(where: \.isEmpty).sink { _ in handedOff.fulfill() }
+        defer { observation.cancel() }
         mark("handoff-admission")
-        await vm.w25_drainPendingDraftWrites()
-        mark("handoff-producer")
-        await vm.test_runtimeScope.messageDelivery.drain(for: ObjectIdentifier(session))
-        mark("handoff-settled")
+        let sent = ContinuousClock.now
+        let (entered, retained) = await AgentSessionActor.run {
+            (ContinuousClock.now, vm.test_runtimeScope.messageDelivery.hasPending(for: ObjectIdentifier(session)))
+        }
+        let resumed = ContinuousClock.now
+        mark("handoff-producer toSession=\(sent.duration(to: entered)) backToMain=\(entered.duration(to: resumed)) retained=\(retained)")
+        await fulfillment(of: [handedOff], timeout: 3)
+        mark("handoff-check")
         XCTAssertTrue(vm.ui.composer.pendingSubmissions.isEmpty)
         XCTAssertEqual(session.liveProjectionMirror()?.isComposerSubmissionInFlight, false)
         let steers = await AgentSessionActor.run { session.pendingClaudeSteeringInstructions.map(\.draftText) }
