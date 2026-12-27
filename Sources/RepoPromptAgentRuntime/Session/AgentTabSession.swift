@@ -284,6 +284,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         package let hasDraft: Bool
         package let hasLinkedWakeDraft: Bool
         package let hasComposerStartCancellation: Bool
+        package let hasActiveComposerSubmitAttempt: Bool
         package let isComposerSubmissionInFlight: Bool
         package let composerSubmissionToken: UUID
         package let hasSentFirstMessage: Bool
@@ -375,6 +376,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             hasDraft: composerState.hasDraft,
             hasLinkedWakeDraft: hasLinkedWakeDraft,
             hasComposerStartCancellation: composerStartCancellation != nil,
+            hasActiveComposerSubmitAttempt: activeComposerSubmitAttempt != nil,
             isComposerSubmissionInFlight: isComposerSubmissionInFlight,
             composerSubmissionToken: composerState.composerSubmissionToken,
             hasSentFirstMessage: hasSentFirstMessage,
