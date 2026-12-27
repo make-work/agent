@@ -211,7 +211,7 @@ extension OracleViewModel {
         if let fallbackTabID,
            workspaceManager.composeTab(with: fallbackTabID) != nil
         {
-            await assignSession(session.id, toTabID: fallbackTabID, setActiveForTab: false)
+            guard await assignSession(session.id, toTabID: fallbackTabID, setActiveForTab: false) else { return nil }
             return fallbackTabID
         }
 
@@ -434,24 +434,23 @@ extension OracleViewModel {
         resolvedTabID: UUID?,
         activateInUI: Bool,
         contextBuilderScope: ContextBuilderOracleLaneScope? = nil
-    ) async {
-        guard contextBuilderScope?.isLive != false else { return }
+    ) async throws {
+        try contextBuilderScope?.checkpoint()
         if activateInUI {
             await switchToSession(session.id)
+            guard currentSessionID == session.id else { throw ChatToolError.internalError("Could not activate the selected chat.") }
             return
         }
 
-        _ = await ensureSessionLoadedForBackground(session, contextBuilderScope: contextBuilderScope)
-        guard contextBuilderScope?.isLive != false else { return }
-        let targetTabID = await resolveBackgroundTabID(
-            for: session,
-            fallbackTabID: resolvedTabID,
-            contextBuilderScope: contextBuilderScope
-        )
-        guard contextBuilderScope?.isLive != false else { return }
-        if let targetTabID {
-            workspaceManager.setActiveChatSessionID(session.id, forTabID: targetTabID)
+        guard let loaded = await ensureSessionLoadedForBackground(session, contextBuilderScope: contextBuilderScope),
+              let targetTabID = await resolveBackgroundTabID(
+                  for: loaded, fallbackTabID: resolvedTabID, contextBuilderScope: contextBuilderScope
+              ) else {
+            try contextBuilderScope?.checkpoint()
+            throw ChatToolError.internalError("Could not assign the selected chat to a tab.")
         }
+        try contextBuilderScope?.checkpoint()
+        workspaceManager.setActiveChatSessionID(session.id, forTabID: targetTabID)
     }
 
     @MainActor
@@ -578,7 +577,7 @@ extension OracleViewModel {
             )
             try contextBuilderScope?.checkpoint()
             let latest = sessions.first(where: { $0.id == existing.id }) ?? existing
-            await activateResolvedChatSession(latest, resolvedTabID: resolvedTabID, activateInUI: activateInUI, contextBuilderScope: contextBuilderScope)
+            try await activateResolvedChatSession(latest, resolvedTabID: resolvedTabID, activateInUI: activateInUI, contextBuilderScope: contextBuilderScope)
             try contextBuilderScope?.checkpoint()
 
             if let newName = desiredName,
@@ -614,7 +613,7 @@ extension OracleViewModel {
                 agentModeRunID: agentModeRunID
             )
             let latest = sessions.first(where: { $0.id == candidate.id }) ?? candidate
-            await activateResolvedChatSession(latest, resolvedTabID: resolvedTabID, activateInUI: activateInUI)
+            try await activateResolvedChatSession(latest, resolvedTabID: resolvedTabID, activateInUI: activateInUI)
             if let newName = desiredName,
                !newName.isEmpty,
                newName != candidate.name

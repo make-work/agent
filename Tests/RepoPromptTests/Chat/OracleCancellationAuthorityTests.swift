@@ -2257,6 +2257,68 @@ final class OracleCancellationAuthorityTests: XCTestCase {
         }
     }
 
+    func testLoadedLegacyChatCanRetryTabSelectionAndEditAfterWriteFailure() async throws {
+        try await withCatalogFixture { composition, workspace, tab in
+            let oracle = composition.oracleViewModel
+            oracle.disableActiveComposeTabChangedListenerForTesting()
+            composition.apiSettingsViewModel.openAIApiKey = "test-key"
+            composition.apiSettingsViewModel.isOpenAIKeyValid = true
+            let question = StoredMessage(isUser: true, rawText: "Original", sequenceIndex: 0)
+            let chat = ChatSession(
+                workspaceID: workspace.id, composeTabID: nil,
+                messages: [question, StoredMessage(isUser: false, rawText: "First answer", sequenceIndex: 1)],
+                preferredAIModel: AIModel.gpt54.rawValue, selectedChatPresetID: ChatPreset.BuiltIn.manual.id
+            )
+            let url = try await oracle.chatData.saveChatSession(chat, for: workspace)
+            await oracle.loadSessionsFromWorkspace()
+            let loaded = await oracle.ensureSessionMessagesLoaded(chat.id)
+            XCTAssertTrue(loaded)
+            // A restored tab still references a resident chat whose legacy header has no tab.
+            composition.workspaceManager.setActiveChatSessionID(chat.id, forTabID: tab.id)
+            let originalTabs = composition.workspaceManager.activeWorkspace?.composeTabs.map(\.id)
+            let manager = FileManager.default
+            try manager.setAttributes([.immutable: true], ofItemAtPath: url.path)
+            do {
+                defer { try? manager.setAttributes([.immutable: false], ofItemAtPath: url.path) }
+                await oracle.handleActiveComposeTabChanged(tabID: tab.id)
+                await oracle.drainTrackedAutosaves(for: workspace.id)
+                XCTAssertNotNil(oracle.sessionOperationError)
+                XCTAssertNil(oracle.sessions.first { $0.id == chat.id }?.composeTabID)
+                XCTAssertNotEqual(oracle.currentSessionID, chat.id)
+                XCTAssertEqual(composition.workspaceManager.activeWorkspace?.composeTabs.map(\.id), originalTabs)
+            }
+            let original = try await ChatDataService().oracleSession(id: chat.id, workspace: workspace)
+            XCTAssertNil(original?.composeTabID)
+            XCTAssertEqual(original?.messages.map(\.id), chat.messages.map(\.id))
+
+            await oracle.handleActiveComposeTabChanged(tabID: composition.promptManager.activeComposeTabID)
+            await oracle.drainTrackedAutosaves(for: workspace.id)
+            let activeTab = try XCTUnwrap(composition.promptManager.activeComposeTabID)
+            let target = try XCTUnwrap(AgentOraclePillLogic.latestSession(
+                in: oracle.sessions(forTabID: activeTab), streamingSessionIDs: oracle.streamingSessions
+            ))
+            XCTAssertEqual(target.id, chat.id)
+            let (stream, response) = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+            defer {
+                response.finish()
+                oracle.setOraclePostPackagingTransportOverrideForTesting(nil)
+            }
+            oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in (UUID(), stream) }
+            let editor = oracle.editor(for: question.id, in: target.id)
+            editor.begin(question.rawText)
+            editor.text = "Revised"
+            editor.submit(oracle, messageID: question.id, sessionID: target.id, policy: .standard)
+            await editor.submission?.value
+            let query = try XCTUnwrap(oracle.activeQueryId(for: chat.id))
+            response.yield(.init(text: "New answer", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+            response.finish()
+            try await oracle.waitForOracleTurnFinalization(query)
+            let reopened = try await ChatDataService().oracleSession(id: chat.id, workspace: workspace)
+            XCTAssertEqual(reopened?.composeTabID, activeTab)
+            XCTAssertEqual(reopened?.messages.map(\.rawText), ["Revised", "New answer"])
+        }
+    }
+
     func testAcceptedEditPersistsReplacementBeforeAnswer() async throws {
         try await withEditableChat { oracle, chat, url in
             let (stream, response) = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()

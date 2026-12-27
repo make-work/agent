@@ -172,7 +172,7 @@ extension OracleViewModel {
            sessions.contains(where: { $0.id == activeID })
         {
             await switchToSession(activeID, setActiveForTab: false)
-            return activeID
+            return currentSessionID == activeID ? activeID : nil
         }
 
         if let candidate = sessions(forTabID: tabID)
@@ -233,13 +233,19 @@ extension OracleViewModel {
             return tabID
         }
 
+        // An in-flight reply needs a registered destination for the writer to attest the move.
+        // Otherwise a failed assignment can veto creation before the tab appears.
+        let registerFirst = OracleHistoryAdmission.shared.activeTurn(for: session.id) != nil
+        func link(_ tab: ComposeTabState) async -> Bool {
+            guard let current = sessions.first(where: { $0.id == session.id }),
+                  current.composeTabID == session.composeTabID, current.workspaceID == session.workspaceID else { return false }
+            return await assignSession(session.id, toTabID: tab.id, setActiveForTab: false)
+        }
         guard let newTab = await promptViewModel.createBackgroundComposeTab(
-            strategy: .blank,
-            name: session.name
+            strategy: .blank, name: session.name, onCreated: registerFirst ? nil : link
         ) else { return nil }
+        if registerFirst, !(await link(newTab)) { return nil }
 
-        // The tab already exists: link it even if the lane expired meanwhile, rather than leave an
-        // unlinked tab behind. Callers re-check the lane before any further work.
         var updatedTab = newTab
         updatedTab.selection = StoredSelection(
             selectedPaths: session.selectedFilePaths,
@@ -252,26 +258,30 @@ extension OracleViewModel {
         updatedTab.activeSubView = nil
         workspaceManager.updateComposeTabStoredOnly(updatedTab)
 
-        if let idx = sessions.firstIndex(where: { $0.id == session.id }) {
-            let observed = sessions[idx]
-            sessions[idx].composeTabID = updatedTab.id
-            refreshSessionLists()
-            scheduleMetadataSave(for: sessions[idx], observed: observed)
-        }
-
         return updatedTab.id
     }
 
     @MainActor
-    func assignSession(_ sessionID: UUID, toTabID tabID: UUID, setActiveForTab: Bool) async {
-        guard let idx = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
+    @discardableResult
+    func assignSession(_ sessionID: UUID, toTabID tabID: UUID, setActiveForTab: Bool) async -> Bool {
+        guard let idx = sessions.firstIndex(where: { $0.id == sessionID }) else { return false }
         let observed = sessions[idx]
-        sessions[idx].composeTabID = tabID
+        var proposal = observed
+        proposal.composeTabID = tabID
+        // A new chat has no disk owner yet. Keep its first write ordered with queued input.
+        if observed.fileURL == nil { sessions[idx] = proposal }
+        scheduleMetadataSave(for: proposal, observed: observed)
+        if observed.fileURL != nil {
+            guard let workspaceID = observed.workspaceID else { return false }
+            await drainTrackedAutosaves(for: workspaceID, sessionID: sessionID)
+            guard workspaceManager.activeWorkspaceID == workspaceID,
+                  sessions.contains(where: { $0.id == sessionID && $0.composeTabID == tabID }) else { return false }
+        }
         refreshSessionLists()
         if setActiveForTab {
             workspaceManager.setActiveChatSessionID(sessionID, forTabID: tabID)
         }
-        scheduleMetadataSave(for: sessions[idx], observed: observed)
+        return true
     }
 
     // MARK: - Workspace Switch Handling
@@ -849,30 +859,22 @@ extension OracleViewModel {
             }
         }
 
-        let targetTabID = await ensureTabForSession(existingSession)
-        guard sessionSwitchGeneration == switchGeneration else { return }
-        if setActiveForTab, let targetTabID {
+        guard let targetTabID = await ensureTabForSession(existingSession),
+              sessionSwitchGeneration == switchGeneration else { return }
+        if setActiveForTab {
             workspaceManager.setActiveChatSessionID(id, forTabID: targetTabID)
         }
 
-        if let targetTabID,
-           promptViewModel.activeComposeTabID != targetTabID
-        {
+        if promptViewModel.activeComposeTabID != targetTabID {
             isSwitchingTabsForSession = true
             await promptViewModel.switchComposeTab(targetTabID, focusIntent: .preservesLiveText)
             isSwitchingTabsForSession = false
         }
         guard sessionSwitchGeneration == switchGeneration else { return }
 
-        let shouldPreload = sessionNeedsMessageLoad(existingSession)
-        let resolvedSession: ChatSession
-        if shouldPreload {
-            guard let loadedSession = await ensureSessionLoadedForBackground(existingSession) else { return }
-            guard sessionSwitchGeneration == switchGeneration else { return }
-            resolvedSession = loadedSession
-        } else {
-            resolvedSession = sessions.first(where: { $0.id == id }) ?? existingSession
-        }
+        guard let assigned = sessions.first(where: { $0.id == id && $0.composeTabID == targetTabID }),
+              let resolvedSession = await ensureSessionLoadedForBackground(assigned),
+              sessionSwitchGeneration == switchGeneration else { return }
 
         currentSessionID = id
         setDisplayedSession(id)
@@ -1155,6 +1157,8 @@ extension OracleViewModel {
         if original == nil, let index = sessions.firstIndex(where: { $0.id == session.id && $0.savedAt == session.savedAt }) {
             var updated = sessions[index].isListStub ? saved.listStub() : saved
             updated.copyNameAndOwnership(from: sessions[index], changedSince: session)
+            // Publish a staged tab move only if the catalog still has its original owner.
+            if sessions[index].composeTabID == captured.composeTabID { updated.composeTabID = saved.composeTabID }
             sessions[index] = updated
         }
         return saved
