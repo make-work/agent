@@ -66,6 +66,7 @@ final class AgentSessionStreamRuntime {
     private static let claudeReasoningStatusBufferCharacterLimit = 4000
     private static let claudeReasoningStatusPreviewCharacterLimit = 128
     private static let claudeReasoningStatusUpdateIntervalNanos: UInt64 = 120_000_000
+    private static let claudeCompactionStatusText = "Compacting context"
 
     #if DEBUG
         private static func claudeReasoningDebug(_ message: @autoclosure () -> String) {
@@ -179,6 +180,22 @@ final class AgentSessionStreamRuntime {
             applyEnabledClaudeReasoningStatusDelta(delta, session: session)
         }
     #endif
+
+    @discardableResult
+    private func clearClaudeCompactionStatusIfEnded(_ result: AIStreamResult, session: AgentTabSession) -> Bool {
+        let ended = switch result.type {
+        case "content", "final_content", "tool_call": true
+        case "event": result.providerMessageKind == "system/status"
+        case "system": result.providerMessageKind == "system/compact_boundary"
+        default: false
+        }
+        guard ended, session.selectedAgent.usesClaudeNativeRuntime,
+              session.runningStatusSource == .transport,
+              let status = session.runningStatusText,
+              status.utf8.elementsEqual(Self.claudeCompactionStatusText.utf8)
+        else { return false }
+        return session.setRunningStatus(nil, source: nil)
+    }
 
     private func applyEnabledClaudeReasoningStatusDelta(_ delta: String, session: AgentTabSession) -> Bool {
         guard session.selectedAgent.usesClaudeNativeRuntime else {
@@ -329,7 +346,7 @@ final class AgentSessionStreamRuntime {
 
     private func applyVerifiedStreamResult(_ result: AIStreamResult, to session: AgentTabSession, owner: AgentRunOwnership) {
         session.noteAcceptedStream(result, owner: owner)
-        var shouldUpdateBindings = false
+        var shouldUpdateBindings = clearClaudeCompactionStatusIfEnded(result, session: session)
         @AgentSessionActor func consumedProviderToolEvent(_ toolName: String) -> Bool {
             flushPendingAssistantDelta(session)
             endActiveAssistantSegment(session)

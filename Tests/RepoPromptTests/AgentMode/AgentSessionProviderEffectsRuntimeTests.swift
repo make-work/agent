@@ -4,6 +4,7 @@ import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
+import RepoPromptClaudeProvider
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
@@ -463,6 +464,44 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         XCTAssertEqual(session.claudeReasoningStatusBuffer.count, 4000)
         XCTAssertEqual(session.runningStatusText, "Latest bounded line")
         XCTAssertNil(session.claudeReasoningStatusFlushTask)
+    }
+
+    func testClaudeCompactionStatusClearsOnCompactionOutcomeOrNextAgentActivity() async throws {
+        let f = Fixture()
+        f.session.selectedAgent = .claudeCode
+        defer { f.session.assistantDeltaFlushTask?.cancel() }
+        let runID = try XCTUnwrap(f.session.runID)
+        let owner = try XCTUnwrap(f.session.activeRunOwnership)
+        var translator = ClaudeSDKNDJSONTranslator(isRepoPromptToolName: { _ in false })
+        func consume(_ wire: String) async {
+            for result in translator.parseNDJSONLine(Data(wire.utf8)) {
+                await f.scope.stream.handleStreamResult(result, session: f.session, runID: runID, runAttemptID: owner.attemptID)
+            }
+        }
+        func startCompacting() async {
+            await consume(#"{"type":"system","subtype":"status","status":"compacting"}"#)
+            XCTAssertEqual(f.session.runningStatusText, "Compacting context")
+        }
+        let endSignals = [
+            (#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":150000}}"#, "compact_boundary"),
+            (#"{"type":"system","subtype":"status","status":null,"compact_result":"failed"}"#, "failed compaction outcome"),
+            (#"{"type":"assistant","message":{"id":"after-compaction","role":"assistant","content":[{"type":"text","text":"Continuing."}]}}"#, "assistant text"),
+            (#"{"type":"assistant","message":{"id":"after-compaction-tool","role":"assistant","content":[{"type":"tool_use","id":"toolu_after_compaction","name":"Read","input":{}}]}}"#, "tool call")
+        ]
+        for (signal, name) in endSignals {
+            await startCompacting()
+            await consume(signal)
+            XCTAssertNil(f.session.runningStatusText, "\(name) must clear the stale compaction label")
+            XCTAssertNil(f.session.runningStatusSource)
+            f.session.assistantDeltaFlushTask?.cancel()
+        }
+        for (signal, name) in endSignals {
+            let custom = "Inspecting the parser"
+            XCTAssertTrue(f.session.setRunningStatus(custom, source: .transport))
+            await consume(signal)
+            XCTAssertEqual(f.session.runningStatusText, custom, "\(name) must leave other labels intact")
+            XCTAssertEqual(f.session.runningStatusSource, .transport)
+        }
     }
 
     func testDetachedPresentationDoesNotDropAcceptedStreamOrToolBoundaries() async throws {
