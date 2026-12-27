@@ -1,14 +1,72 @@
+import AppKit
 import Foundation
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
+import SwiftUI
 import XCTest
 
 /// Monitor pill rendering contract: directional row labels, accessibility text, status mapping, and
 /// endpoint-relative revocation notices.
 final class AgentMonitorPillPropsTests: XCTestCase {
+    func testPresenceIconDistinguishesPrivateAndAwayWithoutRevealingPrivateStatus() {
+        let hidden = AgentPresenceIndicator(state: nil)
+        let here = AgentPresenceIndicator(state: .here)
+        let away = AgentPresenceIndicator(state: .away)
+        XCTAssertEqual([hidden, here, away].map(\.label), ["My presence · Not shared", "My presence · Here", "My presence · Away"])
+        XCTAssertEqual([hidden, here, away].map(\.showsSleepBadge), [false, false, true])
+        XCTAssertEqual(hidden.systemImage, "person.slash")
+        XCTAssertEqual(here.systemImage, "person.fill")
+        XCTAssertEqual(away.systemImage, here.systemImage)
+    }
+
+    func testAnnouncementConfirmsOnceForTheSelectedAudienceAndCurrentStateOnly() {
+        var choice = AgentPresenceConfirmation(state: .here, thisChatCount: 0, allCount: 3)
+        XCTAssertEqual(choice.question, "Who should we inform that you’re here?")
+        XCTAssertFalse(choice.canConfirm)
+        XCTAssertFalse(choice.confirm(currentState: .here), "Other subscribers cannot make an occupied chat eligible")
+        choice.allSubscribers = true
+        XCTAssertEqual(choice.wakeTitle, "Wake 3 agents")
+        XCTAssertFalse(choice.confirm(currentState: nil), "Sharing stopped or the presentation changed")
+        XCTAssertFalse(choice.confirm(currentState: .away))
+        XCTAssertTrue(choice.confirm(currentState: .here))
+        XCTAssertFalse(choice.canConfirm)
+        XCTAssertFalse(choice.confirm(currentState: .here))
+
+        var reopened = AgentPresenceConfirmation(state: .away, thisChatCount: 1, allCount: 3)
+        XCTAssertEqual(reopened.question, "Who should we inform that you’re away?")
+        XCTAssertFalse(reopened.allSubscribers)
+        XCTAssertEqual(reopened.wakeTitle, "Wake 1 agent")
+        XCTAssertTrue(reopened.confirm(currentState: .away))
+    }
+
+    @MainActor
+    func testCompactPresencePanesFitWithoutAWindowOrLiveAgent() {
+        func controls(_ state: OperatorPresenceState?) -> NSSize {
+            let view = VStack(alignment: .leading, spacing: 12) {
+                AgentPresenceControls(shared: state, canShare: true, setSharing: { _ in }, setState: { _ in }, announce: {})
+            }
+            return NSHostingView(rootView: view.fixedSize()).fittingSize
+        }
+        let hidden = controls(nil)
+        let here = controls(.here)
+        let away = controls(.away)
+        XCTAssertGreaterThan(hidden.height, 0)
+        XCTAssertGreaterThan(here.height, hidden.height + 28, "The private pane must omit the segments and announcement row")
+        XCTAssertEqual(here.height, away.height, accuracy: 1)
+        XCTAssertLessThanOrEqual(max(here.width, away.width), 264)
+
+        let confirm = PresenceConfirmationPane(
+            choice: AgentPresenceConfirmation(state: .here, thisChatCount: 1, allCount: 300, allSubscribers: true),
+            currentState: { .here }, cancel: {}, wake: { _ in XCTFail("Rendering must not announce") }
+        )
+        let size = NSHostingView(rootView: confirm.frame(width: 264).fixedSize()).fittingSize
+        XCTAssertGreaterThan(size.height, hidden.height)
+        XCTAssertLessThan(size.height, 200)
+    }
+
     func testPeriodicWakeOptionsPreserveMinuteChoicesAndLabelHours() {
         let seconds = [600, 1800, 3600, 7200, 10800, 21600, 43200, 86400]
         XCTAssertEqual(AgentSessionLinkPeriodicWakeInterval.optionsSeconds, seconds)
