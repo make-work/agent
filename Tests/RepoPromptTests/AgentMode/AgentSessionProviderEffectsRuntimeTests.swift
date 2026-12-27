@@ -482,7 +482,11 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
             await consume(#"{"type":"system","subtype":"status","status":"compacting"}"#)
             XCTAssertEqual(f.session.runningStatusText, "Compacting context")
         }
+        await startCompacting()
+        await consume(#"{"type":"system","subtype":"commands_changed","commands":[]}"#)
+        XCTAssertEqual(f.session.runningStatusText, "Compacting context")
         let endSignals = [
+            (#"{"type":"system","subtype":"status","status":null}"#, "status reset"),
             (#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":150000}}"#, "compact_boundary"),
             (#"{"type":"system","subtype":"status","status":null,"compact_result":"failed"}"#, "failed compaction outcome"),
             (#"{"type":"assistant","message":{"id":"after-compaction","role":"assistant","content":[{"type":"text","text":"Continuing."}]}}"#, "assistant text"),
@@ -496,7 +500,7 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
             f.session.assistantDeltaFlushTask?.cancel()
         }
         for (signal, name) in endSignals {
-            let custom = "Inspecting the parser"
+            let custom = "Inspecting \(name)"
             XCTAssertTrue(f.session.setRunningStatus(custom, source: .transport))
             await consume(signal)
             XCTAssertEqual(f.session.runningStatusText, custom, "\(name) must leave other labels intact")

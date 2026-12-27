@@ -28,7 +28,10 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
         XCTAssertEqual(SettingsTab.agentsMap.title, "minibrain Map")
         XCTAssertEqual(OptionalFeature.agentsMapLiveState.name, "minibrain Map live updates")
         XCTAssertEqual(AgentsMapConfirmation.title, "Connect minibrain Map?")
-        XCTAssertEqual(AgentsMapConfirmation.explanation, "Map can send messages, start chats, answer questions, approve requests and stop turns.")
+        XCTAssertEqual(
+            AgentsMapConfirmation.explanation,
+            "Map can send messages, start chats, answer questions and stop turns. Approve permission requests in Agent."
+        )
         XCTAssertEqual(SettingsView.searchResults(for: "minibrain Map"), [.agentsMap])
         XCTAssertEqual(SettingsView.searchResults(for: "agents map"), [.agentsMap])
         XCTAssertTrue(SettingsView.searchResults(for: "connection").contains(.agentsMap))

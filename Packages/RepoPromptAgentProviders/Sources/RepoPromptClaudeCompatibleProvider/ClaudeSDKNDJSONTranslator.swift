@@ -127,7 +127,12 @@ public struct ClaudeSDKNDJSONTranslator {
         }
         let type = (json["type"] as? String) ?? ""
         if type == "system", (json["subtype"] as? String)?.lowercased() == "init" { currentContentMessageID = nil }
-        if isRoutineTelemetry(json) { return [Self.transportActivity] }
+        if isRoutineTelemetry(json) {
+            var activity = Self.transportActivity
+            // A null status clears compaction and stays neutral for quiet check-ins.
+            if type == "system", json["subtype"] as? String == "status" { activity.messageKind = "system/status" }
+            return [activity]
+        }
         switch type {
         case "system":
             return parseSystemMessage(json)
