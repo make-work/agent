@@ -571,6 +571,7 @@ extension AgentComposerSubmissionAttemptTests {
     }
 
     func testHostedReturnSubmitsOnceDespiteReleasedClaimAndPreservesPendingDraft() async throws {
+        let start = ContinuousClock.now
         var phase = "setup"
         print("HOSTED_RETURN phase=\(phase)")
         // XCTest runs teardown blocks in reverse registration order.
@@ -578,7 +579,7 @@ extension AgentComposerSubmissionAttemptTests {
         do {
             try await exerciseHostedReturn { step in
                 phase = step
-                print("HOSTED_RETURN phase=\(step)")
+                print("HOSTED_RETURN phase=\(step) elapsed=\(start.duration(to: .now))")
             }
             print("HOSTED_RETURN body-complete")
         } catch {
@@ -638,11 +639,14 @@ extension AgentComposerSubmissionAttemptTests {
         XCTAssertEqual(editor.textView.string, "Next draft")
         XCTAssertTrue(editor.undoManager.canUndo)
         XCTAssertEqual(vm.ui.composer.pendingSubmissions.count, 1)
-        mark("handoff-wait")
-        try await AsyncTestWait.waitUntil("follow-up handed off") {
-            vm.ui.composer.pendingSubmissions.isEmpty && session.liveProjectionMirror()?.isComposerSubmissionInFlight == false
-        }
+        // Return registers its producer in the draft queue. Join it before checking both sides of the handoff.
+        mark("handoff-admission")
+        await vm.w25_drainPendingDraftWrites()
+        mark("handoff-producer")
+        await vm.test_runtimeScope.messageDelivery.drain(for: ObjectIdentifier(session))
         mark("handoff-settled")
+        XCTAssertTrue(vm.ui.composer.pendingSubmissions.isEmpty)
+        XCTAssertEqual(session.liveProjectionMirror()?.isComposerSubmissionInFlight, false)
         let steers = await AgentSessionActor.run { session.pendingClaudeSteeringInstructions.map(\.draftText) }
         XCTAssertEqual(steers, ["Follow-up"])
 
