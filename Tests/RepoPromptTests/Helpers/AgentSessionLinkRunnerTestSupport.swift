@@ -13,6 +13,14 @@ import XCTest
 @AgentSessionActor
 func assertAgentsMapRecoveryAfterRestart(_ text: String, in session: AgentTabSession, parked: Bool = false) async throws {
     XCTAssertEqual(session.draftText, parked ? "" : text)
+    let reopened = try await saveAndReopenMapSession(session)
+    XCTAssertEqual(reopened.draftText, text)
+    XCTAssertFalse(AgentTranscriptIO.buildConversationHistory(from: reopened.transcript).contains(text))
+    XCTAssertEqual(reopened.items.count(where: { $0.kind == .system && $0.text.contains("from Map") && $0.text.contains("not sent") }), 1)
+}
+
+@AgentSessionActor
+func saveAndReopenMapSession(_ session: AgentTabSession) async throws -> AgentTabSession {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("MapRecovery-\(UUID())")
     defer { try? FileManager.default.removeItem(at: folder) }
     let workspace = WorkspaceModel(name: "Recovered", repoPaths: [], customStoragePath: folder)
@@ -42,12 +50,10 @@ func assertAgentsMapRecoveryAfterRestart(_ text: String, in session: AgentTabSes
         codexPolicy: .init(options: [], defaultEffort: nil, lastUsed: nil), indexedPlacement: nil, usage: scope.usage
     ))
     XCTAssertTrue(applied.commitReadiness())
-    XCTAssertEqual(reopened.draftText, text)
     XCTAssertTrue(reopened.pendingInstructions.isEmpty)
     XCTAssertFalse(reopened.hasDirectFollowUps)
     XCTAssertFalse(reopened.composerState.recoveredQueue.contains { $0.pendingAgentsMapMessage == true })
-    XCTAssertFalse(AgentTranscriptIO.buildConversationHistory(from: reopened.transcript).contains(text))
-    XCTAssertEqual(reopened.items.count(where: { $0.kind == .system && $0.text.contains("from Map") && $0.text.contains("not sent") }), 1)
+    return reopened
 }
 
 /// Fixed-identity transport fixtures only. Authority and withdrawal tests use the issuing actor.

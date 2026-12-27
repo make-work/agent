@@ -55,6 +55,11 @@ package actor ACPAgentSessionController {
             }
         }
 
+        /// Once admitted, the controller can write independently of a concurrent save.
+        package var hasWriteAdmission: Bool {
+            state.withLock { $0.admission == .admitted }
+        }
+
         package var isRevokedBeforeWrite: Bool {
             state.withLock { $0.admission == .revoked }
         }

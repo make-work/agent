@@ -92,7 +92,7 @@ struct AgentSessionResidentInput {
             route: runtime.agentSessionLinkManagedSteerRoute(for: session)
         )
         if direct, !draining, when == .afterTurn,
-           session.runState == .running || session.hasDirectFollowUps
+           session.runState == .running || session.runState == .waitingForUser || session.hasDirectFollowUps
         {
             switch admission {
             case .blocked(.providerSwitchUnconfirmed), .blocked(.providerHandoverNeedsReview):
@@ -435,6 +435,11 @@ struct AgentSessionResidentInput {
                 timeoutSeconds: originatingCommand == nil
                     ? AgentSessionLinkExecutionRuntime.agentSessionLinkManagedSteerOutcomeTimeoutSeconds : nil
             )
+            // A save during preparation kept the message as a draft. Persist the settled row or withdrawal.
+            if steerMap, originatingCommand?.isCurrent == true {
+                session.isDirty = true
+                runtime.scheduleSave(for: session)
+            }
             return .active(route, outcome, itemID: sink.appendedItemID)
         case .idleTurn:
             guard let claim = await context.claimIdleTurn() else { return busy }

@@ -10,6 +10,10 @@ import RepoPromptDomainRuntime
 /// never mirrors controller terminal state, and never owns queue or claim storage.
 @AgentSessionActor
 package final class AgentACPSteeringAttemptLedger {
+    #if DEBUG
+        package var test_beforeProviderInputProof: (@AgentSessionActor () async -> Void)?
+    #endif
+
     /// The startup task owns this input after installation. Only a completed producer
     /// and its physical write receipt can distinguish an unwritten prompt from an
     /// uncertain send. Stop cannot replay it just because no reply arrived.
