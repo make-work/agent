@@ -17,8 +17,11 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
     func testOperatorPresenceIsItsOwnAgentModePage() {
         XCTAssertEqual(SettingsTab.operatorPresence.title, "Operator Presence")
         XCTAssertEqual(SettingsTab.operatorPresence.section, .agentMode)
-        for term in ["operator presence", "here", "away", "inactivity", "i'm back", "i'm away", "presence-aware chats"] {
+        for term in ["operator presence", "here", "away", "inactivity", "i'm here", "i'm away"] {
             XCTAssertEqual(SettingsTab.allCases.filter { $0.searchTags.contains(term) }, [.operatorPresence], term)
+        }
+        for query in ["Share my presence", "excluding subagents", "opted-in chats", "Automatic status", "focus Agent", "Wake idle agents"] {
+            XCTAssertTrue(SettingsView.searchResults(for: query).contains(.operatorPresence), query)
         }
     }
 
@@ -86,6 +89,8 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
             defaults.set(stored, forKey: Preferences.inactivityKey)
             XCTAssertEqual(Preferences(defaults).inactivityMinutes, minutes)
         }
+        defaults.set("allAgents", forKey: Preferences.scopeKey)
+        XCTAssertEqual(Preferences(defaults).scope, .allAgents)
         defaults.set("everyone", forKey: Preferences.scopeKey)
         XCTAssertEqual(Preferences(defaults).scope, .overseersAndOptedIn)
 
@@ -124,7 +129,7 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
         XCTAssertFalse(fresh.announcesAway)
 
         defaults.set(true, forKey: keys[1])
-        defaults.set("optedInOnly", forKey: keys[2])
+        defaults.set("allAgents", forKey: keys[2])
         defaults.set(10, forKey: keys[3])
         defaults.set(true, forKey: keys[4])
         for isOn in [false, true] {
@@ -132,7 +137,7 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
             let view = OperatorPresenceSettingsView()
             XCTAssertEqual(view.enabled, isOn)
             XCTAssertTrue(view.autoHereOnFocus)
-            XCTAssertEqual(view.scope, .optedInOnly)
+            XCTAssertEqual(view.scope, .allAgents)
             XCTAssertEqual(view.storedMinutes, 10)
             XCTAssertTrue(view.announcesAway)
         }

@@ -1183,13 +1183,18 @@ enum SettingsTab: String, CaseIterable {
         case .operatorPresence:
             [
                 "operator presence",
-                "presence-aware chats",
-                "auto-set presence",
+                "share my presence with",
+                "all agents (excluding subagents)",
+                "only overseers and opted-in chats",
+                "automatic status",
+                "set away after inactivity",
+                "set here when i focus agent",
+                "announcements",
+                "wake idle agents when i go away automatically",
                 "here",
                 "away",
                 "inactivity",
-                "announce away",
-                "i'm back",
+                "i'm here",
                 "i'm away"
             ]
         case .agentsMap:

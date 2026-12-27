@@ -13,6 +13,63 @@ import RepoPromptDomainRuntime
 // cannot inherit a predecessor's role or rows; and nothing here reads the passive queue or wake
 // state directly — snooze and selection arrive already projected.
 
+// MARK: - Operator presence
+
+struct AgentPresenceIndicator {
+    let state: OperatorPresenceState?
+
+    var status: String {
+        switch state {
+        case .here: "Here"
+        case .away: "Away"
+        case nil: "Not shared"
+        }
+    }
+
+    var label: String {
+        "My presence · \(status)"
+    }
+
+    var systemImage: String {
+        state == nil ? "person.slash" : "person.fill"
+    }
+
+    var showsSleepBadge: Bool {
+        state == .away
+    }
+}
+
+/// One confirmation pane. The owning window retains authority over the actual recipients.
+struct AgentPresenceConfirmation {
+    let state: OperatorPresenceState
+    let thisChatCount: Int
+    let allCount: Int
+    var allSubscribers = false
+    private(set) var isConfirmed = false
+
+    var question: String {
+        "Who should we inform that you’re \(state.rawValue)?"
+    }
+
+    private var count: Int {
+        allSubscribers ? allCount : thisChatCount
+    }
+
+    var wakeTitle: String {
+        count == 1 ? "Wake 1 agent" : "Wake \(count) agents"
+    }
+
+    var canConfirm: Bool {
+        count > 0 && !isConfirmed
+    }
+
+    mutating func confirm(currentState: OperatorPresenceState?) -> Bool {
+        guard canConfirm, currentState == state else { return false }
+        isConfirmed = true
+        return true
+    }
+}
+
 // MARK: - Status
 
 /// Safe, agent-neutral status projection for one overseen endpoint.
