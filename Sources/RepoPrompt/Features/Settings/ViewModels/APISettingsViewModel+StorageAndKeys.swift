@@ -3,6 +3,7 @@ import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptCodexProvider
+import RepoPromptDomainRuntime
 import RepoPromptHTTPProviders
 import RepoPromptProcess
 import RepoPromptSecureStorage
@@ -864,11 +865,13 @@ extension APISettingsViewModel {
         validationFunc: @escaping () async throws -> Bool
     ) async throws -> Bool {
         let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        turnOn(provider.optionalFeature, connecting: provider)
+        guard isOn(provider.optionalFeature) else { return false }
         let isValid = try await validationFunc()
+        guard isOn(provider.optionalFeature) else { return false }
         if isValid {
             // `validateOpenAIKey()` has saved the key, after checking its address.
             if provider != .openAI { try await keyManager.saveAPIKey(trimmedKey, for: provider) }
+            guard isOn(provider.optionalFeature) else { return false }
 
             switch provider {
             case .anthropic:
