@@ -1168,7 +1168,9 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
         )
         let display = AgentTranscriptProjectionBuilder.maskForLocalDisplay(presentation, archivedBlocks: s.archivedTranscriptSnapshot.blocks, hiddenSourceIDs: s.quietLedger.hiddenSourceIDs)
         XCTAssertEqual(s.quietLedger.facts, AgentRunQuietFacts(settledThrough: 1, ordinaryThrough: 1), "\(wire)", file: file, line: line)
-        XCTAssertEqual(display.presentation.visibleRows.map(\.text), expectedTexts, "\(wire)", file: file, line: line)
+        // An ordinary completion keeps its authoritative reply even when the chat hides the acknowledgement.
+        let visibleTexts = expectedTexts.filter { $0 != "[rp:noop]" }
+        XCTAssertEqual(display.presentation.visibleRows.map(\.text), visibleTexts, "\(wire)", file: file, line: line)
         XCTAssertEqual(s.quietLedger.hiddenSourceIDs.isEmpty, true, file: file, line: line)
     }
 
