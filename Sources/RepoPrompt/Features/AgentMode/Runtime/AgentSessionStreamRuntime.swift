@@ -185,7 +185,7 @@ final class AgentSessionStreamRuntime {
     private func clearClaudeCompactionStatusIfEnded(_ result: AIStreamResult, session: AgentTabSession) -> Bool {
         let ended = switch result.type {
         case "content", "final_content", "tool_call": true
-        case "event": result.providerMessageKind == "system/status"
+        case "event", AIStreamResult.transportActivityType: result.providerMessageKind == "system/status"
         case "system": result.providerMessageKind == "system/compact_boundary"
         default: false
         }
