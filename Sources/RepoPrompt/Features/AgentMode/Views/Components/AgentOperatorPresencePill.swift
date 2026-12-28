@@ -51,7 +51,7 @@ struct AgentOperatorPresencePill: View {
         guard let target = presence.target, target.tabID == tabID, lookup(target.windowID) === presence, presence.isEligible else { return nil }
         return Presentation(
             presence: presence, target: target,
-            indicator: AgentPresenceIndicator(state: presence.participates ? presence.globalState : nil),
+            indicator: AgentPresenceIndicator(state: presence.effectiveState),
             isCurrent: { [presence] in presence.target == target && lookup(target.windowID) === presence && presence.isEligible }
         )
     }
@@ -87,7 +87,7 @@ private struct PresencePopover: View {
     }
 
     private var state: OperatorPresenceState? {
-        isCurrent && presence.participates ? presence.globalState : nil
+        isCurrent ? presence.effectiveState : nil
     }
 
     var body: some View {

@@ -737,6 +737,7 @@ final class WindowOperatorPresenceTests: XCTestCase {
         XCTAssertNil(AgentOperatorPresencePill(presence: presence, tabID: UUID()).presentation(lookup: lookup))
 
         let excluded = try XCTUnwrap(pill.presentation(lookup: lookup))
+        XCTAssertNil(presence.effectiveState)
         XCTAssertEqual(excluded.status, "Not shared")
         XCTAssertEqual(excluded.systemImage, "person.slash")
         excluded.perform { $0.setHere(true) }
@@ -1170,7 +1171,7 @@ final class WindowOperatorPresenceTests: XCTestCase {
         index.start(in: nil)
         windows[0].install(windowID: 1, pane: pane(sessions[0]))
         XCTAssertTrue(windows[0].participates)
-        XCTAssertEqual(windows[0].globalState, .away)
+        XCTAssertEqual(windows[0].effectiveState, .away)
         XCTAssertEqual(index.presenceState(for: sessions[0]), .away)
     }
 

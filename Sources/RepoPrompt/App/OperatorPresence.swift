@@ -113,7 +113,6 @@ final class OperatorPresenceCoordinator: ObservableObject {
         fileprivate var lease: Lease
         fileprivate(set) var generation: UInt64
         fileprivate var occupancy: AnyCancellable?
-        fileprivate var scheduledOccupancyRevision: UInt64?
         fileprivate var outbound: Set<DomainAgentSessionLinkReference> = []
         fileprivate var role: DomainAgentSessionLinkOutboundCommit?
         fileprivate var parkable: [DomainAgentSessionLinkReference: AgentSessionLinkRuntimeBridge.ReferenceBookkeeping] = [:]
@@ -202,7 +201,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
     fileprivate var windows: [UUID: Set<Int>] = [:]
     fileprivate var presenters: [UUID: NSHashTable<WindowOperatorPresence>] = [:]
     private var global = Lease()
-    fileprivate var globalState: OperatorPresenceState {
+    private var globalState: OperatorPresenceState {
         global.state(at: now())
     }
 
@@ -942,7 +941,6 @@ final class OperatorPresenceCoordinator: ObservableObject {
                 record.lease = global
                 list(record.sessionID)
             }
-            record.scheduledOccupancyRevision = preferences.announcesAway && state == .here ? occupancy(record) : nil
         }
         redrawWindows()
     }
@@ -953,8 +951,10 @@ final class OperatorPresenceCoordinator: ObservableObject {
         }
     }
 
-    private func occupancy(_ record: Record) -> UInt64? {
-        record.carrier.runtime?.w25LiveSessionMirror(forTabID: record.carrier.endpoint.tabID)?.occupancyRevision
+    private func occupancyChanged(_ record: Record, since deadline: ContinuousClock.Instant) -> Bool {
+        guard let runtime = record.carrier.runtime else { return false }
+        guard let mirror = runtime.w25LiveSessionMirror(forTabID: record.carrier.endpoint.tabID) else { return true }
+        return mirror.occupancyChangedAt.map { $0 >= deadline } ?? false
     }
 
     /// Later activity moves one deadline. The existing sleeper checks it again when it wakes.
@@ -968,11 +968,9 @@ final class OperatorPresenceCoordinator: ObservableObject {
             lease.timer?.cancel()
             lease.timer = nil
             target?.occupancy = nil
-            target?.scheduledOccupancyRevision = nil
             return
         }
         if let record = target {
-            record.scheduledOccupancyRevision = occupancy(record)
             if record.occupancy == nil, let runtime = record.carrier.runtime {
                 let tabID = record.carrier.endpoint.tabID
                 let task = Task { [weak self, weak record, runtime] in
@@ -996,24 +994,28 @@ final class OperatorPresenceCoordinator: ObservableObject {
                 if let target, target.lease === lease {
                     expire(target)
                 } else if global === lease {
-                    expireGlobal(announce: true)
+                    // Sample idle writers once at expiry, before any of the bounded starts can delay another.
+                    let ready = automaticAwayMinutes == nil ? [:] : await readyRecipients(for: .away)
+                    guard !Task.isCancelled, global === lease, lease.deadline == current else { return }
+                    expireGlobal(ready: ready)
                 }
                 return
             }
         }
     }
 
-    private func expireGlobal(announce: Bool = false) {
+    private func expireGlobal(ready: [UUID: UInt64] = [:]) {
         guard let deadline = global.deadline, now() >= deadline else { return }
         global.lastActivity = nil
         schedule(global)
-        let minutes = announce ? automaticAwayMinutes : nil
+        let minutes = ready.isEmpty ? nil : automaticAwayMinutes
         for record in records.values where record.lease === global {
+            let wasReady = ready[record.sessionID] == record.generation
             record.generation = nextGeneration()
             withdrawPending(record)
-            guard let minutes, record.scheduledOccupancyRevision == occupancy(record), participates(record), isLive(record),
+            guard wasReady, let minutes, !occupancyChanged(record, since: deadline),
                   record.pendingSlot == nil, record.pending == nil else { continue }
-            let deliver = beginAnnouncement(.away, origin: .inactivity(minutes: minutes), record)
+            let deliver = beginAnnouncement(.away, origin: .inactivity(minutes: minutes), record, inactivityDeadline: deadline)
             queuedStarts.append((record, deliver))
             startQueued()
         }
@@ -1028,11 +1030,8 @@ final class OperatorPresenceCoordinator: ObservableObject {
     @discardableResult
     fileprivate func settleIfOverdueOccupancyChanged(_ record: Record) -> Bool {
         // Global expiry filters each recipient independently. Reading one countdown must not silence the others.
-        guard record.lease !== global, record.isOverdue,
-              let baseline = record.scheduledOccupancyRevision,
-              let current = record.carrier.runtime?.w25LiveSessionMirror(forTabID: record.carrier.endpoint.tabID)?.occupancyRevision,
-              current != baseline
-        else { return false }
+        guard record.lease !== global, record.isOverdue, let deadline = record.lease.deadline,
+              occupancyChanged(record, since: deadline) else { return false }
         return settleIfOverdue(record)
     }
 
@@ -1081,7 +1080,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
     }
 
     /// Renews a current Here. Activity alone never turns Away into Here.
-    private func noteActivity(_ record: Record) {
+    func noteActivity(_ record: Record) {
         guard record.lease.lastActivity != nil, !settleIfOverdue(record), participates(record), isLive(record) else { return }
         record.lease.lastActivity = now()
         schedule(record.lease, target: record.lease === global ? nil : record)
@@ -1139,7 +1138,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
     /// Checks idleness and reserves now; the returned step launches. Busy never retries.
     func beginAnnouncement(
         _ state: OperatorPresenceState, origin: OperatorPresenceAnnouncement.Origin, _ record: Record,
-        source: Endpoint? = nil
+        source: Endpoint? = nil, inactivityDeadline: ContinuousClock.Instant? = nil
     ) -> Delivery {
         guard shares(record), let runtime = record.carrier.runtime else { return { "unavailable" } }
         // A withdrawn message that never left the queue has nothing to settle.
@@ -1166,8 +1165,8 @@ final class OperatorPresenceCoordinator: ObservableObject {
                 published.withLock { _ = $0.withdrawnAnnouncementSlots.remove(slotID) }
             }
             guard record.pendingSlot?.id == slotID, record.pendingSlot?.isWithdrawn != true else { return "stale" }
-            if case let .inactivity(minutes) = origin, record.lease === global {
-                guard automaticAwayMinutes == minutes, record.scheduledOccupancyRevision == occupancy(record) else { return "stale" }
+            if let inactivityDeadline, case let .inactivity(minutes) = origin {
+                guard automaticAwayMinutes == minutes, !occupancyChanged(record, since: inactivityDeadline) else { return "stale" }
             }
             let (pending, deliver) = await runtime.w25BeginOperatorAnnouncement(
                 announcement,
@@ -1633,8 +1632,10 @@ final class WindowOperatorPresence: ObservableObject, OperatorPresenceReading {
             && endpoint.persistentBindingGeneration == target.bindingGeneration ? record : nil
     }
 
-    var globalState: OperatorPresenceState {
-        index.globalState
+    /// The state shared with this chat, including any targeted CLI override.
+    var effectiveState: OperatorPresenceState? {
+        guard let record, index.shares(record) else { return nil }
+        return record.current
     }
 
     var state: String {
@@ -1796,13 +1797,12 @@ final class WindowOperatorPresence: ObservableObject, OperatorPresenceReading {
     }
 
     private func isCurrent(_ preview: AnnouncementPreview) -> Bool {
-        target == preview.source && generation == preview.generation && globalState == preview.state
-            && record?.current == preview.state && participates
+        target == preview.source && record?.generation == preview.generation && effectiveState == preview.state
     }
 
     func announcementPreview() async -> AnnouncementPreview? {
-        guard let target, participates else { return nil }
-        let state = globalState, sourceGeneration = generation
+        guard let target, let state = effectiveState else { return nil }
+        let sourceGeneration = generation
         let recipients = await index.readyRecipients(for: state)
         let preview = AnnouncementPreview(state, source: target, generation: sourceGeneration, recipients: recipients)
         return isCurrent(preview) ? preview : nil
