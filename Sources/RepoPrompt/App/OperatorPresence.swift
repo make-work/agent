@@ -927,7 +927,9 @@ final class OperatorPresenceCoordinator: ObservableObject {
         if changed { publish(record.sessionID) } else { list(record.sessionID) }
     }
 
-    private func setGlobal(_ state: OperatorPresenceState) {
+    @discardableResult
+    private func setGlobal(_ state: OperatorPresenceState, reporting: Bool = false) -> Outcome {
+        var outcome = Outcome()
         let changed = globalState != state || state == .away
         global.lastActivity = state == .here ? now() : nil
         schedule(global)
@@ -941,8 +943,10 @@ final class OperatorPresenceCoordinator: ObservableObject {
                 record.lease = global
                 list(record.sessionID)
             }
+            if reporting, participates(record), isLive(record) { outcome.wakes[record.sessionID] = "none" }
         }
         redrawWindows()
+        return outcome
     }
 
     private func redrawWindows() {
@@ -1138,7 +1142,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
     /// Checks idleness and reserves now; the returned step launches. Busy never retries.
     func beginAnnouncement(
         _ state: OperatorPresenceState, origin: OperatorPresenceAnnouncement.Origin, _ record: Record,
-        source: Endpoint? = nil, inactivityDeadline: ContinuousClock.Instant? = nil
+        inactivityDeadline: ContinuousClock.Instant? = nil
     ) -> Delivery {
         guard shares(record), let runtime = record.carrier.runtime else { return { "unavailable" } }
         // A withdrawn message that never left the queue has nothing to settle.
@@ -1178,10 +1182,6 @@ final class OperatorPresenceCoordinator: ObservableObject {
                 },
                 stillCurrent: { [weak self] in
                     guard let self else { return false }
-                    if let source {
-                        guard published.withLock({ $0.entries[source.sessionID]?.endpoint == source }),
-                              presenceState(for: source.sessionID, tabID: source.tabID, at: clockForSampling()) == state else { return false }
-                    }
                     return isAnnouncementSlotCurrent(
                         slotID: slotID,
                         sessionID: endpoint.sessionID,
@@ -1252,11 +1252,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
     func performUIAction(_ state: OperatorPresenceState) -> Task<Outcome, Never> {
         preferencesChanged()
         guard isActive, manager?.isTerminating != true else { return Task { Outcome() } }
-        setGlobal(state)
-        var outcome = Outcome()
-        for record in records.values where participates(record) && isLive(record) {
-            outcome.wakes[record.sessionID] = "none"
-        }
+        let outcome = setGlobal(state, reporting: true)
         return Task { outcome }
     }
 
@@ -1367,8 +1363,26 @@ final class OperatorPresenceCoordinator: ObservableObject {
         return await runtime.operatorAnnouncementIsIdle(record.carrier.endpoint) ? nil : "busy"
     }
 
+    /// The coordinator owns accepted requests even after the confirming popover disappears.
+    fileprivate func announce(_ preview: WindowOperatorPresence.AnnouncementPreview, from source: Record, allSubscribers: Bool) -> Task<Int, Never> {
+        Task {
+            let confirmed = allSubscribers ? preview.recipients : preview.recipients.filter { $0.key == source.sessionID }
+            let ready = await readyRecipients(for: preview.state, limitedTo: confirmed)
+            var requested = 0
+            for (id, generation) in ready {
+                guard source.generation == preview.generation, source.current == preview.state, shares(source) else { break }
+                guard let recipient = records[id], recipient.generation == generation, recipient.current == preview.state,
+                      recipient.pendingSlot == nil, recipient.pending == nil else { continue }
+                if await enqueue(preview.state, isGlobal: allSubscribers, recipient, source: source) == "requested" {
+                    requested += 1
+                }
+            }
+            return requested
+        }
+    }
+
     /// Reserves now and launches in turn. A busy chat is skipped, never queued.
-    private func enqueue(_ state: OperatorPresenceState, isGlobal: Bool, _ record: Record) async -> String {
+    private func enqueue(_ state: OperatorPresenceState, isGlobal: Bool, _ record: Record, source: Record? = nil) async -> String {
         guard shares(record), let runtime = record.carrier.runtime else { return "unavailable" }
         if record.pendingSlot?.isWithdrawn == true, let index = queuedStarts.firstIndex(where: { $0.record === record }) {
             queuedStarts.remove(at: index)
@@ -1381,6 +1395,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
         record.pendingSlot = (id: slotID, announcement: announcement, isWithdrawn: false)
         list(record.sessionID)
         let endpoint = record.carrier.endpoint
+        let sourceEndpoint = source?.carrier.endpoint, sourceGeneration = source?.generation
         let (pending, deliver) = await runtime.w25BeginOperatorAnnouncement(
             announcement,
             endpoint: endpoint,
@@ -1389,12 +1404,17 @@ final class OperatorPresenceCoordinator: ObservableObject {
                 return await revalidateOpenTabForAnnouncement(record)
             },
             stillCurrent: { [weak self] in
-                self?.isAnnouncementSlotCurrent(
+                guard let self else { return false }
+                if let source = sourceEndpoint {
+                    guard published.withLock({ $0.entries[source.sessionID]?.endpoint == source }),
+                          presenceState(for: source.sessionID, tabID: source.tabID, at: clockForSampling()) == state else { return false }
+                }
+                return isAnnouncementSlotCurrent(
                     slotID: slotID,
                     sessionID: endpoint.sessionID,
                     tabID: endpoint.tabID,
                     state: state
-                ) ?? false
+                )
             }
         )
         guard let pending else {
@@ -1425,7 +1445,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
                 }
                 self?.published.withLock { _ = $0.withdrawnAnnouncementSlots.remove(slotID) }
             }
-            guard let record, record.pendingSlot?.isWithdrawn != true else { return "stale" }
+            guard let record, record.pendingSlot?.isWithdrawn != true, source?.generation == sourceGeneration else { return "stale" }
             return await deliver()
         }
         queuedStarts.append((record, wrappedDeliver))
@@ -1808,33 +1828,11 @@ final class WindowOperatorPresence: ObservableObject, OperatorPresenceReading {
         return isCurrent(preview) ? preview : nil
     }
 
-    func announce(_ preview: AnnouncementPreview, allSubscribers: Bool = false) async -> Int {
-        guard !preview.consumed else { return 0 }
+    func announce(_ preview: AnnouncementPreview, allSubscribers: Bool = false) -> Task<Int, Never> {
+        guard !preview.consumed else { return Task { 0 } }
         preview.consumed = true
-        guard !Task.isCancelled, isCurrent(preview) else { return 0 }
-        let confirmed = allSubscribers ? preview.recipients : preview.recipients.filter { $0.key == preview.source.sessionID }
-        let ready = await index.readyRecipients(for: preview.state, limitedTo: confirmed)
-        return await withTaskGroup(of: Int.self) { group in
-            var sent = 0, active = 0
-            for (id, generation) in ready {
-                if active == 4 {
-                    if let count = await group.next() { sent += count }
-                    active -= 1
-                }
-                guard !Task.isCancelled, isCurrent(preview) else { break }
-                guard let recipient = index.records[id], recipient.generation == generation,
-                      recipient.current == preview.state, recipient.pendingSlot == nil, recipient.pending == nil else { continue }
-                let deliver = index.beginAnnouncement(
-                    preview.state, origin: allSubscribers ? .global : .window, recipient, source: record?.carrier.endpoint
-                )
-                group.addTask { await deliver() == "started" ? 1 : 0 }
-                active += 1
-            }
-            for await count in group {
-                sent += count
-            }
-            return sent
-        }
+        guard isCurrent(preview), let record else { return Task { 0 } }
+        return index.announce(preview, from: record, allSubscribers: allSubscribers)
     }
 
     /// Applies the state and checks idleness now. Run the returned step to launch.

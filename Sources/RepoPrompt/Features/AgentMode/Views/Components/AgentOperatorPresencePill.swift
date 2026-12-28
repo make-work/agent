@@ -99,15 +99,18 @@ private struct PresencePopover: View {
                         choice: AgentPresenceConfirmation(state: preview.state, thisChatCount: preview.thisChatCount, allCount: preview.allCount),
                         currentState: { state }, cancel: cancel
                     ) { allSubscribers in
-                        guard !Task.isCancelled, self.announcing == announcing, state == preview.state else { return }
-                        let requested = await presence.announce(preview, allSubscribers: allSubscribers)
-                        guard !Task.isCancelled, state == preview.state else { return }
-                        let expected = allSubscribers ? preview.allCount : preview.thisChatCount
-                        if requested < expected {
-                            cancel()
-                            announcementNotice = "Requested wakes for \(requested) of \(expected) agents."
-                        } else {
-                            displayed = nil
+                        guard self.preview === preview, state == preview.state else { return }
+                        let request = presence.announce(preview, allSubscribers: allSubscribers)
+                        Task {
+                            let requested = await request.value
+                            guard self.preview === preview, state == preview.state else { return }
+                            let expected = allSubscribers ? preview.allCount : preview.thisChatCount
+                            if requested < expected {
+                                cancel()
+                                announcementNotice = "Requested wakes for \(requested) of \(expected) agents."
+                            } else {
+                                displayed = nil
+                            }
                         }
                     }
                 } else {
@@ -218,7 +221,7 @@ struct PresenceConfirmationPane: View {
     @State var choice: AgentPresenceConfirmation
     let currentState: () -> OperatorPresenceState?
     let cancel: () -> Void
-    let wake: @MainActor (Bool) async -> Void
+    let wake: @MainActor (Bool) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -234,15 +237,13 @@ struct PresenceConfirmationPane: View {
                 Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
                 Button(choice.wakeTitle) {
                     guard choice.canConfirm else { return }
-                    if !choice.confirm(currentState: currentState()) { cancel() }
+                    guard choice.confirm(currentState: currentState()) else { return cancel() }
+                    wake(choice.allSubscribers)
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(!choice.canConfirm)
             }
         }
         .disabled(choice.isConfirmed)
-        .task(id: choice.isConfirmed) { [choice] in
-            if choice.isConfirmed, !Task.isCancelled { await wake(choice.allSubscribers) }
-        }
     }
 }

@@ -6677,10 +6677,18 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         )
     }
 
-    func testOperatorPresenceUIActionsAreSilentAndAnnounceIsBoundToPreview() async throws {
+    func testOperatorPresenceUIActionsAreSilentAndConfirmedAudienceSurvivesDismissal() async throws {
         var sent: [(tabID: UUID, announcement: OperatorPresenceAnnouncement)] = []
-        let chats = try (0 ..< 2).map { _ in
+        var held = true, active = 0, peak = 0
+        defer { held = false }
+        let chats = try (0 ..< 7).map { _ in
             try fixture(start: { session, _, recorder in
+                active += 1
+                peak = max(peak, active)
+                defer { active -= 1 }
+                while held {
+                    await Task.yield()
+                }
                 guard recorder?.allowsStartup() == true else { return }
                 recorder?.recordNewAttempt(session.beginRunAttempt(source: "acp"))
                 recorder?.recordAccepted()
@@ -6730,11 +6738,11 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                     bindingTransitionGeneration: source.endpoint.bindingTransitionGeneration
                 )
             ))
-            index.refresh(other.endpoint.sessionID)
+            chats.dropFirst().forEach { index.refresh($0.endpoint.sessionID) }
             return (index, presence)
         }
-        try await AsyncTestWait.waitUntil("both writers are proven") {
-            index.presenceState(for: other.endpoint.sessionID) == .away
+        try await AsyncTestWait.waitUntil("all writers are proven") {
+            chats.allSatisfy { index.presenceState(for: $0.endpoint.sessionID) == .away }
         }
         for state in [OperatorPresenceState.here, .away] {
             let outcome = await index.performUIAction(state).value
@@ -6750,32 +6758,43 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
         let stale = try await preview()
         _ = await index.performUIAction(.here).value
-        let staleCount = await presence.announce(stale, allSubscribers: true)
+        let staleCount = await presence.announce(stale, allSubscribers: true).value
         XCTAssertEqual(staleCount, 0)
         let revoked = try await preview()
         await presence.setSharing(false)
-        let revokedCount = await presence.announce(revoked, allSubscribers: true)
+        let revokedCount = await presence.announce(revoked, allSubscribers: true).value
         XCTAssertEqual(revokedCount, 0)
         await presence.setSharing(true)
-        let both = try await preview()
+        let all = try await preview()
         await MainActor.run {
-            XCTAssertEqual(both.state, .here)
-            XCTAssertEqual(both.thisChatCount, 1)
-            XCTAssertEqual(both.allCount, 2)
+            XCTAssertEqual(all.state, .here)
+            XCTAssertEqual(all.thisChatCount, 1)
+            XCTAssertEqual(all.allCount, 7)
         }
         other.session.draftText = "busy"
         source.session.parentSessionID = UUID()
-        let blocked = await presence.announce(both, allSubscribers: true)
+        let blocked = await presence.announce(all, allSubscribers: true).value
         XCTAssertEqual(blocked, 0)
         source.session.parentSessionID = nil
         let limited = try await preview()
-        await MainActor.run { XCTAssertEqual(limited.allCount, 1) }
+        await MainActor.run { XCTAssertEqual(limited.allCount, 6) }
         other.session.draftText = ""
-        let count = await presence.announce(limited, allSubscribers: true)
-        let repeated = await presence.announce(limited, allSubscribers: true)
-        XCTAssertEqual(count, 1)
+        let popover = Task { @MainActor in
+            await presence.announce(limited, allSubscribers: true).value
+        }
+        try await AsyncTestWait.waitUntil("four confirmed launches are held") { @AgentSessionActor in active == 4 }
+        popover.cancel()
+        held = false
+        let count = await popover.value
+        let repeated = await presence.announce(limited, allSubscribers: true).value
+        XCTAssertEqual(count, 6)
         XCTAssertEqual(repeated, 0)
-        XCTAssertEqual(sent.map(\.tabID), [source.session.tabID])
+        try await AsyncTestWait.waitUntil("all confirmed launches drain after dismissal") { @MainActor in
+            index.records.values.allSatisfy { $0.pending == nil }
+        }
+        XCTAssertEqual(peak, 4)
+        XCTAssertEqual(sent.count, 6)
+        XCTAssertEqual(Set(sent.map(\.tabID)), Set(chats.map(\.endpoint.tabID)).subtracting([other.endpoint.tabID]))
         XCTAssertEqual(sent.first?.announcement.state, .here)
         XCTAssertEqual(sent.first?.announcement.origin, .global)
         await index.stop()
@@ -6800,7 +6819,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
         XCTAssertEqual(index.presenceState(for: f.endpoint.sessionID), .here)
         await presence.setHere(false)
-        let sent = await presence.announce(preview)
+        let sent = await presence.announce(preview).value
         XCTAssertEqual(sent, 0, "Returning to Away cannot revive a preview from the previous generation")
     }
 
@@ -6816,12 +6835,34 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let (_, presence) = try await displayOperatorPresence(f.session, f.endpoint, f.runtime, in: self)
         let result = await presence.announcementPreview()
         let preview = try XCTUnwrap(result)
-        let count = await presence.announce(preview)
-        let repeated = await presence.announce(preview)
+        let count = await presence.announce(preview).value
+        let repeated = await presence.announce(preview).value
         XCTAssertEqual(count, 1)
         XCTAssertEqual(repeated, 0)
+        try await AsyncTestWait.waitUntil("the confirmed Away is sent") { @AgentSessionActor in !sent.isEmpty }
         XCTAssertEqual(sent.map(\.state), [.away])
         XCTAssertEqual(sent.first?.origin, .window)
+    }
+
+    func testOperatorPresenceRefusesWarmCodexReconnectBeforeAndAfterReservation() async throws {
+        let f = try fixture()
+        f.session.selectedAgent = .codexExec
+        let controller = MonitorFakeCodexController(dispatches: MonitorCodexDispatchRecorder())
+        let thread = try await controller.startOrResume(existing: nil, baseInstructions: "", model: nil, reasoningEffort: nil, serviceTier: nil)
+        f.session.codexController = controller
+        f.session.codexConversationID = thread.conversationID
+        let (_, presence) = try await displayOperatorPresence(f.session, f.endpoint, f.runtime, in: self)
+        let ready = await presence.announcementPreview()
+        await MainActor.run { XCTAssertEqual(ready?.thisChatCount, 1) }
+        let (pending, deliver) = f.runtime.beginOperatorAnnouncement(.init(state: .away, origin: .window), endpoint: f.endpoint, stillCurrent: { true })
+        XCTAssertNotNil(pending)
+        f.session.codexNeedsReconnect = true
+        XCTAssertTrue(controller.hasActiveThread)
+        let blocked = await presence.announcementPreview()
+        await MainActor.run { XCTAssertEqual(blocked?.allCount, 0) }
+        let result = await deliver()
+        XCTAssertEqual(result, "stale")
+        XCTAssertTrue(controller.startedTurns.isEmpty)
     }
 
     func testOperatorPresenceRefusesUnrestoredDisconnectedCodexAndSubagents() async throws {
@@ -6833,7 +6874,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertNil(f.session.codexController)
         let disconnected = await presence.announcementPreview()
         await MainActor.run { XCTAssertEqual(disconnected?.allCount, 0) }
-        let sent = await presence.announce(preview)
+        let sent = await presence.announce(preview).value
         XCTAssertEqual(sent, 0)
         let result = await announce(f)
         XCTAssertEqual(result, "unavailable")

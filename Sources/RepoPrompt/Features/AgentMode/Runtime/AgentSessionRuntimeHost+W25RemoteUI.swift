@@ -1709,7 +1709,11 @@ extension AgentSessionLinkExecutionRuntime {
         session.parentSessionID == nil && session.hasLoadedPersistedState && session.permitsBoundOperationAndSave
             && OperatorPresenceCoordinator.supportsAgentKind(session.selectedAgent)
             && session.pendingHandoff.providerSwitchDelivery == nil
-            && (session.selectedAgent != .codexExec || session.codexController?.hasActiveThread == true)
+            && (session.selectedAgent != .codexExec || (
+                session.codexController?.hasActiveThread == true && !session.codexNeedsReconnect
+                    && codexCoordinator?.compactedCodexThread(for: session) == nil
+                    && codexCoordinator?.contextWindowRequiresReconnect(session) != true
+            ))
     }
 
     func operatorAnnouncementIsIdle(_ endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
@@ -1839,6 +1843,7 @@ extension AgentSessionLinkExecutionRuntime {
                 && session.selectedAgent == state.agent && state.stop.permitsStart(of: session)
                 && operatorAnnouncementIsReady(session)
         }
+        guard state.recorder.allowsStartup() else { return isCurrent() ? "unavailable" : "stale" }
         let native = await startAgentRun(
             command: state.command, initialMessage: "", directStartOptions: state.options,
             startOutcome: state.recorder, providerSwitchPreparation: nil
