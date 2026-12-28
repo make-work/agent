@@ -111,7 +111,13 @@ final class OperatorPresenceCoordinator: ObservableObject {
         let sessionID: UUID
         fileprivate let now: () -> ContinuousClock.Instant
         fileprivate var lease: Lease
-        fileprivate(set) var generation: UInt64
+        /// A suspended provider start must still see a change away and back on its source chat.
+        private nonisolated let generationValue: OSAllocatedUnfairLock<UInt64>
+        fileprivate(set) nonisolated var generation: UInt64 {
+            get { generationValue.withLock { $0 } }
+            set { generationValue.withLock { $0 = newValue } }
+        }
+
         fileprivate var occupancy: AnyCancellable?
         fileprivate var outbound: Set<DomainAgentSessionLinkReference> = []
         fileprivate var role: DomainAgentSessionLinkOutboundCommit?
@@ -128,7 +134,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
 
         fileprivate init(_ carrier: Carrier, lease: Lease, generation: UInt64, now: @escaping () -> ContinuousClock.Instant) {
             self.carrier = carrier
-            self.generation = generation
+            generationValue = OSAllocatedUnfairLock(initialState: generation)
             self.now = now
             sessionID = carrier.endpoint.sessionID
             self.lease = lease
@@ -1405,9 +1411,10 @@ final class OperatorPresenceCoordinator: ObservableObject {
             },
             stillCurrent: { [weak self] in
                 guard let self else { return false }
-                if let source = sourceEndpoint {
-                    guard published.withLock({ $0.entries[source.sessionID]?.endpoint == source }),
-                          presenceState(for: source.sessionID, tabID: source.tabID, at: clockForSampling()) == state else { return false }
+                if let sourceEndpoint {
+                    guard published.withLock({ $0.entries[sourceEndpoint.sessionID]?.endpoint == sourceEndpoint }),
+                          presenceState(for: sourceEndpoint.sessionID, tabID: sourceEndpoint.tabID, at: clockForSampling()) == state,
+                          source?.generation == sourceGeneration else { return false }
                 }
                 return isAnnouncementSlotCurrent(
                     slotID: slotID,

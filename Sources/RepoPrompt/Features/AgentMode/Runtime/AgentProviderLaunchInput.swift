@@ -1,6 +1,7 @@
 import Foundation
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 
 /// Why a run ended before its first turn when nobody pressed Stop.
 enum AgentRunStartEndReason: String, CaseIterable {
@@ -81,7 +82,10 @@ struct AgentProviderLaunchInput {
     }
 
     func isCurrent(for session: AgentTabSession) -> Bool {
-        origin.writer.session === session && !Task.isCancelled && stopFence.permitsStart(of: session)
+        if dispatchFence?.isOperatorAnnouncement == true, session.selectedAgent == .codexExec {
+            guard case let .success(paths) = codex, session.codexControllerWorkspacePaths ?? .uniform(nil) == paths else { return false }
+        }
+        return origin.writer.session === session && !Task.isCancelled && stopFence.permitsStart(of: session)
             && (try? origin.requireCurrent()) != nil && resourcesAreCurrent()
             && dispatchFence?.isCurrent() != false && inputSources.allSatisfy { $0.isCurrent() }
     }

@@ -1709,11 +1709,7 @@ extension AgentSessionLinkExecutionRuntime {
         session.parentSessionID == nil && session.hasLoadedPersistedState && session.permitsBoundOperationAndSave
             && OperatorPresenceCoordinator.supportsAgentKind(session.selectedAgent)
             && session.pendingHandoff.providerSwitchDelivery == nil
-            && (session.selectedAgent != .codexExec || (
-                session.codexController?.hasActiveThread == true && !session.codexNeedsReconnect
-                    && codexCoordinator?.compactedCodexThread(for: session) == nil
-                    && codexCoordinator?.contextWindowRequiresReconnect(session) != true
-            ))
+            && (session.selectedAgent != .codexExec || codexCoordinator?.canReuseControllerForAnnouncement(session) == true)
     }
 
     func operatorAnnouncementIsIdle(_ endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {

@@ -6797,6 +6797,24 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertEqual(Set(sent.map(\.tabID)), Set(chats.map(\.endpoint.tabID)).subtracting([other.endpoint.tabID]))
         XCTAssertEqual(sent.first?.announcement.state, .here)
         XCTAssertEqual(sent.first?.announcement.origin, .global)
+
+        // Suspend a different recipient after it leaves the queue. Only the source generation changes.
+        for chat in chats where chat.session !== other.session {
+            chat.session.draftText = "busy"
+        }
+        held = true
+        let last = try await preview()
+        let requested = await presence.announce(last, allSubscribers: true).value
+        XCTAssertEqual(requested, 1)
+        try await AsyncTestWait.waitUntil("the other writer is starting") { @AgentSessionActor in active == 1 }
+        await MainActor.run {
+            presence.setHere(false)
+            presence.setHere(true)
+            XCTAssertEqual(presence.effectiveState, .here)
+        }
+        held = false
+        try await AsyncTestWait.waitUntil("the suspended start settles") { @AgentSessionActor in active == 0 }
+        XCTAssertEqual(sent.count, 6, "Returning to Here cannot authorize an earlier suspended start")
         await index.stop()
     }
 
@@ -6849,19 +6867,46 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         f.session.selectedAgent = .codexExec
         let controller = MonitorFakeCodexController(dispatches: MonitorCodexDispatchRecorder())
         let thread = try await controller.startOrResume(existing: nil, baseInstructions: "", model: nil, reasoningEffort: nil, serviceTier: nil)
+        var summaries = false
+        let settings = await MainActor.run { GlobalSettingsStore.shared }
+        let coordinator = CodexAgentModeCoordinator(
+            windowID: f.endpoint.windowID,
+            runtimeWorkspacePathsProvider: { _ in
+                XCTFail("Checking a warm controller must not resolve paths")
+                return .uniform(nil)
+            },
+            codexControllerFactory: { _, _, _, _, _, _, _, _, _ in
+                XCTFail("An announcement must not replace the controller")
+                return controller
+            },
+            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in XCTFail("Unexpected launch") },
+            shouldManageCodexTooling: false, codexHookApprovalSettings: settings,
+            featurePreferencesProvider: { .init(reasoningSummariesEnabled: summaries) }
+        )
+        f.runtime.codexCoordinator = coordinator
         f.session.codexController = controller
         f.session.codexConversationID = thread.conversationID
+        f.session.codexControllerPermissionProfile = f.session.permissionProfile
+        f.session.codexControllerFeatureState = .init(
+            computerUseEnabled: false, goalSupportEnabled: false, reasoningSummariesEnabled: false, memoriesEnabled: false
+        )
         let (_, presence) = try await displayOperatorPresence(f.session, f.endpoint, f.runtime, in: self)
-        let ready = await presence.announcementPreview()
-        await MainActor.run { XCTAssertEqual(ready?.thisChatCount, 1) }
-        let (pending, deliver) = f.runtime.beginOperatorAnnouncement(.init(state: .away, origin: .window), endpoint: f.endpoint, stillCurrent: { true })
-        XCTAssertNotNil(pending)
-        f.session.codexNeedsReconnect = true
-        XCTAssertTrue(controller.hasActiveThread)
-        let blocked = await presence.announcementPreview()
-        await MainActor.run { XCTAssertEqual(blocked?.allCount, 0) }
-        let result = await deliver()
-        XCTAssertEqual(result, "stale")
+        for preferenceChanged in [false, true] {
+            let ready = await presence.announcementPreview()
+            await MainActor.run { XCTAssertEqual(ready?.thisChatCount, 1) }
+            let (pending, deliver) = f.runtime.beginOperatorAnnouncement(.init(state: .away, origin: .window), endpoint: f.endpoint, stillCurrent: { true })
+            XCTAssertNotNil(pending)
+            f.session.codexNeedsReconnect = !preferenceChanged
+            summaries = preferenceChanged
+            XCTAssertTrue(controller.hasActiveThread)
+            let blocked = await presence.announcementPreview()
+            await MainActor.run { XCTAssertEqual(blocked?.allCount, 0) }
+            let result = await deliver()
+            XCTAssertEqual(result, "stale")
+            f.session.codexNeedsReconnect = false
+            summaries = false
+        }
+        XCTAssertTrue(coordinator.canReuseControllerForAnnouncement(f.session))
         XCTAssertTrue(controller.startedTurns.isEmpty)
     }
 
