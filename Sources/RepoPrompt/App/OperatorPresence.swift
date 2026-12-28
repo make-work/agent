@@ -95,7 +95,8 @@ final class OperatorPresenceCoordinator: ObservableObject {
         deinit { timer?.cancel() }
 
         func publish() {
-            value.withLock { $0 = (lastActivity != nil, deadline) }
+            let snapshot = (here: lastActivity != nil, deadline: deadline)
+            value.withLock { $0 = snapshot }
         }
 
         nonisolated func state(at now: ContinuousClock.Instant) -> OperatorPresenceState {
