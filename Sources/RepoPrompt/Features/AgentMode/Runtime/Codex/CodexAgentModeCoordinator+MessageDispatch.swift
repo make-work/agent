@@ -339,6 +339,18 @@ extension CodexAgentModeCoordinator {
             )
             return .stale(reason: "Codex startup was superseded before turn dispatch.")
         }
+        if announcing, providerLaunchInput?.dispatchObservation?.isWithdrawn != false
+            || !inputResourcesAreCurrent() || session.codexController?.hasActiveThread != true
+        {
+            // Startup already published running. Settle only this attempt, without a failure row or reconnect.
+            if terminalizeRejectedSend, writerReceipt.disposition(for: session) != .claimLost, effectiveStopFence.permitsStart(of: session) {
+                await finalizeCodexRun(
+                    session, turnStatus: .interrupted, reason: "announcement-unavailable",
+                    notifyOnCompleted: false, expectedOwnership: ownership
+                )
+            }
+            return .cancelled
+        }
         if hasCodexStartupClaim(for: session) {
             clearSubmittedAuthTurn()
             attachmentRuntime?.finalizeAttachmentsForTurn(

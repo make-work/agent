@@ -315,6 +315,44 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertEqual(session.items.filter { $0.kind == .error }.map(\.text), [AgentRunStartEndReason.workspaceChanged.message])
     }
 
+    func testOperatorAnnouncementWithMissingManagedRouteKeepsWarmControllerAndSettlesSilently() async throws {
+        let fixture = await makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: true)
+        let session = fixture.session
+        let initialStartup = Task { await fixture.coordinator.ensureCodexNativeSession(session: session) }
+        defer { initialStartup.cancel() }
+        addTeardownBlock { @AgentSessionActor in await fixture.coordinator.shutdownCodexSession(session) }
+        try await waitForPendingStart(fixture)
+        let runID = try XCTUnwrap(session.runID)
+        // Satisfy the startup waiter without registering a live managed route for this run.
+        await MCPRoutingWaiter.shared.notifyRouted(runID: runID)
+        await initialStartup.value
+        let controller = try XCTUnwrap(fixture.factory.controllers.first)
+        session.runState = .idle
+        XCTAssertTrue(fixture.coordinator.canReuseControllerForAnnouncement(session))
+        let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+        let command = try await fixture.viewModel.runtimeCommand(sessionID: sessionID)
+        let origin = try XCTUnwrap(command)
+        let observation = AgentRunDispatchObservation(announcement: .init(state: .here, origin: .window))
+        let launch = try AgentProviderLaunchInput(
+            origin: origin, workspace: .init(fallbackWorkspacePath: FileManager.default.temporaryDirectory.path), bindings: [], resourcesAreCurrent: { true }
+        ).retainingDispatchAuthority(AgentDispatchFence(isOperatorAnnouncement: true) { true }, observation: observation)
+        let outcome = try await fixture.coordinator.sendCodexNativeMessage(
+            session: session, writerReceipt: XCTUnwrap(AgentSessionRuntimeStore.WriterReceipt(origin)),
+            ownership: XCTUnwrap(session.activeRunOwnership), text: "", attachments: [], providerLaunchInput: launch
+        )
+        XCTAssertEqual(outcome, .cancelled)
+        XCTAssertTrue(observation.isWithdrawn)
+        XCTAssertEqual(session.runState, .cancelled)
+        XCTAssertNil(session.activeRunOwnership)
+        XCTAssertFalse(session.items.contains { $0.kind == .error })
+        XCTAssertTrue(session.codexController === controller)
+        XCTAssertEqual(session.runID, runID)
+        XCTAssertFalse(session.codexNeedsReconnect)
+        XCTAssertEqual(fixture.factory.controllers.count, 1)
+        XCTAssertEqual(controller.shutdownCount, 0)
+        XCTAssertTrue(controller.startedTexts.isEmpty)
+    }
+
     func testOperatorAnnouncementNeverWaitsForAHookDecision() async throws {
         for needsReview in [true, false] {
             let fixture = await makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
