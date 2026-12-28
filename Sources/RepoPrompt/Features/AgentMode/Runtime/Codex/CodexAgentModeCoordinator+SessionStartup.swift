@@ -50,6 +50,14 @@ extension CodexAgentModeCoordinator {
             self.memoriesEnabled = memoriesEnabled
             self.showBuiltInWorkflowCleanupGuidance = showBuiltInWorkflowCleanupGuidance
         }
+
+        func controllerState(computerUse: Bool, capabilities: @autoclosure () -> CodexCapabilitySettings) -> AgentTabSession.CodexControllerFeatureState {
+            .init(
+                computerUseEnabled: computerUse, goalSupportEnabled: goalSupportEnabled,
+                reasoningSummariesEnabled: reasoningSummariesEnabled, memoriesEnabled: memoriesEnabled,
+                capabilities: computerUse ? .computerUse : capabilities()
+            )
+        }
     }
 
     typealias FeaturePreferencesProvider = @AgentSessionActor () -> FeaturePreferences
@@ -121,6 +129,18 @@ extension CodexAgentModeCoordinator {
     func contextWindowRequiresReconnect(_ session: AgentTabSession) -> Bool {
         guard let launched = session.codexControllerContextWindow else { return false }
         return launched != effectiveContextWindow(for: session)
+    }
+
+    /// Only in-memory checks here. The launch input checks its captured workspace paths at dispatch.
+    func canReuseControllerForAnnouncement(_ session: AgentTabSession) -> Bool {
+        guard session.codexController?.hasActiveThread == true, !session.codexNeedsReconnect,
+              !session.isExcludedFromOverseerMessages, !Self.hasBlockedOversizedResume(session),
+              compactedCodexThread(for: session) == nil, !contextWindowRequiresReconnect(session),
+              session.codexControllerPermissionProfile == session.permissionProfile,
+              session.codexControllerTaskLabelKind == session.mcpControlContext?.taskLabelKind else { return false }
+        return session.codexControllerFeatureState == featurePreferences().controllerState(
+            computerUse: false, capabilities: codexCapabilitiesForLaunch(session.isMCPRelated)
+        )
     }
 
     private func windowResumeThreadID(for session: AgentTabSession) -> String? {
@@ -783,8 +803,6 @@ extension CodexAgentModeCoordinator {
             }
         }
 
-        var currentTaskLabelKind = session.mcpControlContext?.taskLabelKind
-        var controllerPermissionProfile = session.permissionProfile
         var runtimeWorkspacePaths: CodexRuntimeWorkspacePaths
         do {
             runtimeWorkspacePaths = try providerLaunchInput.map { try $0.codexWorkspacePaths(for: session) }
@@ -800,11 +818,6 @@ extension CodexAgentModeCoordinator {
             }
             return
         }
-        let features = featurePreferences()
-        let wantsGoalSupport = features.goalSupportEnabled
-        let wantsReasoningSummaries = features.reasoningSummariesEnabled
-        let wantsMemories = features.memoriesEnabled
-        let wantsCapabilities = codexCapabilitiesForLaunch(session.isMCPRelated)
         let computerUseActivationID = session.pendingCodexComputerUseActivation?.id
         func refuseComputerUseStart(_ error: Error) async {
             if let handoverStartup {
@@ -830,12 +843,11 @@ extension CodexAgentModeCoordinator {
               session.activeRunAttemptID == runAttemptIDAtEntry,
               await allowsCodexInstallation(),
               providerLaunchInput?.isCurrent(for: session) != false else { return }
-        var desiredFeatureState = AgentTabSession.CodexControllerFeatureState(
-            computerUseEnabled: wantsComputerUse,
-            goalSupportEnabled: wantsGoalSupport,
-            reasoningSummariesEnabled: wantsReasoningSummaries,
-            memoriesEnabled: wantsMemories,
-            capabilities: wantsComputerUse ? .computerUse : wantsCapabilities
+        // Sample launch settings after admission awaits so a transient change cannot retire a matching controller.
+        var currentTaskLabelKind = session.mcpControlContext?.taskLabelKind
+        var controllerPermissionProfile = session.permissionProfile
+        var desiredFeatureState = featurePreferences().controllerState(
+            computerUse: wantsComputerUse, capabilities: codexCapabilitiesForLaunch(session.isMCPRelated)
         )
         if let existingController = session.codexController,
            session.codexControllerFeatureState != desiredFeatureState
@@ -954,8 +966,6 @@ extension CodexAgentModeCoordinator {
                 }
                 return nil
             }
-            let refreshedTaskLabelKind = session.mcpControlContext?.taskLabelKind
-            let refreshedPermissionProfile = session.permissionProfile
             let refreshedWantsComputerUse: Bool
             do {
                 refreshedWantsComputerUse = try await computerUseForNextTurn(session: session)
@@ -976,6 +986,8 @@ extension CodexAgentModeCoordinator {
                   await allowsCodexInstallation(),
                   providerLaunchInput?.isCurrent(for: session) != false,
                   startupRouting?.stopFence.permitsStart(of: session) != false else { return nil }
+            let refreshedTaskLabelKind = session.mcpControlContext?.taskLabelKind
+            let refreshedPermissionProfile = session.permissionProfile
             let refreshedFeatures = featurePreferences()
             if refreshedWantsComputerUse,
                !refreshedFeatures.computerUseEnabled || session.pendingCodexComputerUseActivation?.stayedOn != true
@@ -984,12 +996,8 @@ extension CodexAgentModeCoordinator {
                 await refuseComputerUseStart(CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUseWorkflow.ineligibleMessage))
                 return nil
             }
-            let refreshedFeatureState = AgentTabSession.CodexControllerFeatureState(
-                computerUseEnabled: refreshedWantsComputerUse,
-                goalSupportEnabled: refreshedFeatures.goalSupportEnabled,
-                reasoningSummariesEnabled: refreshedFeatures.reasoningSummariesEnabled,
-                memoriesEnabled: refreshedFeatures.memoriesEnabled,
-                capabilities: refreshedWantsComputerUse ? .computerUse : codexCapabilitiesForLaunch(session.isMCPRelated)
+            let refreshedFeatureState = refreshedFeatures.controllerState(
+                computerUse: refreshedWantsComputerUse, capabilities: codexCapabilitiesForLaunch(session.isMCPRelated)
             )
 
             if let existingController = session.codexController,
@@ -1207,6 +1215,11 @@ extension CodexAgentModeCoordinator {
             ) != nil)
             : true
         guard await computerUseStartupIsCurrent(preparedController) else { return }
+        // An announcement may use the warm route only. Leave repair to a user-initiated turn.
+        if providerLaunchInput?.dispatchFence?.isOperatorAnnouncement == true, !hasLiveRunRoute || requiresTransportStart {
+            providerLaunchInput?.dispatchObservation?.withdraw()
+            return
+        }
         let shouldForceReconnectForMissingLiveRoute = shouldManageCodexTooling
             && shouldBootstrapSessionInitialization
             && hasActiveThread

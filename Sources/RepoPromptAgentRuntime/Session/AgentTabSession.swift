@@ -310,7 +310,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         package let snoozeClock: AgentSessionLinkAutoWakeSnoozeClock
         package let archivedTranscriptSnapshotRevision: UInt64
         package let quietDisplayCacheInvalidationRevision: UInt64
-        package let occupancyRevision: UInt64
+        package let occupancyChangedAt: ContinuousClock.Instant?
         package let pendingAskUser: AgentAskUserPendingState?
         package let pendingUserInputRequest: AgentRequestUserInputRequest?
         package let pendingMCPElicitationRequest: AgentMCPElicitationRequest?
@@ -333,7 +333,8 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     }
 
     private nonisolated let liveProjectionMirrorLock = OSAllocatedUnfairLock<LiveProjectionMirror?>(initialState: nil)
-    private var occupancyRevision: UInt64 = 0
+    /// Compare against the inactivity deadline even when its sleeper resumes late.
+    private var occupancyChangedAt: ContinuousClock.Instant?
 
     package nonisolated func liveProjectionMirror() -> LiveProjectionMirror? {
         liveProjectionMirrorLock.withLock { $0 }
@@ -402,7 +403,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             snoozeClock: oversight.snoozeClock,
             archivedTranscriptSnapshotRevision: uiState.archivedTranscriptSnapshotRevision,
             quietDisplayCacheInvalidationRevision: uiState.quietDisplayCacheInvalidationRevision,
-            occupancyRevision: occupancyRevision,
+            occupancyChangedAt: occupancyChangedAt,
             pendingAskUser: uiPendingAskUser,
             pendingUserInputRequest: uiPendingUserInputRequest,
             pendingMCPElicitationRequest: uiPendingMCPElicitationRequest
@@ -460,7 +461,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     package let operatorPresenceOccupancySignal = PassthroughSubject<Void, Never>()
 
     private func noteDraftOccupancyChanged() {
-        occupancyRevision &+= 1
+        occupancyChangedAt = oversight.snoozeClock.now()
         syncLiveProjectionMirror()
         operatorPresenceOccupancySignal.send(())
         if oversight.pendingAutoWake != nil || oversight.autoWakeReevaluationOwed {
@@ -562,7 +563,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     package var runState: AgentSessionRunState = .idle {
         didSet {
             guard runState != oldValue else { return }
-            occupancyRevision &+= 1
+            occupancyChangedAt = oversight.snoozeClock.now()
             syncLiveProjectionMirror()
             if runState == .waitingForApproval || runState == .waitingForQuestion {
                 noteAcceptedTaskInput()
@@ -1070,7 +1071,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
                 noteMonitorObservationInputsChanged()
             }
             if oldValue.autoWakeReevaluationOwed != oversight.autoWakeReevaluationOwed {
-                occupancyRevision &+= 1
+                occupancyChangedAt = oversight.snoozeClock.now()
                 operatorPresenceOccupancySignal.send(())
             }
             syncLiveProjectionMirror()
@@ -1243,7 +1244,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     package var pendingInstructions: [PendingInstruction] = [] {
         didSet {
             if oldValue.count != pendingInstructions.count {
-                occupancyRevision &+= 1
+                occupancyChangedAt = oversight.snoozeClock.now()
                 syncLiveProjectionMirror()
                 noteMonitorObservationInputsChanged()
             }

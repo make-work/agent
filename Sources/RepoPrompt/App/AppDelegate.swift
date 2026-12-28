@@ -529,7 +529,7 @@ final class OperatorPresenceMenuController: NSObject {
 
     private func makeMenu() -> NSMenu {
         let menu = NSMenu()
-        for (title, action) in [("I'm Back", #selector(back(_:))), ("I'm Away", #selector(away(_:)))] {
+        for (title, action) in [("Set Here", #selector(back(_:))), ("Set Away", #selector(away(_:)))] {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
             item.target = self
             menu.addItem(item)

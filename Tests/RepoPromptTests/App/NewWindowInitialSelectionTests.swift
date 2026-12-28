@@ -3015,6 +3015,7 @@ import XCTest
                         XCTAssertEqual(row.depth, 1)
                         await window.promptManager.switchComposeTab(session.tabID)
                         let reader = try XCTUnwrap(vm.ui.sharedSession.current?.transcript)
+                        await reader.awaitInitialRefreshIfNeeded()
                         XCTAssertTrue(reader.isLoading)
                         XCTAssertNil(reader.snapshot)
                         _ = try await child.commitConfiguredCreation()

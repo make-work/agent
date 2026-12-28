@@ -8,15 +8,15 @@ import SwiftUI
 
 private let automaticWakePauseMessage = "Automatic wakes are paused in Settings."
 
-struct AgentStatusIconButton: View {
-    let systemImage: String
+struct AgentStatusIconButton<Icon: View>: View {
+    let icon: Icon
     let isActive: Bool
     let action: () -> Void
     @ObservedObject private var fontScale = FontScaleManager.shared
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: systemImage)
+            icon
                 .font(fontScale.preset.swiftUIFont(sizeAtNormal: 13))
                 .foregroundStyle(isActive ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
                 .padding(.horizontal, AgentPillMetrics.horizontalPadding())
@@ -24,132 +24,6 @@ struct AgentStatusIconButton: View {
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: AgentPillMetrics.cornerRadius()))
         }
         .buttonStyle(.plain)
-    }
-}
-
-struct AgentOperatorPresencePill: View {
-    /// What one displayed chat shows. Its actions do nothing once that chat is replaced.
-    @MainActor
-    struct Presentation {
-        fileprivate let presence: WindowOperatorPresence
-        let target: WindowOperatorPresence.Target
-        /// Nil when this chat does not share presence. It is never shown as Away.
-        let state: OperatorPresenceState?
-        fileprivate let isCurrent: @MainActor () -> Bool
-
-        var status: String {
-            state.map { $0 == .here ? "Here" : "Away" } ?? "Not shared"
-        }
-
-        var systemImage: String {
-            state == .here ? "person.fill" : state == .away ? "moon.fill" : "person.slash"
-        }
-
-        func perform(_ action: (WindowOperatorPresence) -> Void) {
-            if isCurrent() { action(presence) }
-        }
-    }
-
-    @ObservedObject var presence: WindowOperatorPresence
-    let tabID: UUID
-    @State private var showPopover = false
-
-    var body: some View {
-        if let shown = presentation(lookup: WindowOperatorPresence.lookup(windowID:)) {
-            AgentStatusIconButton(systemImage: shown.systemImage, isActive: shown.state == .here) { showPopover.toggle() }
-                .hoverTooltip("Operator presence: \(shown.status)", .top)
-                .accessibilityLabel("Operator presence")
-                .accessibilityValue(shown.status)
-                .popover(isPresented: $showPopover, arrowEdge: .top) { controls(shown).padding(12) }
-                .onChange(of: shown.target) { _, _ in showPopover = false }
-        }
-    }
-
-    func presentation(lookup: @escaping @MainActor (Int) -> WindowOperatorPresence?) -> Presentation? {
-        guard let target = presence.target, target.tabID == tabID, lookup(target.windowID) === presence, presence.isEligible else { return nil }
-        return Presentation(
-            presence: presence, target: target,
-            state: presence.participates ? OperatorPresenceState(rawValue: presence.state) : nil,
-            isCurrent: { [presence] in presence.target == target && lookup(target.windowID) === presence }
-        )
-    }
-
-    private func controls(_ shown: Presentation) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if let state = shown.state {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: shown.systemImage)
-                        .foregroundStyle(state == .here ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(state == .here ? "This agent sees you as Here" : "This agent sees you as Away")
-                            .font(.headline)
-                        if state == .here {
-                            TimelineView(.periodic(from: .now, by: 5)) { _ in
-                                Text(Self.countdown(presence.remaining))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        } else {
-                            Text("Sending a message here sets Here")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-
-                let actionState: OperatorPresenceState = state == .here ? .away : .here
-                VStack(alignment: .leading, spacing: 4) {
-                    Button {
-                        showPopover = false
-                        WindowStatesManager.shared.operatorPresenceIndex.performUIAction(actionState)
-                    } label: {
-                        HStack {
-                            Text(actionState == .away ? "I'm Away" : "I'm Back")
-                                .fontWeight(.medium)
-                            Spacer(minLength: 12)
-                            if let shortcut = OperatorPresenceShortcut.shortcut(for: actionState) {
-                                Text("\(shortcut)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                    .controlSize(.large)
-
-                    Text(
-                        actionState == .away
-                            ? "Marks all sharing chats Away without waking agents."
-                            : "Tells all sharing chats and brings them forward. Idle agents take a turn."
-                    )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Divider()
-            } else {
-                HStack(alignment: .center, spacing: 8) {
-                    Image(systemName: shown.systemImage)
-                        .foregroundStyle(.secondary)
-                    Text("This agent can't see your presence")
-                        .font(.headline)
-                }
-            }
-
-            Toggle("Share my presence with this chat", isOn: Binding(
-                get: { shown.state != nil },
-                set: { share in shown.perform { $0.setSharing(share) } }
-            ))
-            .toggleStyle(.checkbox)
-            .disabled(presence.mode == nil)
-        }
-        .frame(width: 280, alignment: .leading)
-    }
-
-    static func countdown(_ remaining: Duration?) -> String {
-        remaining.map { "Away after \(max(1, Int(($0 / .seconds(60)).rounded(.up)))) min without activity" }
-            ?? "Stays Here until you choose I'm Away"
     }
 }
 
@@ -165,7 +39,7 @@ struct AgentKeepAlivePill: View {
     var body: some View {
         let paused = settings.automaticWakesPaused()
         let enabled = !paused && props?.enabled == true
-        AgentStatusIconButton(systemImage: enabled ? "clock.fill" : "clock", isActive: enabled) {
+        AgentStatusIconButton(icon: Image(systemName: enabled ? "clock.fill" : "clock"), isActive: enabled) {
             showPopover.toggle()
         }
         .disabled(!paused && props == nil)
