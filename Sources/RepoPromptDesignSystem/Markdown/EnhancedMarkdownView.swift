@@ -501,9 +501,13 @@ final class MarkdownTextViewCoordinator: NSObject, NSTextViewDelegate {
     var opener: MarkdownFileLinkOpener?
 
     func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
-        guard let target = fileLinkTarget(in: textView, link: link, charIndex: charIndex) else {
-            return false
+        let url = (link as? URL) ?? (link as? String).flatMap { URL(string: $0) }
+        let raw = rawDestination(in: textView, charIndex: charIndex) ?? (link as? String) ?? url?.absoluteString
+        guard let raw else { return false }
+        if let url, url.scheme == "http", raw == url.absoluteString {
+            return opener?.handleHTTP?(url) ?? false
         }
+        guard let target = MarkdownFileLinkTarget.parse(rawDestination: raw) else { return false }
         guard let opener else {
             return true
         }
@@ -514,23 +518,9 @@ final class MarkdownTextViewCoordinator: NSObject, NSTextViewDelegate {
         return true
     }
 
-    private func fileLinkTarget(in textView: NSTextView, link: Any, charIndex: Int) -> MarkdownFileLinkTarget? {
-        let rawDestination: String? = if let storage = textView.textStorage, charIndex >= 0, charIndex < storage.length {
-            storage.attribute(.markdownRawLink, at: charIndex, effectiveRange: nil) as? String
-        } else {
-            nil
-        }
-
-        if let rawDestination {
-            return MarkdownFileLinkTarget.parse(rawDestination: rawDestination)
-        }
-        if let link = link as? URL {
-            return MarkdownFileLinkTarget.parse(rawDestination: link.absoluteString)
-        }
-        if let link = link as? String {
-            return MarkdownFileLinkTarget.parse(rawDestination: link)
-        }
-        return nil
+    private func rawDestination(in textView: NSTextView, charIndex: Int) -> String? {
+        guard let storage = textView.textStorage, charIndex >= 0, charIndex < storage.length else { return nil }
+        return storage.attribute(.markdownRawLink, at: charIndex, effectiveRange: nil) as? String
     }
 }
 

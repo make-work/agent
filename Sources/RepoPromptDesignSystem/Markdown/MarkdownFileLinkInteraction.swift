@@ -91,7 +91,13 @@ package struct MarkdownFileLinkTarget {
 package final class MarkdownFileLinkOpener {
     private let handler: @MainActor (MarkdownFileLinkTarget) async -> Bool
 
-    package init(open: @escaping @MainActor (MarkdownFileLinkTarget) async -> Bool) {
+    let handleHTTP: (@MainActor (URL) -> Bool)?
+
+    package init(
+        handleHTTP: (@MainActor (URL) -> Bool)? = nil,
+        open: @escaping @MainActor (MarkdownFileLinkTarget) async -> Bool
+    ) {
+        self.handleHTTP = handleHTTP
         handler = open
     }
 
