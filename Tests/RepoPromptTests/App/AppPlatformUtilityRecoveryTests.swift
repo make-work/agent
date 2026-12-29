@@ -7,6 +7,7 @@ import Foundation
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptSecureStorage
+import RepoPromptShared
 import XCTest
 
 final class AppDeepLinkOversightTests: XCTestCase {
@@ -310,6 +311,17 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
             XCTAssertEqual(result, succeeds)
             XCTAssertEqual(defaults.double(forKey: key), succeeds ? now.timeIntervalSince1970 : previousCheck)
         }
+    }
+
+    func testSparkleAlphaPinIsExclusiveToMinibrain() {
+        let legacy = MakeWorkReleasePolicy.productionPolicy(for: .repoPromptCE(.release))
+        let minibrain = MakeWorkReleasePolicy.productionPolicy(for: .minibrainAgent(.release))
+        let root = "https://raw.githubusercontent.com/make-work/agent-updates"
+        XCTAssertEqual(legacy.feedURLString, "\(root)/main/stable/appcast.xml")
+        XCTAssertNil(legacy.alphaFeedURLString)
+        XCTAssertEqual(minibrain.feedURLString, "\(root)/minibrain-agent/stable/appcast.xml")
+        XCTAssertEqual(minibrain.alphaFeedURLString, "\(root)/minibrain-agent/alpha/appcast.xml")
+        XCTAssertEqual(MakeWorkReleasePolicy.production, MCPFilesystemIdentity.current.product == .minibrainAgent ? minibrain : legacy)
     }
 
     func testMakeWorkReleasePinsMatchInfoPlistTemplateAndArtifactPolicy() throws {
@@ -798,6 +810,8 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         XCTAssertNil(defaults.object(forKey: "SUSkippedVersion"))
     }
 
+    private static let alphaPreferenceKey = "RepoPromptIncludeAlphaReleases"
+
     @MainActor
     func testSparkleFrameworkEndToEndSignedFeedAdmissionAndLifecycle() async throws {
         let harness = try SparkleFrameworkTestHarness()
@@ -808,6 +822,7 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         let unadmittedDefaults = try XCTUnwrap(UserDefaults(suiteName: unadmittedSuite))
         defer { unadmittedDefaults.removePersistentDomain(forName: unadmittedSuite) }
         unadmittedDefaults.set(true, forKey: "SUEnableAutomaticChecks")
+        unadmittedDefaults.set(true, forKey: Self.alphaPreferenceKey)
         unadmittedDefaults.set("tip", forKey: IdentityTransitionDiagnostics.updateChannelUserDefaultsKey)
         let unadmittedDelegate = SparkleUpdateFeedDelegate(policy: harness.policy)
         let unadmittedUpdater = SparkleUpdaterType(
@@ -826,6 +841,13 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         )
         unadmittedManager.startUpdater()
         unadmittedManager.automaticallyChecksForUpdates = true
+        XCTAssertFalse(unadmittedManager.canChangeUpdateChannel)
+        XCTAssertFalse(unadmittedManager.includeAlphaReleases)
+        unadmittedManager.includeAlphaReleases = true
+        XCTAssertFalse(unadmittedManager.includeAlphaReleases)
+        unadmittedManager.includeAlphaReleases = false
+        XCTAssertTrue(unadmittedDefaults.bool(forKey: Self.alphaPreferenceKey))
+        XCTAssertTrue(unadmittedDelegate.allowedChannels(for: unadmittedUpdater).isEmpty)
         unadmittedManager.checkForUpdates(silent: true)
         unadmittedManager.checkForUpdates(silent: false)
         XCTAssertFalse(unadmittedManager.sparkleConfigurationValid)
@@ -851,6 +873,8 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
             }
         }
         XCTAssertEqual(manager.updateChannel, .stable)
+        XCTAssertFalse(manager.includeAlphaReleases)
+        XCTAssertTrue(harness.delegate.allowedChannels(for: harness.updater).isEmpty)
         XCTAssertTrue(manager.automaticallyChecksForUpdates)
         XCTAssertFalse(harness.defaults.bool(forKey: "SUEnableAutomaticChecks"))
         XCTAssertFalse(harness.defaults.bool(forKey: "SUAutomaticallyUpdate"))
@@ -880,6 +904,7 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         harness.server.nextBody = harness.signedFeed(items: [harness.releaseItemXML(build: 46, marketing: "1.10.1")])
         XCTAssertTrue(manager.performPassiveProbe())
         try await harness.waitUntil { !harness.updater.sessionInProgress && manager.appcastCheckState == .succeeded }
+        XCTAssertEqual(harness.server.requestPaths, ["/stable/appcast.xml"])
         XCTAssertEqual(manager.availableUpdate?.channel, .stable)
         XCTAssertEqual(manager.availableUpdate?.buildNumber, "46")
         XCTAssertEqual(manager.availableUpdate?.version, "1.10.1")
@@ -966,6 +991,7 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
                 harness.releaseItemXML(build: 48, marketing: "1.10.3")
             ]),
             harness.signedFeed(items: [harness.releaseItemXML(build: 47, marketing: "1.10.2", extraXML: "<sparkle:channel>tip</sparkle:channel>")]),
+            harness.signedFeed(items: [harness.releaseItemXML(build: 47, marketing: "1.10.2", extraXML: "<sparkle:channel>alpha</sparkle:channel>")]),
             harness.signedFeed(items: [harness.releaseItemXML(build: 47, marketing: "1.10.2", installationType: "package")]),
             harness.signedFeed(items: [harness.releaseItemXML(build: 47, marketing: "1.10.2", url: "https://github.com/make-work/agent-evil/releases/download/v1.10.2-b47-12345678/MakeWork-signed.zip")]),
             harness.signedFeed(items: [harness.releaseItemXML(build: 47, marketing: "1.10.2", includeVersionTag: false)]),
@@ -1037,18 +1063,25 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         XCTAssertNil(manager.availableUpdate)
         XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), upToDateNow.timeIntervalSince1970)
 
-        // 7. Interactive check: manual refocus keeps session, explicit skip clears notice, and passive probe respects skip.
+        // 7. Manual refocus keeps the session. Skipping clears both the notice and its replay guard.
+        let beforeManual = harness.server.requestCount
         manager.automaticallyChecksForUpdates = true
         harness.server.nextBody = harness.signedFeed(items: [harness.releaseItemXML(build: 49, marketing: "1.10.4")])
         XCTAssertTrue(manager.beginInteractiveCheck())
         try await harness.waitUntil { harness.userDriver.pendingChoiceReply != nil }
         XCTAssertEqual(manager.availableUpdate?.buildNumber, "49")
+        XCTAssertEqual(harness.server.requestPaths.dropFirst(beforeManual), ["/stable/appcast.xml"])
         let focusBefore = harness.userDriver.focusCount
         XCTAssertTrue(manager.beginInteractiveCheck())
         XCTAssertGreaterThan(harness.userDriver.focusCount, focusBefore)
         harness.userDriver.reply(.skip)
         try await harness.waitUntil { !harness.updater.sessionInProgress }
         XCTAssertNil(manager.availableUpdate)
+        harness.serveRelease("45")
+        try await finishSparkleCycle(harness) { XCTAssertTrue(manager.performPassiveProbe()) }
+        XCTAssertEqual(manager.appcastCheckState, .succeeded, "Skipped build 49 must not block a verified no-update at build 45")
+        XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), fourthNow.timeIntervalSince1970)
+        harness.now.addTimeInterval(1) // Make any timestamp write during cancellation or a foreign callback observable.
 
         // 8. Interactive cancellation settles reservation without error or notice corruption.
         harness.server.holdNextResponse()
@@ -1095,7 +1128,258 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         harness.delegate.updater(harness.updater, didFindValidUpdate: unverifiedItem)
         harness.delegate.updater(foreignUpdater, didFindValidUpdate: unverifiedItem)
         XCTAssertNil(manager.availableUpdate)
-        XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), upToDateNow.timeIntervalSince1970)
+        XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), fourthNow.timeIntervalSince1970)
+    }
+
+    @MainActor
+    func testSparkleAlphaPreferenceRoutesProbesAndLabelsPromotion() async throws {
+        let harness = try SparkleFrameworkTestHarness(installedBuild: 99)
+        defer { harness.cleanup() }
+
+        // Recreate the manager over the same isolated defaults before starting the updater.
+        harness.defaults.set("true", forKey: Self.alphaPreferenceKey)
+        let preferences = harness.makeManager(installedBuild: 99)
+        XCTAssertFalse(preferences.includeAlphaReleases, "Only an explicit Boolean opts in")
+        preferences.includeAlphaReleases = true
+        let manager = harness.makeManager(installedBuild: 99)
+        harness.installDelegateObserver()
+        manager.startUpdater()
+        XCTAssertTrue(manager.includeAlphaReleases)
+        XCTAssertEqual(harness.delegate.allowedChannels(for: harness.updater), ["alpha"])
+        XCTAssertFalse(harness.updater.automaticallyDownloadsUpdates)
+        XCTAssertTrue(harness.server.requestPaths.isEmpty)
+
+        // Same neutral asset and numeric build across promotion; titles deliberately claim the opposite.
+        let recommendations: [(UpdateChannel, String, String)] = [
+            (.alpha, "Stable build 7", "alpha build 100"), (.stable, "Alpha build 999", "build 100")
+        ]
+        for (channel, title, label) in recommendations {
+            harness.serveRelease("100", channel: channel == .alpha ? "alpha" : nil, title: title)
+            try await finishSparkleCycle(harness) { manager.checkForUpdates(silent: true) }
+            let notice = try XCTUnwrap(manager.availableUpdate)
+            XCTAssertEqual(notice.channel, channel)
+            XCTAssertEqual(notice.buildNumber, "100")
+            XCTAssertEqual(notice.toolbarLabel, "Update to \(label)")
+            XCTAssertEqual(notice.menuInstallTitle, "Update & Relaunch to \(label)…")
+            XCTAssertEqual(manager.updateStatusText, channel == .alpha ? "Alpha build 100 is available" : "Build 100 is available")
+            XCTAssertEqual(notice.accessibilityLabel, manager.updateStatusText)
+            XCTAssertTrue(manager.includeAlphaReleases, "Promotion must not change the feed preference")
+            XCTAssertNil(harness.userDriver.pendingChoiceReply)
+
+            var installed: NSString = "1.10.0"
+            let native = SparkleVersionDisplay().formatUpdateVersion(
+                fromUpdate: try XCTUnwrap(harness.lastLoadedItem),
+                andBundleDisplayVersion: &installed, withBundleVersion: "99"
+            )
+            XCTAssertEqual(native, label)
+            XCTAssertEqual(installed, "build 99")
+        }
+        XCTAssertEqual(harness.server.requestPaths, ["/alpha/appcast.xml", "/alpha/appcast.xml"])
+    }
+
+    @MainActor
+    func testSparkleAlphaRejectsWrongChannelsAndDowngrades() async throws {
+        let harness = try SparkleFrameworkTestHarness(installedBuild: 100)
+        defer { harness.cleanup() }
+        let manager = harness.makeManager(installedBuild: 100)
+        harness.installDelegateObserver()
+        manager.startUpdater()
+        manager.includeAlphaReleases = true
+
+        // A higher marketing version must not turn 99 into an upgrade from 100, even after opt-out.
+        let rejected: [(String, String?)] = [
+            ("101", "beta"), ("102", "Alpha"), ("103", "bad channel!"),
+            ("101.1", "alpha"), ("99", "alpha"), ("99", nil)
+        ]
+        for (build, channel) in rejected {
+            if channel == nil { manager.includeAlphaReleases = false }
+            harness.serveRelease(build, channel: channel, marketing: "9.9.9")
+            try await finishSparkleCycle(harness) { XCTAssertTrue(manager.performPassiveProbe()) }
+            XCTAssertEqual(harness.server.requestPaths.last, channel == nil ? "/stable/appcast.xml" : "/alpha/appcast.xml")
+            XCTAssertEqual(harness.lastLoadedSigningStatus, .succeeded)
+            XCTAssertEqual(harness.lastLoadedItem?.versionString, build)
+            XCTAssertEqual(manager.appcastCheckState, .failed, "\(build) / \(channel ?? "stable")")
+            XCTAssertNil(manager.availableUpdate)
+            XCTAssertNil(harness.defaults.object(forKey: SparkleUpdaterManager.debugLastCheckKey))
+        }
+        XCTAssertEqual(harness.loadedAppcastCount, rejected.count)
+    }
+
+    @MainActor
+    func testSparkleAlphaRejectsStaleOfferAfterSwitchingFeeds() async throws {
+        // A promoted stable offer on the alpha feed must protect that feed, not the stable one.
+        for label: String? in ["alpha", nil] {
+            let harness = try SparkleFrameworkTestHarness(installedBuild: 45)
+            defer { harness.cleanup() }
+            let manager = harness.makeManager(installedBuild: 45)
+            harness.installDelegateObserver()
+            manager.startUpdater()
+            manager.includeAlphaReleases = true
+            harness.serveRelease("47", channel: label)
+            try await finishSparkleCycle(harness) { XCTAssertTrue(manager.performPassiveProbe()) }
+            XCTAssertEqual(manager.availableUpdate?.buildNumber, "47")
+            XCTAssertEqual(manager.availableUpdate?.channel, label == nil ? .stable : .alpha)
+
+            manager.includeAlphaReleases = false
+            XCTAssertNil(manager.availableUpdate)
+            harness.now.addTimeInterval(1)
+            harness.serveRelease("46")
+            try await finishSparkleCycle(harness) { XCTAssertTrue(manager.performPassiveProbe()) }
+            XCTAssertEqual(manager.availableUpdate?.buildNumber, "46")
+            XCTAssertEqual(manager.availableUpdate?.channel, .stable)
+            let lastSuccess = harness.now.timeIntervalSince1970
+            let key = SparkleUpdaterManager.debugLastCheckKey
+            XCTAssertEqual(harness.defaults.double(forKey: key), lastSuccess)
+
+            manager.includeAlphaReleases = true
+            XCTAssertNil(manager.availableUpdate, "Switching back must not restore the old offer")
+            harness.now.addTimeInterval(1)
+            harness.serveRelease("46", channel: "alpha")
+            try await finishSparkleCycle(harness) { XCTAssertTrue(manager.performPassiveProbe()) }
+            XCTAssertEqual(harness.server.requestPaths, ["/alpha/appcast.xml", "/stable/appcast.xml", "/alpha/appcast.xml"])
+            XCTAssertEqual(harness.lastLoadedSigningStatus, .succeeded)
+            XCTAssertEqual(harness.shouldProceedCount, 3)
+            XCTAssertEqual(harness.approvedCount, 2)
+            XCTAssertEqual(manager.appcastCheckState, .failed)
+            XCTAssertNil(manager.availableUpdate)
+            XCTAssertEqual(harness.defaults.double(forKey: key), lastSuccess)
+        }
+    }
+
+    @MainActor
+    func testSparkleAlphaRevocationDrainsWithoutPublishing() async throws {
+        let harness = try SparkleFrameworkTestHarness()
+        defer { harness.cleanup() }
+        let manager = harness.makeManager()
+        harness.installDelegateObserver()
+        manager.startUpdater()
+        manager.includeAlphaReleases = true
+        harness.serveRelease("46", channel: "alpha")
+        try await finishSparkleCycle(harness) { manager.checkForUpdates(silent: true) }
+        XCTAssertEqual(manager.availableUpdate?.channel, .alpha)
+        let lastSuccess = harness.now.timeIntervalSince1970
+        let key = SparkleUpdaterManager.debugLastCheckKey
+        XCTAssertEqual(harness.defaults.double(forKey: key), lastSuccess)
+        harness.now.addTimeInterval(1) // Distinguish a stale write without crossing the activation throttle.
+
+        for (silent, optBackIn) in [(true, false), (true, true), (false, true)] {
+            manager.includeAlphaReleases = true
+            let held = expectation(description: "Alpha request reached the server")
+            harness.server.holdNextResponse(held)
+            // An unchannelled promotion is eligible even under Sparkle's stable filter.
+            harness.serveRelease("47")
+            let count = harness.server.requestCount
+            let proceeds = harness.shouldProceedCount
+            manager.checkForUpdates(silent: silent)
+            await fulfillment(of: [held], timeout: 5)
+            XCTAssertEqual(harness.server.requestPaths.last, "/alpha/appcast.xml")
+            XCTAssertTrue(manager.canChangeUpdateChannel)
+            for enabled in optBackIn ? [false, true] : [false] {
+                manager.includeAlphaReleases = enabled
+                XCTAssertEqual(manager.includeAlphaReleases, enabled)
+                XCTAssertNil(manager.availableUpdate)
+                XCTAssertEqual(manager.appcastCheckState, .notChecked)
+                XCTAssertEqual(harness.delegate.feedURLString(for: harness.updater), harness.policy.feedURLString)
+                XCTAssertTrue(harness.delegate.allowedChannels(for: harness.updater).isEmpty)
+                XCTAssertThrowsError(try harness.delegate.updater(harness.updater, mayPerform: silent ? .updateInformation : .updates))
+                XCTAssertFalse(manager.beginInteractiveCheck())
+                XCTAssertFalse(manager.performPassiveProbe())
+            }
+            try await finishSparkleCycle(harness) { harness.server.releaseHeldResponse() }
+            XCTAssertEqual(harness.shouldProceedCount, proceeds + 1)
+            XCTAssertEqual(harness.approvedCount, 1, "Only the initial recommendation may pass the proceed gate")
+            XCTAssertEqual(harness.server.requestCount, count + 1)
+            XCTAssertEqual(manager.includeAlphaReleases, optBackIn)
+            XCTAssertEqual(harness.delegate.allowedChannels(for: harness.updater), optBackIn ? ["alpha"] : [])
+            XCTAssertNil(manager.availableUpdate)
+            XCTAssertEqual(manager.appcastCheckState, .notChecked)
+            XCTAssertEqual(harness.defaults.double(forKey: key), lastSuccess)
+            manager.installUpdate() // A queued click on the revoked offer must not launch another check.
+            XCTAssertFalse(harness.updater.sessionInProgress)
+        }
+
+        // A passive item may also be revoked after approval, just before its discovery callback.
+        let found = try XCTUnwrap(harness.delegate.didFindValidUpdate)
+        var revokedBuild: String?
+        harness.delegate.didFindValidUpdate = { updater, item in
+            revokedBuild = item.versionString
+            XCTAssertTrue(manager.canChangeUpdateChannel)
+            manager.includeAlphaReleases = false
+            manager.includeAlphaReleases = true
+            found(updater, item)
+        }
+        harness.serveRelease("48", channel: "alpha")
+        try await finishSparkleCycle(harness) { XCTAssertTrue(manager.performPassiveProbe()) }
+        XCTAssertEqual(revokedBuild, "48")
+        XCTAssertNil(manager.availableUpdate)
+        XCTAssertEqual(manager.appcastCheckState, .notChecked)
+        XCTAssertEqual(harness.defaults.double(forKey: key), lastSuccess)
+    }
+
+    @MainActor
+    func testSparkleAlphaInteractiveLockEndsOnDismissCancelAndError() async throws {
+        let harness = try SparkleFrameworkTestHarness()
+        defer { harness.cleanup() }
+        let manager = harness.makeManager()
+        manager.automaticallyChecksForUpdates = false
+        manager.startUpdater()
+        XCTAssertFalse(manager.performPassiveProbe())
+        let proceed = try XCTUnwrap(harness.delegate.shouldProceedWithUpdate)
+        harness.delegate.shouldProceedWithUpdate = { updater, item, check in
+            XCTAssertTrue(manager.canChangeUpdateChannel)
+            try proceed(updater, item, check)
+            XCTAssertFalse(manager.canChangeUpdateChannel, "Lock before handing control to the native prompt")
+        }
+
+        let finish = try XCTUnwrap(harness.delegate.didFinishUpdateCycle)
+        harness.delegate.didFinishUpdateCycle = { updater, check, error in
+            XCTAssertFalse(manager.canChangeUpdateChannel, "Dismissing the prompt is not yet terminal")
+            finish(updater, check, error)
+        }
+        let endings: [(error: Error?, state: SparkleAppcastCheckState)] = [
+            (nil, .succeeded), (URLError(.cancelled), .notChecked), (URLError(.badServerResponse), .failed)
+        ]
+        for (index, ending) in endings.enumerated() {
+            manager.includeAlphaReleases = true
+            harness.serveRelease(String(46 + index), channel: "alpha")
+            let shown = expectation(description: "Explicit update choice requested")
+            harness.userDriver.offerShown = shown
+            manager.checkForUpdates()
+            await fulfillment(of: [shown], timeout: 5)
+            XCTAssertEqual(harness.server.requestPaths.last, "/alpha/appcast.xml")
+            XCTAssertEqual(manager.availableUpdate?.channel, .alpha)
+            XCTAssertFalse(manager.canChangeUpdateChannel)
+            manager.includeAlphaReleases = false
+            XCTAssertTrue(manager.includeAlphaReleases)
+            XCTAssertTrue(harness.defaults.bool(forKey: Self.alphaPreferenceKey))
+            try await finishSparkleCycle(harness, terminalError: ending.error) { harness.userDriver.reply(.dismiss) }
+            XCTAssertEqual(manager.appcastCheckState, ending.state)
+            XCTAssertTrue(manager.canChangeUpdateChannel)
+            manager.includeAlphaReleases = false
+            XCTAssertFalse(manager.includeAlphaReleases)
+            XCTAssertFalse(harness.defaults.bool(forKey: Self.alphaPreferenceKey))
+            XCTAssertNil(manager.availableUpdate)
+        }
+        XCTAssertEqual(harness.server.requestCount, endings.count)
+        XCTAssertNil(harness.defaults.object(forKey: SparkleUpdaterManager.debugLastCheckKey))
+    }
+
+    /// Wait for the real cycle boundary. Substitute only the terminal result to exercise
+    /// post-prompt cancellation/failure without ever agreeing to download or install.
+    @MainActor
+    private func finishSparkleCycle(
+        _ harness: SparkleFrameworkTestHarness, terminalError: Error? = nil, _ action: () -> Void
+    ) async throws {
+        let finished = expectation(description: "Sparkle cycle finished")
+        let finish = try XCTUnwrap(harness.delegate.didFinishUpdateCycle)
+        harness.delegate.didFinishUpdateCycle = { updater, check, error in
+            if terminalError != nil { XCTAssertNil(error) }
+            finish(updater, check, terminalError ?? error)
+            finished.fulfill()
+        }
+        defer { harness.delegate.didFinishUpdateCycle = finish }
+        action()
+        await fulfillment(of: [finished], timeout: 5)
     }
 
     @MainActor
@@ -1207,6 +1491,7 @@ final class TestSparkleUserDriver: NSObject, SparkleUserDriverProtocol {
     var focusCount = 0
     var pendingChoiceReply: ((SparkleUserUpdateChoiceType) -> Void)?
     var pendingCancellation: (() -> Void)?
+    var offerShown: XCTestExpectation?
 
     func reply(_ choice: SparkleUserUpdateChoiceType) {
         let handler = pendingChoiceReply
@@ -1231,6 +1516,7 @@ final class TestSparkleUserDriver: NSObject, SparkleUserDriverProtocol {
     func showUpdateFound(with appcastItem: SparkleAppcastItemType, state: SparkleUserUpdateStateType, reply: @escaping (SparkleUserUpdateChoiceType) -> Void) {
         pendingCancellation = nil
         pendingChoiceReply = reply
+        offerShown?.fulfill()
     }
 
     func showUpdateReleaseNotes(with downloadData: SparkleDownloadDataType) {}
@@ -1274,15 +1560,15 @@ private final class LoopbackAppcastServer: @unchecked Sendable {
     private let lock = NSLock()
     private let listenFD: Int32
     private var stopped = false
-    private var _requestCount = 0
+    private var _requestPaths: [String] = []
     private var _nextBody = Data()
     private var _holdGate: DispatchSemaphore?
+    private var _heldResponse: XCTestExpectation?
     private var _isHolding = false
     let port: UInt16
 
-    var requestCount: Int {
-        lock.withLock { _requestCount }
-    }
+    var requestPaths: [String] { lock.withLock { _requestPaths } }
+    var requestCount: Int { requestPaths.count }
 
     var nextBody: Data {
         get { lock.withLock { _nextBody } }
@@ -1326,9 +1612,10 @@ private final class LoopbackAppcastServer: @unchecked Sendable {
         }
     }
 
-    func holdNextResponse() {
+    func holdNextResponse(_ held: XCTestExpectation? = nil) {
         lock.withLock {
             _holdGate = DispatchSemaphore(value: 0)
+            _heldResponse = held
             _isHolding = false
         }
     }
@@ -1337,6 +1624,7 @@ private final class LoopbackAppcastServer: @unchecked Sendable {
         let gate = lock.withLock { () -> DispatchSemaphore? in
             let current = _holdGate
             _holdGate = nil
+            _heldResponse = nil
             _isHolding = false
             return current
         }
@@ -1363,12 +1651,22 @@ private final class LoopbackAppcastServer: @unchecked Sendable {
     private func handle(_ client: Int32) {
         defer { Darwin.close(client) }
         var buffer = [UInt8](repeating: 0, count: 4096)
-        _ = Darwin.read(client, &buffer, buffer.count)
-        let (body, gate) = lock.withLock { () -> (Data, DispatchSemaphore?) in
-            _requestCount += 1
-            if _holdGate != nil { _isHolding = true }
-            return (_nextBody, _holdGate)
+        var request = Data()
+        while !request.contains(10), request.count < buffer.count {
+            let count = Darwin.read(client, &buffer, buffer.count)
+            guard count > 0 else { return }
+            request.append(contentsOf: buffer.prefix(count))
         }
+        let fields = String(decoding: request, as: UTF8.self).split(separator: " ", maxSplits: 2)
+        guard fields.count == 3, fields[0] == "GET" else { return }
+        let path = String(fields[1].prefix { $0 != "?" })
+        let (body, gate, held) = lock.withLock { () -> (Data, DispatchSemaphore?, XCTestExpectation?) in
+            _requestPaths.append(path)
+            guard !_isHolding, let gate = _holdGate else { return (_nextBody, nil, nil) }
+            _isHolding = true
+            return (_nextBody, gate, _heldResponse)
+        }
+        held?.fulfill()
         gate?.wait()
         let header = "HTTP/1.1 200 OK\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
         var response = Data(header.utf8)
@@ -1400,6 +1698,7 @@ private final class SparkleFrameworkTestHarness {
     var now = Date(timeIntervalSince1970: 1_000_000)
     var loadedAppcastCount = 0
     var shouldProceedCount = 0
+    var approvedCount = 0
     var lastLoadedSigningStatus: SparkleAppcastSigningStatusType?
     var lastLoadedItem: SparkleAppcastItemType?
     var lastCycleError: Error?
@@ -1416,6 +1715,7 @@ private final class SparkleFrameworkTestHarness {
         let feedURL = "http://127.0.0.1:\(server.port)/stable/appcast.xml"
         policy = MakeWorkReleasePolicy(
             feedURLString: feedURL,
+            alphaFeedURLString: "http://127.0.0.1:\(server.port)/alpha/appcast.xml",
             publicEd25519: publicKeyBase64,
             releaseDownloadPrefix: MakeWorkReleasePolicy.production.releaseDownloadPrefix,
             releaseAssetFilename: MakeWorkReleasePolicy.production.releaseAssetFilename
@@ -1462,6 +1762,7 @@ private final class SparkleFrameworkTestHarness {
     func installDelegateObserver() {
         loadedAppcastCount = 0
         shouldProceedCount = 0
+        approvedCount = 0
         lastLoadedSigningStatus = nil
         lastLoadedItem = nil
         lastCycleError = nil
@@ -1476,6 +1777,7 @@ private final class SparkleFrameworkTestHarness {
         delegate.shouldProceedWithUpdate = { [weak self] updater, item, check in
             self?.shouldProceedCount += 1
             try existingProceed?(updater, item, check)
+            self?.approvedCount += 1
         }
         let existingFinish = delegate.didFinishUpdateCycle
         delegate.didFinishUpdateCycle = { [weak self] updater, check, error in
@@ -1508,6 +1810,7 @@ private final class SparkleFrameworkTestHarness {
         minOS: String = "14.0",
         installationType: String = "application",
         includeVersionTag: Bool = true,
+        title: String? = nil,
         extraXML: String = ""
     ) -> String {
         let versionString = rawVersion ?? build.map(String.init) ?? "46"
@@ -1515,9 +1818,10 @@ private final class SparkleFrameworkTestHarness {
         let resolvedURL = url ?? "https://github.com/make-work/agent/releases/download/\(tag)/MakeWork-signed.zip"
         let dummySignature = Data(repeating: 7, count: 64).base64EncodedString()
         let versionLine = includeVersionTag ? "<sparkle:version>\(versionString)</sparkle:version>" : ""
+        let displayTitle = title ?? "Make Work Agent \(marketing) (\(versionString))"
         return """
         <item>
-        <title>Make Work Agent \(marketing) (\(versionString))</title>
+        <title>\(displayTitle)</title>
         <pubDate>Thu, 01 Jan 2026 00:00:00 GMT</pubDate>
         \(versionLine)
         <sparkle:shortVersionString>\(marketing)</sparkle:shortVersionString>
@@ -1526,6 +1830,14 @@ private final class SparkleFrameworkTestHarness {
         <enclosure url="\(resolvedURL)" length="12345" type="application/octet-stream" sparkle:installationType="\(installationType)" sparkle:edSignature="\(dummySignature)"/>
         </item>
         """
+    }
+
+    func serveRelease(_ build: String, channel: String? = nil, title: String? = nil, marketing: String = "1.10.0") {
+        let item = releaseItemXML(
+            build: nil, rawVersion: build, marketing: marketing, title: title,
+            extraXML: channel.map { "<sparkle:channel>\($0)</sparkle:channel>" } ?? ""
+        )
+        server.nextBody = signedFeed(items: [item])
     }
 
     func unsignedFeed(items: [String]) -> Data {

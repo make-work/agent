@@ -7,6 +7,7 @@ import Sparkle
 
 enum UpdateChannel: String, Identifiable {
     case stable
+    case alpha
     case tip
 
     var id: String {
@@ -29,17 +30,34 @@ struct MakeWorkReleasePolicy: Equatable {
         }
     }
 
-    static let production = Self(
-        feedURLString: MCPFilesystemIdentity.current.updateFeedURL,
-        publicEd25519: "yA5f285WxOqZNz9yHjx6tw0sSjO4jr9gXPVgqOsN6+U=",
-        releaseDownloadPrefix: "https://github.com/make-work/agent/releases/download/",
-        releaseAssetFilename: "MakeWork-signed.zip"
-    )
+    static let production = productionPolicy(for: .current)
+
+    static func productionPolicy(for identity: MCPFilesystemIdentity) -> Self {
+        Self(
+            feedURLString: identity.updateFeedURL,
+            // The legacy CE feed is frozen and has no alpha sibling.
+            alphaFeedURLString: identity.product == .minibrainAgent
+                ? "https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/alpha/appcast.xml" : nil,
+            publicEd25519: "yA5f285WxOqZNz9yHjx6tw0sSjO4jr9gXPVgqOsN6+U=",
+            releaseDownloadPrefix: "https://github.com/make-work/agent/releases/download/",
+            releaseAssetFilename: "MakeWork-signed.zip"
+        )
+    }
 
     let feedURLString: String
+    let alphaFeedURLString: String?
     let publicEd25519: String
     let releaseDownloadPrefix: String
     let releaseAssetFilename: String
+
+    /// Sparkle can report nil for a malformed channel. Only a genuinely absent element is stable.
+    static func releaseChannel(from item: SUAppcastItem) -> UpdateChannel? {
+        let raw = item.propertiesDictionary["sparkle:channel"]
+        if raw == nil, item.channel == nil { return .stable }
+        guard raw as? String == UpdateChannel.alpha.rawValue,
+              item.channel == UpdateChannel.alpha.rawValue else { return nil }
+        return .alpha
+    }
 
     /// The last build that shipped as RepoPrompt CE under this bundle identifier. It is the first
     /// entry in this product's update history and must never be installed over it.
@@ -182,7 +200,7 @@ struct MakeWorkReleasePolicy: Equatable {
         }
     }
 
-    private static func exactBool(_ value: Any?) -> Bool? {
+    static func exactBool(_ value: Any?) -> Bool? {
         guard let number = value as? NSNumber,
               CFGetTypeID(number) == CFBooleanGetTypeID()
         else {
@@ -219,6 +237,7 @@ final class SparkleUpdateFeedDelegate: NSObject, SPUUpdaterDelegate {
     private static let errorDomain = "dev.minibrain.agent.sparkle"
 
     let policy: MakeWorkReleasePolicy
+    var selectedChannel: ((SPUUpdater) -> UpdateChannel)?
     var postponeInstallation: ((@escaping () -> Void) -> Bool)?
     var mayPerformUpdateCheck: ((SPUUpdater, SPUUpdateCheck) throws -> Void)?
     var didFinishLoadingAppcast: ((SPUUpdater, SUAppcast) -> Void)?
@@ -232,12 +251,17 @@ final class SparkleUpdateFeedDelegate: NSObject, SPUUpdaterDelegate {
         super.init()
     }
 
+    private func alphaFeedURLString(for updater: SPUUpdater) -> String? {
+        selectedChannel?(updater) == .alpha ? policy.alphaFeedURLString : nil
+    }
+
     func feedURLString(for updater: SPUUpdater) -> String? {
-        policy.feedURLString
+        alphaFeedURLString(for: updater) ?? policy.feedURLString
     }
 
     func allowedChannels(for updater: SPUUpdater) -> Set<String> {
-        []
+        // Sparkle always includes the default channel (a promoted stable release).
+        alphaFeedURLString(for: updater) == nil ? [] : [UpdateChannel.alpha.rawValue]
     }
 
     func updaterShouldPromptForPermissionToCheck(forUpdates updater: SPUUpdater) -> Bool {

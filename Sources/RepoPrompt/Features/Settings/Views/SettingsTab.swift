@@ -242,7 +242,7 @@ enum SettingsTab: String, CaseIterable {
                 "style"
             ]
         case .licenseUpdates:
-            ["updates", "check for updates", "auto update", "sparkle"]
+            ["updates", "check for updates", "auto update", "include alpha releases", "sparkle"]
         case .keyboardShortcuts:
             [
                 "advanced settings",

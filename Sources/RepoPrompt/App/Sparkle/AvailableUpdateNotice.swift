@@ -19,6 +19,7 @@ struct AvailableUpdateNotice: Equatable {
     private var updateLabel: String {
         switch channel {
         case .stable: normalizedBuildNumber.map { "Build \($0)" } ?? "An update"
+        case .alpha: normalizedBuildNumber.map { "Alpha build \($0)" } ?? "An alpha update"
         case .tip: normalizedBuildNumber.map { "Tip build \($0)" } ?? "A Tip update"
         }
     }
@@ -26,6 +27,7 @@ struct AvailableUpdateNotice: Equatable {
     var toolbarLabel: String {
         switch channel {
         case .stable: normalizedBuildNumber.map { "Update to build \($0)" } ?? "Update"
+        case .alpha: normalizedBuildNumber.map { "Update to alpha build \($0)" } ?? "Alpha update"
         case .tip: normalizedBuildNumber.map { "Tip build \($0)" } ?? "Tip update"
         }
     }
@@ -57,6 +59,7 @@ struct AvailableUpdateNotice: Equatable {
     var installButtonTitle: String {
         switch channel {
         case .stable: normalizedBuildNumber.map { "Update & Relaunch to build \($0)…" } ?? "Update & Relaunch…"
+        case .alpha: normalizedBuildNumber.map { "Update & Relaunch to alpha build \($0)…" } ?? "Update & Relaunch to alpha…"
         case .tip: normalizedBuildNumber.map { "Install Tip Build \($0)" } ?? "Install Tip Update"
         }
     }
