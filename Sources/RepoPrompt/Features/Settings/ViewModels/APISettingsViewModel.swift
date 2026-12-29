@@ -153,6 +153,7 @@ public class APISettingsViewModel: ObservableObject {
     @Published private(set) var availableCodexModels: [CodexAppServerClient.RemoteModel] = []
     var codexLogCollector: CLIProcessLogCollector?
     var codexManagedLoginOperationID: UUID?
+    var setupSignInTask: Task<Void, Never>?
     /// OpenCode CLI / ACP
     @Published var isOpenCodeConnected: Bool = UserDefaults.standard.bool(forKey: "OpenCodeCLIConnected") {
         didSet { if oldValue != isOpenCodeConnected { connectionFlagChanged(.openCode) } }
@@ -581,7 +582,7 @@ public class APISettingsViewModel: ObservableObject {
     }
 
     var canAttemptCodexManagedLogin: Bool {
-        guard !codexSessionFence.isLogoutInProgress else { return false }
+        guard codexManagedLoginFlow == nil, !codexSessionFence.isLogoutInProgress else { return false }
         return switch codexConnectionPhase {
         case .resolvingExecutable, .testingAppServer, .loggingIn, .executableUnavailable:
             false
@@ -814,6 +815,7 @@ public class APISettingsViewModel: ObservableObject {
 
     func prepareForWindowClose() {
         closeRequested.withLock { $0 = true }
+        setupSignInTask?.cancel()
         guard managedRuntimeLeaseCount == 0, !hasPreparedForWindowClose else { return }
         hasPreparedForWindowClose = true
         cliAvailabilityRefresh?.task.cancel()

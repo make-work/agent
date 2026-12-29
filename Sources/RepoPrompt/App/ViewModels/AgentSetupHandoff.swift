@@ -1,6 +1,39 @@
 import Foundation
 import RepoPromptWorkspaceCore
 
+extension WindowState {
+    /// Ordinary Settings can reveal an existing workspace or open a new window, never switch
+    /// the source workspace, select a chat or acknowledge the first-launch transaction.
+    func openSettingsProject(routing: WindowRoutingService, pick: () async -> URL?) async throws {
+        func current() -> Bool {
+            !Task.isCancelled && !isClosing && !apiSettingsViewModel.setupProviders.isEmpty
+        }
+        guard current(), let url = await pick() else { return }
+        let (folder, resolution) = try await resolveSetupProject(url, current: current)
+        guard await folder.isCurrent(in: resolution.workspace.repoPaths), current() else { throw ContentViewModel.SetupHandoffFailure.changed }
+        let destination = try await routing.openWorkspaceWindow(resolution.workspace)
+        guard await folder.isCurrent(in: destination.workspaceManager.captureFolderOpenActivationState().loadedRoots.normalizedPaths),
+              current(), destination.isSettledShowingWorkspace(resolution.workspace.id) else { throw ContentViewModel.SetupHandoffFailure.activation }
+        destination.focusWindowIfPossible()
+    }
+
+    fileprivate func resolveSetupProject(
+        _ url: URL, current: () -> Bool
+    ) async throws -> (DomainWorkspaceAuthorityClient.AgentFolder, PersistentFolderOpenResolutionDetails) {
+        guard current() else { throw ContentViewModel.SetupHandoffFailure.changed }
+        guard url.isFileURL, let folder = await DomainWorkspaceAuthorityClient.folderProbe.read({
+            DomainWorkspaceAuthorityClient.AgentFolder(url.path)
+        }) else { throw ContentViewModel.SetupHandoffFailure.folder }
+        await workspaceManager.awaitInitialized()
+        guard current() else { throw ContentViewModel.SetupHandoffFailure.changed }
+        let resolution = try await workspaceManager.resolveOrCreatePersistentWorkspaceWithProvenance(
+            fromFolderURL: URL(fileURLWithPath: folder.path, isDirectory: true), selectedFolder: folder, canDispatch: current
+        )
+        guard current() else { throw ContentViewModel.SetupHandoffFailure.changed }
+        return (folder, resolution)
+    }
+}
+
 /// One user-initiated trip from Setup to a local, unsent draft. No agent/session submission authority.
 extension ContentViewModel {
     enum SetupHandoffFailure: LocalizedError {
@@ -31,16 +64,7 @@ extension ContentViewModel {
         }
         guard originIsEmpty() else { throw SetupHandoffFailure.changed }
         guard let url = await pickSetupFolder() else { return nil }
-        guard originIsEmpty() else { throw SetupHandoffFailure.changed }
-        guard url.isFileURL, let folder = await DomainWorkspaceAuthorityClient.folderProbe.read({
-            DomainWorkspaceAuthorityClient.AgentFolder(url.path)
-        }) else { throw SetupHandoffFailure.folder }
-        await manager.awaitInitialized()
-        guard originIsEmpty() else { throw SetupHandoffFailure.changed }
-        let resolution = try await manager.resolveOrCreatePersistentWorkspaceWithProvenance(
-            fromFolderURL: URL(fileURLWithPath: folder.path, isDirectory: true), selectedFolder: folder, canDispatch: originIsEmpty
-        )
-        guard originIsEmpty() else { throw SetupHandoffFailure.changed }
+        let (folder, resolution) = try await source.resolveSetupProject(url, current: originIsEmpty)
         let workspace = resolution.workspace
         guard let primary = workspace.repoPaths.first, await folder.isCurrent(in: [primary]) else { throw SetupHandoffFailure.primary }
         guard originIsEmpty() else { throw SetupHandoffFailure.changed }

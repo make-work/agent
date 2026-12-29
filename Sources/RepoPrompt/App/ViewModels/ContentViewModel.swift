@@ -180,19 +180,19 @@ class ContentViewModel: ObservableObject {
         guard AgentOnboardingGate.usesAgentSetup, rootRoute == .workspaceEntry, workspaceEntryTab == .workspaces,
               let window = state.nsWindow, state.kind == .standard, !state.isClosing, !windowStatesManager.isTerminating else { return }
         let coordinator = AgentOnboardingPresentationCoordinator.shared
-        if manual, let owner = coordinator.setupWindowID {
-            windowStatesManager.window(withID: owner)?.focusWindowIfPossible()
-            return
-        }
+        if manual, coordinator.routeSettings(.setupWizard) { return }
+        let settings = SettingsWindowCoordinator.shared
         let routing = state.hasUnfinishedRestoreExecution || workspaceManager.isSwitchingWorkspace || state.isProcessingCommandQueue
             || !windowStatesManager.pendingURLs.isEmpty || windowStatesManager.isLoadingWindowRestoreSnapshot
             || (!manual && (state.restoreLifetime.hasAcceptedRestore || state.supersededStartupRestore))
         guard coordinator.claimSetup(
             windowID: state.windowID, pending: AgentOnboardingGate.shouldShow(),
             visible: WindowPresentationVisibility.sample(window), empty: workspaceManager.activeWorkspaceID == nil,
-            intent: state.openIntent, busy: routing || state.wantsMCPStatusSheet || window.attachedSheet != nil,
-            chooserDue: MinibrainProfileBootstrap.isChooserDue, manual: manual
+            intent: state.openIntent, busy: routing || state.wantsMCPStatusSheet || window.attachedSheet != nil || settings.standaloneWizard?.attachedSheet != nil,
+            chooserDue: MinibrainProfileBootstrap.isChooserDue, manual: manual,
+            focus: { [weak state] in state?.focusWindowIfPossible() }
         ) else { return }
+        settings.closeStandaloneWizard()
         workspaceEntryTab = .setupGuide
     }
 
@@ -218,9 +218,11 @@ class ContentViewModel: ObservableObject {
     }
 
     /// Only an explicit Set up later bypasses handoff. A cancelled picker never reaches acknowledgment.
-    func finishAgentSetup(_ target: AgentSetupTarget?) async throws {
+    func finishAgentSetup(_ target: AgentSetupTarget?, from model: SettingsWindowModel) async throws {
         let coordinator = AgentOnboardingPresentationCoordinator.shared
-        guard !state.isClosing, rootRoute == .workspaceEntry, workspaceEntryTab == .setupGuide, !coordinator.isFinishing else { return }
+        guard !Task.isCancelled, isCurrentSetupWindow, coordinator.setup?.model === model,
+              model.selectedTab.destination == .setupWizard, !coordinator.isFinishing,
+              rootRoute == .workspaceEntry, workspaceEntryTab == .setupGuide, workspaceManager.activeWorkspaceID == nil else { return }
         defer {
             setupActivationID = nil
             if workspaceManager.activeWorkspaceID != nil {
@@ -234,6 +236,8 @@ class ContentViewModel: ObservableObject {
                 if let target {
                     guard try await openSetupFolder(target, willActivate: { setupActivationID = $0 }) != nil,
                           coordinator.setupWindowID == state.windowID, !state.isClosing else { return false }
+                } else {
+                    state.apiSettingsViewModel.setupSignInTask?.cancel()
                 }
                 return try await AgentOnboardingGate.finishSetup()
             }

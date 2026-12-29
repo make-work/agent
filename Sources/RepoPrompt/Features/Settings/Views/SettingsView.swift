@@ -26,6 +26,7 @@ struct SettingsView: View {
     var onAPIKeyUpdated: (() -> Void)?
 
     @Binding var selectedTab: SettingsTab
+    private let firstLaunch: AgentSetupView.FirstLaunch?
     @State private var searchText: String = ""
     @State private var providerReveal: ProviderReveal?
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
@@ -49,6 +50,7 @@ struct SettingsView: View {
         windowState: WindowState,
         onAPIKeyUpdated: (() -> Void)?,
         selectedTab: Binding<SettingsTab>,
+        firstLaunch: AgentSetupView.FirstLaunch? = nil,
         closeAction: (() -> Void)? = nil
     ) {
         self.promptViewModel = promptViewModel
@@ -56,6 +58,7 @@ struct SettingsView: View {
         self.windowState = windowState
         self.onAPIKeyUpdated = onAPIKeyUpdated
         _selectedTab = selectedTab
+        self.firstLaunch = firstLaunch
         self.closeAction = closeAction
     }
 
@@ -90,7 +93,11 @@ struct SettingsView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task { await apiSettingsViewModel.loadStoredDataIfNeeded() }
+        .task(id: selectedTab.destination == .setupWizard) {
+            guard selectedTab.destination != .setupWizard else { return }
+            await apiSettingsViewModel.loadStoredDataIfNeeded()
+        }
+        .onDisappear { apiSettingsViewModel.setupSignInTask?.cancel() }
         .onChange(of: searchText) { providerReveal = nil }
         .onChange(of: selectedTab) { _, page in
             if providerReveal?.tab != page {
@@ -388,8 +395,12 @@ struct SettingsView: View {
         case .setupWizard, .agentMode:
             AgentSetupView(
                 apiSettingsVM: apiSettingsViewModel,
-                mcpServer: windowState.mcpServer,
-                windowID: windowState.windowID,
+                firstLaunch: firstLaunch,
+                openProject: {
+                    try await windowState.openSettingsProject(routing: WindowState.sharedMCPWindowRouting) {
+                        await SettingsWindowCoordinator.shared.pickProject(for: windowState)
+                    }
+                },
                 onNavigate: { tab in selectedTab = tab }
             )
         case .agentModels:

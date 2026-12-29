@@ -4,6 +4,28 @@ import RepoPromptCodexProvider
 import XCTest
 
 final class CodexManagedLoginPresentationTests: XCTestCase {
+    func testCancellingBrowserInitiatorRetiresLoginAndAllowsFreshAttempt() async {
+        let opened = expectation(description: "browser prompt")
+        let cancelled = expectation(description: "server login cancelled")
+        let client = LoginClient { cancelled.fulfill() }
+        let service = CodexManagedAuthRecoveryService(clientFactory: { client }, browserLoginValidationTimeout: 0)
+        let gate = AsyncStream<Void>.makeStream()
+        let first = Task {
+            await service.startManagedChatgptLogin { _ in
+                opened.fulfill()
+                for await _ in gate.stream { break }
+            }
+        }
+        await fulfillment(of: [opened], timeout: 5)
+        first.cancel()
+        await fulfillment(of: [cancelled], timeout: 5)
+        gate.continuation.finish()
+        guard case .failed = await first.value else { return XCTFail("Cancelled login published success") }
+        let retry = await service.startManagedChatgptLogin { _ in }
+        assertFixtureAccount(retry)
+        XCTAssertEqual(client.starts.withLock { $0 }, ["chatgpt", "chatgpt"])
+    }
+
     func testSuspendedDeviceCodeJoinerNeverRestartsLogin() async {
         enum Transition: CaseIterable { case completion, signOut, browser }
 

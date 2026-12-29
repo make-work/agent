@@ -1030,6 +1030,110 @@ final class MainWindowSceneHostTests: XCTestCase {
         XCTAssertEqual(workspaces.activeWorkspaceID, current.id)
     }
 
+    #if DEBUG
+    func testNormalSettingsReopensWizardWithoutClaimingOrRedirectingWorkspace() async throws {
+        let windows = manager()
+        let target = try agentDetailScene(in: windows) { host, _ in host.automaticProviderModelDiscoveryEnabledForTesting = false }
+        let other = try agentDetailScene(in: windows) { host, _ in host.automaticProviderModelDiscoveryEnabledForTesting = false }
+        let tab = ComposeTabState(name: "Current")
+        let workspace = WorkspaceModel(name: "Current", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
+        await seedAgentDetailWorkspace(workspace, in: target.state)
+        let presentation = AgentOnboardingPresentationCoordinator()
+        let settings = SettingsWindowCoordinator(presentation: presentation)
+        let pending = MinibrainProfileBootstrap.pendingSetupTransaction
+        let first = try XCTUnwrap(settings.route(windowState: other.state, selectedTab: .agentModels))
+        let wizard = try XCTUnwrap(settings.route(windowState: target.state, selectedTab: .setupWizard))
+        XCTAssertTrue(first.model === wizard.model)
+        XCTAssertTrue(wizard.windowState === target.state)
+        XCTAssertNil(wizard.firstLaunch)
+        XCTAssertEqual(wizard.model.selectedTab, .setupWizard)
+        XCTAssertNil(presentation.setupWindowID)
+        XCTAssertEqual(target.state.workspaceManager.activeWorkspaceID, workspace.id)
+        XCTAssertEqual(target.state.promptManager.activeComposeTabID, tab.id)
+        XCTAssertEqual(MinibrainProfileBootstrap.pendingSetupTransaction, pending)
+    }
+
+    func testClaimedWizardKeepsNamedSettingsTargetsAcross35Windows() async throws {
+        let windows = manager()
+        let states = try (0 ..< 35).map { _ in
+            try agentDetailScene(in: windows) { host, _ in host.automaticProviderModelDiscoveryEnabledForTesting = false }.state
+        }
+        let presentation = AgentOnboardingPresentationCoordinator()
+        let settings = SettingsWindowCoordinator(presentation: presentation)
+        let owner = states[17]
+        let editor = try XCTUnwrap(settings.route(windowState: states[0], selectedTab: .agentPermissions))
+        var focuses = 0
+        XCTAssertTrue(presentation.claimSetup(
+            windowID: owner.windowID, pending: true, visible: true, empty: true, intent: .empty,
+            busy: false, chooserDue: false, focus: { focuses += 1 }
+        ))
+        settings.closeStandaloneWizard()
+        let model = try XCTUnwrap(presentation.setup?.model)
+        XCTAssertEqual(model.selectedTab, .setupWizard)
+        let pages = SettingsView.sidebarSectionOrder.flatMap { SettingsView.tabs(in: $0) }
+        XCTAssertEqual(pages.count, 19)
+        for page in pages {
+            XCTAssertNil(settings.route(windowState: owner, selectedTab: page))
+            XCTAssertEqual(model.selectedTab, page)
+        }
+        editor.model.select(.setupWizard)
+        XCTAssertEqual(editor.model.selectedTab, .agentPermissions)
+        XCTAssertEqual(model.selectedTab, .setupWizard)
+        XCTAssertEqual(focuses, pages.count + 1)
+        XCTAssertNil(settings.route(windowState: states[1], selectedTab: .manageWorkspaces, hasAttachedSheet: true))
+        XCTAssertEqual(editor.model.selectedTab, .agentPermissions, "Do not replace the editor under its sheet")
+        let beforeRequests = focuses
+        for state in states {
+            let note = Notification(name: .showAgentPermissionsSettingsTab, userInfo: ["windowID": state.windowID])
+            let request = try XCTUnwrap(SettingsWindowCoordinator.pageRequest(from: note, windows: windows))
+            let root = settings.route(windowState: request.windowState, selectedTab: request.page)
+            if state === owner {
+                XCTAssertNil(root)
+                XCTAssertEqual(model.selectedTab, .agentPermissions)
+            } else {
+                XCTAssertTrue(root?.windowState === state)
+                XCTAssertTrue(root?.model === editor.model)
+                XCTAssertNil(root?.firstLaunch)
+                XCTAssertEqual(model.selectedTab, .setupWizard)
+            }
+            XCTAssertNil(settings.route(windowState: state, selectedTab: .setupWizard))
+            XCTAssertEqual(presentation.setupWindowID, owner.windowID)
+        }
+        XCTAssertEqual(focuses - beforeRequests, states.count + 1, "Every wizard request and only the owner's permissions request")
+        for name in [Notification.Name.showCLIProvidersTab, .showAPISettingsTab, .showAgentsMapSettingsTab, .showAgentModeSettingsTab] {
+            let request = try XCTUnwrap(SettingsWindowCoordinator.pageRequest(from: Notification(name: name, object: owner), windows: windows))
+            XCTAssertNil(settings.route(windowState: request.windowState, selectedTab: request.page))
+            XCTAssertEqual(model.selectedTab, request.page)
+        }
+        XCTAssertEqual(model.selectedTab, .setupWizard)
+        model.selectedTab = .agentPermissions
+        XCTAssertNil(settings.route(windowState: states[1])) // Settings menu and shortcut
+        XCTAssertEqual(model.selectedTab, .setupWizard)
+        let before = focuses
+        let finished = try await presentation.finish(windowID: owner.windowID) {
+            XCTAssertNil(settings.route(windowState: owner, selectedTab: .cliProviders))
+            XCTAssertEqual(model.selectedTab, .setupWizard)
+            XCTAssertEqual(focuses, before)
+            return false
+        }
+        XCTAssertFalse(finished)
+        XCTAssertTrue(presentation.setup?.model === model)
+        presentation.releaseSetup(windowID: owner.windowID)
+        let normal = try XCTUnwrap(settings.route(windowState: states[3]))
+        XCTAssertTrue(normal.windowState === states[3])
+        XCTAssertFalse(normal.model === model)
+        XCTAssertNil(normal.firstLaunch)
+        normal.model.select(.setupWizard)
+        XCTAssertEqual(normal.model.selectedTab, .setupWizard)
+        XCTAssertTrue(presentation.claimSetup(windowID: owner.windowID, pending: true, visible: true, empty: true, intent: .empty, busy: false, chooserDue: false))
+        settings.closeStandaloneWizard()
+        XCTAssertNil(settings.route(windowState: states[3], selectedTab: .agentMode))
+        presentation.releaseSetup(windowID: owner.windowID)
+        let reopened = try XCTUnwrap(settings.route(windowState: owner))
+        XCTAssertFalse(reopened.model === normal.model, "An existing standalone wizard must be retired at claim")
+    }
+    #endif
+
     func testEmbeddedSetupHasNoLaunchActionsAndProviderNavigationKeepsCurrentWorkspace() async throws {
         let windows = manager()
         let target = try agentDetailScene(in: windows)
@@ -1040,13 +1144,13 @@ final class MainWindowSceneHostTests: XCTestCase {
         let pending = MinibrainProfileBootstrap.pendingSetupTransaction
         let owner = AgentOnboardingPresentationCoordinator.shared.setupWindowID
         var visited: [SettingsTab] = []
-        let page = AgentSetupView(apiSettingsVM: state.apiSettingsViewModel, mcpServer: state.mcpServer, windowID: state.windowID) {
+        let page = AgentSetupView(apiSettingsVM: state.apiSettingsViewModel, openProject: { XCTFail("Unexpected picker") }) {
             visited.append($0)
         }
         XCTAssertNil(page.firstLaunch)
         page.onNavigate(.cliProviders)
-        page.onNavigate(.apiGeneral)
-        XCTAssertEqual(visited, [.cliProviders, .apiGeneral])
+        page.onNavigate(.agentsMap)
+        XCTAssertEqual(visited, [.cliProviders, .agentsMap])
         XCTAssertEqual(state.workspaceManager.activeWorkspaceID, workspace.id)
         XCTAssertEqual(MinibrainProfileBootstrap.pendingSetupTransaction, pending)
         XCTAssertEqual(AgentOnboardingPresentationCoordinator.shared.setupWindowID, owner)
