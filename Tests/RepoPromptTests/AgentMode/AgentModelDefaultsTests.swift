@@ -597,6 +597,28 @@ final class AgentModelDefaultsTests: XCTestCase {
         XCTAssertEqual(store.globalAgentModelsProfile().modelGuidance, "Other window")
     }
 
+    func testSetupDeferralOnlyBlocksSharedPickerUntilValidationCompletes() throws {
+        let fixture = try makeFixture()
+        let api = fixture.apiSettings
+        defer { api.prepareForWindowClose() }
+        api.isClaudeCodeConnected = true
+        let editor = AgentModelsSettingsViewModel(apiSettingsVM: api, settingsStore: fixture.store)
+        let before = editor.editTarget
+        let rows = AgentOnboardingGate.$testSetupPending.withValue({ true }) { editor.rolePickers }
+        let shared = try XCTUnwrap(rows.first { $0.role == .explore })
+        XCTAssertEqual(shared.title, "Finish Setup first")
+        XCTAssertTrue(editor.roleModelMenuItems(for: shared, windowID: -1).isEmpty)
+        XCTAssertEqual(rows.filter { $0.state == .ready }.map(\.role), [.pair, .engineer, .design])
+        XCTAssertNil(api.contextBuilderProviderValidationTask)
+
+        let checking = try AgentOnboardingGate.$testSetupPending.withValue({ false }) { try sharedRow(editor) }
+        XCTAssertEqual(checking.state, .checking)
+        XCTAssertEqual(checking.title, "Checking agents…")
+        api.test_completeContextBuilderProviderValidation(verifiedProviders: [.claudeCode])
+        XCTAssertEqual(try sharedRow(editor).state, .ready)
+        XCTAssertEqual(editor.editTarget, before)
+    }
+
     func testSharedPickerChecksBothOperationsWithoutSavingRecommendationsOrFallbacks() throws {
         let fixture = try makeFixture()
         let api = fixture.apiSettings, store = fixture.store
@@ -606,7 +628,6 @@ final class AgentModelDefaultsTests: XCTestCase {
         let before = store.globalDefaults.didUserSetDiscoverAgentDefaults
         let editor = AgentModelsSettingsViewModel(apiSettingsVM: api, settingsStore: store)
         XCTAssertEqual(editor.rolePickers.map(\.role), [.pair, .engineer, .design, .explore])
-        XCTAssertEqual(try sharedRow(editor).state, .checking)
         api.test_completeContextBuilderProviderValidation(verifiedProviders: [])
         XCTAssertEqual(try sharedRow(editor).state, .unavailable)
         api.applyCLIAvailability(standalone: true, runtime: true, devin: false)

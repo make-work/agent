@@ -65,6 +65,46 @@ final class AgentModelsSettingsViewModelStaleEditTests: XCTestCase {
         )
     }
 
+    func testDelayedOracleAndChatDestinationsCannotFollowScopeChanges() throws {
+        let fixture = try makeFixture()
+        defer { fixture.apiSettings.prepareForWindowClose() }
+        let store = fixture.store, id = UUID()
+        let original = AIModel.gpt54Pro.rawValue
+        let replacement = AIModel.claude4Sonnet.rawValue
+        let profile = AgentModelsSettingsProfile(
+            planningModelRaw: original, additionalOracleModelRaws: [original], preferredComposeModelRaw: original
+        )
+        store.setGlobalAgentModelsProfile(profile, contextBuilderWriteIntent: .preserveExistingOwnership)
+        let editor = makeViewModel(fixture: fixture, workspaceID: id)
+        func destinations() -> [ModelDestination] {
+            [editor.oracleModelDestination, editor.additionalOracleModelDestination(at: 0), editor.builtinChatModelDestination]
+        }
+
+        let globalMenus = destinations()
+        editor.setInheritanceMode(.useWorkspaceOverrides, target: editor.editTarget)
+        XCTAssertEqual(editor.editingScope, .workspace(id))
+        for menu in globalMenus { menu.apply(replacement) }
+        XCTAssertEqual(store.workspaceAgentModelsProfile(for: id), profile)
+        XCTAssertEqual(store.globalAgentModelsProfile(), profile)
+
+        // An external switch hasn't reached the editor. The first rejection refreshes it;
+        // the remaining callbacks must still honor their original workspace target.
+        let localMenus = destinations()
+        store.setWorkspaceAgentModelsInheritanceMode(workspaceID: id, mode: .useGlobalSettings)
+        for menu in localMenus { menu.apply(replacement) }
+        XCTAssertEqual(editor.editingScope, .global)
+        XCTAssertEqual(store.globalAgentModelsProfile(), profile)
+        XCTAssertEqual(store.workspaceAgentModelsProfile(for: id), profile)
+
+        editor.oracleModelDestination.apply(replacement)
+        editor.additionalOracleModelDestination(at: 0).apply(replacement)
+        editor.builtinChatModelDestination.apply(replacement)
+        XCTAssertEqual(store.globalAgentModelsProfile(), AgentModelsSettingsProfile(
+            planningModelRaw: replacement, additionalOracleModelRaws: [replacement], preferredComposeModelRaw: replacement
+        ))
+        XCTAssertEqual(store.workspaceAgentModelsProfile(for: id), profile)
+    }
+
     /// An index bounds-checked against the cached roster must never reach a shorter live roster.
     /// This trapped at runtime before the fix.
     func testStaleOracleIndexDoesNotTrapOrWrite() throws {

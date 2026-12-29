@@ -328,28 +328,28 @@ final class AgentModelsSettingsViewModel: ObservableObject {
 
     // MARK: - Destinations
 
+    // A tracked menu can outlive its scope. Check its original target before the setter
+    // compares the cache with the live store; reloading first would redirect the pick.
+
     /// Destination for the Oracle model. Writes `planningModel` and, when the
     /// sync toggle is on, mirrors to `preferredComposeModel` in the selected
     /// global/workspace Agent Models profile.
     var oracleModelDestination: ModelDestination {
-        let expectedScope = editingScope
+        let target = editTarget
         return ModelDestination(
             id: "agentModels.oracle",
             getter: { [weak self] in
                 self?.profileSnapshot.planningModelRaw ?? ""
             },
             applier: { [weak self] rawValue in
-                guard let self else { return }
-                reloadScopedState()
-                guard !rawValue.hasPrefix("cursor_custom_") || editingScope == expectedScope else { return }
+                guard let self, editTarget == target else { return }
                 setOracleModel(raw: rawValue)
             }
         )
     }
 
     func additionalOracleModelDestination(at index: Int) -> ModelDestination {
-        let expectedScope = editingScope
-        let expectedRaw = additionalOracleModelRaws.indices.contains(index) ? additionalOracleModelRaws[index] : nil
+        let target = editTarget
         return ModelDestination(
             id: "agentModels.oracle.additional.\(index)",
             getter: { [weak self] in
@@ -357,11 +357,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
                 return additionalOracleModelRaws[index]
             },
             applier: { [weak self] rawValue in
-                guard let self else { return }
-                reloadScopedState()
-                if rawValue.hasPrefix("cursor_custom_") {
-                    guard editingScope == expectedScope, additionalOracleModelRaws.indices.contains(index), additionalOracleModelRaws[index] == expectedRaw else { return }
-                }
+                guard let self, editTarget == target else { return }
                 setAdditionalOracleModel(raw: rawValue, at: index)
             }
         )
@@ -371,16 +367,14 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     /// and, when the sync toggle is on, mirrors to `planningModel` in the
     /// selected global/workspace Agent Models profile.
     var builtinChatModelDestination: ModelDestination {
-        let expectedScope = editingScope
+        let target = editTarget
         return ModelDestination(
             id: "agentModels.builtinChat",
             getter: { [weak self] in
                 self?.profileSnapshot.preferredComposeModelRaw ?? ""
             },
             applier: { [weak self] rawValue in
-                guard let self else { return }
-                reloadScopedState()
-                guard !rawValue.hasPrefix("cursor_custom_") || editingScope == expectedScope else { return }
+                guard let self, editTarget == target else { return }
                 setBuiltinChatModel(raw: rawValue)
             }
         )
@@ -480,7 +474,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
 
     struct RolePicker {
         enum State: Equatable {
-            case checking, unavailable, noCommonModel, ready
+            case setupRequired, checking, unavailable, noCommonModel, ready
         }
 
         let role: AgentTaskLabelKind
@@ -507,6 +501,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
 
         var title: String {
             switch state {
+            case .setupRequired: "Finish Setup first"
             case .checking: "Checking agents…"
             case .unavailable: "None available"
             case .noCommonModel: "No shared model"
@@ -568,7 +563,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
             let hasOverride = target.profile.mcpAgentRoleOverrides?[role.rawValue] != nil
             let state: RolePicker.State
             if shared && !apiSettingsVM.isContextBuilderProviderValidationComplete {
-                state = .checking
+                state = AgentOnboardingGate.isSetupPending ? .setupRequired : .checking
             } else if !hasAgents {
                 state = .unavailable
             } else if shared, let catalog = sharedCatalog {
