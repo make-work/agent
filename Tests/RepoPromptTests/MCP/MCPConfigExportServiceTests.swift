@@ -223,11 +223,18 @@ final class MCPConfigExportServiceTests: XCTestCase {
     }
 }
 
+/// Pin the rollback reader's stored key independently of the current app's identity.
+private let build86OverseerKey = "b15.agentMode.delegation.autoApproveAllRequests"
+
 /// What a Minibrain launch checks, and what it leaves alone.
 final class MinibrainAppIsolationTests: XCTestCase {
     /// Preference domains are shared with the apps installed on this Mac, so nothing here writes one.
     private final class MemoryDefaults: UserDefaults, @unchecked Sendable {
-        var values: [String: Any]
+        private(set) var mutations = 0
+        private(set) var flushed: [String: Any]?
+        var values: [String: Any] {
+            didSet { mutations += 1 }
+        }
 
         init(_ values: [String: Any]) {
             self.values = values
@@ -236,7 +243,13 @@ final class MinibrainAppIsolationTests: XCTestCase {
 
         var canFlush = true
         override func synchronize() -> Bool {
-            canFlush
+            guard canFlush else { return false }
+            flushed = values
+            return true
+        }
+
+        override func set(_ value: Bool, forKey defaultName: String) {
+            values[defaultName] = value
         }
 
         override func object(forKey defaultName: String) -> Any? {
@@ -323,6 +336,7 @@ final class MinibrainAppIsolationTests: XCTestCase {
         guard case let .opened(lease) = result else { return XCTFail("No CE data should need no decision") }
         lease.release()
         XCTAssertEqual(checks, 2)
+        XCTAssertEqual(defaults.flushed?[build86OverseerKey] as? Bool, false)
 
         func restart() throws -> MinibrainProfileReceipt {
             let receipt = try MinibrainProfileReceipt.requireReady(in: release.applicationSupportRoot, domain: release.preferencesDomain)
@@ -364,6 +378,8 @@ final class MinibrainAppIsolationTests: XCTestCase {
                 }
                 guard case .offerSetup = result else { return XCTFail("Expected the one-time import decision") }
                 XCTAssertEqual(checks, stop)
+                XCTAssertEqual(defaults.mutations, 0)
+                XCTAssertNil(defaults.flushed)
                 XCTAssertEqual(defaults.values[key] as? Bool, true)
                 XCTAssertFalse(FileManager.default.fileExists(atPath: release.applicationSupportRoot.path))
                 // The import controller needs exclusive access as soon as the user chooses Copy.
@@ -406,12 +422,18 @@ final class MinibrainAppIsolationTests: XCTestCase {
         guard case .opened = try startFresh() else { return XCTFail("Explicit Start Fresh must open the profile") }
         let admitted = try MinibrainProfileReceipt.requireReady(in: release.applicationSupportRoot, domain: release.preferencesDomain)
         XCTAssertEqual(admitted.setupPending, true)
+        XCTAssertEqual(defaults.flushed?[build86OverseerKey] as? Bool, false)
         XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: source.path), "missing")
     }
 
     func testLegacyFreshProfileWithoutSeenPreferenceAndDebugAdmissionSkipTheImportCheck() throws {
         let defaults = MemoryDefaults([:])
         let legacy = MinibrainProfileReceipt(kind: .fresh, domain: release.preferencesDomain, phase: .ready)
+        // A returning profile disappearing between lookup and exclusive admission is not consent.
+        XCTAssertThrowsError(try MinibrainProfileBootstrap.admit(legacy, locations: release, defaults: defaults)) {
+            XCTAssertEqual($0 as? MinibrainProfileReceipt.Failure, .missing(release.applicationSupportRoot.path))
+        }
+        XCTAssertEqual(defaults.mutations, 0)
         try FileManager.default.createDirectory(at: release.applicationSupportRoot, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         try legacy.create(in: release.applicationSupportRoot)
         let debug = AppProfileLocations(identity: .minibrainAgent(.debug), homeDirectory: release.homeDirectory)
@@ -421,6 +443,7 @@ final class MinibrainAppIsolationTests: XCTestCase {
                 XCTFail("Only a missing release profile checks CE")
                 return true
             }) else { return XCTFail("Expected admission") }
+            XCTAssertEqual(defaults.values[build86OverseerKey] as? Bool, receipt == nil ? false : nil)
         }
         let reopened = try MinibrainProfileReceipt.requireReady(in: release.applicationSupportRoot, domain: release.preferencesDomain)
         XCTAssertEqual(reopened.transactionID, legacy.transactionID)
@@ -435,7 +458,7 @@ final class MinibrainAppIsolationTests: XCTestCase {
         let kept: [String: Any] = ["appearance": "dark", "agentModeAutoEditEnabled": true, "GlobalCustomStorageURL": "/Volumes/Work"]
         let defaults = MemoryDefaults(kept.merging(["b15.agentModeAutoEditEnabled": true, "b15.mcp.alwaysAllowedClients": ["x"]]) { $1 })
         _ = try MinibrainProfileBootstrap.open(locations: release, defaults: defaults)
-        XCTAssertEqual(defaults.values as NSDictionary, kept as NSDictionary)
+        XCTAssertEqual(defaults.values as NSDictionary, kept.merging([build86OverseerKey: false]) { $1 } as NSDictionary)
 
         defaults.values["b15.agentModeAutoEditEnabled"] = true
         _ = try MinibrainProfileBootstrap.open(locations: release, defaults: defaults)
@@ -445,8 +468,8 @@ final class MinibrainAppIsolationTests: XCTestCase {
     func testOnlyNewFreshReceiptsRequireOverseerOptInEvenAfterInterruptedPublication() throws {
         let identity = release.identity
         let plain = "agentMode.delegation.autoApproveAllRequests"
-        let key = identity.authorityPreferenceKey(plain)
-        let defaults = MemoryDefaults([key: true, plain: true])
+        let key = build86OverseerKey
+        var defaults = MemoryDefaults([key: true, plain: true])
         func enabled(_ receipt: MinibrainProfileReceipt) -> Bool {
             OverseerGlobalAutoApprove.choice(
                 in: defaults, identity: identity, fallback: OverseerGlobalAutoApprove.fallback(for: receipt, identity: identity)
@@ -456,29 +479,90 @@ final class MinibrainAppIsolationTests: XCTestCase {
         defaults.canFlush = false
         XCTAssertThrowsError(try MinibrainProfileBootstrap.open(locations: release, defaults: defaults))
         XCTAssertNil(try MinibrainProfileReceipt.load(from: release.applicationSupportRoot, domain: release.preferencesDomain))
-        defaults.canFlush = true
+        XCTAssertNil(defaults.flushed)
+        // Retry from the orphaned opt-in, not from any unflushed in-process changes.
+        defaults = MemoryDefaults([key: true, plain: true])
         _ = try MinibrainProfileBootstrap.open(locations: release, defaults: defaults)
-        // Restart immediately after the rename, before any in-process launch default could be installed.
-        for stored in [nil, true, false, nil] as [Bool?] {
+        // Restart from only the synchronized domain. Build 86 does not consult the receipt flag.
+        defaults = try MemoryDefaults(XCTUnwrap(defaults.flushed))
+        XCTAssertEqual(defaults.values[plain] as? Bool, true)
+        XCTAssertEqual(defaults.values[key] as? Bool, false)
+        XCTAssertFalse(identity.authorityChoice(plain, in: defaults, default: true))
+        for stored in [false, true, nil] as [Bool?] {
             defaults.values[key] = stored
+            let before = defaults.mutations
             _ = try MinibrainProfileBootstrap.open(locations: release, defaults: defaults)
             let receipt = try MinibrainProfileReceipt.requireReady(in: release.applicationSupportRoot, domain: release.preferencesDomain)
             XCTAssertEqual(enabled(receipt), stored ?? false)
-            XCTAssertEqual(defaults.values[key] as? Bool, stored)
+            XCTAssertEqual(identity.authorityChoice(plain, in: defaults, default: true), stored ?? true)
+            XCTAssertEqual(defaults.mutations, before)
+            XCTAssertNil(defaults.flushed)
         }
+    }
 
-        for kind in [MinibrainProfileReceipt.Kind.fresh, .imported] {
-            let old = MinibrainProfileReceipt(kind: kind, domain: release.preferencesDomain, phase: .ready)
-            let receipt = try JSONDecoder().decode(MinibrainProfileReceipt.self, from: JSONEncoder().encode(old))
-            defaults.values = [:]
-            XCTAssertTrue(enabled(receipt), "Old unset and imported unset both retain full access")
-            defaults.values[plain] = false
-            XCTAssertFalse(enabled(receipt), "A legacy opt-out remains effective")
-            for value in [true, false] {
-                defaults.values[key] = value
-                XCTAssertEqual(enabled(receipt), value)
-            }
+    func testImportAfterInterruptedFreshStartClearsSeedWithoutReseeding() throws {
+        // Crash after flushing but before publishFresh. The user chooses Copy on retry.
+        let defaults = MemoryDefaults([build86OverseerKey: false])
+        try MinibrainProfileBootstrap.clearOrphanedPreferences(locations: release, defaults: defaults, discardsOrphanedStorage: true)
+        XCTAssertNil(defaults.values[build86OverseerKey])
+        let pending = MinibrainProfileReceipt(
+            kind: .imported, domain: release.preferencesDomain, phase: .pendingPreferences, pendingPreferences: [:], chooserPending: true
+        )
+        let before = defaults.mutations
+        guard case .finishPreferences = try MinibrainProfileBootstrap.admit(pending, locations: release, defaults: defaults) else {
+            return XCTFail("An unfinished import must not create a fresh profile")
         }
+        XCTAssertEqual(defaults.mutations, before)
+        XCTAssertNil(defaults.flushed)
+    }
+
+    func testExistingAndImportedReceiptsNeverSeedOverseerChoice() throws {
+        for kind in [MinibrainProfileReceipt.Kind.fresh, .imported] {
+            let locations = AppProfileLocations(identity: release.identity, homeDirectory: sandbox.appendingPathComponent(kind.rawValue))
+            let root = locations.applicationSupportRoot
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try MinibrainProfileReceipt(kind: kind, domain: locations.preferencesDomain, phase: .ready).create(in: root)
+            let receipt = try MinibrainProfileReceipt.requireReady(in: root, domain: locations.preferencesDomain)
+            let fallback = OverseerGlobalAutoApprove.fallback(for: receipt, identity: locations.identity)
+            for value in [nil, true, false] as [Bool?] {
+                let defaults = MemoryDefaults([:])
+                defaults.values[build86OverseerKey] = value
+                let before = defaults.mutations
+                _ = try MinibrainProfileBootstrap.admit(receipt, locations: locations, defaults: defaults)
+                let choice = OverseerGlobalAutoApprove.choice(in: defaults, identity: locations.identity, fallback: fallback)
+                XCTAssertEqual(choice.stored, value)
+                XCTAssertEqual(choice.enabled, value ?? true)
+                XCTAssertEqual(defaults.mutations, before)
+                XCTAssertNil(defaults.flushed)
+            }
+            let legacy = MemoryDefaults(["agentMode.delegation.autoApproveAllRequests": false])
+            XCTAssertFalse(OverseerGlobalAutoApprove.choice(in: legacy, identity: locations.identity, fallback: fallback).enabled)
+        }
+    }
+
+    @MainActor func testFreshOverseerApplySurvivesReopenAndUndoRestoresBuild86Off() async throws {
+        let defaults = MemoryDefaults([:])
+        let identity = release.identity
+        _ = try MinibrainProfileBootstrap.open(locations: release, defaults: defaults)
+        let receipt = try MinibrainProfileReceipt.requireReady(in: release.applicationSupportRoot, domain: release.preferencesDomain)
+        let fallback = OverseerGlobalAutoApprove.fallback(for: receipt, identity: identity)
+        let review = AgentFullAccessReview(
+            store: AgentPermissionSecureStore(secureStrings: FakeSecurePlainStringStore(), notificationCenter: NotificationCenter()),
+            choice: { OverseerGlobalAutoApprove.choice(in: defaults, identity: identity, fallback: fallback) },
+            write: { defaults.values[build86OverseerKey] = $0 }
+        )
+        let preview = await review.preview(.none)
+        let plan = try XCTUnwrap(preview)
+        XCTAssertEqual(plan.overseer.stored, false)
+        await review.apply(plan, excluding: ["Subagents"], availability: { .none })
+        XCTAssertEqual(defaults.values[build86OverseerKey] as? Bool, true)
+        // A ready receipt wins even if the initial lookup missed it. Setup completion is not creation.
+        _ = try MinibrainProfileBootstrap.admit(nil, locations: release, defaults: defaults, startsFresh: true)
+        XCTAssertTrue(try MinibrainProfileBootstrap.acknowledgeSetup(of: receipt.transactionID, locations: release))
+        XCTAssertEqual(defaults.values[build86OverseerKey] as? Bool, true)
+        await review.undo()
+        XCTAssertEqual(defaults.values[build86OverseerKey] as? Bool, false)
+        XCTAssertFalse(identity.authorityChoice("agentMode.delegation.autoApproveAllRequests", in: defaults, default: true))
     }
 
     func testLostProfileWithACustomFolderStopsUntilTheUserDecides() throws {
@@ -492,10 +576,12 @@ final class MinibrainAppIsolationTests: XCTestCase {
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: release.applicationSupportRoot.path))
         XCTAssertNotNil(defaults.values["MinibrainCustomStorageURL"])
+        XCTAssertEqual(defaults.mutations, 0)
         guard case .opened = try MinibrainProfileBootstrap.admit(nil, locations: release, defaults: defaults, discardsOrphanedStorage: true) else {
             return XCTFail("Recovery should admit the fresh profile when CE is absent")
         }
         XCTAssertNil(defaults.values["MinibrainCustomStorageURL"])
+        XCTAssertEqual(defaults.flushed?[build86OverseerKey] as? Bool, false)
     }
 
     func testDisconnectedCustomFolderBlocksLaunchAndKeepsTheSelection() throws {
@@ -555,7 +641,7 @@ final class MinibrainAppIsolationTests: XCTestCase {
         let before = try FileManager.default.subpathsOfDirectory(atPath: unplugged.path)
         try MinibrainProfileBootstrap.useDefaultStorage(insteadOf: folder.path, locations: release, defaults: defaults)
         _ = try MinibrainProfileBootstrap.open(locations: release, defaults: defaults)
-        XCTAssertEqual(defaults.values as NSDictionary, ["appearance": "dark"])
+        XCTAssertEqual(defaults.values as NSDictionary, ["appearance": "dark", build86OverseerKey: false])
         XCTAssertEqual(try MinibrainProfileReceipt.requireReady(in: release.applicationSupportRoot, domain: release.preferencesDomain), profile)
         XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: unplugged.path), before)
         XCTAssertFalse(FileManager.default.fileExists(atPath: parent.path))

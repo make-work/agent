@@ -7,10 +7,16 @@ import RepoPromptShared
 /// Storage only: the stored value is the production input of `DelegationScopeRuntime`'s
 /// `isGlobalAutoApproveEnabled`. What "on" permits is decided solely by `OverseerAuthorizationEngine`;
 /// no admission or authorization code reads this setting directly. Only human settings controls
-/// write it; MCP `app_settings` cannot turn it on.
+/// can turn it on; MCP `app_settings` cannot.
 enum OverseerGlobalAutoApprove {
     private static let key = "agentMode.delegation.autoApproveAllRequests"
     static let defaultsKey = MCPFilesystemIdentity.current.authorityPreferenceKey(key)
+
+    /// Build 86 ignores the receipt opt-in flag and treats an absent Minibrain choice as full access.
+    static func seedFreshProfile(in defaults: UserDefaults, identity: MCPFilesystemIdentity) {
+        guard identity.product == .minibrainAgent else { return }
+        defaults.set(false, forKey: identity.authorityPreferenceKey(key))
+    }
 
     /// Set once before stores open. No receipt I/O per window, session or authorization check.
     private static let profileDefault = OSAllocatedUnfairLock(initialState: false)
