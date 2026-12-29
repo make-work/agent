@@ -6423,7 +6423,13 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             let directory = try makeDirectory()
             let script = try AgentSessionLinkACPServerScript.write(to: directory)
             let provider = AgentSessionLinkCapturingACPProvider(providerID: .openCode, commandPath: script.path)
-            let fixture = try await makeFixture(directory: directory, provider: provider)
+            let fixture = try await makeFixture(directory: directory, acpFactory: { requested, _ in
+                guard requested == .openCode else {
+                    XCTFail("Expected OpenCode at launch, got \(requested)")
+                    return nil
+                }
+                return provider
+            })
             let token = try await fixture.connectToken()
 
             // Unloaded workspace fails closed with workspace_not_active.
@@ -6435,10 +6441,16 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
             XCTAssertEqual(unloadedReason.code, .workspaceNotActive)
 
-            let window = try await openWindow(fixture)
-            window.apiSettingsViewModel.isOpenCodeConnected = true
-            window.agentModeViewModel.selectedAgent = .openCode
-            window.agentModeViewModel.selectedModelRaw = window.agentModeViewModel.defaultModelRaw(for: .openCode)
+            // Create reads the visible picker. Restore its bound source instead of changing providers mid-load.
+            let window = try await openIdleSession(fixture)
+            try await window.apiSettingsViewModel.awaitInitialCLIAvailability()
+            let model = window.agentModeViewModel
+            try await model.applySessionToBindingsAsync(fixture.liveSession())
+            XCTAssertEqual(model.currentTabID, fixture.tabID)
+            XCTAssertTrue(window.apiSettingsViewModel.agentAvailabilitySnapshot.openCodeAvailable)
+            guard model.selectedAgent == .openCode else {
+                return XCTFail("Expected OpenCode in the source picker, got \(model.selectedAgent)")
+            }
             let tabsBefore = window.workspaceManager.activeWorkspace?.composeTabs.count ?? 0
 
             let createID = UUID()
@@ -6446,7 +6458,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             let created = try await createStartingProvider(
                 .request(createReq, bearerToken: token),
                 in: fixture,
-                host: window.agentModeViewModel.runtimeHost
+                host: model.runtimeHost
             )
             guard case .receipt(createID, .sent, true, true, true, let itemID?, let newTarget?, nil) = created else {
                 return XCTFail("Expected created session receipt, got \(created)")
@@ -6461,9 +6473,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             XCTAssertEqual(replayed, created)
             XCTAssertEqual(window.workspaceManager.activeWorkspace?.composeTabs.count, tabsBefore + 1)
 
-            let model = window.agentModeViewModel
             let (newSession, agentTask) = try await AgentSessionActor.run {
                 let newSession = try XCTUnwrap(model.test_sessions[newTarget.tabID])
+                XCTAssertEqual(newSession.selectedAgent, .openCode)
                 return (newSession, newSession.agentTask)
             }
             await agentTask?.value
@@ -7031,7 +7043,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
 
         private func makeFixture(
             directory provided: URL? = nil, provider: AgentSessionLinkCapturingACPProvider? = nil,
-            inBackgroundTab: Bool = false
+            acpFactory: AgentRunExecutionContracts.ACPProviderFactory? = nil, inBackgroundTab: Bool = false
         ) async throws -> Fixture {
             let directory = try provided ?? makeDirectory()
             let root = directory.appendingPathComponent("repo", isDirectory: true)
@@ -7056,7 +7068,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             )
             let providers = AgentRunProviderComposition(
                 headless: { _, _ in preconditionFailure("unused") },
-                acp: { _, _ in provider },
+                acp: acpFactory ?? { _, _ in provider },
                 controller: { try ACPAgentSessionController(provider: $0, runRequest: $1, allowsProviderProcessLaunchForTesting: true) }
             )
             let fixture = Fixture(
