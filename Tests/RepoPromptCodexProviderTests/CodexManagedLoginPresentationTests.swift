@@ -77,6 +77,71 @@ final class CodexManagedLoginPresentationTests: XCTestCase {
         }
     }
 
+    func testCancelledDeviceCodeRetryTimesOutWithoutReplacingStuckPresenter() async {
+        await checkStuckPresenter(switchToBrowser: false)
+    }
+
+    func testBrowserSwitchTimesOutWithoutReplacingStuckDeviceCodePresenter() async {
+        await checkStuckPresenter(switchToBrowser: true)
+    }
+
+    private func checkStuckPresenter(switchToBrowser: Bool) async {
+        let presented = expectation(description: "Device code presented")
+        let cancelled = expectation(description: "Server login cancelled")
+        let retired = expectation(description: "Original request retired")
+        let client = LoginClient { cancelled.fulfill() }
+        let service = CodexManagedAuthRecoveryService(
+            clientFactory: { client }, browserLoginValidationTimeout: 0, deviceCodeLoginValidationTimeout: 0,
+            retirementSleep: { _ in }
+        )
+        let gate = AsyncStream<Void>.makeStream()
+        let presentation = Task {
+            for await _ in gate.stream { break }
+        }
+        let owner = Task {
+            defer { retired.fulfill() }
+            let result = await service.startManagedChatgptDeviceCodeLogin { _, _ in
+                presented.fulfill()
+                await presentation.value
+            }
+            guard case .failed = result else { return XCTFail("Cancelled login published success") }
+        }
+        await fulfillment(of: [presented], timeout: 5)
+        if !switchToBrowser {
+            owner.cancel()
+            await fulfillment(of: [cancelled], timeout: 5)
+        }
+
+        let request: @Sendable () async -> CodexManagedChatgptLoginResult = {
+            if switchToBrowser { return await service.startManagedChatgptLogin { _ in } }
+            return await service.startManagedChatgptDeviceCodeLogin { _, initiator in XCTAssertTrue(initiator) }
+        }
+        let returned = expectation(description: "Requests returned before the old presenter was released")
+        let blocked = Task {
+            defer { returned.fulfill() }
+            // A second request catches a timeout that incorrectly freed the slot.
+            for _ in 0 ..< 2 {
+                guard case let .failed(message) = await request() else { return XCTFail("Overlapping login") }
+                XCTAssertTrue(message.contains("Try again"))
+            }
+        }
+        await fulfillment(of: switchToBrowser ? [cancelled, returned] : [returned], timeout: 5)
+        XCTAssertEqual(client.starts.withLock { $0 }, ["chatgptDeviceCode"])
+        blocked.cancel()
+        gate.continuation.finish()
+        await fulfillment(of: [retired], timeout: 5)
+
+        let retried = expectation(description: "Fresh login after retirement")
+        let retry = Task {
+            defer { retried.fulfill() }
+            guard case let .authenticated(account) = await request() else { return XCTFail("Retry did not authenticate") }
+            XCTAssertEqual(account.accountID, "fixture")
+        }
+        await fulfillment(of: [retried], timeout: 5)
+        retry.cancel()
+        XCTAssertEqual(client.starts.withLock { $0 }, ["chatgptDeviceCode", switchToBrowser ? "chatgpt" : "chatgptDeviceCode"])
+    }
+
     func testSuspendedDeviceCodeJoinerNeverRestartsLogin() async {
         enum Transition: CaseIterable { case completion, signOut, browser }
 
@@ -143,7 +208,7 @@ final class CodexManagedLoginPresentationTests: XCTestCase {
             let client = LoginClient { cancelled.fulfill() }
             let service = CodexManagedAuthRecoveryService(
                 clientFactory: { client }, browserLoginValidationTimeout: 0, deviceCodeLoginValidationTimeout: 0,
-                retirementSleep: { _ in }
+                cancelledWorkRetirementTimeout: signOut ? 0 : 5
             )
             // An independent UI task need not cooperate with cancellation of the login task.
             let gate = AsyncStream<Void>.makeStream()

@@ -471,16 +471,10 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
             }
             if Task.isCancelled { return .failed(message: "Codex sign-in was canceled.") }
             if let slot = inFlightLogin {
-                if slot.flow == flow {
-                    if slot.switchingMethod {
-                        return .failed(message: "A different Codex sign-in method was selected.")
-                    }
-                    if slot.task.isCancelled {
-                        // Explicit retry: retire the cancelled login before issuing a fresh code.
-                        _ = await slot.task.value
-                        if inFlightLogin?.id == slot.id { inFlightLogin = nil }
-                        continue
-                    }
+                if slot.flow == flow, slot.switchingMethod {
+                    return .failed(message: "A different Codex sign-in method was selected.")
+                }
+                if slot.flow == flow, !slot.task.isCancelled {
                     // The async presenter can outlive sign out or a browser replacement.
                     // Always join this exact attempt, including after a suspended presentation.
                     if let presenter {
@@ -496,9 +490,14 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
                     }
                     return result
                 }
-                inFlightLogin?.switchingMethod = true
-                slot.task.cancel()
-                _ = await slot.task.value
+                if slot.flow != flow {
+                    inFlightLogin?.switchingMethod = true
+                    slot.task.cancel()
+                }
+                // A presenter can ignore cancellation. Timeout ends this request, not ownership of the old login.
+                guard await Self.awaitCancelledWorkRetirement([slot.task], timeout: cancelledWorkRetirementTimeout, sleep: retirementSleep) else {
+                    return .failed(message: "The previous Codex sign-in is still closing. Try again shortly.")
+                }
                 if inFlightLogin?.id == slot.id {
                     inFlightLogin = nil
                 }
@@ -635,8 +634,8 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         }
     }
 
-    private static func awaitCancelledWorkRetirement(
-        _ tasks: [Task<Void, Never>],
+    private static func awaitCancelledWorkRetirement<Success: Sendable>(
+        _ tasks: [Task<Success, Never>],
         timeout: TimeInterval,
         sleep: @escaping @Sendable (TimeInterval) async throws -> Void
     ) async -> Bool {
@@ -644,7 +643,7 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         let signal = RetirementSignal()
         let retirementTask = Task {
             for task in tasks {
-                await task.value
+                _ = await task.value
             }
             await signal.resolve(true)
         }
