@@ -191,6 +191,9 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         let batch = WorkspaceRevealTrace()
         batch.mark(.delegate, fields: ["count": urls.count])
         let router = AppDeepLinkRouter.shared
+        if !urls.isEmpty, MinibrainProfileBootstrap.pendingSetupTransaction != nil {
+            AgentOnboardingPresentationCoordinator.shared.noteExplicitDestination()
+        }
         let revealed = router.receiveOpenURLs(urls, trace: batch)
         batch.mark(.taskScheduled)
         Task(priority: revealed == nil ? .userInitiated : nil) { @MainActor in
@@ -231,6 +234,9 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
               let itemID = SpotlightWindowItemID(rawValue: identifier)
         else {
             return false
+        }
+        if MinibrainProfileBootstrap.pendingSetupTransaction != nil {
+            AgentOnboardingPresentationCoordinator.shared.noteExplicitDestination()
         }
         router.receiveSpotlightItem(itemID)
         return true

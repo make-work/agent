@@ -220,15 +220,17 @@ extension AgentModeViewModel {
 
     /// Persist the last-used model for a given agent to UserDefaults.
     private static func persistModelForAgent(agentRaw: String, modelRaw: String) {
-        var dict = UserDefaults.standard.dictionary(forKey: lastUsedModelsByAgentKey) as? [String: String] ?? [:]
+        var dict = lastUsedModels()
         dict[agentRaw] = modelRaw
         UserDefaults.standard.set(dict, forKey: lastUsedModelsByAgentKey)
     }
 
-    /// Read the last-used model for a given agent from UserDefaults.
+    nonisolated static func lastUsedModels(defaults: UserDefaults = .standard) -> [String: String] {
+        defaults.dictionary(forKey: lastUsedModelsByAgentKey) as? [String: String] ?? [:]
+    }
+
     private static func lastUsedModelRaw(forAgentRaw agentRaw: String) -> String? {
-        let dict = UserDefaults.standard.dictionary(forKey: lastUsedModelsByAgentKey) as? [String: String]
-        return dict?[agentRaw]
+        lastUsedModels()[agentRaw]
     }
 
     func remoteDefaultSelection(
@@ -258,12 +260,12 @@ extension AgentModeViewModel {
     nonisolated static func freshComposerSelection(
         defaults: UserDefaults = .standard,
         availability: AgentModelCatalog.AvailabilityContext = .current,
-        codexDynamicModels: [CodexAppServerClient.RemoteModel]? = nil
+        codexDynamicModels: [CodexAppServerClient.RemoteModel]? = nil,
+        preferredAgent: AgentProviderKind? = nil
     ) -> AgentModelCatalog.NormalizedAgentSelection {
-        let agent = defaults.string(forKey: lastUsedAgentKey) ?? AgentProviderKind.claudeCode.rawValue
-        let models = defaults.dictionary(forKey: lastUsedModelsByAgentKey) as? [String: String]
+        let agent = preferredAgent?.rawValue ?? defaults.string(forKey: lastUsedAgentKey) ?? AgentProviderKind.claudeCode.rawValue
         return AgentModelCatalog.normalizeSelection(
-            agentRaw: agent, modelRaw: models?[agent], availability: availability,
+            agentRaw: agent, modelRaw: lastUsedModels(defaults: defaults)[agent], availability: availability,
             codexDynamicModels: codexDynamicModels, preserveUnavailableAgent: true
         )
     }

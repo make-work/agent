@@ -5,20 +5,34 @@
 //  Created by RepoPrompt on 2026-02-05.
 //
 
+import Combine
 import Foundation
+import RepoPromptShared
 
 // MARK: - Agent Onboarding Gate
 
-/// Determines whether the Agent Mode onboarding wizard should be presented.
-/// Shows only if the user has never seen it.
+/// CE keeps its tour preference. Agent's first-run authority is the admitted profile receipt.
+@MainActor
 enum AgentOnboardingGate {
-    static let hasSeenOnboardingKey = "agentOnboardingHasSeen"
+    nonisolated static let hasSeenOnboardingKey = "agentOnboardingHasSeen"
 
-    @MainActor static func shouldShow() -> Bool {
-        !UserDefaults.standard.bool(forKey: hasSeenOnboardingKey)
+    nonisolated static var usesAgentSetup: Bool {
+        MCPFilesystemIdentity.current.product == .minibrainAgent
     }
 
-    @MainActor static func markSeen() {
+    static func shouldShow() -> Bool {
+        if usesAgentSetup { return MinibrainProfileBootstrap.pendingSetupTransaction != nil }
+        return !UserDefaults.standard.bool(forKey: hasSeenOnboardingKey)
+    }
+
+    static func finishSetup() async throws -> Bool {
+        guard let transaction = MinibrainProfileBootstrap.pendingSetupTransaction else { return true }
+        guard try await MinibrainProfileBootstrap.acknowledgeSetup(of: transaction) else { return false }
+        WindowStatesManager.applyProAutoRestoreDefaultIfUnset()
+        return true
+    }
+
+    static func markSeen() {
         UserDefaults.standard.set(true, forKey: hasSeenOnboardingKey)
         WindowStatesManager.applyProAutoRestoreDefaultIfUnset()
     }
@@ -29,12 +43,44 @@ enum AgentOnboardingGate {
 /// In-memory coordinator that ensures only one window presents the onboarding
 /// per app launch. Prevents "open 2 windows → 2 onboarding sheets" problem.
 @MainActor
-final class AgentOnboardingPresentationCoordinator {
+final class AgentOnboardingPresentationCoordinator: ObservableObject {
     static let shared = AgentOnboardingPresentationCoordinator()
 
     private var presentedThisLaunch = false
 
-    private init() {}
+    // Unlike the CE tour, a first-window claim lasts only until that host closes or leaves Setup.
+    @Published private(set) var setupWindowID: Int?
+    @Published private(set) var isFinishing = false
+    private var hasExplicitDestination = false
+
+    func noteExplicitDestination() {
+        hasExplicitDestination = true
+    }
+
+    func claimSetup(
+        windowID: Int, pending: Bool, visible: Bool, empty: Bool, intent: MainWindowOpenIntent?,
+        busy: Bool, chooserDue: Bool, manual: Bool = false
+    ) -> Bool {
+        guard setupWindowID == nil, !isFinishing, visible, empty, !busy, !chooserDue else { return false }
+        if !manual {
+            guard pending, !hasExplicitDestination, intent == nil || intent == .empty else { return false }
+        }
+        setupWindowID = windowID
+        return true
+    }
+
+    func finish(windowID: Int, acknowledge: () async throws -> Bool) async throws -> Bool {
+        guard setupWindowID == windowID, !isFinishing else { return false }
+        isFinishing = true
+        defer { isFinishing = false }
+        let saved = try await acknowledge()
+        return saved && setupWindowID == windowID
+    }
+
+    func releaseSetup(windowID: Int) {
+        guard setupWindowID == windowID else { return }
+        setupWindowID = nil
+    }
 
     /// Attempts to claim the presentation slot. Returns `true` exactly once per launch.
     func claimPresentationSlot() -> Bool {

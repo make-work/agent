@@ -10,7 +10,8 @@ package final class OpenPanelService {
     package func pickFolder(
         title: String = "Choose a Folder",
         message: String? = nil,
-        startingDirectory: URL? = nil
+        startingDirectory: URL? = nil,
+        attachedTo window: NSWindow? = nil
     ) async -> URL? {
         guard !isPresenting else { return nil }
         isPresenting = true
@@ -26,7 +27,7 @@ package final class OpenPanelService {
         if let message { panel.message = message }
         if let startingDirectory { panel.directoryURL = startingDirectory }
 
-        let response = await present(panel, attachedTo: nil)
+        let response = await present(panel, attachedTo: window)
         return response == .OK ? panel.url : nil
     }
 

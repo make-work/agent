@@ -79,16 +79,7 @@ struct ContentRootShellView: View {
     @ViewBuilder
     private var routedContent: some View {
         if viewModel.rootRoute == .workspaceEntry {
-            WorkspaceEntryRootView(
-                workspaceManager: viewModel.workspaceManager,
-                windowID: viewModel.state.windowID,
-                tab: $viewModel.workspaceEntryTab,
-                onboardingViewModel: viewModel.onboardingViewModel,
-                onCreateOnboardingViewModelIfNeeded: { viewModel.ensureOnboardingViewModel() },
-                onContinueToMain: {
-                    viewModel.continueFromOnboarding()
-                }
-            )
+            WorkspaceEntryRootView(host: viewModel)
         } else {
             AgentModeView(
                 windowState: viewModel.state,

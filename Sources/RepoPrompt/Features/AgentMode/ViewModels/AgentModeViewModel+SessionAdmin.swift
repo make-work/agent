@@ -19,7 +19,6 @@ import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 import SwiftUI
 
-@MainActor
 extension AgentModeViewModel {
     /// Clear the chat transcript for the current tab
     func clearChat() {
@@ -892,17 +891,42 @@ extension AgentModeViewModel {
     /// Opening a composer is a presentation request. The first message owns the new
     /// Agent writer and its configured save.
     func openNewAgentComposer() async {
-        guard let promptManager, let workspaceManager else { return }
+        _ = await openNewAgentComposer(initialSelection: nil, admit: { true })
+    }
+
+    /// Setup may reuse an untouched matching foreground draft. It never retargets a draft,
+    /// changes the last-used provider, or falls back to creating a session.
+    func openNewAgentComposer(
+        initialSelection: AgentModelCatalog.NormalizedAgentSelection?, admit: @escaping @MainActor () -> Bool
+    ) async -> UUID? {
+        guard let promptManager, let workspaceManager else { return nil }
         let host = runtimeHost
         let workspaceID = workspaceManager.activeWorkspaceID
+        let originalTab = currentTabID
         func isCurrent() -> Bool {
             runtimeHost === host && workspaceManager.activeWorkspaceID == workspaceID && !isAwaitingWorkspaceAdoption
+                && (initialSelection == nil || (originalTab == currentTabID && !Task.isCancelled && admit()))
         }
         let activated = await host.w25HasWorkspaceActivation()
-        guard isCurrent() else { return }
+        guard isCurrent() else { return nil }
         guard activated, workspaceManager.activeWorkspace?.isEphemeral == false else {
-            _ = await createAndActivateSessionTab()
-            return
+            guard initialSelection == nil else { return nil }
+            return await createAndActivateSessionTab()
+        }
+        // A retry after failed folder validation or focus can find the tab we just created.
+        // Refresh on the runtime actor so pending text and attachment operations are drained first.
+        if let initialSelection, let originalTab, isUnsentForegroundDraft(tabID: originalTab) {
+            let snapshot = await host.w25RefreshTabSnapshot(for: originalTab)
+            guard isCurrent() else { return nil }
+            if let snapshot, let draft = sessions[originalTab], ObjectIdentifier(draft) == snapshot.sessionObjectID,
+               snapshot.isUnsentForegroundComposer, snapshot.isUntouchedForNewSessionSwallow, !hasLinkedAgentSession(for: originalTab),
+               snapshot.draftText.isEmpty, !snapshot.hasDraftIntake, !snapshot.isComposerSubmissionInFlight,
+               snapshot.worktreeBindings.isEmpty, !snapshot.bindingTransitionInProgress, !snapshot.hasPendingHandoffProviderSwitch,
+               let composer = snapshot.composerSessionSnapshot, !composer.hasSelectedWorkflow, composer.queuedMessages.isEmpty,
+               composer.runState == .idle, composer.selectedAgent == initialSelection.agent, composer.selectedModelRaw == initialSelection.modelRaw
+            {
+                return originalTab
+            }
         }
         // Saved text can return after a force-quit only to a tab that is on disk.
         guard case let .created(tab) = await promptManager.createBlankComposeTab(
@@ -911,7 +935,7 @@ extension AgentModeViewModel {
                 #if DEBUG
                     test_beforeNewComposerDraft?(tab.id)
                 #endif
-                let draft = await makeSession(for: tab.id)
+                let draft = await makeSession(for: tab.id, initialSelection: initialSelection)
                 defer {
                     if sessions[tab.id] !== draft { w25_tabIDBySessionObjectID[ObjectIdentifier(draft)] = nil }
                 }
@@ -925,8 +949,20 @@ extension AgentModeViewModel {
                 }
                 return true
             }
-        ), currentTabID == tab.id else { return }
-        promptManager.requestUserComposerActivation(tabID: tab.id)
+        ), currentTabID == tab.id else { return nil }
+        if let initialSelection {
+            guard runtimeHost === host, admit(), let draft = sessions[tab.id] else { return nil }
+            await applySessionToBindingsAsync(draft)
+            guard !Task.isCancelled, admit(), runtimeHost === host, currentTabID == tab.id, sessions[tab.id] === draft,
+                  isUnsentForegroundDraft(tabID: tab.id), selectedAgent == initialSelection.agent, selectedModelRaw == initialSelection.modelRaw,
+                  let snapshot = composerSessionSnapshot(for: tab.id), snapshot.selectedAgent == initialSelection.agent,
+                  snapshot.selectedModelRaw == initialSelection.modelRaw, snapshot.runState == .idle,
+                  snapshot.operationAdmissionFailureMessage == nil, !snapshot.bindingTransitionInProgress else { return nil }
+            // The handoff owns focus after its final folder and account checks.
+        } else {
+            promptManager.requestUserComposerActivation(tabID: tab.id)
+        }
+        return tab.id
     }
 
     func createAndActivateSessionTab(composerClaim: AgentComposerSubmitClaim? = nil) async -> UUID? {

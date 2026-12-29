@@ -29,7 +29,7 @@ public struct MinibrainProfileReceipt: Codable, Equatable, Sendable {
 
     public enum Failure: Error, Equatable, LocalizedError {
         case missing(String), unclassified(String), unsafe(String), unreadable(String)
-        case unsupportedVersion(Int), wrongDomain(String), pending
+        case unsupportedVersion(Int), unknownFields, wrongDomain(String), pending
 
         public var errorDescription: String? {
             switch self {
@@ -38,6 +38,7 @@ public struct MinibrainProfileReceipt: Codable, Equatable, Sendable {
             case let .unsafe(path): "\(path) is not a private regular file owned by you. Nothing was opened or changed."
             case let .unreadable(path): "\(path) could not be read. Restore a backup of this profile; nothing was changed."
             case let .unsupportedVersion(version): "This profile was set up by a newer version (receipt \(version)). Update the app to open it."
+            case .unknownFields: "This profile contains setup information this build cannot update. Update the app and retry."
             case let .wrongDomain(domain): "This profile belongs to \(domain), not to this app. Nothing was opened or changed."
             case .pending: "Profile setup did not finish. Open the app to complete it, then retry."
             }
@@ -60,11 +61,13 @@ public struct MinibrainProfileReceipt: Codable, Equatable, Sendable {
     public private(set) var pendingPreferences: [String: PreferenceValue]?
     /// Set until an imported profile has shown its workspace chooser once. It does not depend on `phase`.
     public private(set) var chooserPending: Bool?
+    /// Only newly published fresh profiles owe Setup. Older receipts without this field are returning users.
+    public private(set) var setupPending: Bool?
 
     public init(
         transactionID: UUID = UUID(), kind: Kind, createdAt: Date = Date(), domain: String, phase: Phase,
         pendingPreferences: [String: PreferenceValue]? = nil, chooserPending: Bool? = nil,
-        requiresOverseerOptIn: Bool? = nil
+        requiresOverseerOptIn: Bool? = nil, setupPending: Bool? = nil
     ) {
         version = Self.currentVersion
         self.transactionID = transactionID
@@ -76,6 +79,7 @@ public struct MinibrainProfileReceipt: Codable, Equatable, Sendable {
         self.phase = phase
         self.pendingPreferences = pendingPreferences
         self.chooserPending = chooserPending
+        self.setupPending = setupPending
     }
 
     /// The receipt once every pending preference has been written and read back.
@@ -92,8 +96,18 @@ public struct MinibrainProfileReceipt: Codable, Equatable, Sendable {
         return receipt
     }
 
+    public func acknowledgingSetup() -> Self {
+        var receipt = self
+        receipt.setupPending = nil
+        return receipt
+    }
+
     /// Nil when `directory` does not exist. Anything present but not provably this profile throws.
     public static func load(from directory: URL, domain: String) throws -> Self? {
+        try load(from: directory, domain: domain, forReplacement: false)
+    }
+
+    private static func load(from directory: URL, domain: String, forReplacement: Bool) throws -> Self? {
         let parent = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard parent >= 0 else {
             if errno == ENOENT { return nil }
@@ -115,7 +129,14 @@ public struct MinibrainProfileReceipt: Codable, Equatable, Sendable {
         guard status.st_size <= maximumByteCount, let bytes = try? handle.read(upToCount: maximumByteCount) else {
             throw Failure.unreadable(path)
         }
-        return try decode(bytes, path: path, domain: domain)
+        let receipt = try decode(bytes, path: path, domain: domain)
+        // Codable ignores extra keys on read. Never erase them by re-encoding only the fields we know.
+        if forReplacement {
+            guard let fields = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+                  fields.keys.allSatisfy({ CodingKeys(rawValue: $0) != nil })
+            else { throw Failure.unknownFields }
+        }
+        return receipt
     }
 
     /// The state directory must exist and be ready before any store opens.
@@ -133,7 +154,7 @@ public struct MinibrainProfileReceipt: Codable, Equatable, Sendable {
     /// Replaces the same transaction's receipt in one step, so a crash leaves the old or the new one.
     public func replace(in directory: URL) throws {
         let url = directory.appendingPathComponent(Self.fileName)
-        guard let current = try Self.load(from: directory, domain: domain), current.transactionID == transactionID else {
+        guard let current = try Self.load(from: directory, domain: domain, forReplacement: true), current.transactionID == transactionID else {
             throw Failure.unclassified(directory.path)
         }
         let staged = directory.appendingPathComponent(".\(Self.fileName).\(UUID().uuidString)")
@@ -173,7 +194,7 @@ public struct MinibrainProfileReceipt: Codable, Equatable, Sendable {
         // A ready profile's preferences belong to the user, so nothing may be left to replay.
         case .ready: receipt.pendingPreferences == nil && (receipt.kind == .imported || receipt.chooserPending == nil)
         }
-        guard isConsistent else { throw Failure.unreadable(path) }
+        guard isConsistent, receipt.kind == .fresh || receipt.setupPending == nil else { throw Failure.unreadable(path) }
         return receipt
     }
 }

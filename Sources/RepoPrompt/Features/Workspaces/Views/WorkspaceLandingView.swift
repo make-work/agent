@@ -130,7 +130,7 @@ struct WorkspaceLandingView: View {
                 }
                 Spacer()
                 if let onSetupGuide {
-                    Button("Setup Guide", action: onSetupGuide).buttonStyle(.link)
+                    Button(AgentOnboardingGate.usesAgentSetup ? "Setup Wizard" : "Setup Guide", action: onSetupGuide).buttonStyle(.link)
                 }
                 Link("Documentation", destination: URL(string: "https://repoprompt.com/docs")!)
             }
