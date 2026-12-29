@@ -128,7 +128,7 @@ struct AgentModelsSettingsView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .help(name)
+                        .hoverTooltip(name)
                 }
             }
             if viewModel.hasWorkspace {
@@ -462,7 +462,7 @@ private struct RoleModelRows: View, Equatable {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(name)
-                    .help(hint)
+                    .hoverTooltip(hint)
                     .font(.callout.weight(.medium))
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(minHeight: 26)
@@ -530,7 +530,7 @@ private struct RoleModelRows: View, Equatable {
             .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 5))
         }
         .disabled(picker.state != .ready || apiSettingsVM.hasPreparedForWindowClose)
-        .help(picker.title)
+        .hoverTooltip(picker.title)
         .accessibilityLabel("\(name) model")
         .accessibilityValue(picker.title)
     }

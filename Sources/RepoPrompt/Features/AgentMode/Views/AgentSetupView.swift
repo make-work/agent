@@ -36,7 +36,7 @@ struct AgentSetupView: View {
         let connected = agent.map { ready.contains($0) } == true
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
-                Text("Start your first chat")
+                Text("Start a chat")
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 26, weight: .bold))
                     .accessibilityAddTraits(.isHeader)
                 step(1, "Connect a provider", complete: connected) {
