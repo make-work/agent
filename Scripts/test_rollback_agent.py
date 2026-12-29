@@ -177,6 +177,7 @@ if [[ $* == *--deep* ]]; then [[ ! -e bad-deep ]]; exit; fi
         self.invoke()  # CE and debug helpers are not the installed production executables.
         running = [idle + f'  99 {self.target}/Contents/MacOS/{exe}\n' for exe in ('MinibrainAgent', 'repoprompt-mcp')]
         running += [idle + f'  99 {self.source}/Contents/MacOS/MinibrainAgent\n',
+                    idle + f'  99 {self.root}/Renamed Copy.app/contents/MacOS/MINIBRAINagent\n',
                     idle + f'  99 {self.root}/MINIBRAIN agent.APP/Contents/MacOS/repoprompt-mcp\n']
         for row in ('', 'unusable', ' 42 unknown', idle + ' 42 unknown\n', *running):
             with self.subTest(row=row):

@@ -46,6 +46,7 @@ diagnostics	Sources/RepoPromptFileSystem/IgnoreDebugMetricsRecorder.swift	1	priv
 display	Sources/RepoPrompt/App/MinibrainImportPanels.swift	1	explicit product	repoPromptCE(
 display	Sources/RepoPrompt/App/Notifications/AppNotificationResponseHandler.swift	2	postFeedback(	RepoPrompt
 display	Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexComputerUseWorkflow.swift	1	return	non-RepoPrompt
+display	Sources/RepoPrompt/Features/AgentMode/Views/AgentSetupView.swift	1	Label(	minibrain
 display	Sources/RepoPrompt/Features/Settings/ViewModels/APISettingsViewModel+CLIProviders.swift	1	collector.writeMarkdownToDownloads(baseFilename:	RepoPrompt-ClaudeCodeTrace
 display	Sources/RepoPrompt/Features/Settings/ViewModels/APISettingsViewModel+CLIProviders.swift	1	collector.writeMarkdownToDownloads(baseFilename:	RepoPrompt-CodexTrace
 display	Sources/RepoPrompt/Features/Settings/ViewModels/APISettingsViewModel+CLIProviders.swift	1	collector.writeMarkdownToDownloads(baseFilename:	RepoPrompt-CursorTrace
@@ -78,10 +79,23 @@ distribution	Scripts/package_app.sh	1	APP_NAME=	RepoPrompt CE
 distribution	Scripts/package_app.sh	1	BUNDLE_ID=	com.repoprompt.ce.debug
 distribution	Scripts/package_app.sh	1	DISPLAY_NAME=	RepoPrompt CE Debug
 distribution	Scripts/release.sh	1	[[	repoprompt-ce
+distribution	Scripts/rollback-agent.sh	2		Minibrain Agent.app
+distribution	Scripts/rollback-agent.sh	1	$	MinibrainAgent
+distribution	Scripts/rollback-agent.sh	2	$	minibrain
+distribution	Scripts/rollback-agent.sh	1	/\/contents\/macos\/minibrainagent$/	minibrainagent
+distribution	Scripts/rollback-agent.sh	1	/^	minibrainagent
+distribution	Scripts/rollback-agent.sh	1	[[	repoprompt-ce.global-settings
+distribution	Scripts/rollback-agent.sh	1	bundle=	dev.minibrain.agent
+distribution	Scripts/rollback-agent.sh	1	for	MinibrainAgent
+distribution	Scripts/rollback-agent.sh	1	name=	Minibrain Agent.app
+distribution	Scripts/rollback-agent.sh	1	printf	Minibrain Agent.app
+distribution	Scripts/rollback-agent.sh	1	state=	Minibrain Agent
+distribution	Scripts/rollback-agent.sh	1	sub	minibrain
 distribution	Scripts/sign_staged_release.sh	1		MinibrainAgent
 distribution	Scripts/sign_staged_release.sh	1	BUNDLE_ID=	dev.minibrain.agent
 distribution	Scripts/validate_staged_release.sh	1	[[	minibrain-agent
 distribution	Scripts/validate_staged_release.sh	1	product=	repoprompt-ce
+distribution	Sources/RepoPrompt/App/Sparkle/UpdateChannel.swift	1	Self(	https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/alpha/appcast.xml
 in-process	Sources/RepoPrompt/App/Sparkle/UpdateChannel.swift	1	private static let errorDomain =	dev.minibrain.agent.sparkle
 in-process	Sources/RepoPrompt/App/SpotlightWindowIndexer.swift	1	init(label:	com.repoprompt.spotlight.scheduler
 in-process	Sources/RepoPrompt/App/WindowState.swift	1	static let mainWindowTabbingIdentifier: NSWindow.TabbingIdentifier =	com.repoprompt.main
@@ -114,8 +128,9 @@ migration	Sources/RepoPromptProcess/RunningProductScan.swift	2	explicit product	
 migration	Sources/RepoPromptProcess/RunningProductScan.swift	2	explicit product	repoPromptCE(
 migration	Sources/RepoPromptSecureStorage/BundleIdentityDefaultsMigration.swift	1	package static let completionMarker =	RepoPromptIdentityDefaultsMigrationV1Completed
 migration	Sources/RepoPromptSecureStorage/BundleIdentityDefaultsMigration.swift	1	package static let markerKey =	MakeWorkRPCEReopenMigrationV1
+preference	Sources/RepoPrompt/App/Sparkle/SparkleUpdateManager.swift	1	private nonisolated static let includeAlphaReleasesKey =	RepoPromptIncludeAlphaReleases
 preference	Sources/RepoPrompt/App/Sparkle/SparkleUpdateManager.swift	1	private nonisolated static let passiveAppcastChecksKey =	RepoPromptPassiveAppcastChecksEnabled
-preference	Sources/RepoPrompt/Features/Settings/Views/SettingsWindowCoordinator.swift	1	private static let frameAutosaveName =	RepoPrompt.SettingsWindow
+preference	Sources/RepoPrompt/Features/Settings/Views/SettingsWindowCoordinator.swift	1	private let preferences: UserDefaults? private static let frameAutosaveName =	RepoPrompt.SettingsWindow
 preference	Sources/RepoPrompt/Infrastructure/Remote/RemoteAvailabilityController.swift	1	MCPFilesystemIdentity.current.authorityPreferenceKey(	RepoPrompt.remote.launchAtLogin
 preference	Sources/RepoPrompt/Infrastructure/Remote/RemoteGateway.swift	1	MCPFilesystemIdentity.current.authorityPreferenceKey(	RepoPrompt.remote.defaultAuthority
 preference	Sources/RepoPrompt/Infrastructure/Remote/RemoteGateway.swift	1	MCPFilesystemIdentity.current.authorityPreferenceKey(	RepoPrompt.remote.workspaceVoiceOpenAIDataSharing
