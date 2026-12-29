@@ -865,11 +865,16 @@ final class AgentPermissionSecureStore: @unchecked Sendable {
         )
     }
 
+    /// Absence respects Devin's configured default. Read failures and explicit resets use Normal.
+    private var missingDevinDocument: SecureDevinPermissionDocument {
+        SecureDevinPermissionDocument(updatedAt: now())
+    }
+
     private func loadDevinPermissionsLocked(deferred effects: inout DeferredSideEffects) -> SecureDevinPermissionDocument {
         loadLocked(
             domain: .devin,
             cache: &devinCache,
-            missingDocument: SecureDevinPermissionDocument(updatedAt: now()),
+            missingDocument: missingDevinDocument,
             failClosedDocument: SecureDevinPermissionDocument.failClosedDocument(now: now()),
             normalize: normalizeDevin,
             deferred: &effects
@@ -1548,7 +1553,7 @@ final class AgentPermissionSecureStore: @unchecked Sendable {
             return try review(
                 .devin,
                 name,
-                missing: SecureDevinPermissionDocument.failClosedDocument(),
+                missing: missingDevinDocument,
                 normalize: normalizeDevin,
                 publish: { $0.devinCache = $1 },
                 label: { $0.permissionLevel().displayName }
