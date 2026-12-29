@@ -15,10 +15,13 @@ final class AgentModelsPickerStatePreservationTests: XCTestCase {
         let workspaceID = UUID()
         store.setWorkspaceAgentModelsProfile(workspaceID: workspaceID, profile: profile(.gpt56SolLow))
         let window = makeWindow(store: store, workspaceID: workspaceID)
+        let other = makeWindow(store: store, workspaceID: workspaceID, windowID: -575)
         await finishNotificationDelivery()
         let persistedCopy = try encoded(store.copySettings(for: workspaceID))
         let persistedChat = store.chatSettings(for: workspaceID)
         let dirty = try dirtyOverlays(window, workspaceID: workspaceID)
+        let otherDirty = try dirtyOverlays(other, workspaceID: workspaceID)
+        let global = store.globalAgentModelsProfile()
 
         var broadEvents = 0
         var scopedEvents = 0
@@ -41,27 +44,77 @@ final class AgentModelsPickerStatePreservationTests: XCTestCase {
             settingsStore: store
         )
         XCTAssertEqual(settings.editingScope, .workspace(workspaceID))
-        let menu = NSMenu.stableMenu(from: settings.contextBuilderAgentModelMenuItems(windowID: -574))
-        let codexMenu = try XCTUnwrap(menu.items.first { $0.title == AgentProviderKind.codexExec.displayName }?.submenu)
-        let option = try XCTUnwrap(
-            AgentModelCatalog.options(for: .codexExec, availability: settings.availability, surface: .contextBuilder)
-                .first { $0.rawValue == AgentModel.gpt56SolHigh.rawValue }
-        )
-        let item = try XCTUnwrap(actionItem(titled: option.displayName, in: codexMenu))
-        let owner = try XCTUnwrap(item.menu)
-        XCTAssertTrue(item.isEnabled)
-        owner.performActionForItem(at: owner.index(of: item))
-        await finishNotificationDelivery()
+        for (index, model) in [AgentModel.gpt56SolHigh, .gpt56SolMedium].enumerated() {
+            let picker = try XCTUnwrap(settings.rolePickers.first { $0.role == .explore })
+            let menu = NSMenu.stableMenu(from: settings.roleModelMenuItems(for: picker, windowID: -574))
+            let codexMenu = try XCTUnwrap(menu.items.first { $0.title == AgentProviderKind.codexExec.displayName }?.submenu)
+            let option = try XCTUnwrap(AgentModelCatalog.options(for: .codexExec, availability: settings.availability, surface: .headless)
+                .first { $0.rawValue == model.rawValue })
+            let item = try XCTUnwrap(actionItem(titled: option.displayName, in: codexMenu))
+            let owner = try XCTUnwrap(item.menu)
+            XCTAssertTrue(item.isEnabled)
+            owner.performActionForItem(at: owner.index(of: item))
+            await finishNotificationDelivery()
 
-        XCTAssertEqual(broadEvents, 0, "A picker action must not make windows reload everything.")
-        XCTAssertGreaterThan(scopedEvents, 0)
-        XCTAssertEqual(settings.selectedContextBuilderSelection?.modelRaw, option.rawValue)
-        try assertOverlays(window, workspaceID: workspaceID, equal: dirty)
-        XCTAssertEqual(window.prompt.contextBuilderAgentModelRaw, option.rawValue)
+            XCTAssertEqual(broadEvents, 0, "A picker action must not make windows reload everything.")
+            XCTAssertEqual(scopedEvents, index + 1, "One profile publication per explicit selection")
+            XCTAssertEqual(settings.profileSnapshot.mcpAgentRoleOverrides?["explore"], "codexExec:\(model.rawValue)")
+            XCTAssertEqual(settings.selectedContextBuilderSelection?.modelRaw, model.rawValue)
+            XCTAssertEqual(window.prompt.contextBuilderAgentModelRaw, model.rawValue)
+            XCTAssertEqual(other.prompt.contextBuilderAgentModelRaw, model.rawValue)
+            try assertOverlays(window, workspaceID: workspaceID, equal: dirty)
+            try assertOverlays(other, workspaceID: workspaceID, equal: otherDirty)
+            XCTAssertEqual(store.globalAgentModelsProfile(), global)
+        }
+        await store.settleDeferredProfileSavesForTermination()
         XCTAssertTrue(store.reloadFromDisk(), "Verify the actual saved profile, not only its in-memory projection.")
-        XCTAssertEqual(store.effectiveAgentModelsProfile(workspaceID: workspaceID).contextBuilderModelsByAgent?[AgentProviderKind.codexExec.rawValue], option.rawValue)
+        let saved = store.effectiveAgentModelsProfile(workspaceID: workspaceID)
+        XCTAssertEqual(saved.contextBuilderModelsByAgent?["codexExec"], AgentModel.gpt56SolMedium.rawValue)
+        XCTAssertEqual(saved.mcpAgentRoleOverrides?["explore"], "codexExec:\(AgentModel.gpt56SolMedium.rawValue)")
         XCTAssertEqual(try encoded(store.copySettings(for: workspaceID)), persistedCopy)
         XCTAssertEqual(store.chatSettings(for: workspaceID), persistedChat)
+    }
+
+    func testDefaultModelsPreviews() throws {
+        let base = ProcessInfo.processInfo.environment["RUNNER_TEMP"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.temporaryDirectory
+        let directory = base.appendingPathComponent("default-models-previews", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let store = try makeStore()
+        let id = UUID()
+        let fixture = makeWindow(store: store, workspaceID: id)
+        func editorText(in view: NSView) -> [String] {
+            if let editor = view as? NSTextView { return [editor.string] }
+            return view.subviews.flatMap { editorText(in: $0) }
+        }
+        // Native detail widths after the sidebar and separator: 960 − 215 − 1, 860 − 260 − 1.
+        let previews: [(String, CGFloat, CGFloat)] = [("global", 744, 700), ("workspace", 599, 620)]
+        for (name, width, height) in previews {
+            if name == "workspace" {
+                var local = profile(.gpt56SolLow)
+                local.modelGuidance = "Use a fast model for inventories.\nReserve high effort for design."
+                local.mcpAgentRoleOverrides = ["explore": "codexExec:\(AgentModel.gpt56SolHigh.rawValue)"]
+                store.setWorkspaceAgentModelsProfile(workspaceID: id, profile: local)
+            }
+            let before = store.effectiveAgentModelsProfile(workspaceID: id)
+            let page = AgentModelsSettingsView(
+                promptVM: fixture.prompt, apiSettingsVM: fixture.api, windowID: -574, workspaceID: id,
+                workspaceName: "Design system — shared components and accessibility for desktop and mobile applications",
+                settingsManager: fixture.settings
+            )
+            let host = NSHostingView(rootView: page.frame(width: width, height: height).background(Color(nsColor: .windowBackgroundColor)))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: height), styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            host.display()
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            try png.write(to: directory.appendingPathComponent(name + ".png"))
+            XCTAssertTrue(editorText(in: host).contains(before.modelGuidance ?? AgentModelsSettingsProfile.starterGuidance), name)
+            XCTAssertEqual(store.effectiveAgentModelsProfile(workspaceID: id), before, name)
+        }
     }
 
     func testExternalScopedUpdatesReachApplicableWindowsWithoutDiscardingOverlays() async throws {
@@ -151,17 +204,26 @@ final class AgentModelsPickerStatePreservationTests: XCTestCase {
         return store
     }
 
-    private func makeWindow(store: GlobalSettingsStore, workspaceID: UUID) -> Window {
+    private func makeWindow(store: GlobalSettingsStore, workspaceID: UUID, windowID: Int = -574) -> Window {
         let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
         let queries = AIQueriesService(keyManager: keys)
-        let api = APISettingsViewModel(aiQueriesService: queries, keyManager: keys, loadStoredDataOnInit: false)
+        let api = APISettingsViewModel(
+            aiQueriesService: queries, keyManager: keys, loadStoredDataOnInit: false,
+            antigravityRuntimeInstalledProvider: { false }, antigravityCLIInstalledProvider: { false },
+            devinRuntimeInstalledProvider: { false }, featureSettings: store
+        )
         api.isCodexConnected = true
+        api.isClaudeCodeConnected = false
+        api.isOpenCodeConnected = false
+        api.isCursorConnected = false
+        api.isGrokBuildConnected = false
         api.test_completeContextBuilderProviderValidation(verifiedProviders: [.codexExec])
         addTeardownBlock { @MainActor in api.prepareForWindowClose() }
         let files = WorkspaceFilesViewModel()
         files.setCurrentWorkspaceID(workspaceID)
-        let settings = WindowSettingsManager(windowID: -574, store: store)
-        let prompt = PromptViewModel(fileManager: files, aiQueriesService: queries, apiSettingsViewModel: api, windowID: -574, settingsManager: settings, refreshAvailableModelsOnInit: false)
+        let settings = WindowSettingsManager(windowID: windowID, store: store)
+        let prompt = PromptViewModel(fileManager: files, aiQueriesService: queries, apiSettingsViewModel: api, windowID: windowID, settingsManager: settings, refreshAvailableModelsOnInit: false)
+        addTeardownBlock { @MainActor in prompt.cancelInitialModelRefreshForWindowClose() }
         return Window(prompt: prompt, settings: settings, api: api)
     }
 

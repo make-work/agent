@@ -34,10 +34,8 @@ struct AgentModelsSettingsView: View {
     var onNavigate: ((SettingsTab) -> Void)?
 
     @StateObject private var viewModel: AgentModelsSettingsViewModel
-    @State private var guidanceDraft: (text: String, baseline: String?)?
-    @State private var guidanceConflict = false
     @State private var showSettingsPopover: Bool = false
-    @State private var showCopyWorkspaceToGlobalConfirmation: Bool = false
+    @State private var pendingCopy: AgentModelsSettingsViewModel.ProfileCopy?
 
     init(
         promptVM: PromptViewModel,
@@ -64,35 +62,32 @@ struct AgentModelsSettingsView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                header
-                scopeRoutingSection
-                guidanceSection
-                roleDefaultsSection
-                contextBuilderSection
-                oracleSection
-                settingsCard {
-                    syncToggleRow
-                    if !viewModel.syncChatWithOracle {
-                        builtinChatRow
+        VStack(spacing: 0) {
+            scopeBar
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    guidanceSection
+                    roleDefaultsSection
+                    oracleSection
+                    settingsCard {
+                        syncToggleRow
+                        if !viewModel.syncChatWithOracle {
+                            builtinChatRow
+                        }
                     }
+                    if viewModel.hasWorkspace {
+                        scopeCopySettingsFooter
+                    }
+                    Divider()
+                    relatedSettingsSection
                 }
-                relatedSettingsSection
-                if viewModel.hasWorkspace {
-                    scopeCopySettingsFooter
-                }
-                Spacer(minLength: 0)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(16)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(16)
         }
         .onAppear {
             viewModel.updateWorkspaceContext(workspaceID: workspaceID, workspaceName: workspaceName)
-        }
-        .onChange(of: viewModel.editingScope) { _, _ in
-            guidanceDraft = nil
-            guidanceConflict = false
         }
         .onChange(of: workspaceID) { _, newWorkspaceID in
             viewModel.updateWorkspaceContext(workspaceID: newWorkspaceID, workspaceName: workspaceName)
@@ -101,116 +96,72 @@ struct AgentModelsSettingsView: View {
             viewModel.updateWorkspaceContext(workspaceID: workspaceID, workspaceName: newWorkspaceName)
         }
         .confirmationDialog(
-            "Copy workspace settings to global?",
-            isPresented: $showCopyWorkspaceToGlobalConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button("Copy to Global", role: .destructive) {
-                viewModel.copyWorkspaceSettingsToGlobal()
+            "Replace saved models and guidance?",
+            isPresented: Binding(get: { pendingCopy != nil }, set: { if !$0 { pendingCopy = nil } }),
+            titleVisibility: .visible, presenting: pendingCopy
+        ) { copy in
+            Button(copy.destination == .global ? "Copy to Global" : "Copy to Workspace", role: .destructive) {
+                viewModel.confirmCopy(copy)
             }
             Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This replaces the shared models and guidance for every workspace using global settings.")
+        } message: { copy in
+            Text(copy.destination == .global
+                ? "This replaces the shared models and guidance for every workspace using global settings."
+                : "This replaces this workspace’s models and guidance with the global defaults and enables overrides.")
         }
-    }
-
-    // MARK: - Header
-
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Image(systemName: "brain")
-                    .font(.title2)
-                    .foregroundColor(.accentColor)
-                Text("Default Models")
-                    .font(.title2).bold()
-            }
-            Text("For new tasks. Existing conversations keep their models.")
-                .font(.subheadline)
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 8) {
-                scopeChip(
-                    label: viewModel.effectiveScopeDescription,
-                    systemImage: viewModel.isEditingWorkspaceSettings ? "rectangle.stack.badge.person.crop" : "globe"
-                )
-                if let workspaceName = viewModel.workspaceDisplayName {
-                    scopeChip(label: "Workspace: \(workspaceName)", systemImage: "rectangle.stack")
-                }
-            }
-        }
-    }
-
-    private func scopeChip(label: String, systemImage: String) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: systemImage)
-                .font(.caption2)
-            Text(label)
-                .font(.caption)
-        }
-        .foregroundColor(.secondary)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(Color.secondary.opacity(0.08))
-        .cornerRadius(4)
     }
 
     // MARK: - Scope routing
 
-    private var scopeRoutingSection: some View {
-        settingsCard {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Text(viewModel.workspaceAgentModelsTitle)
-                        .font(.headline)
-                    Spacer(minLength: 0)
-                }
-
-                if viewModel.hasWorkspace {
-                    Picker("Default Models scope", selection: Binding(
-                        get: { viewModel.inheritanceMode },
-                        set: { viewModel.setInheritanceMode($0) }
-                    )) {
-                        Text("Use global settings").tag(AgentModelsInheritanceMode.useGlobalSettings)
-                        Text("Use workspace overrides").tag(AgentModelsInheritanceMode.useWorkspaceOverrides)
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .accessibilityLabel("Default Models scope")
-
-                    Text(scopeRoutingExplanation)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "info.circle")
-                            .foregroundColor(.secondary)
-                        Text(viewModel.noWorkspaceExplanation)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(8)
-                    .background(Color.primary.opacity(0.03))
-                    .cornerRadius(6)
+    private var scopeBar: some View {
+        let target = viewModel.editTarget
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("Default Models")
+                    .font(.title2).bold()
+                    .fixedSize()
+                Spacer(minLength: 0)
+                if let name = viewModel.workspaceDisplayName {
+                    Text(name)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(name)
                 }
             }
+            if viewModel.hasWorkspace {
+                Picker("Default Models scope", selection: Binding(
+                    get: { viewModel.inheritanceMode },
+                    set: { viewModel.setInheritanceMode($0, target: target) }
+                )) {
+                    Text("Use global").tag(AgentModelsInheritanceMode.useGlobalSettings)
+                    Text("Use workspace overrides").tag(AgentModelsInheritanceMode.useWorkspaceOverrides)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .accessibilityLabel("Default Models scope")
+            }
+            Text(scopeRoutingExplanation)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
     }
 
     private var scopeRoutingExplanation: String {
-        switch viewModel.inheritanceMode {
-        case .useGlobalSettings:
-            "Edits below change the shared models and guidance."
-        case .useWorkspaceOverrides:
-            "This workspace uses its own complete profile, including guidance."
+        guard viewModel.hasWorkspace else {
+            return "Editing global defaults for new tasks. Open a workspace to set overrides."
         }
+        return viewModel.isEditingWorkspaceSettings
+            ? "Changes apply to new tasks in this workspace only."
+            : "Changes apply to new tasks in every workspace using global settings."
     }
 
     private var scopeCopySettingsFooter: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let target = viewModel.editTarget
+        return VStack(alignment: .leading, spacing: 8) {
             Divider()
                 .padding(.top, 2)
 
@@ -227,11 +178,7 @@ struct AgentModelsSettingsView: View {
                 Spacer(minLength: 8)
 
                 Button(scopeCopySettingsButtonTitle) {
-                    if viewModel.isEditingWorkspaceSettings {
-                        showCopyWorkspaceToGlobalConfirmation = true
-                    } else {
-                        viewModel.copyGlobalSettingsToWorkspaceOverrides()
-                    }
+                    pendingCopy = viewModel.prepareCopy(from: target)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -256,37 +203,17 @@ struct AgentModelsSettingsView: View {
     }
 
     private var guidanceSection: some View {
-        let saved = viewModel.profileSnapshot.modelGuidance
-        let scope = viewModel.editingScope
-        return settingsCard {
+        settingsCard {
             sectionHeader(title: "Model guidance", subtitle: "For agents choosing helpers. Your explicit choice wins. Don’t include secrets.")
-            TextField("Model guidance", text: Binding(
-                get: { guidanceDraft?.text ?? saved ?? AgentModelsSettingsProfile.starterGuidance },
-                set: { guidanceDraft = ($0, guidanceDraft == nil ? saved : guidanceDraft?.baseline) }
-            ), axis: .vertical)
-                .lineLimit(2 ... 5)
-            HStack {
-                if guidanceConflict {
-                    Text("Settings changed. Discard and try again.").foregroundStyle(.orange)
-                }
-                Spacer()
-                if guidanceDraft != nil {
-                    Button("Discard") {
-                        guidanceDraft = nil
-                        guidanceConflict = false
-                    }
-                }
-                Button("Use starter") { guidanceDraft = (AgentModelsSettingsProfile.starterGuidance, saved) }
-                Button("Save") {
-                    guard let draft = guidanceDraft else { return }
-                    guidanceConflict = !viewModel.saveModelGuidance(draft.text, scope: scope, baseline: draft.baseline)
-                    if !guidanceConflict {
-                        guidanceDraft = nil
-                    }
-                }
-                .disabled(guidanceDraft == nil || guidanceConflict)
-            }
-            .controlSize(.small)
+            guidanceEditor(
+                "Model guidance", text: $viewModel.modelGuidanceDraft, height: 80,
+                hasConflict: viewModel.modelGuidanceHasConflict,
+                canSave: viewModel.isModelGuidanceDraftDirty,
+                canRestore: viewModel.canRestoreDefaultModelGuidance,
+                save: { viewModel.saveModelGuidanceDraft() },
+                restore: { viewModel.restoreDefaultModelGuidance() },
+                reload: viewModel.reloadModelGuidanceDraft
+            )
         }
     }
 
@@ -333,42 +260,56 @@ struct AgentModelsSettingsView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            TextEditor(text: $viewModel.oracleReconciliationGuidanceDraft)
-                .font(.body)
-                .scrollContentBackground(.hidden)
-                .frame(height: 160)
-                .padding(6)
-                .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
-                }
-                .accessibilityLabel("Oracle reconciliation guidance")
+            guidanceEditor(
+                "Oracle reconciliation guidance", text: $viewModel.oracleReconciliationGuidanceDraft, height: 160,
+                hasConflict: viewModel.oracleGuidanceHasConflict,
+                canSave: viewModel.isOracleGuidanceDraftDirty,
+                canRestore: viewModel.isOracleGuidanceDraftDirty || viewModel.profileSnapshot.oracleReconciliationGuidance != nil,
+                save: { viewModel.saveOracleReconciliationGuidanceDraft() },
+                restore: { viewModel.restoreDefaultOracleReconciliationGuidance() },
+                reload: viewModel.reloadOracleReconciliationGuidanceDraft
+            )
+        }
+    }
 
-            HStack {
-                Button("Save") { viewModel.saveOracleReconciliationGuidanceDraft() }
-                    .disabled(viewModel.oracleGuidanceHasConflict || !viewModel.isOracleGuidanceDraftDirty)
-                    .accessibilityLabel("Save Oracle reconciliation guidance")
-                Button("Restore Default") { viewModel.restoreDefaultOracleReconciliationGuidance() }
-                    .disabled(viewModel.oracleGuidanceHasConflict || (
-                        !viewModel.isOracleGuidanceDraftDirty && viewModel.profileSnapshot.oracleReconciliationGuidance == nil
-                    ))
-                    .accessibilityLabel("Restore default Oracle reconciliation guidance")
-                if viewModel.oracleGuidanceHasConflict {
-                    Button("Reload Current Text") { viewModel.reloadOracleReconciliationGuidanceDraft() }
-                        .accessibilityLabel("Reload Oracle reconciliation guidance")
-                }
+    @ViewBuilder
+    private func guidanceEditor(
+        _ label: String, text: Binding<String>, height: CGFloat,
+        hasConflict: Bool, canSave: Bool, canRestore: Bool,
+        save: @escaping () -> Void, restore: @escaping () -> Void, reload: @escaping () -> Void
+    ) -> some View {
+        TextEditor(text: text)
+            .font(.body)
+            .scrollContentBackground(.hidden)
+            .frame(height: height)
+            .padding(6)
+            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+            .overlay {
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .accessibilityLabel(label)
 
-            if viewModel.oracleGuidanceHasConflict {
-                Text("Settings or scope changed while you were editing. Reload the current text before saving; this discards your draft.")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
+        if hasConflict {
+            Text("Settings or scope changed while you were editing. Reload the current text before saving; this discards your draft.")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        HStack {
+            Button("Save", action: save)
+                .disabled(hasConflict || !canSave)
+                .accessibilityLabel("Save \(label)")
+            Button("Restore Default", action: restore)
+                .disabled(hasConflict || !canRestore)
+                .accessibilityLabel("Restore default \(label)")
+            if hasConflict {
+                Button("Reload Current Text", action: reload)
+                    .accessibilityLabel("Reload \(label)")
             }
         }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
     }
 
     private func oracleRow(at index: Int) -> some View {
@@ -432,161 +373,24 @@ struct AgentModelsSettingsView: View {
         }
     }
 
-    // MARK: - Context Builder Row
-
-    private var contextBuilderSection: some View {
-        settingsCard {
-            sectionHeader(title: "Context Builder", subtitle: "Copy Explorer’s choice once. Future edits, tools and budgets stay separate.")
-            if let explore = viewModel.transferableExplore {
-                let scope = viewModel.editingScope
-                Button("Set both to Explorer’s \(explore.effectiveDisplayName)") {
-                    viewModel.useExploreForBoth(explore, scope: scope)
-                }.controlSize(.small)
-            }
-
-            if let warning = viewModel.contextBuilderSavedSelectionWarning {
-                Text(warning)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
-
-            if !viewModel.hasConnectedCLIProvider {
-                HStack(spacing: 8) {
-                    Image(systemName: "info.circle")
-                        .foregroundColor(.secondary)
-                    Text("Connect a CLI agent to configure Context Builder.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    Spacer(minLength: 0)
-                    Button {
-                        onNavigate?(.cliProviders)
-                    } label: {
-                        Label("Connect in CLI Providers", systemImage: "terminal")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-                .padding(8)
-                .background(Color.primary.opacity(0.03))
-                .cornerRadius(6)
-            } else {
-                let selection = viewModel.selectedContextBuilderSelection
-                HStack(alignment: .center, spacing: 12) {
-                    StableMenuButton(
-                        items: { viewModel.contextBuilderAgentModelMenuItems(windowID: windowID) },
-                        triggerStyle: .plain
-                    ) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "cpu")
-                                .font(.callout)
-                                .foregroundColor(.secondary)
-                            Group {
-                                if let selection {
-                                    AgentModelSelectionSummaryLabel(
-                                        agentKind: selection.agent,
-                                        rawModel: selection.modelRaw,
-                                        title: viewModel.selectedContextBuilderTitle,
-                                        iconFont: .caption
-                                    )
-                                } else {
-                                    Text(viewModel.selectedContextBuilderTitle)
-                                }
-                            }
-                            .font(.callout)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.secondary.opacity(0.1))
-                        .cornerRadius(6)
-                    }
-
-                    if let selection, let providerID = selection.agent.acpProviderID {
-                        let expectedScope = viewModel.editingScope
-                        let expectedModelRaw = selection.modelRaw
-                        ACPModelParameterProbeView(
-                            modelRaw: expectedModelRaw,
-                            providerID: providerID,
-                            probeContext: .resolved(promptVM.activeWorkspaceRootPath),
-                            pinnedValueRaw: viewModel.contextBuilderThinkingParameterValueRaw,
-                            isEnabled: true
-                        ) { configID, value in
-                            viewModel.setContextBuilderModelParameter(
-                                ACPModelParameterSelection.thinkingPin(
-                                    configID: configID,
-                                    valueRaw: value,
-                                    providerID: providerID,
-                                    modelRaw: expectedModelRaw
-                                ),
-                                expectedProviderID: providerID,
-                                expectedModelRaw: expectedModelRaw,
-                                expectedScope: expectedScope
-                            )
-                        }
-                    }
-
-                    Spacer(minLength: 0)
-                }
-            }
-        }
-    }
-
-    // MARK: - Role Defaults
+    // MARK: - Role defaults
 
     private var roleDefaultsSection: some View {
         settingsCard {
-            sectionHeader(title: "Role defaults", subtitle: "Choose a model and its supported effort for each role.")
-
+            Text("Role defaults").font(.headline)
+            RoleModelRows(
+                viewModel: viewModel, target: viewModel.editTarget, apiSettingsVM: apiSettingsVM,
+                promptVM: promptVM, root: promptVM.activeWorkspaceRootPath,
+                windowID: windowID, onNavigate: onNavigate
+            ).equatable()
+            Divider()
             roleLabelDiscoveryRestrictionToggle
-
-            if !viewModel.hasConnectedCLIProvider {
-                HStack(spacing: 8) {
-                    Image(systemName: "info.circle")
-                        .foregroundColor(.secondary)
-                    Text("Connect a CLI provider to configure role defaults.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    Spacer(minLength: 0)
-                    Button {
-                        onNavigate?(.cliProviders)
-                    } label: {
-                        Label("Connect in CLI Providers", systemImage: "terminal")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-                .padding(8)
-                .background(Color.primary.opacity(0.03))
-                .cornerRadius(6)
-            } else {
-                let roles = viewModel.roleDefaultsResolutions
-                ForEach([AgentTaskLabelKind.pair, .engineer, .design, .explore], id: \.self) { role in
-                    if let resolution = roles.first(where: { $0.role == role }) {
-                        roleDefaultRow(resolution)
-                    }
-                }
-                if viewModel.roleDefaultsHasOverrides {
-                    HStack {
-                        Spacer()
-                        Button("Clear All Pins") {
-                            viewModel.clearAllRolePins()
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundColor(.accentColor)
-                        .font(.caption)
-                    }
-                }
-            }
         }
     }
 
     /// Toggle that controls whether MCP `agent_manage list_agents` advertises
     /// the extra per-agent compound model catalog in addition to the four
-    /// sub-agent role labels and their concrete mappings. Lives directly under
-    /// the section header so it's visually tied to the role default rows it
-    /// governs.
+    /// sub-agent role labels and their concrete mappings.
     ///
     /// SEARCH-HELPER: hide non-role MCP models, restrict MCP discovery toggle,
     /// list_agents model catalog UI
@@ -609,108 +413,124 @@ struct AgentModelsSettingsView: View {
         .background(Color.primary.opacity(0.03))
         .cornerRadius(6)
     }
+}
 
-    private func roleDefaultRow(_ resolution: MCPAgentRoleDefaultsService.RoleDefaultResolution) -> some View {
-        let copy: (name: String, subtitle: String) = switch resolution.role {
+/// Typing in either guidance editor doesn't change the role inputs. Observe the window's
+/// provider publications directly: verification can complete without a profile change.
+private struct RoleModelRows: View, Equatable {
+    let viewModel: AgentModelsSettingsViewModel
+    let target: AgentModelsSettingsViewModel.EditTarget
+    @ObservedObject var apiSettingsVM: APISettingsViewModel
+    let promptVM: PromptViewModel
+    let root: String?
+    let windowID: Int
+    let onNavigate: ((SettingsTab) -> Void)?
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.viewModel === rhs.viewModel && lhs.target == rhs.target && lhs.root == rhs.root && lhs.windowID == rhs.windowID
+    }
+
+    var body: some View {
+        let rows = viewModel.rolePickers
+        ForEach(rows, id: \.role) { picker in
+            roleDefaultRow(picker)
+        }
+        if rows.contains(where: { $0.state == .unavailable || $0.state == .noCommonModel }) {
+            Button {
+                onNavigate?(.cliProviders)
+            } label: {
+                Label("Open CLI Providers", systemImage: "terminal")
+            }
+            .disabled(onNavigate == nil)
+        }
+    }
+
+    private func roleDefaultRow(_ picker: AgentModelsSettingsViewModel.RolePicker) -> some View {
+        let (name, hint): (String, String) = switch picker.role {
         case .pair: ("Default assistant", "Used for new helpers when no role or model is chosen.")
         case .engineer: ("Developer", "Writes, fixes and tests code.")
         case .design: ("Planner & Designer", "Plans architecture and designs how features work.")
-        case .explore: ("Explorer", "Reads and maps the codebase.")
+        case .explore: ("Explorer & Context Builder", "Sets the model and effort for both.")
         }
-
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 10) {
-                Image(systemName: iconForRole(resolution.role))
-                    .font(.callout)
-                    .foregroundColor(colorForRole(resolution.role))
-                    .frame(width: 20)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(copy.name)
-                        .font(.caption.bold())
-                    Text(copy.subtitle)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .lineLimit(2)
+        let shared = picker.role == .explore
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: iconForRole(picker.role))
+                .foregroundColor(colorForRole(picker.role))
+                .frame(width: 20, height: 26)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(name)
+                    .help(hint)
+                    .font(.callout.weight(.medium))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(minHeight: 26)
+                if let warning = picker.warning {
+                    Text(warning)
+                        .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-
-                Spacer()
-
-                StableMenuButton(
-                    items: { viewModel.roleDefaultMenuItems(for: resolution) },
-                    triggerStyle: .plain
-                ) {
-                    HStack(spacing: 4) {
-                        Image(systemName: resolution.effective.agent.iconName)
-                            .font(.system(size: 11))
-                        AgentModelSelectionSummaryLabel(
-                            agentKind: resolution.effective.agent,
-                            rawModel: resolution.effective.modelRaw,
-                            title: resolution.effectiveDisplayName,
-                            iconFont: .system(size: 9, weight: .semibold)
-                        )
-                        .font(.system(size: 11))
-                        .lineLimit(1)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundColor(.secondary)
-                    }
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.secondary.opacity(0.1))
-                    .cornerRadius(4)
+                if let detail = picker.detail {
+                    Text(detail)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .fixedSize()
-                .accessibilityLabel("\(copy.name) model")
-                .accessibilityValue(resolution.effectiveDisplayName)
-
-                if let providerID = resolution.effective.agent.acpProviderID {
-                    // Capture the write target at render time; the view model re-checks it against
-                    // LIVE state before writing, so a stale menu (a scope switch while it was
-                    // open leaves the discovery key identical) cannot write to the old scope.
-                    let expectedScope = viewModel.editingScope
-                    let expectedModelRaw = resolution.effective.modelRaw
-                    ACPModelParameterProbeView(
-                        modelRaw: expectedModelRaw,
-                        providerID: providerID,
-                        probeContext: .resolved(promptVM.activeWorkspaceRootPath),
-                        pinnedValueRaw: resolution.thinkingParameterValueRaw
-                    ) { configID, value in
-                        viewModel.setRoleModelParameter(
-                            ACPModelParameterSelection.thinkingPin(
-                                configID: configID,
-                                valueRaw: value,
-                                providerID: providerID,
-                                modelRaw: expectedModelRaw
-                            ),
-                            for: resolution.role,
-                            expectedProviderID: providerID,
-                            expectedModelRaw: expectedModelRaw,
-                            expectedScope: expectedScope
-                        )
+                if picker.hasPin {
+                    Button(shared ? "Reset both" : "Use default") {
+                        viewModel.clearRolePin(picker)
                     }
+                    .buttonStyle(.link)
+                    .accessibilityLabel("Use automatic selection for \(name)")
                 }
             }
-
-            let pinState = resolution.pinState
-            if let message = pinState.message {
-                HStack(spacing: 6) {
-                    Text(message)
-                        .font(.caption2)
-                        .foregroundColor(pinState.usesWarningStyle ? .orange : .secondary)
-                    Button("Use default") {
-                        viewModel.clearRolePin(resolution.role)
-                    }
-                    .accessibilityLabel("Use default for \(copy.name)")
-                    .font(.caption2)
-                    .buttonStyle(.plain)
-                    .foregroundColor(.accentColor)
+            .font(.caption)
+            .layoutPriority(1)
+            Spacer(minLength: 0)
+            roleModelButton(picker, name: name)
+                .frame(minWidth: 140, alignment: .trailing)
+                .accessibilityHint(hint)
+            if let selection = picker.selection, let provider = picker.effortProvider {
+                ACPModelParameterProbeView(
+                    modelRaw: selection.modelRaw, providerID: provider,
+                    probeContext: .resolved(root), pinnedValueRaw: picker.thinkingPin?.valueRaw
+                ) { configID, value, observation in
+                    guard promptVM.activeWorkspaceRootPath == root,
+                          promptVM.currentWorkspaceID == picker.target.workspaceID else { return }
+                    viewModel.setRoleEffort(
+                        for: picker, configID: configID, value: value, workspacePath: root, observation: observation
+                    )
                 }
-                .padding(.leading, 30)
             }
         }
+    }
+
+    private func roleModelButton(_ picker: AgentModelsSettingsViewModel.RolePicker, name: String) -> some View {
+        StableMenuButton(
+            items: { viewModel.roleModelMenuItems(for: picker, windowID: windowID) },
+            triggerStyle: .plain
+        ) {
+            HStack(spacing: 5) {
+                if let selection = picker.selection {
+                    AgentModelSelectionSummaryLabel(
+                        agentKind: selection.agent, rawModel: selection.modelRaw, title: picker.title
+                    )
+                } else {
+                    Text(picker.title)
+                }
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .font(.callout)
+            .lineLimit(2)
+            .truncationMode(.middle)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 5))
+        }
+        .disabled(picker.state != .ready || apiSettingsVM.hasPreparedForWindowClose)
+        .help(picker.title)
+        .accessibilityLabel("\(name) model")
+        .accessibilityValue(picker.title)
     }
 
     private func iconForRole(_ role: AgentModelCatalog.TaskLabelKind) -> String {
@@ -730,7 +550,9 @@ struct AgentModelsSettingsView: View {
         case .design: .orange
         }
     }
+}
 
+extension AgentModelsSettingsView {
     // MARK: - Model options
 
     private var relatedSettingsSection: some View {

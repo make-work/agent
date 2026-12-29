@@ -1,3 +1,4 @@
+import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
 import RepoPromptSettingsCore
@@ -40,6 +41,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     @Published private(set) var workspaceName: String?
     @Published private(set) var inheritanceMode: AgentModelsInheritanceMode
     @Published private(set) var profileSnapshot: AgentModelsSettingsProfile
+    @Published var modelGuidanceDraft: String
     @Published var oracleReconciliationGuidanceDraft: String
     @Published var syncChatWithOracle: Bool {
         didSet {
@@ -82,6 +84,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private var isReloadingScopedState = false
     // The draft depends only on guidance and scope; unrelated refreshed profile edits are safe.
+    private var modelGuidanceBaseline: (workspaceID: UUID?, scope: AgentModelsEditingScope, text: String?)
     private var oracleGuidanceDraftScope: AgentModelsEditingScope
     private var oracleGuidanceDraftBaseline: String?
 
@@ -108,8 +111,11 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         self.workspaceName = workspaceName
         inheritanceMode = initial.inheritanceMode
         profileSnapshot = initialProfile
+        let scope = AgentModelsEditingScope.resolve(workspaceID: workspaceID, inheritanceMode: initial.inheritanceMode)
+        modelGuidanceDraft = initialProfile.modelGuidance ?? AgentModelsSettingsProfile.starterGuidance
+        modelGuidanceBaseline = (workspaceID, scope, initialProfile.modelGuidance)
         oracleReconciliationGuidanceDraft = OracleGroupDeliveryContract.effectiveReconciliationGuidance(initialProfile.oracleReconciliationGuidance)
-        oracleGuidanceDraftScope = AgentModelsEditingScope.resolve(workspaceID: workspaceID, inheritanceMode: initial.inheritanceMode)
+        oracleGuidanceDraftScope = scope
         oracleGuidanceDraftBaseline = initialProfile.oracleReconciliationGuidance
         self.settingsManager = settingsManager
         _ = defaults // Retained for initializer compatibility while storage lives in GlobalSettingsStore.
@@ -145,31 +151,8 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         return false
     }
 
-    var isEditingGlobalSettings: Bool {
-        !isEditingWorkspaceSettings
-    }
-
-    var effectiveScopeDescription: String {
-        isEditingWorkspaceSettings ? "Using workspace overrides" : "Using global settings"
-    }
-
-    var workspaceAgentModelsTitle: String {
-        if let workspaceDisplayName {
-            return "Workspace: \(workspaceDisplayName)"
-        }
-        return "Default Models"
-    }
-
-    var noWorkspaceExplanation: String {
-        "Open a workspace to set its own defaults."
-    }
-
     var availability: AgentModelCatalog.AvailabilityContext {
         apiSettingsVM.agentModeAvailabilityContext
-    }
-
-    var hasConnectedCLIProvider: Bool {
-        !AgentModelCatalog.selectableAgents(availability: availability).isEmpty
     }
 
     var currentOracleModelName: String {
@@ -213,19 +196,6 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         )
     }
 
-    var contextBuilderSavedSelectionWarning: String? {
-        guard apiSettingsVM.isContextBuilderProviderValidationComplete else { return nil }
-        let agentRaw = profileSnapshot.contextBuilderAgentRaw
-        let modelRaw = agentRaw.flatMap { profileSnapshot.contextBuilderModelsByAgent?[$0] }
-        guard let issue = ContextBuilderSelectionResolver.savedSelectionIssue(
-            agentRaw: agentRaw,
-            modelRaw: modelRaw,
-            availability: apiSettingsVM.contextBuilderRestorationAvailabilityContext
-        ) else { return nil }
-        let saved = [agentRaw, modelRaw].compactMap(\.self).joined(separator: " · ")
-        return "Saved choice: \(saved). \(issue) Context Builder can use a fallback without replacing the saved choice."
-    }
-
     /// The agent and model a run uses, so Settings never names another provider.
     var selectedContextBuilderSelection: AgentModelCatalog.NormalizedAgentSelection? {
         apiSettingsVM.contextBuilderSelection(for: profileSnapshot)
@@ -235,60 +205,60 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         apiSettingsVM.contextBuilderTitle(for: profileSnapshot)
     }
 
-    var roleDefaultsResolutions: [MCPAgentRoleDefaultsService.RoleDefaultResolution] {
-        let profileStore = AgentModelsProfileRoleDefaultsStore(
-            overrides: profileSnapshot.mcpAgentRoleOverrides,
-            roleModelParameters: profileSnapshot.mcpAgentRoleModelParameters
-        )
-        return MCPAgentRoleDefaultsService.resolutions(
-            availability: availability,
-            settingsStore: profileStore
-        )
+    // MARK: - Model guidance draft
+
+    private var modelGuidanceOverride: String? {
+        let trimmed = modelGuidanceDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty || trimmed == AgentModelsSettingsProfile.starterGuidance ? nil : trimmed
     }
 
-    var roleDefaultsHasOverrides: Bool {
-        MCPAgentRoleDefaultsService.hasStoredOverrides(
-            settingsStore: AgentModelsProfileRoleDefaultsStore(
-                overrides: profileSnapshot.mcpAgentRoleOverrides
-            )
-        )
+    var isModelGuidanceDraftDirty: Bool {
+        (modelGuidanceOverride ?? AgentModelsSettingsProfile.starterGuidance)
+            != (modelGuidanceBaseline.text ?? AgentModelsSettingsProfile.starterGuidance)
     }
 
-    func saveModelGuidance(_ text: String, scope: AgentModelsEditingScope, baseline: String?) -> Bool {
-        guard editingScope == scope, profileSnapshot.modelGuidance == baseline else { return false }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return updateSelectedProfile(reason: "agent_models.guidance") {
-            $0.modelGuidance = trimmed.isEmpty || trimmed == AgentModelsSettingsProfile.starterGuidance ? nil : trimmed
+    var modelGuidanceHasConflict: Bool {
+        modelGuidanceBaseline != (workspaceID, editingScope, profileSnapshot.modelGuidance)
+    }
+
+    var canRestoreDefaultModelGuidance: Bool {
+        !modelGuidanceHasConflict && (modelGuidanceBaseline.text != nil || modelGuidanceDraft != AgentModelsSettingsProfile.starterGuidance)
+    }
+
+    @discardableResult
+    func saveModelGuidanceDraft() -> Bool {
+        guard isModelGuidanceDraftDirty else { return false }
+        return persistModelGuidance(modelGuidanceOverride)
+    }
+
+    @discardableResult
+    func restoreDefaultModelGuidance() -> Bool {
+        guard canRestoreDefaultModelGuidance else { return false }
+        if modelGuidanceBaseline.text == nil {
+            // Discard a local draft without writing a default or claiming a different scope.
+            reloadScopedState()
+            guard !modelGuidanceHasConflict else { return false }
+            loadModelGuidanceDraft()
+            return true
         }
+        return persistModelGuidance(nil)
     }
 
-    /// A one-time copy of a usable choice, never of a temporary fallback or of the role's tools.
-    var transferableExplore: MCPAgentRoleDefaultsService.RoleDefaultResolution? {
-        guard apiSettingsVM.isContextBuilderProviderValidationComplete,
-              let role = roleDefaultsResolutions.first(where: { $0.role == .explore }),
-              !role.overrideUnavailable, role.switchedOffMessage == nil else { return nil }
-        let choice = role.effective
-        let builder = apiSettingsVM.contextBuilderRestorationAvailabilityContext
-        guard AgentModelCatalog.AgentSelectionSurface.headless.eligibility(for: choice.agent, availability: availability).isEligible,
-              AgentModelCatalog.options(for: choice.agent, availability: builder, surface: .contextBuilder).contains(where: {
-                  !$0.isPlaceholderDefault && $0.rawValue == choice.modelRaw
-              }) else { return nil }
-        return role
+    func reloadModelGuidanceDraft() {
+        reloadScopedState()
+        loadModelGuidanceDraft()
     }
 
-    func useExploreForBoth(_ role: MCPAgentRoleDefaultsService.RoleDefaultResolution, scope: AgentModelsEditingScope) {
-        guard editingScope == scope, transferableExplore == role else { return }
-        let id = role.selectionID
-        updateSelectedProfile(reason: "agent_models.copy_explore", contextBuilderWriteIntent: .userInitiated) { profile in
-            var overrides = profile.mcpAgentRoleOverrides ?? [:]
-            overrides[role.role.rawValue] = id.rawValue
-            profile.mcpAgentRoleOverrides = overrides
-            profile.contextBuilderAgentRaw = id.agentRaw
-            profile = profile.replacingContextBuilderModel(id.modelRaw, for: id.agentRaw)
-            profile = profile.replacingContextBuilderModelParameter(
-                role.modelParameters.filter { $0.kind == .thinking }, for: id.agentRaw, modelRaw: id.modelRaw
-            )
-        }
+    private func loadModelGuidanceDraft() {
+        modelGuidanceBaseline = (workspaceID, editingScope, profileSnapshot.modelGuidance)
+        modelGuidanceDraft = profileSnapshot.modelGuidance ?? AgentModelsSettingsProfile.starterGuidance
+    }
+
+    private func persistModelGuidance(_ text: String?) -> Bool {
+        guard !modelGuidanceHasConflict else { return false }
+        let accepted = updateSelectedProfile(reason: "agent_models.guidance") { $0.modelGuidance = text }
+        if accepted { loadModelGuidanceDraft() }
+        return accepted
     }
 
     // MARK: - Oracle reconciliation draft
@@ -350,9 +320,8 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         reloadScopedState()
     }
 
-    func setInheritanceMode(_ mode: AgentModelsInheritanceMode) {
-        guard let workspaceID else { return }
-        guard inheritanceMode != mode else { return }
+    func setInheritanceMode(_ mode: AgentModelsInheritanceMode, target: EditTarget) {
+        guard let workspaceID, inheritanceMode != mode, target == editTarget, targetIsLive(target) else { return }
         settingsManager.setWorkspaceAgentModelsInheritanceMode(workspaceID: workspaceID, mode: mode)
         reloadScopedState()
     }
@@ -466,254 +435,374 @@ final class AgentModelsSettingsViewModel: ObservableObject {
 
     // MARK: - Copy Actions
 
-    func copyGlobalSettingsToWorkspaceOverrides() {
-        guard let workspaceID else { return }
-        settingsManager.copyAgentModelsProfile(from: .global, to: .workspace(workspaceID))
+    struct ProfileCopy: Equatable {
+        let source: EditTarget
+        let destination: AgentModelsEditingScope
+        let previous: AgentModelsSettingsProfile?
+    }
+
+    func prepareCopy(from source: EditTarget) -> ProfileCopy? {
+        guard let workspaceID, source == editTarget, targetIsLive(source) else { return nil }
+        if isEditingWorkspaceSettings {
+            return ProfileCopy(source: source, destination: .global, previous: settingsManager.globalAgentModelsProfile())
+        }
+        return ProfileCopy(source: source, destination: .workspace(workspaceID), previous: settingsManager.workspaceAgentModelsProfile(for: workspaceID))
+    }
+
+    func confirmCopy(_ copy: ProfileCopy) {
+        guard prepareCopy(from: copy.source) == copy else { return }
+        settingsManager.copyAgentModelsProfile(from: copy.source.scope, to: copy.destination)
         reloadScopedState()
     }
 
-    func copyWorkspaceSettingsToGlobal() {
-        guard let workspaceID else { return }
-        settingsManager.copyAgentModelsProfile(from: .workspace(workspaceID), to: .global)
-        reloadScopedState()
+    private func targetIsLive(_ target: EditTarget) -> Bool {
+        let live = Self.liveScopedState(settingsManager: settingsManager, workspaceID: workspaceID)
+        guard live.inheritanceMode == inheritanceMode, live.profile == target.profile else {
+            reloadScopedState()
+            return false
+        }
+        return true
+    }
+
+    /// A native menu can outlive the view that opened it. Check its original target even if
+    /// a notification has already refreshed the cache (including global → global switches).
+    struct EditTarget: Equatable {
+        let workspaceID: UUID?
+        let scope: AgentModelsEditingScope
+        let profile: AgentModelsSettingsProfile
+    }
+
+    var editTarget: EditTarget {
+        EditTarget(workspaceID: workspaceID, scope: editingScope, profile: profileSnapshot)
     }
 
     // MARK: - Role defaults
 
-    func clearRolePin(_ role: AgentModelCatalog.TaskLabelKind) {
-        updateRoleDefaultOverrides { overrides in
-            overrides.removeValue(forKey: role.rawValue)
+    struct RolePicker {
+        enum State: Equatable {
+            case checking, unavailable, noCommonModel, ready
         }
-    }
 
-    func clearAllRolePins() {
-        updateRoleDefaultOverrides { overrides in
-            overrides.removeAll()
+        let role: AgentTaskLabelKind
+        let target: EditTarget
+        let state: State
+        let hasPin: Bool
+        var selection: AgentModelCatalog.NormalizedAgentSelection?
+        var modelName: String?
+        var thinkingPin: ACPModelParameterSelection?
+        var warning: String?
+        var detail: String?
+
+        var effortProvider: ACPProviderID? {
+            guard state == .ready, warning == nil, let selection, let provider = selection.agent.acpProviderID,
+                  provider == .openCode || provider == .cursor else { return nil }
+            if role == .explore {
+                guard let saved = target.profile.mcpAgentRoleOverrides?[role.rawValue].flatMap(AgentModelSelectionID.parse),
+                      saved.agentRaw == selection.agent.rawValue, saved.modelRaw == selection.modelRaw,
+                      target.profile.contextBuilderAgentRaw == saved.agentRaw,
+                      target.profile.contextBuilderModelsByAgent?[saved.agentRaw] == saved.modelRaw else { return nil }
+            }
+            return provider
         }
-    }
 
-    /// Set or clear one role's OpenCode effort pin, persisting the displayed role model choice
-    /// atomically.
-    ///
-    /// Guarded write: the captured target (`expectedProviderID`/`expectedModelRaw`/`expectedScope`)
-    /// is re-checked against live host state before writing. The discovery key alone is
-    /// insufficient — switching Settings global↔workspace leaves the key identical — so a stale
-    /// menu click is dropped rather than written to the old scope or a changed model.
-    ///
-    /// The reload is what makes "live" true. `editingScope` and `profileSnapshot` are refreshed
-    /// from a notification delivered asynchronously, so between an external inheritance change
-    /// and its delivery this view model's cached view of the scope disagrees with the store that
-    /// other surfaces read directly. Writing on that stale scope does not merely land in the
-    /// wrong profile: the workspace branch of `updateAgentModelsProfile` sets
-    /// `inheritanceMode = .useWorkspaceOverrides`, so a stale click would silently re-enable
-    /// workspace overrides and undo the newer inheritance choice.
-    func setRoleModelParameter(
-        _ selections: [ACPModelParameterSelection]?,
-        for role: AgentModelCatalog.TaskLabelKind,
-        expectedProviderID: ACPProviderID,
-        expectedModelRaw: String,
-        expectedScope: AgentModelsEditingScope
-    ) {
-        reloadScopedState()
-        guard editingScope == expectedScope,
-              let resolution = roleDefaultsResolutions.first(where: { $0.role == role }),
-              resolution.effective.agent.acpProviderID == expectedProviderID,
-              ACPModelParameterIdentity.canonicalBaseModelRaw(
-                  resolution.effective.modelRaw,
-                  providerID: expectedProviderID
-              ) == ACPModelParameterIdentity.canonicalBaseModelRaw(
-                  expectedModelRaw,
-                  providerID: expectedProviderID
-              )
-        else { return }
-        settingsManager.setAgentModelsRoleModelParameter(
-            selections,
-            roleRawValue: role.rawValue,
-            displayedSelectionID: AgentModelSelectionID(
-                agentRaw: resolution.effective.agent.rawValue,
-                modelRaw: resolution.effective.modelRaw
-            ),
-            scope: editingScope
-        )
-        reloadScopedState()
-    }
-
-    /// Set or clear the Context Builder agent's OpenCode effort pin, persisting the displayed
-    /// CB agent+model choice atomically. Guarded like `setRoleModelParameter`: the captured
-    /// scope/provider/model must still match live host state.
-    func setContextBuilderModelParameter(
-        _ selections: [ACPModelParameterSelection]?,
-        expectedProviderID: ACPProviderID,
-        expectedModelRaw: String,
-        expectedScope: AgentModelsEditingScope
-    ) {
-        // Validate against — and write — the live DISPLAYED selection, which is what the chip is
-        // mounted for. The write persists that displayed choice atomically with the pin, so
-        // persisted and displayed agree after one click.
-        // Same reload-before-guard rule as `setRoleModelParameter`: both the scope and the
-        // displayed selection come from cached state that a pending notification has not yet
-        // refreshed.
-        reloadScopedState()
-        guard editingScope == expectedScope,
-              let displayed = selectedContextBuilderSelection,
-              let providerID = displayed.agent.acpProviderID,
-              providerID == expectedProviderID,
-              ACPModelParameterIdentity.canonicalBaseModelRaw(
-                  displayed.modelRaw,
-                  providerID: providerID
-              ) == ACPModelParameterIdentity.canonicalBaseModelRaw(
-                  expectedModelRaw,
-                  providerID: providerID
-              )
-        else { return }
-        settingsManager.setAgentModelsContextBuilderModelParameter(
-            selections,
-            agentRaw: displayed.agent.rawValue,
-            modelRaw: displayed.modelRaw,
-            scope: editingScope
-        )
-        reloadScopedState()
-    }
-
-    /// The saved `.thinking` pin value for the current Context Builder selection, if any.
-    var contextBuilderThinkingParameterValueRaw: String? {
-        contextBuilderModelParameters.last { $0.kind == .thinking }?.valueRaw
-    }
-
-    /// The saved Context Builder effort pin for the **displayed** CB selection. Display and probe
-    /// must agree with the model the chip is mounted for (availability fallback can make the
-    /// displayed choice differ from the persisted one without writing back).
-    var contextBuilderModelParameters: [ACPModelParameterSelection] {
-        guard let displayed = selectedContextBuilderSelection else { return [] }
-        return profileSnapshot.contextBuilderModelParameterSelections(
-            for: displayed.agent,
-            modelRaw: displayed.modelRaw
-        )
-    }
-
-    func setRoleDefaultSelection(
-        _ selection: AgentModelCatalog.NormalizedAgentSelection,
-        for role: AgentModelCatalog.TaskLabelKind
-    ) {
-        let selectionID = AgentModelSelectionID(
-            agentRaw: selection.agent.rawValue,
-            modelRaw: selection.modelRaw
-        )
-        // Keep explicit role picks durable even when they currently match the automatic default;
-        // clearing the pin is the explicit path back to it.
-        updateRoleDefaultOverrides { overrides in
-            overrides[role.rawValue] = selectionID.rawValue
-        }
-    }
-
-    // MARK: - Context Builder Menu
-
-    func contextBuilderAgentModelMenuItems(windowID: Int) -> [StableMenuItem] {
-        let selection = selectedContextBuilderSelection
-        let expectedScope = editingScope
-        var items = AgentModelCatalog.selectableAgents(availability: availability, surface: .contextBuilder).map { agent in
-            AgentModelStableMenuItems.agentSubmenu(
-                agentKind: agent,
-                options: AgentModelCatalog.options(for: agent, availability: availability, surface: .contextBuilder),
-                selectedAgent: selection?.agent,
-                selectedModelRaw: selection?.modelRaw ?? "",
-                cursorSelections: contextBuilderModelParameters,
-                onSelectCursorParameter: { [weak self] option, parameter in
-                    guard let self else { return }
-                    reloadScopedState()
-                    guard editingScope == expectedScope, selectedContextBuilderSelection == selection else { return }
-                    let existing = profileSnapshot.contextBuilderModelParametersByAgent?[AgentProviderKind.cursor.rawValue] ?? []
-                    settingsManager.setAgentModelsContextBuilderModelParameter(
-                        ACPModelParameterSelection.normalized(existing + [parameter]),
-                        agentRaw: AgentProviderKind.cursor.rawValue,
-                        modelRaw: option.rawValue,
-                        scope: expectedScope
-                    )
-                    reloadScopedState()
-                },
-                onClearCursorParameter: { [weak self] option, identity in
-                    guard let self else { return }
-                    reloadScopedState()
-                    guard editingScope == expectedScope, selectedContextBuilderSelection == selection else { return }
-                    let existing = profileSnapshot.contextBuilderModelParametersByAgent?[AgentProviderKind.cursor.rawValue] ?? []
-                    settingsManager.setAgentModelsContextBuilderModelParameter(
-                        existing.filter { $0.identity != identity },
-                        agentRaw: AgentProviderKind.cursor.rawValue,
-                        modelRaw: option.rawValue,
-                        scope: expectedScope
-                    )
-                    reloadScopedState()
-                }
-            ) { [weak self] selectedAgent, selectedOption in
-                guard let self, editingScope == expectedScope, selectedContextBuilderSelection == selection else { return }
-                setContextBuilderSelection(agent: selectedAgent, modelRaw: selectedOption.rawValue)
+        var title: String {
+            switch state {
+            case .checking: "Checking agents…"
+            case .unavailable: "None available"
+            case .noCommonModel: "No shared model"
+            case .ready: modelName ?? "Choose model"
             }
         }
-        AgentProviderSettingsMenuAction.appendStableMenuItem(
-            to: &items,
-            windowID: windowID,
-            availableAgents: AgentModelCatalog.selectableAgents(availability: availability, surface: .contextBuilder)
+    }
+
+    /// The two operations share a picker, not a runtime policy. Keep only concrete, exact
+    /// model IDs (including effort) available on both surfaces, in Explorer menu order.
+    private struct RoleCatalog {
+        let availability: AgentModelCatalog.AvailabilityContext
+        let builder: AgentModelCatalog.AvailabilityContext?
+
+        var agents: [AgentProviderKind] {
+            let candidates = AgentModelCatalog.selectableAgents(availability: availability, surface: builder == nil ? .general : .headless)
+            guard let builder else { return candidates }
+            return candidates.filter {
+                AgentModelCatalog.AgentSelectionSurface.contextBuilder.eligibility(for: $0, availability: builder).isEligible
+            }
+        }
+
+        func options(for agent: AgentProviderKind) -> [AgentModelOption] {
+            guard let builder else { return AgentModelCatalog.options(for: agent, availability: availability) }
+            let headless = AgentModelCatalog.options(for: agent, availability: availability, surface: .headless)
+            guard !headless.isEmpty else { return [] }
+            let validated = AgentModelCatalog.options(for: agent, availability: builder, surface: .contextBuilder)
+            let allowed = Set(validated.lazy.filter(Self.isConcrete).map(\.rawValue))
+            return headless.filter { Self.isConcrete($0) && allowed.contains($0.rawValue) }
+        }
+
+        private static func isConcrete(_ option: AgentModelOption) -> Bool {
+            !option.isPlaceholderDefault && !option.rawValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    private var sharedCatalog: RoleCatalog? {
+        // This edits defaults for future runs. Turning Builder off doesn't turn Explorer off.
+        guard apiSettingsVM.isContextBuilderProviderValidationComplete else { return nil }
+        return RoleCatalog(availability: availability, builder: apiSettingsVM.contextBuilderRestorationAvailabilityContext)
+    }
+
+    private var roleStore: AgentModelsProfileRoleDefaultsStore {
+        AgentModelsProfileRoleDefaultsStore(
+            overrides: profileSnapshot.mcpAgentRoleOverrides,
+            roleModelParameters: profileSnapshot.mcpAgentRoleModelParameters
         )
+    }
+
+    var rolePickers: [RolePicker] {
+        let target = editTarget
+        let available = availability
+        let general = RoleCatalog(availability: available, builder: nil)
+        let hasAgents = !general.agents.isEmpty
+        let roles = MCPAgentRoleDefaultsService.resolutions(availability: available, settingsStore: roleStore)
+        return [AgentTaskLabelKind.pair, .engineer, .design, .explore].map { role in
+            let resolution = roles.first { $0.role == role }
+            let shared = role == .explore
+            let hasOverride = target.profile.mcpAgentRoleOverrides?[role.rawValue] != nil
+            let state: RolePicker.State
+            if shared && !apiSettingsVM.isContextBuilderProviderValidationComplete {
+                state = .checking
+            } else if !hasAgents {
+                state = .unavailable
+            } else if shared, let catalog = sharedCatalog {
+                state = catalog.agents.contains { !catalog.options(for: $0).isEmpty } ? .ready : .noCommonModel
+            } else {
+                state = .ready
+            }
+            var picker = RolePicker(
+                role: role, target: target, state: state,
+                hasPin: hasOverride || (shared && target.profile.contextBuilderAgentRaw != nil)
+            )
+            if shared, let conflict = savedDiscoveryConflict {
+                picker.warning = conflict.warning
+                picker.detail = conflict.choices
+                return picker
+            }
+            guard state == .ready else { return picker }
+
+            // An explicit choice can run even when the provider has no automatic role candidate.
+            if let resolution {
+                picker.selection = resolution.effective
+                picker.modelName = resolution.effectiveDisplayName
+                picker.thinkingPin = resolution.modelParameters.last { $0.kind == .thinking }
+                if resolution.pinState.usesWarningStyle { picker.warning = resolution.pinState.message }
+            } else if let stored = MCPAgentRoleDefaultsService.executableStoredSelection(
+                for: role, overrides: target.profile.mcpAgentRoleOverrides,
+                roleModelParameters: target.profile.mcpAgentRoleModelParameters, availability: available
+            ) {
+                picker.selection = stored.selection
+                picker.modelName = Self.modelName(stored.selection, availability: available)
+                picker.thinkingPin = stored.modelParameters.last { $0.kind == .thinking }
+            } else if hasOverride {
+                picker.warning = "Saved model unavailable."
+            }
+            if shared { describeDiscoverySelection(&picker, availability: available) }
+            return picker
+        }
+    }
+
+    private static func modelName(_ selection: AgentModelCatalog.NormalizedAgentSelection, availability: AgentModelCatalog.AvailabilityContext) -> String {
+        let name = AgentModelCatalog.displayName(for: selection.modelRaw, agentKind: selection.agent, availability: availability)
+        return "\(selection.agent.displayName) · \(name)"
+    }
+
+    /// Compare saved intent, never recommendations, inactive provider memory or a transient fallback.
+    private var savedDiscoveryConflict: (warning: String, choices: String)? {
+        let key = AgentTaskLabelKind.explore.rawValue
+        guard let explorer = profileSnapshot.mcpAgentRoleOverrides?[key].flatMap(AgentModelSelectionID.parse),
+              let agent = profileSnapshot.contextBuilderAgentRaw, !agent.contains(":"),
+              let model = profileSnapshot.contextBuilderModelsByAgent?[agent],
+              let builder = AgentModelSelectionID.parse("\(agent):\(model)") else { return nil }
+        func effort(_ id: AgentModelSelectionID, _ pins: [ACPModelParameterSelection]?) -> String? {
+            guard let provider = AgentProviderKind(rawValue: id.agentRaw)?.acpProviderID else { return nil }
+            let identity = ACPModelParameterIdentity(providerID: provider, baseModelRaw: id.modelRaw, kind: .thinking)
+            return pins?.last { $0.identity == identity }?.valueRaw
+        }
+        let left = effort(explorer, profileSnapshot.mcpAgentRoleModelParameters?[key])
+        let right = effort(builder, profileSnapshot.contextBuilderModelParametersByAgent?[agent])
+        guard explorer != builder || left != right else { return nil }
+        func name(_ id: AgentModelSelectionID, _ pin: String?) -> String {
+            let provider = AgentProviderKind(rawValue: id.agentRaw)?.displayName ?? id.agentRaw
+            return "\(provider) · \(id.modelRaw)" + (pin.map { " · \($0)" } ?? "")
+        }
+        let choices = "Explorer: \(name(explorer, left))\nContext Builder: \(name(builder, right))"
+        let warning = explorer == builder ? "Efforts differ. A model pick resets both efforts." : "Saved models differ. Choosing one replaces both."
+        return (warning, choices)
+    }
+
+    private func describeDiscoverySelection(_ picker: inout RolePicker, availability: AgentModelCatalog.AvailabilityContext) {
+        let builder = selectedContextBuilderSelection
+        let savedAgent = profileSnapshot.contextBuilderAgentRaw
+        if let issue = ContextBuilderSelectionResolver.savedSelectionIssue(
+            agentRaw: savedAgent, modelRaw: savedAgent.flatMap { profileSnapshot.contextBuilderModelsByAgent?[$0] },
+            availability: apiSettingsVM.contextBuilderRestorationAvailabilityContext
+        ) {
+            picker.warning = issue
+        }
+        if let selection = picker.selection,
+           !AgentModelCatalog.AgentSelectionSurface.headless.eligibility(for: selection.agent, availability: availability).isEligible {
+            picker.warning = "\(selection.agent.displayName) can’t run Explorer."
+            picker.modelName = nil
+        }
+        guard picker.warning == nil, let builder, picker.selection == builder else {
+            picker.detail = "Explorer: \(picker.modelName ?? "None available") · Context Builder: \(selectedContextBuilderTitle)"
+            picker.selection = nil
+            picker.modelName = nil
+            picker.thinkingPin = nil
+            return
+        }
+    }
+
+    // MARK: - Role menu and effort actions
+
+    private func catalog(for picker: RolePicker) -> RoleCatalog? {
+        guard picker.state == .ready, picker.target == editTarget, !apiSettingsVM.hasPreparedForWindowClose else { return nil }
+        return picker.role == .explore ? sharedCatalog : RoleCatalog(availability: availability, builder: nil)
+    }
+
+    func roleModelMenuItems(for picker: RolePicker, windowID: Int) -> [StableMenuItem] {
+        guard let catalog = catalog(for: picker) else { return [] }
+        var items = catalog.agents.compactMap { agent -> StableMenuItem? in
+            let generation = AgentModelCatalogRuntime.shared.productionGeneration(for: agent)
+            let options = catalog.options(for: agent)
+            guard !options.isEmpty else { return nil }
+            let apply: (AgentModelOption, EffortEdit) -> Void = { [weak self] option, effort in
+                guard AgentModelCatalogRuntime.shared.productionGeneration(for: agent) == generation else { return }
+                self?.selectRoleModel(.init(agent: agent, modelRaw: option.rawValue), for: picker, effort: effort)
+            }
+            let menu = AgentModelStableMenuItems.agentSubmenu(
+                agentKind: agent,
+                options: options,
+                selectedAgent: picker.selection?.agent,
+                selectedModelRaw: picker.selection?.modelRaw ?? "",
+                includePlaceholderDefault: false,
+                flattenSingleCodexGroups: true,
+                cursorSelections: picker.thinkingPin.map { [$0] } ?? [],
+                onSelectCursorParameter: { option, pin in apply(option, .replace(pin)) },
+                onClearCursorParameter: { option, identity in
+                    guard identity == ACPModelParameterIdentity(providerID: .cursor, baseModelRaw: option.rawValue, kind: .thinking) else { return }
+                    apply(option, .replace(nil))
+                }
+            ) { _, option in apply(option, .keep) }
+            return menu.submenuItems?.isEmpty == false ? menu : nil
+        }
+        if picker.role == .explore {
+            AgentProviderSettingsMenuAction.appendStableMenuItem(
+                to: &items, windowID: windowID, availableAgents: AgentModelCatalog.selectableAgents(availability: catalog.availability)
+            )
+        }
         return items
     }
 
-    func roleDefaultMenuItems(
-        for resolution: MCPAgentRoleDefaultsService.RoleDefaultResolution
-    ) -> [StableMenuItem] {
-        let expectedScope = editingScope
-        return AgentModelCatalog.selectableAgents(availability: availability).map { agent in
-            AgentModelStableMenuItems.agentSubmenu(
-                agentKind: agent,
-                options: AgentModelCatalog.options(for: agent, availability: availability),
-                selectedAgent: resolution.effective.agent,
-                selectedModelRaw: resolution.effective.modelRaw,
-                includePlaceholderDefault: false,
-                flattenSingleCodexGroups: true,
-                cursorSelections: profileSnapshot.mcpAgentRoleModelParameters?[resolution.role.rawValue] ?? [],
-                onSelectCursorParameter: { [weak self] option, parameter in
-                    guard let self else { return }
-                    updateRoleModelParameters(resolution: resolution, modelRaw: option.rawValue, expectedScope: expectedScope) {
-                        ACPModelParameterSelection.normalized($0 + [parameter])
-                    }
-                },
-                onClearCursorParameter: { [weak self] option, identity in
-                    guard let self else { return }
-                    updateRoleModelParameters(resolution: resolution, modelRaw: option.rawValue, expectedScope: expectedScope) {
-                        $0.filter { $0.identity != identity }
-                    }
-                }
-            ) { [weak self] selectedAgent, selectedOption in
-                guard let self, editingScope == expectedScope,
-                      roleDefaultsResolutions.first(where: { $0.role == resolution.role }) == resolution else { return }
-                let selection = AgentModelCatalog.NormalizedAgentSelection(
-                    agent: selectedAgent,
-                    modelRaw: selectedOption.rawValue
-                )
-                setRoleDefaultSelection(selection, for: resolution.role)
+    /// Ordinary role chips can pin a recommendation. A shared chip requires both explicit
+    /// selections, so a fallback cannot become a saved default through an effort click.
+    func setRoleEffort(
+        for picker: RolePicker, configID: String, value: String?, workspacePath: String?,
+        observation: OpenCodeACPModelParameterSnapshot?
+    ) {
+        guard let selection = picker.selection, let provider = picker.effortProvider,
+              catalog(for: picker) != nil else { return }
+        if !picker.hasPin {
+            guard MCPAgentRoleDefaultsService.effectiveNormalizedSelection(
+                for: picker.role, availability: availability, settingsStore: roleStore
+            ) == selection else { return }
+        }
+        var pin: ACPModelParameterSelection?
+        if let value {
+            guard let definition = ACPModelParameterResolver.parameterSet(
+                providerID: provider, selectedModelRaw: selection.modelRaw,
+                workspacePath: workspacePath, openCodeParameters: observation
+            )?.definition(kind: .thinking), definition.configID == configID,
+                definition.choices.contains(where: { $0.rawValue == value }),
+                let selectionPin = ACPModelParameterSelection.thinkingPin(
+                    configID: configID, valueRaw: value, providerID: provider, modelRaw: selection.modelRaw
+                )?.first else { return }
+            pin = selectionPin
+        } else if picker.thinkingPin == nil {
+            return
+        }
+        selectRoleModel(selection, for: picker, effort: .replace(pin))
+    }
+
+    private enum EffortEdit {
+        case keep
+        case replace(ACPModelParameterSelection?)
+    }
+
+    private func selectRoleModel(
+        _ selection: AgentModelCatalog.NormalizedAgentSelection, for picker: RolePicker, effort: EffortEdit
+    ) {
+        let agent = selection.agent
+        let raw = selection.modelRaw
+        guard let catalog = catalog(for: picker),
+              catalog.options(for: agent).contains(where: { $0.rawValue == raw }),
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let id = AgentModelSelectionID(agentRaw: agent.rawValue, modelRaw: raw)
+        let shared = picker.role == .explore
+        let key = picker.role.rawValue
+        let accepted = updateSelectedProfile(
+            reason: "agent_models.role_defaults", contextBuilderWriteIntent: shared ? .userInitiated : .preserveExistingOwnership
+        ) { profile in
+            var overrides = profile.mcpAgentRoleOverrides ?? [:]
+            overrides[key] = id.rawValue
+            profile.mcpAgentRoleOverrides = overrides
+            if shared {
+                profile.contextBuilderAgentRaw = id.agentRaw
+                profile = profile.replacingContextBuilderModel(id.modelRaw, for: id.agentRaw)
+            }
+            guard let provider = agent.acpProviderID else { return }
+            let identity = ACPModelParameterIdentity(providerID: provider, baseModelRaw: raw, kind: .thinking)
+            let rolePins = profile.mcpAgentRoleModelParameters?[key] ?? []
+            let builderPins = profile.contextBuilderModelParametersByAgent?[id.agentRaw] ?? []
+            let pin: ACPModelParameterSelection?
+            switch effort {
+            case .keep:
+                // Selecting a model never guesses which of two different efforts the user meant.
+                guard shared, rolePins.last(where: { $0.identity == identity }) != builderPins.last(where: { $0.identity == identity }) else { return }
+                pin = nil
+            case let .replace(value):
+                pin = value
+            }
+            func replacingThinking(in pins: [ACPModelParameterSelection]) -> [ACPModelParameterSelection] {
+                pins.filter { $0.identity != identity } + (pin.map { [$0] } ?? [])
+            }
+            profile = profile.replacingRoleModelParameter(replacingThinking(in: rolePins), for: key, displayedSelectionID: id)
+            if shared {
+                profile = profile.replacingContextBuilderModelParameter(replacingThinking(in: builderPins), for: id.agentRaw, modelRaw: raw)
+            }
+        }
+        // Preserve the independent role menus' last-used effort without writing it for a
+        // rejected action or leaking the shared picker’s scoped effort into other roles.
+        if accepted, !shared, case .keep = effort {
+            AgentModelCatalog.updateLastUsedEffortIfEncoded(agentKind: agent, rawModel: raw)
+        }
+    }
+
+    func clearRolePin(_ picker: RolePicker) {
+        guard picker.hasPin, picker.target == editTarget, !apiSettingsVM.hasPreparedForWindowClose else { return }
+        let shared = picker.role == .explore
+        updateSelectedProfile(
+            reason: "agent_models.role_reset", contextBuilderWriteIntent: shared ? .userInitiated : .preserveExistingOwnership
+        ) { profile in
+            var overrides = profile.mcpAgentRoleOverrides ?? [:]
+            overrides[picker.role.rawValue] = nil
+            profile.mcpAgentRoleOverrides = overrides.isEmpty ? nil : overrides
+            if shared, let agent = profile.contextBuilderAgentRaw {
+                // Clear the active choice, not other providers’ remembered models.
+                profile = profile.replacingContextBuilderModel(nil, for: agent)
+                profile.contextBuilderAgentRaw = nil
             }
         }
     }
 
     // MARK: - Private helpers
-
-    private func updateRoleModelParameters(
-        resolution: MCPAgentRoleDefaultsService.RoleDefaultResolution,
-        modelRaw: String,
-        expectedScope: AgentModelsEditingScope,
-        transform: ([ACPModelParameterSelection]) -> [ACPModelParameterSelection]
-    ) {
-        reloadScopedState()
-        guard editingScope == expectedScope,
-              roleDefaultsResolutions.first(where: { $0.role == resolution.role })?.effective == resolution.effective else { return }
-        let existing = profileSnapshot.mcpAgentRoleModelParameters?[resolution.role.rawValue] ?? []
-        settingsManager.setAgentModelsRoleModelParameter(
-            transform(existing),
-            roleRawValue: resolution.role.rawValue,
-            displayedSelectionID: AgentModelSelectionID(agentRaw: AgentProviderKind.cursor.rawValue, modelRaw: modelRaw),
-            scope: expectedScope
-        )
-        reloadScopedState()
-    }
 
     private static func inheritanceMode(
         settingsManager: any SettingsManaging,
@@ -796,6 +885,9 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         syncChatWithOracle = nextProfile.syncChatModelWithOracle
         restrictMCPAgentDiscoveryToRoleLabels = nextProfile.restrictMCPAgentDiscoveryToRoleLabels
         isReloadingScopedState = false
+        if !isModelGuidanceDraftDirty {
+            loadModelGuidanceDraft()
+        }
         if !isOracleGuidanceDraftDirty {
             loadOracleGuidanceDraft()
         }
@@ -880,30 +972,6 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         }
         reloadScopedState()
         return true
-    }
-
-    /// Edit the selected profile's MCP agent role overrides in place.
-    ///
-    /// The closure receives the *live* dictionary rather than a replacement built from the cache.
-    /// A wholesale stale replacement did not merely drop a key: profile coherence discards any
-    /// effort pin whose role override disappears, so an unrelated role menu click could silently
-    /// erase a pin written elsewhere.
-    private func updateRoleDefaultOverrides(_ edit: (inout [String: String]) -> Void) {
-        updateSelectedProfile(reason: "agent_models.role_defaults") { profile in
-            var overrides = profile.mcpAgentRoleOverrides ?? [:]
-            edit(&overrides)
-            profile.mcpAgentRoleOverrides = overrides.isEmpty ? nil : overrides
-        }
-    }
-
-    private func setContextBuilderSelection(agent: AgentProviderKind, modelRaw: String) {
-        updateSelectedProfile(
-            reason: "agent_models.context_builder",
-            contextBuilderWriteIntent: .userInitiated
-        ) { profile in
-            profile.contextBuilderAgentRaw = agent.rawValue
-            profile = profile.replacingContextBuilderModel(modelRaw, for: agent.rawValue)
-        }
     }
 
     private func displayName(forChatModelRaw raw: String?, fallback: String) -> String {

@@ -290,7 +290,7 @@ package enum ContextBuilderSettingsWriteIntent {
 }
 
 package struct AgentModelsSettingsProfile: Codable, Equatable {
-    package static let starterGuidance = "Use the lightest connected model that can do the task well. Save higher effort for hard decisions. Ask before incurring extra charges."
+    package static let starterGuidance = "Use the most appropriate model for the task."
     package var modelGuidance: String?
     package var planningModelRaw: String?
     package var additionalOracleModelRaws: [String]
