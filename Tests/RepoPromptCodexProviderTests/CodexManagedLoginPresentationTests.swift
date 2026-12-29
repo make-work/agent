@@ -96,7 +96,9 @@ final class CodexManagedLoginPresentationTests: XCTestCase {
         )
         let gate = AsyncStream<Void>.makeStream()
         let presentation = Task {
-            for await _ in gate.stream { break }
+            for await _ in gate.stream {
+                break
+            }
         }
         let owner = Task {
             defer { retired.fulfill() }

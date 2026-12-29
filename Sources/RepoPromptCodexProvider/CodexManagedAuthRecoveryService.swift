@@ -634,8 +634,8 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         }
     }
 
-    private static func awaitCancelledWorkRetirement<Success: Sendable>(
-        _ tasks: [Task<Success, Never>],
+    private static func awaitCancelledWorkRetirement(
+        _ tasks: [Task<some Sendable, Never>],
         timeout: TimeInterval,
         sleep: @escaping @Sendable (TimeInterval) async throws -> Void
     ) async -> Bool {
