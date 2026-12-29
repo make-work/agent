@@ -468,6 +468,7 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
             guard operationGeneration == authMutationGeneration else {
                 return .failed(message: "Codex sign-in was canceled because sign out started.")
             }
+            if Task.isCancelled { return .failed(message: "Codex sign-in was canceled.") }
             if let slot = inFlightLogin {
                 if slot.flow == flow {
                     guard !slot.task.isCancelled else {
@@ -522,7 +523,13 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
                 await operation()
             }
             inFlightLogin = InFlightLogin(id: id, flow: flow, task: task, presenters: presenter.map { [$0] } ?? [])
-            let result = await task.value
+            // Only the browser initiator owns the prompt. A same-flow joiner above cannot
+            // cancel someone else's login. runLogin retires the exact server login ID.
+            let result = await withTaskCancellationHandler {
+                await task.value
+            } onCancel: {
+                if flow == .browser { task.cancel() }
+            }
             if inFlightLogin?.id == id {
                 inFlightLogin = nil
             }

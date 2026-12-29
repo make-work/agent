@@ -85,7 +85,11 @@ final class AgentOnboardingPresentationCoordinator: ObservableObject {
     private var presentedThisLaunch = false
 
     // Unlike the CE tour, a first-window claim lasts only until that host closes or leaves Setup.
-    @Published private(set) var setupWindowID: Int?
+    @Published private(set) var setup: (windowID: Int, model: SettingsWindowModel, focus: () -> Void)?
+    var setupWindowID: Int? {
+        setup?.windowID
+    }
+
     @Published private(set) var isFinishing = false
     private var hasExplicitDestination = false
 
@@ -95,13 +99,24 @@ final class AgentOnboardingPresentationCoordinator: ObservableObject {
 
     func claimSetup(
         windowID: Int, pending: Bool, visible: Bool, empty: Bool, intent: MainWindowOpenIntent?,
-        busy: Bool, chooserDue: Bool, manual: Bool = false
+        busy: Bool, chooserDue: Bool, manual: Bool = false, focus: @escaping () -> Void = {}
     ) -> Bool {
         guard setupWindowID == nil, !isFinishing, visible, empty, !busy, !chooserDue else { return false }
         if !manual {
             guard pending, !hasExplicitDestination, intent == nil || intent == .empty else { return false }
         }
-        setupWindowID = windowID
+        // This selection belongs to the claim, not the saved page of the Settings window.
+        setup = (windowID, SettingsWindowModel(selectedTab: .setupWizard), focus)
+        return true
+    }
+
+    /// Consume requests even during handoff: never open a second wizard or steal composer focus.
+    func routeSettings(_ page: SettingsTab?) -> Bool {
+        guard let setup else { return false }
+        if !isFinishing {
+            setup.model.selectedTab = page ?? .setupWizard
+            setup.focus()
+        }
         return true
     }
 
@@ -115,7 +130,7 @@ final class AgentOnboardingPresentationCoordinator: ObservableObject {
 
     func releaseSetup(windowID: Int) {
         guard setupWindowID == windowID else { return }
-        setupWindowID = nil
+        setup = nil
     }
 
     /// Attempts to claim the presentation slot. Returns `true` exactly once per launch.

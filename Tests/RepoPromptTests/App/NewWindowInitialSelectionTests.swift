@@ -163,6 +163,107 @@ import XCTest
             }
         }
 
+        func testClaimedSettingsReturnsFromProvidersCancelsAndHandsOffOnlyOnce() async throws {
+            try await Fixture.run { f in
+                let presentation = AgentOnboardingPresentationCoordinator.shared
+                guard presentation.setup == nil, MinibrainProfileBootstrap.pendingSetupTransaction == nil else {
+                    return XCTFail("Requires an isolated presentation and no real receipt")
+                }
+                let windows = WindowStatesManager.makeForTesting(windowSessionFileURL: f.base.appendingPathComponent("windows.json"))
+                let owner = f.makeWindow(intent: .empty, registry: windows)
+                windows.registerWindowState(owner)
+                defer {
+                    presentation.releaseSetup(windowID: owner.windowID)
+                    windows.setTerminatingForTesting(true)
+                    windows.unregisterWindowState(owner)
+                }
+                await owner.workspaceManager.awaitInitialized()
+                try await f.awaitCaughtUpWithCatalogBaseline(owner)
+                let host = SetupHost(state: owner)
+                host.rootRoute = .workspaceEntry
+                host.workspaceEntryTab = .setupGuide
+                XCTAssertTrue(presentation.claimSetup(windowID: owner.windowID, pending: true, visible: true, empty: true, intent: .empty, busy: false, chooserDue: false))
+                let entry = WorkspaceEntryRootView(host: host)
+                let root = try XCTUnwrap(entry.setupSettings)
+                let finish = try XCTUnwrap(root.firstLaunch)
+                let target = try setupTarget(owner)
+                var picks = 0
+                host.pick = { picks += 1; return nil }
+                root.model.select(.cliProviders)
+                try await finish(target) // A callback from the previous pane is stale.
+                XCTAssertEqual(picks, 0)
+                let settings = SettingsWindowCoordinator(presentation: presentation)
+                XCTAssertNil(settings.route(windowState: owner, selectedTab: .setupWizard))
+                XCTAssertEqual(root.model.selectedTab, .setupWizard)
+                try await finish(target)
+                XCTAssertEqual(picks, 1)
+                XCTAssertTrue(entry.setupSettings?.model === root.model)
+                XCTAssertNil(owner.workspaceManager.activeWorkspaceID)
+
+                let folder = f.base.appendingPathComponent("chosen", isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+                host.pick = { picks += 1; return folder }
+                var reveals: [UUID] = []
+                host.reveal = { destination, id in
+                    XCTAssertTrue(destination === owner)
+                    reveals.append(id)
+                    return true
+                }
+                try await finish(target)
+                f.ownAgentHostForCleanup(owner.agentModeViewModel.runtimeHost)
+                try await finish(target)
+                XCTAssertEqual(picks, 2)
+                XCTAssertEqual(reveals.count, 1)
+                XCTAssertTrue(owner.agentModeViewModel.isUnsentForegroundDraft(tabID: try XCTUnwrap(reveals.first)))
+                XCTAssertEqual(host.rootRoute, .main)
+                XCTAssertNil(entry.setupSettings)
+            }
+        }
+
+        func testOrdinarySettingsPickerCancelsThenOpensAndReusesOnlyTheChosenProjectWindow() async throws {
+            let current = Fixture.model(id: Fixture.requestedID, name: "Current")
+            try await Fixture.run(seeds: [current]) { f in
+                var open: ((MainWindowOpenIntent) -> Void)?
+                let windows = WindowStatesManager.makeForTesting(
+                    windowSessionFileURL: f.base.appendingPathComponent("windows.json"), openMainWindow: { open?($0) }
+                )
+                open = { intent in windows.registerWindowState(f.makeWindow(intent: intent, registry: windows)) }
+                defer {
+                    open = nil
+                    windows.setTerminatingForTesting(true)
+                    for window in windows.allWindows { windows.unregisterWindowState(window) }
+                }
+                let routing = WindowRoutingService(windowStates: windows, networkMgr: .shared)
+                let source = try await routing.openWorkspaceWindow(current)
+                let tab = try XCTUnwrap(source.promptManager.activeComposeTabID)
+                _ = try setupTarget(source)
+                let presentation = AgentOnboardingPresentationCoordinator.shared
+                XCTAssertNil(presentation.setup)
+                XCTAssertNil(MinibrainProfileBootstrap.pendingSetupTransaction)
+                let settings = SettingsWindowCoordinator(presentation: presentation)
+                let page = try XCTUnwrap(settings.route(windowState: source, selectedTab: .setupWizard))
+                XCTAssertNil(page.firstLaunch)
+                let notPresented = await settings.pickProject(for: source)
+                XCTAssertNil(notPresented, "A stale caller must not use an arbitrary key window")
+                try await source.openSettingsProject(routing: routing) { nil }
+                XCTAssertEqual(windows.allWindows.count, 1)
+                let folder = f.base.appendingPathComponent("chosen", isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+                try await source.openSettingsProject(routing: routing) { folder }
+                let destination = try XCTUnwrap(windows.allWindows.first { $0 !== source })
+                let workspace = try XCTUnwrap(destination.workspaceManager.activeWorkspace)
+                XCTAssertEqual(workspace.repoPaths, [folder.resolvingSymlinksInPath().path])
+                try await source.openSettingsProject(routing: routing) { folder }
+                XCTAssertEqual(windows.allWindows.count, 2)
+                XCTAssertEqual(destination.workspaceManager.activeWorkspaceID, workspace.id)
+                XCTAssertEqual(destination.workspaceManager.activeWorkspace?.composeTabs.map(\.id), workspace.composeTabs.map(\.id))
+                XCTAssertEqual(source.workspaceManager.activeWorkspaceID, current.id)
+                XCTAssertEqual(source.promptManager.activeComposeTabID, tab)
+                XCTAssertNil(presentation.setup)
+                XCTAssertNil(MinibrainProfileBootstrap.pendingSetupTransaction)
+            }
+        }
+
         func testSetupEmptyFolderCreatesOneUnsentComposerAndRedirectsOnceOnReopen() async throws {
             try await Fixture.run { f in
                 let root = f.base.appendingPathComponent("empty", isDirectory: true)

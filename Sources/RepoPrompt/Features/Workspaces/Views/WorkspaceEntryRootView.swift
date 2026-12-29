@@ -38,14 +38,17 @@ struct WorkspaceEntryRootView: View {
 
     // MARK: - Full-Screen Onboarding
 
+    var setupSettings: SettingsWindowRootView? {
+        guard let setup = presentation.setup, setup.windowID == windowID else { return nil }
+        return SettingsWindowRootView(model: setup.model, windowState: host.state) { target in
+            try await host.finishAgentSetup(target, from: setup.model)
+        }
+    }
+
     @ViewBuilder
     private var setupGuideContent: some View {
         #if MINIBRAIN_AGENT
-            AgentSetupView(
-                apiSettingsVM: host.apiSettingsViewModel, mcpServer: host.state.mcpServer, windowID: windowID,
-                onNavigate: { SettingsWindowCoordinator.shared.open(windowState: host.state, selectedTab: $0) },
-                firstLaunch: host.finishAgentSetup
-            )
+            setupSettings.disabled(presentation.isFinishing)
         #else
             if let vm = host.onboardingViewModel {
                 AgentOnboardingWizardView(viewModel: vm, windowID: windowID, onContinueToMain: host.continueFromOnboarding)
@@ -99,7 +102,8 @@ struct WorkspaceEntryRootView: View {
                     .onReceive(host.state.commandQueueDidDrain) { retrySetup() }
                     .onReceive(host.windowStatesManager.restoreCoordinator.snapshotDidLoad) { retrySetup() }
                     .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndSheetNotification)) { note in
-                        if (note.object as? NSWindow) === host.state.nsWindow { retrySetup() }
+                        guard let window = note.object as? NSWindow else { return }
+                        if window === host.state.nsWindow || window === SettingsWindowCoordinator.shared.standaloneWizard { retrySetup() }
                     }
                     .onReceive(NotificationCenter.default.publisher(for: .workspaceSwitchOverlayDidChange, object: workspaceManager)) { _ in retrySetup() }
             }

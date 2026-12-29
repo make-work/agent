@@ -559,24 +559,33 @@ extension APISettingsViewModel {
         }
     }
 
-    func startCodexManagedChatgptLogin(
-        openURL: @MainActor @escaping @Sendable (URL) -> Void
-    ) async throws -> Bool {
+    typealias CodexLoginURLHandler = @MainActor @Sendable (URL) -> Void
+
+    private func isCurrentBrowserLogin(_ id: UUID, _ generation: CodexManagedSessionFence.Token) -> Bool {
+        !Task.isCancelled && !windowCloseRequested && codexManagedLoginOperationID == id
+            && codexSessionFence.allowsAuthenticationPublication(generation)
+    }
+
+    func startCodexManagedChatgptLogin(openURL: @escaping CodexLoginURLHandler) async throws -> Bool {
         guard let authenticationGeneration = codexSessionFence.beginAuthenticationAttempt() else {
             throw AIProviderError.invalidConfiguration(detail: "Wait for Codex sign out to finish before signing in again.")
         }
+        guard !Task.isCancelled, !windowCloseRequested, codexManagedLoginFlow != .browser else { return false }
         let operationID = beginCodexManagedLogin(flow: .browser)
-        defer { finishCodexManagedLogin(operationID: operationID) }
+        let previous = (codexConnectionPhase, codexError)
+        defer {
+            if Task.isCancelled, codexManagedLoginOperationID == operationID, codexSessionFence.isCurrent(authenticationGeneration),
+               codexConnectionPhase == .loggingIn || codexConnectionPhase == .resolvingExecutable {
+                applyCodexConnectionPhase(previous.0, error: previous.1)
+            }
+            finishCodexManagedLogin(operationID: operationID)
+        }
         await CLIEnvironmentCache.shared.invalidate()
-        guard codexManagedLoginOperationID == operationID,
-              codexSessionFence.allowsAuthenticationPublication(authenticationGeneration)
-        else { return false }
+        guard isCurrentBrowserLogin(operationID, authenticationGeneration) else { return false }
         applyCodexConnectionPhase(.resolvingExecutable)
 
         let resolution = await codexExecutablePreflight(nil)
-        guard codexManagedLoginOperationID == operationID,
-              codexSessionFence.allowsAuthenticationPublication(authenticationGeneration)
-        else { return false }
+        guard isCurrentBrowserLogin(operationID, authenticationGeneration) else { return false }
         guard resolution.status == .available else {
             setManagedCodexAccount(nil)
             await applyCodexConnectionState(
@@ -591,12 +600,12 @@ extension APISettingsViewModel {
 
         applyCodexConnectionPhase(.loggingIn)
 
-        let result = await codexManagedAuthRecovery.startManagedChatgptLogin { url in
-            await openURL(url)
+        let present: CodexLoginURLHandler = { [weak self] url in
+            guard let self, isCurrentBrowserLogin(operationID, authenticationGeneration) else { return }
+            openURL(url)
         }
-        guard codexManagedLoginOperationID == operationID,
-              codexSessionFence.allowsAuthenticationPublication(authenticationGeneration)
-        else { return false }
+        let result = await codexManagedAuthRecovery.startManagedChatgptLogin { await present($0) }
+        guard isCurrentBrowserLogin(operationID, authenticationGeneration) else { return false }
         switch result {
         case let .authenticated(account):
             guard codexSessionFence.finishAuthentication(token: authenticationGeneration) else { return false }
