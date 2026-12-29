@@ -230,14 +230,24 @@ import XCTest
                 phase = "source snapshot admission"
                 let loadedA = try await store.loadRoot(path: sourceA.path, kind: .primaryWorkspace)
                 let loadedB = try await store.loadRoot(path: sourceB.path, kind: .primaryWorkspace)
-                let admissionA = try await store.admitReusableSnapshotForLoadedRoot(
-                    rootID: loadedA.id,
-                    expectedStandardizedPath: loadedA.standardizedFullPath
-                )
-                let admissionB = try await store.admitReusableSnapshotForLoadedRoot(
-                    rootID: loadedB.id,
-                    expectedStandardizedPath: loadedB.standardizedFullPath
-                )
+                /// Git metadata events from fixture creation can invalidate initial collection.
+                func admitFreshSource(_ root: WorkspaceRootRecord) async throws -> WorkspaceRootReusableSnapshotCoordinator.ObservationResult {
+                    var retries = 0
+                    while true {
+                        let result = try await store.admitReusableSnapshotForLoadedRoot(
+                            rootID: root.id,
+                            expectedStandardizedPath: root.standardizedFullPath
+                        )
+                        guard retries < 2,
+                              case let .authorityUnavailable(stage, .invalidatedDuringCollection) = result,
+                              stage == .capturedAuthority || stage == .treeInventory
+                        else { return result }
+                        retries += 1
+                        try await Task.sleep(for: .milliseconds(500))
+                    }
+                }
+                let admissionA = try await admitFreshSource(loadedA)
+                let admissionB = try await admitFreshSource(loadedB)
                 guard case .admitted = admissionA,
                       case .admitted = admissionB
                 else {
