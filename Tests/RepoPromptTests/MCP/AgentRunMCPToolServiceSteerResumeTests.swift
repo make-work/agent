@@ -4569,24 +4569,21 @@ final class AgentsMapDirectSendTests: XCTestCase {
             return .success(snapshot)
         }
 
-        func confirm(_ change: Wire.ControlChange, target _: Wire.Target, current: Wire.Controls) async -> AgentsMapDirectSendService.Confirmation {
+        func prepare(_ change: Wire.ControlChange, target _: Wire.Target, current: Wire.Controls) async -> AgentsMapPreparedControl? {
             XCTAssertEqual(current, snapshot)
-            calls.withLock { $0.append(.confirm(change)) }
-            await onConfirm()
-            return decision
-        }
-
-        func commit(
-            _ change: Wire.ControlChange, target _: Wire.Target, expectedRevision: String,
-            reauthorize: @escaping @Sendable () async -> Wire.Reason.Code?
-        ) async -> AgentsMapControlFailure? {
-            await beforeCommit()
-            if let code = await reauthorize() {
-                return .init(status: .error, code: code)
-            }
-            guard expectedRevision == snapshot.revision else { return .init(status: .closedOrMissing, code: .targetChanged) }
-            calls.withLock { $0.append(.commit(change)) }
-            return nil
+            return .init(confirm: { [self] in
+                calls.withLock { $0.append(.confirm(change)) }
+                await onConfirm()
+                return decision
+            }, commit: { [self] reauthorize in
+                await beforeCommit()
+                if let code = await reauthorize() {
+                    return .init(status: .error, code: code)
+                }
+                guard current.revision == snapshot.revision else { return .init(status: .closedOrMissing, code: .targetChanged) }
+                calls.withLock { $0.append(.commit(change)) }
+                return nil
+            })
         }
     }
 
@@ -4595,6 +4592,73 @@ final class AgentsMapDirectSendTests: XCTestCase {
             revision: "r1", modelID: "codexExec:example-low", modelIDs: ["codexExec:example-high", "other:example"],
             canSetModel: true, computerUseEnabled: armed, canSetComputerUse: true, presence: .here
         )
+    }
+
+    func testMapReviewedDestinationRejectsSameIDReplacementDuringApproval() async throws {
+        enum Update: CaseIterable { case generation, option, effort, unrelated }
+        let effort = OSAllocatedUnfairLock(initialState: "high")
+        let catalog = AgentModelCatalogRuntime(dependencies: .init(
+            makeACPRegistry: { _ in preconditionFailure("No discovery") },
+            makeCodexRegistry: { _ in preconditionFailure("No discovery") },
+            isAgentAvailable: AgentModelCatalog.isAgentAvailable,
+            reasoningEffortRaw: { _, _ in effort.withLock { $0 } }
+        ), registerBackendChanges: { _ in })
+        func advertise(_ agent: AgentProviderKind, name: String = "Original") {
+            let option = AgentModelOption(
+                rawValue: "example-high", displayName: name, description: nil, isPlaceholderDefault: false, isProviderDefault: false
+            )
+            catalog.record([option], for: agent, generation: catalog.productionGeneration(for: agent))
+        }
+        for update in Update.allCases {
+            effort.withLock { $0 = "high" }
+            advertise(.codexExec)
+            let destination = try await AgentSessionActor.run {
+                try XCTUnwrap(AgentsMapDirectSendRouting.ReviewedModel("codexExec:example-high", availability: .init(), catalog: catalog))
+            }
+            let gate = Gate()
+            let approval = Task { @AgentSessionActor in
+                await gate.hold()
+                return destination.isCurrent(availability: .init())
+            }
+            await gate.waitForAdmission()
+            switch update {
+            case .generation:
+                catalog.invalidate(.codexExec)
+                advertise(.codexExec)
+            case .option:
+                advertise(.codexExec, name: "Replaced")
+            case .effort:
+                effort.withLock { $0 = "low" }
+                advertise(.codexExec)
+            case .unrelated:
+                advertise(.openCode)
+            }
+            await gate.release()
+            let accepted = await approval.value
+            XCTAssertEqual(accepted, update == .unrelated, "\(update)")
+        }
+    }
+
+    func testMapSwitchPermissionProbesOnlyAvailableAdvertisedProviders() async {
+        let catalog = AgentModelCatalogRuntime(registerBackendChanges: { _ in })
+        let option = AgentModelOption(
+            rawValue: "example", displayName: "Example", description: nil, isPlaceholderDefault: false, isProviderDefault: false
+        )
+        for provider in [AgentProviderKind.openCode, .cursor, .customClaudeCompatible] {
+            catalog.record([option], for: provider, generation: catalog.productionGeneration(for: provider))
+        }
+        await AgentSessionActor.run {
+            let ids = AgentsMapDirectSendRouting.switchModelIDs(from: .codexExec, availability: .init(), catalog: catalog) { candidates in
+                XCTAssertEqual(candidates, [.openCode], "No disconnected, unconfigured or cold providers")
+                return candidates
+            }
+            XCTAssertEqual(ids, ["openCode:example"])
+            let none = AgentsMapDirectSendRouting.switchModelIDs(from: .codexExec, availability: .none, catalog: catalog) { _ in
+                XCTFail("An empty candidate set must not run permission checks")
+                return []
+            }
+            XCTAssertTrue(none.isEmpty)
+        }
     }
 
     func testControlsRequireConnectedMapIncludingReceiptAndReplay() async throws {

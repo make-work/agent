@@ -35,19 +35,20 @@ struct AgentsMapControlFailure: Error {
     let code: AgentsMapDirectSend.Reason.Code
 }
 
+/// The prompt and writer capture the same request-local decision, even across a long review.
+struct AgentsMapPreparedControl: Sendable {
+    typealias Reauthorize = @Sendable () async -> AgentsMapDirectSend.Reason.Code?
+    let confirm: @Sendable () async -> AgentsMapDirectSendService.Confirmation
+    /// Reauthorize after suspensions, then synchronously recheck the exact target and gates.
+    let commit: @Sendable (@escaping Reauthorize) async -> AgentsMapControlFailure?
+}
+
 protocol AgentsMapControlBackend: Sendable {
     typealias Wire = AgentsMapDirectSend
     var controlsEnabled: Bool { get }
     func sharedPresence() async -> Wire.Presence?
     func controls(for target: Wire.Target) async -> Result<Wire.Controls, AgentsMapControlFailure>
-    func confirm(_ change: Wire.ControlChange, target: Wire.Target, current: Wire.Controls) async -> AgentsMapDirectSendService.Confirmation
-
-    /// The writer must reauthorize after suspensions, then synchronously recheck the exact
-    /// target, revision, eligibility and feature gates immediately before changing state.
-    func commit(
-        _ change: Wire.ControlChange, target: Wire.Target, expectedRevision: String,
-        reauthorize: @escaping @Sendable () async -> Wire.Reason.Code?
-    ) async -> AgentsMapControlFailure?
+    func prepare(_ change: Wire.ControlChange, target: Wire.Target, current: Wire.Controls) async -> AgentsMapPreparedControl?
 }
 
 actor AgentsMapDirectSendService {
@@ -424,14 +425,18 @@ actor AgentsMapDirectSendService {
                 return accepted
             }
         }
+        guard let prepared = await access.backend.prepare(change, target: target, current: current) else {
+            return Self.refusal(request, status: .closedOrMissing, code: .targetChanged)
+        }
         // Existing connections never consented to model/provider changes or arming Computer Use.
         if change != .computerUse(false) {
             guard !confirming else { return Self.refusal(request, status: .busy, code: .confirmationOpen) }
             confirming = true
             defer { confirming = false }
-            let decision = await access.peer.whileConnected {
-                await access.backend.confirm(change, target: target, current: current)
+            if let code = await access.reauthorize() {
+                return Self.refusal(request, status: .error, code: code)
             }
+            let decision = await access.peer.whileConnected(prepared.confirm)
             if case let .refused(code) = decision {
                 return Self.refusal(request, status: .error, code: code)
             }
@@ -439,9 +444,7 @@ actor AgentsMapDirectSendService {
                 return Self.refusal(request, status: .error, code: code)
             }
         }
-        if let failure = await access.backend.commit(
-            change, target: target, expectedRevision: revision, reauthorize: access.reauthorize
-        ) {
+        if let failure = await prepared.commit(access.reauthorize) {
             return Self.refusal(request, status: failure.status, code: failure.code)
         }
         return accepted
