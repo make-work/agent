@@ -172,7 +172,7 @@ enum ProviderNotice {
     static let endpoint = "Only use a trusted endpoint. It receives your key and prompts. Requests may incur charges."
     static let test = "Testing sends a prompt and may use your plan or incur charges."
     static let codex = "Separate from ~/.codex. ChatGPT may require identity verification."
-    static let grokCLI = "Grok Build may use your saved xAI key for setup and model discovery, even after login. xAI bills key use."
+    static let grokCLI = "Grok Build may use your saved xAI key for runs, setup and model discovery, even after login. xAI bills key use."
     static let grok = "Grok Build gets your saved xAI key even after login. It chooses credentials for Agent Mode, Chat, Oracle, Context Builder and model discovery (including setup). xAI bills key use."
     static let zai = "Saving or deleting this key affects both the Z.ai API and its Claude Code backend."
 
