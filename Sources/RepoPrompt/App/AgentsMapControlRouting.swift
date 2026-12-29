@@ -20,18 +20,8 @@ struct AgentsMapLiveControls: AgentsMapControlBackend {
         await AgentsMapDirectSendRouting.controls(for: target)
     }
 
-    func confirm(_ change: Wire.ControlChange, target: Wire.Target, current: Wire.Controls) async -> AgentsMapDirectSendService.Confirmation {
-        guard let review = await AgentsMapDirectSendRouting.review(change, target: target, current: current) else {
-            return .refused(.targetChanged)
-        }
-        return await AgentsMapConfirmation.present(replacing: false, review: review)
-    }
-
-    func commit(
-        _ change: Wire.ControlChange, target: Wire.Target, expectedRevision: String,
-        reauthorize: @escaping @Sendable () async -> Wire.Reason.Code?
-    ) async -> AgentsMapControlFailure? {
-        await AgentsMapDirectSendRouting.commitControl(change, target: target, revision: expectedRevision, reauthorize: reauthorize)
+    func prepare(_ change: Wire.ControlChange, target: Wire.Target, current: Wire.Controls) async -> AgentsMapPreparedControl? {
+        await AgentsMapDirectSendRouting.prepareControl(change, target: target, current: current)
     }
 }
 
@@ -139,6 +129,23 @@ extension AgentsMapDirectSendRouting {
         return capture.host.codexCoordinator.computerUseAdmissionMessage(session: session) == nil
     }
 
+    /// Only ask the handover owner about connected providers with advertised models.
+    static func switchModelIDs(
+        from source: AgentProviderKind, availability: AgentModelCatalog.AvailabilityContext,
+        catalog: AgentModelCatalogRuntime, permitted: ([AgentProviderKind]) -> [AgentProviderKind]
+    ) -> [String] {
+        var candidates: [AgentProviderKind] = []
+        var choices: [AgentProviderKind: [AgentModelCatalogRuntime.Selection]] = [:]
+        for agent in AgentProviderKind.allCases where agent != source {
+            let advertised = catalog.advertisedSelections(for: agent, availability: availability)
+            guard !advertised.isEmpty else { continue }
+            candidates.append(agent)
+            choices[agent] = advertised
+        }
+        guard !candidates.isEmpty else { return [] }
+        return permitted(candidates).flatMap { choices[$0]?.map(\.id.rawValue) ?? [] }
+    }
+
     static func controls(for target: Wire.Target) async -> Result<Wire.Controls, AgentsMapControlFailure> {
         let capture: HostCapture
         switch await resolveExactHost(expected: target, forControls: true) {
@@ -146,24 +153,20 @@ extension AgentsMapDirectSendRouting {
         case let .success(value): capture = value
         }
         let session = capture.session
-        let available = capture.executor.commands.modelAvailability()
-        let stamp = revision(capture)
         let features = GlobalSettingsStore.sharedOptionalFeatures()
-        func choices(_ agent: AgentProviderKind) -> [AgentModelCatalogRuntime.Selection] {
-            guard let available, agent.optionalFeature.map(features.isOn) != false else { return [] }
-            return AgentModelCatalogRuntime.shared.advertisedSelections(for: agent, availability: available)
-        }
-        let own = choices(session.selectedAgent)
+        let available = capture.executor.commands.modelAvailability()?.masked(by: features)
+        let stamp = revision(capture)
+        let own = available.map {
+            AgentModelCatalogRuntime.shared.advertisedSelections(for: session.selectedAgent, availability: $0)
+        } ?? []
         let modelID = currentModelID(session, choices: own)
         let armed = session.isCodexComputerUseArmed
         let ready = session.codexComputerUseArmingRequestID == nil && session.codexComputerUseRevocationDepth == 0
         var ids: [String] = []
-        if ready, !armed, idle(session), session.selectedAgent.optionalFeature.map(features.isOn) != false {
+        if let available, ready, !armed, idle(session), session.selectedAgent.optionalFeature.map(features.isOn) != false {
             ids = own.map(\.id.rawValue)
-            let other = AgentProviderKind.allCases.filter { $0 != session.selectedAgent && $0.optionalFeature.map(features.isOn) != false }
-            let destinations = capture.host.scope.handoff.automaticSwitchDestinations(for: session, among: other)
-            for agent in destinations {
-                ids += choices(agent).map(\.id.rawValue)
+            ids += switchModelIDs(from: session.selectedAgent, availability: available, catalog: .shared) {
+                capture.host.scope.handoff.automaticSwitchDestinations(for: session, among: $0)
             }
         }
         let presence = OperatorPresenceCoordinator.sharedMapPresence(endpoint: capture.endpoint).flatMap { Wire.Presence(rawValue: $0.rawValue) }
@@ -178,33 +181,77 @@ extension AgentsMapDirectSendRouting {
         }
     }
 
-    static func review(_ change: Wire.ControlChange, target: Wire.Target, current snapshot: Wire.Controls) async -> AgentsMapConfirmation.Review? {
+    /// Only the selected provider is pinned. Warming another catalog during review or
+    /// handover cannot invalidate it. Re-recording under the same generation can still
+    /// change an option or its decomposed effort, so the generation alone is insufficient.
+    @AgentSessionActor
+    final class ReviewedModel {
+        let selection: AgentModelCatalogRuntime.Selection
+        private let catalog: AgentModelCatalogRuntime
+        private let generation: UInt64
+
+        init?(_ model: String, availability: AgentModelCatalog.AvailabilityContext, catalog: AgentModelCatalogRuntime) {
+            guard let id = AgentModelSelectionID.parse(model), id.rawValue == model,
+                  let agent = AgentProviderKind(rawValue: id.agentRaw) else { return nil }
+            let generation = catalog.productionGeneration(for: agent)
+            guard let selection = try? catalog.selection(model, availability: availability),
+                  catalog.productionGeneration(for: agent) == generation else { return nil }
+            self.selection = selection
+            self.catalog = catalog
+            self.generation = generation
+        }
+
+        func isCurrent(availability: AgentModelCatalog.AvailabilityContext) -> Bool {
+            guard let live = try? catalog.selection(selection.id.rawValue, availability: availability) else { return false }
+            return live.option == selection.option && live.reasoningEffortRaw == selection.reasoningEffortRaw
+                && catalog.productionGeneration(for: selection.agent) == generation
+        }
+    }
+
+    private enum PreparedChange {
+        case model(ReviewedModel)
+        case computerUse(Bool)
+    }
+
+    static func prepareControl(_ change: Wire.ControlChange, target: Wire.Target, current snapshot: Wire.Controls) async -> AgentsMapPreparedControl? {
+        let revision = snapshot.revision
+        func prepared(_ change: PreparedChange, review: AgentsMapConfirmation.Review?) -> AgentsMapPreparedControl {
+            AgentsMapPreparedControl(confirm: {
+                guard let review else { return .refused(.unauthorized) }
+                return await AgentsMapConfirmation.present(replacing: false, review: review)
+            }, commit: { reauthorize in
+                await commitControl(change, target: target, revision: revision, reauthorize: reauthorize)
+            })
+        }
+        if change == .computerUse(false) { return prepared(.computerUse(false), review: nil) }
         guard case let .success(capture) = await resolveExactHost(expected: target, forControls: true),
               current(capture, revision: snapshot.revision) else { return nil }
         let title = capture.host.workspaceActivation?.oversightTitle(for: capture.endpoint) ?? "Agent chat"
         let chat = String(title.prefix(120))
         switch change {
         case let .model(model):
-            guard let selection = AgentModelSelectionID.parse(model), snapshot.modelIDs.contains(model) else { return nil }
-            let switching = selection.agentRaw != capture.session.selectedAgent.rawValue
+            guard snapshot.modelIDs.contains(model), let available = capture.executor.commands.modelAvailability(),
+                  let destination = ReviewedModel(model, availability: available.masked(by: GlobalSettingsStore.sharedOptionalFeatures()), catalog: .shared)
+            else { return nil }
+            let switching = destination.selection.agent != capture.session.selectedAgent
             let effect = "Change from \(snapshot.modelID) to \(model) for future turns."
                 + (switching ? " This retires the current provider and prepares a handover. Chat history or a summary may be sent to the new provider on the next turn." : "")
-            return .init(
+            return prepared(.model(destination), review: .init(
                 title: switching ? "Allow Map to switch providers?" : "Allow Map to change the model?",
                 action: switching ? "Switch Provider" : "Change Model",
                 chat: chat,
                 sessionID: target.sessionID,
                 effect: effect
-            )
+            ))
         case .computerUse(true):
             guard canArm(capture) else { return nil }
-            return .init(
+            return prepared(.computerUse(true), review: .init(
                 title: "Allow Map to turn on Computer Use?",
                 action: "Turn On",
                 chat: chat,
                 sessionID: target.sessionID,
                 effect: "Codex can see your screen and control apps on this Mac in this chat, including on future turns started from Map. No macOS permissions are granted by this confirmation."
-            )
+            ))
         case .computerUse(false): return nil
         }
     }
@@ -220,8 +267,8 @@ extension AgentsMapDirectSendRouting {
         return .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false)
     }
 
-    static func commitControl(
-        _ change: Wire.ControlChange, target: Wire.Target, revision expected: String,
+    private static func commitControl(
+        _ change: PreparedChange, target: Wire.Target, revision expected: String,
         reauthorize: @escaping @Sendable () async -> Wire.Reason.Code?
     ) async -> AgentsMapControlFailure? {
         let stale = Failure(status: .closedOrMissing, code: .targetChanged)
@@ -237,25 +284,18 @@ extension AgentsMapDirectSendRouting {
             return current(capture, revision: expected)
         }
         switch change {
-        case let .model(model):
+        case let .model(destination):
+            let agent = destination.selection.agent
+            let model = destination.selection.id.rawValue
             guard idle(session), let candidate = capture.executor.agentSessionLinkModelCandidate(for: capture.endpoint),
-                  let id = AgentModelSelectionID.parse(model), id.rawValue == model,
-                  let agent = AgentProviderKind(rawValue: id.agentRaw),
-                  agent.optionalFeature.map(GlobalSettingsStore.sharedOptionalFeatures().isOn) != false else { return stale }
-            // Resolving display names during a handover can populate unrelated catalogs.
-            // Pin only the admitted destination, not the process-wide set of model options.
-            let catalog = AgentModelCatalogRuntime.shared
-            let generation = catalog.productionGeneration(for: agent)
-            guard let availability = capture.executor.commands.modelAvailability(),
-                  let admitted = try? catalog.selection(model, availability: availability) else { return stale }
+                  agent.optionalFeature.map(GlobalSettingsStore.sharedOptionalFeatures().isOn) != false,
+                  let availability = capture.executor.commands.modelAvailability(),
+                  destination.isCurrent(availability: availability) else { return stale }
             let switching = agent != session.selectedAgent
             let outcome = await capture.executor.agentSessionLinkPerformSetModel(
                 to: candidate, modelID: model,
                 liveness: {
-                    guard catalog.productionGeneration(for: agent) == generation,
-                          let selection = try? catalog.selection(model, availability: availability),
-                          selection.option == admitted.option, selection.reasoningEffortRaw == admitted.reasoningEffortRaw
-                    else { return .unavailable }
+                    guard destination.isCurrent(availability: availability) else { return .unavailable }
                     return modelLiveness(session, switching: switching, isCurrent: current(capture, revision: expected))
                 },
                 availability: capture.executor.commands.modelAvailability,
