@@ -7,6 +7,7 @@ import RepoPromptCodexProvider
 import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptProcess
+import RepoPromptSettingsUI
 import RepoPromptShared
 import SwiftUI
 
@@ -67,7 +68,7 @@ extension CLIProvidersSettingsView {
                     Label("Ready", systemImage: "checkmark.circle.fill")
                         .font(.caption)
                         .foregroundColor(.green)
-                } else {
+                } else if codexRuntimePreflight != nil {
                     Label("Unavailable", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundColor(.red)
@@ -149,7 +150,7 @@ extension CLIProvidersSettingsView {
 
             if isCodexRuntimeAdvancedExpanded {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Custom Codex executables are not verified or managed by RepoPrompt and may be incompatible with its app-server integration. Use the included runtime unless you need an explicit compatibility escape hatch.")
+                    Text("RepoPrompt doesn’t verify or manage custom executables. They may be incompatible with the Codex app-server. Relaunch to switch runtimes and refresh models. Saved model selections stay unchanged.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -241,13 +242,8 @@ extension CLIProvidersSettingsView {
                         } label: {
                             Text(codexRuntimeMenuLabel)
                         }
-                        .buttonStyle(CustomButtonStyle())
+                        .buttonStyle(.bordered)
                     }
-
-                    Text("Runtime changes apply after the next RepoPrompt launch and then refresh the model list. Existing saved model selections are not changed.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.top, 2)
                 .transition(.opacity.combined(with: .move(edge: .top)))
@@ -381,9 +377,9 @@ extension CLIProvidersSettingsView {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Copies only new [mcp_servers.name] tables from $CODEX_HOME/config.toml (default ~/.codex/config.toml), including any credentials stored in those tables, into CE's private configuration. The source is not changed. Existing CE entries and permission choices are preserved; new entries are reset to disabled. This is a one-time snapshot, not automatic synchronization.")
+                Text("Copies new [mcp_servers.name] entries, including credentials, from $CODEX_HOME/config.toml (normally ~/.codex/config.toml) to CE’s private configuration once. New servers start disabled. The source, existing entries and permissions stay unchanged.")
             }
-            Text(codexMCPImportStatus ?? codexMCPPendingImport ?? "User Codex MCP servers are not imported automatically. Import a snapshot to make them available in CE's MCP permission controls.")
+            Text(codexMCPImportStatus ?? codexMCPPendingImport ?? "Import once to manage these servers in Permissions.")
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -402,46 +398,38 @@ extension CLIProvidersSettingsView {
     var codexCard: some View {
         // A cached hint must not hide manual sign-in while automatic verification is deferred.
         let unverified = AgentOnboardingGate.isSetupPending && !viewModel.isVerifiedContextBuilderProvider(.codexExec)
+        let signedIn = viewModel.isCodexConnected && !unverified
+        let unavailable = viewModel.isCodexExecutableUnavailable
+        let login = ProviderAction.codexSignIn(
+            signedIn: signedIn,
+            unavailable: unavailable,
+            loading: isLoadingCodex,
+            flow: activeCodexManagedLoginFlow,
+            canAttempt: viewModel.canAttemptCodexManagedLogin,
+            action: startCodexManagedChatgptLogin
+        )
         return providerCard(
-            title: "Codex CLI",
-            subtitle: "Sign in here with ChatGPT. Managed Codex uses a separate sign-in from ~/.codex.",
-            infoURL: "https://developers.openai.com/codex/cli/",
-            isConnected: !unverified && viewModel.directConnectedCLIProviders.contains(.codexExec),
-            disconnectedLabel: viewModel.isCodexExecutableUnavailable ? "Runtime unavailable" : "Not connected",
-            card: .codex
+            .codex,
+            title: "Codex",
+            status: ProviderStatus.codex(
+                viewModel.codexConnectionPhase,
+                verified: signedIn && viewModel.isVerifiedContextBuilderProvider(.codexExec)
+            ),
+            notice: signedIn || unavailable ? nil : ProviderNotice.codex,
+            primary: login,
+            disclosure: unavailable ? "Runtime Settings" : "Manage",
+            infoURL: "https://developers.openai.com/codex/cli/"
         ) {
             VStack(alignment: .leading, spacing: 12) {
-                // KYC note
-                HStack(spacing: 4) {
-                    Text("ChatGPT may require identity verification (KYC) to access Codex.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    Button(action: { openURL("https://chatgpt.com/cyber") }) {
-                        Text("Learn more")
-                            .font(.caption)
-                            .foregroundColor(.blue)
-                    }
-                    .buttonStyle(PlainButtonStyle())
-                }
-
-                if viewModel.isCodexConnected, !unverified {
-                    Divider()
-
+                if signedIn {
                     if let account = viewModel.managedCodexAccount {
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text("Signed in to Codex")
-                                .font(.subheadline)
-                                .fontWeight(.semibold)
-                            codexAccountSummary(account)
-                        }
+                        codexAccountSummary(account)
                     }
 
-                    HStack(spacing: 8) {
+                    VStack(alignment: .leading) {
                         ProviderTestButton(provider: "Codex", isLoading: isLoadingCodex, action: testCodexConnection)
                             .disabled(isSigningOutCodex || codexSessionFence.isLogoutInProgress)
-                            .buttonStyle(CustomButtonStyle())
-
-                        Spacer()
+                            .buttonStyle(.bordered)
 
                         if viewModel.managedCodexAccount?.isConfirmedManagedAuthentication == true {
                             Button(action: requestCodexSignOutConfirmation) {
@@ -455,7 +443,7 @@ extension CLIProvidersSettingsView {
                                 }
                             }
                             .disabled(isLoadingCodex || isSigningOutCodex || codexSessionFence.isLogoutInProgress)
-                            .buttonStyle(CustomButtonStyle())
+                            .buttonStyle(.bordered)
                         }
                     }
 
@@ -472,23 +460,7 @@ extension CLIProvidersSettingsView {
                     codexMCPImportControls
                     directProviderPermissionsSummaryRow(for: .codex)
                 } else {
-                    HStack(spacing: 8) {
-                        Button(action: { startCodexManagedChatgptLogin() }) {
-                            if activeCodexManagedLoginFlow == .browser {
-                                ProgressView()
-                                    .scaleEffect(0.6)
-                                    .frame(height: 16)
-                            } else {
-                                Text("Sign in with ChatGPT")
-                            }
-                        }
-                        .disabled(
-                            isLoadingCodex
-                                || activeCodexManagedLoginFlow == .browser
-                                || (activeCodexManagedLoginFlow == nil && !viewModel.canAttemptCodexManagedLogin)
-                        )
-                        .buttonStyle(.borderedProminent)
-
+                    VStack(alignment: .leading) {
                         Button(action: { startCodexManagedChatgptDeviceCodeLogin() }) {
                             if activeCodexManagedLoginFlow == .deviceCode {
                                 ProgressView()
@@ -503,7 +475,7 @@ extension CLIProvidersSettingsView {
                                 || activeCodexManagedLoginFlow == .deviceCode
                                 || (activeCodexManagedLoginFlow == nil && !viewModel.canAttemptCodexManagedLogin)
                         )
-                        .buttonStyle(CustomButtonStyle())
+                        .buttonStyle(.bordered)
                     }
 
                     if let code = codexManagedDeviceCode {
@@ -511,18 +483,18 @@ extension CLIProvidersSettingsView {
                             Text("Enter this one-time code on the verification page:")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
-                            HStack(spacing: 10) {
+                            VStack(alignment: .leading) {
                                 Text(code.userCode)
                                     .font(.system(size: 18, weight: .semibold, design: .monospaced))
                                     .textSelection(.enabled)
                                 Button(didCopyCodexManagedDeviceCode ? "Copied" : "Copy code") {
                                     copyCodexManagedDeviceCode(code.userCode)
                                 }
-                                .buttonStyle(CustomButtonStyle())
+                                .buttonStyle(.bordered)
                                 Button("Open verification page") {
                                     NSWorkspace.shared.open(code.verificationURL)
                                 }
-                                .buttonStyle(CustomButtonStyle())
+                                .buttonStyle(.bordered)
                             }
                             Text("Leave this panel open until sign-in completes or the code expires.")
                                 .font(.caption)
@@ -554,12 +526,18 @@ extension CLIProvidersSettingsView {
 
                     ProviderTestButton(provider: "Codex", isLoading: isLoadingCodex, action: testCodexConnection)
                         .disabled(activeCodexManagedLoginFlow != nil || codexSessionFence.isLogoutInProgress)
-                        .buttonStyle(CustomButtonStyle())
+                        .buttonStyle(.bordered)
                 }
 
+                SavedSubscriptionAccounts(store: viewModel.featureSettings, backend: .codex)
+                Button("ChatGPT identity verification ↗") { openURL("https://chatgpt.com/cyber") }.buttonStyle(.link)
                 CodexAllowanceView()
                 Divider()
                 VStack(alignment: .leading, spacing: 4) {
+                    Text("Larger windows use more of your plan per turn. Chats following Global Default change on the next turn.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     Picker("Context window", selection: Binding(
                         get: { CodexContextWindowPreferences.selection(raw: codexContextWindowSelectionRaw) },
                         set: { CodexContextWindowPreferences.setSelection($0) }
@@ -568,10 +546,6 @@ extension CLIProvidersSettingsView {
                             Text(selection.label).tag(selection)
                         }
                     }
-                    Text("Larger windows use more of your plan per turn. Chats following Global Default change on the next turn.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Divider()
                 codexRuntimeSelectionControl
@@ -581,75 +555,69 @@ extension CLIProvidersSettingsView {
 
     // MARK: - OpenCode Card
 
-    var openCodeCard: some View {
-        providerCard(
-            title: "OpenCode CLI",
-            subtitle: "Use OpenCode for Agent Mode. Headless runs disable native tools.",
-            infoURL: "https://opencode.ai/",
-            isConnected: viewModel.directConnectedCLIProviders.contains(.openCode),
-            disconnectedLabel: viewModel.isOn(.openCode) ? "Not connected" : "Off",
-            card: .openCode
+    private func discoveryCard(
+        _ card: CLIProviderCard,
+        provider: AgentProviderKind,
+        infoURL: String,
+        setup: String,
+        error: String?,
+        checking: Bool,
+        discovering: Bool = false,
+        check: @escaping () -> Void,
+        disconnect: @escaping () -> Void,
+        @ViewBuilder connectedDetails: @escaping () -> some View
+    ) -> some View {
+        let feature = provider.optionalFeature
+        let enabled = viewModel.isOn(feature)
+        let connected = enabled && viewModel.directConnectedCLIProviders.contains(provider)
+        let row = ProviderDiscovery(
+            enabled: enabled,
+            verified: connected && viewModel.isVerifiedContextBuilderProvider(provider),
+            checking: checking,
+            discovering: discovering,
+            error: error,
+            check: check
+        )
+        return providerCard(
+            card,
+            title: provider.displayName,
+            status: row.status,
+            notice: provider == .grokBuild && !enabled ? ProviderNotice.grok : nil,
+            primary: row.primary,
+            infoURL: infoURL
         ) {
-            VStack(alignment: .leading, spacing: 12) {
-                if viewModel.directConnectedCLIProviders.contains(.openCode) {
-                    HStack(spacing: 8) {
-                        Button(action: { testOpenCodeConnection() }) {
-                            if isLoadingOpenCode {
-                                ProgressView()
-                                    .scaleEffect(0.6)
-                                    .frame(height: 16)
-                            } else {
-                                Label("Check Connection", systemImage: "antenna.radiowaves.left.and.right")
-                            }
-                        }
-                        .disabled(isLoadingOpenCode)
-                        .buttonStyle(CustomButtonStyle())
-
-                        Spacer()
-
-                        Button(action: { disconnectOpenCode() }) {
-                            Text("Disconnect")
-                                .foregroundColor(.secondary)
-                        }
-                        .buttonStyle(CustomButtonStyle())
-                    }
-
-                    Text(openCodeModelSummary)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    directProviderPermissionsSummaryRow(for: .openCode)
-                } else {
-                    HStack(spacing: 10) {
-                        Button(action: { testOpenCodeConnection() }) {
-                            if isLoadingOpenCode {
-                                ProgressView()
-                                    .scaleEffect(0.6)
-                                    .frame(height: 16)
-                            } else {
-                                Label(viewModel.isOn(.openCode) ? "Check Connection" : "Enable & Fetch Models", systemImage: "link")
-                            }
-                        }
-                        .disabled(isLoadingOpenCode)
-                        .buttonStyle(CustomButtonStyle())
-
-                        if let error = viewModel.openCodeError, !error.isEmpty {
-                            Text(error)
-                                .font(.caption)
-                                .foregroundColor(.red)
-                                .fixedSize(horizontal: false, vertical: true)
-                        } else {
-                            Text("Run `opencode auth login` in your terminal to authenticate.")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    if viewModel.isOn(.openCode), !isLoadingOpenCode {
-                        Button("Turn Off") { viewModel.turnOffCLI(.openCode) }
-                    }
+            if let error, !error.isEmpty {
+                Text(error).foregroundStyle(.red)
+            }
+            if connected {
+                if row.primary == nil {
+                    Button("Check Connection", action: check).disabled(checking || discovering)
+                }
+                connectedDetails()
+                Button("Disconnect", action: disconnect)
+            } else {
+                Text(setup)
+                if let feature, enabled, !checking {
+                    Button("Turn Off") { viewModel.turnOffCLI(feature) }
                 }
             }
+        }
+    }
+
+    var openCodeCard: some View {
+        discoveryCard(
+            .openCode,
+            provider: .openCode,
+            infoURL: "https://opencode.ai/",
+            setup: "Run opencode auth login in Terminal.",
+            error: viewModel.openCodeError,
+            checking: isLoadingOpenCode,
+            check: testOpenCodeConnection,
+            disconnect: disconnectOpenCode
+        ) {
+            Text(openCodeModelSummary)
+            Text("Headless runs disable native tools.")
+            directProviderPermissionsSummaryRow(for: .openCode)
         }
     }
 
@@ -669,60 +637,39 @@ extension CLIProvidersSettingsView {
     // MARK: - Antigravity Card
 
     var antigravityCard: some View {
-        providerCard(
+        let installed = viewModel.isAntigravityRuntimeInstalled
+        let known = viewModel.isCLIAvailabilityInitialized
+        let check = ProviderAction("Check Connection", disabled: viewModel.isTestingAntigravity || !installed) {
+            Task { await viewModel.testAntigravityConnection() }
+        }
+        let install = ProviderAction("Install Managed Runtime", disabled: isLoadingAntigravity, action: installAntigravity)
+        let connected = viewModel.isAntigravityConnected
+        let status: String = if isLoadingAntigravity {
+            "Installing…"
+        } else if viewModel.isTestingAntigravity {
+            "Checking…"
+        } else if !known {
+            "Not checked"
+        } else if !installed {
+            "Runtime not found"
+        } else if viewModel.antigravityError != nil {
+            "Check failed"
+        } else {
+            viewModel.antigravitySetupStatus.rawValue
+        }
+
+        return providerCard(
+            .antigravity,
             title: "Google Antigravity",
-            subtitle: "Uses Google sign-in with the Antigravity CLI or managed runtime.",
-            infoURL: "https://antigravity.google/docs/cli/acp",
-            isConnected: viewModel.antigravitySetupStatus == .connected,
-            disconnectedLabel: viewModel.antigravitySetupStatus.rawValue,
-            card: .antigravity
+            status: status,
+            notice: antigravityNotice,
+            primary: !known || connected ? nil : installed ? check : install,
+            infoURL: "https://antigravity.google/docs/cli/acp"
         ) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 10) {
-                    if viewModel.antigravitySetupStatus == .notInstalled {
-                        Button {
-                            isLoadingAntigravity = true
-                            Task {
-                                do {
-                                    _ = try await AntigravityRuntimeManager.shared.install()
-                                    await viewModel.refreshDirectCLIProviderConnectionState(afterProviderChange: true)
-                                    await MainActor.run {
-                                        isLoadingAntigravity = false
-                                        alertMessage = "Antigravity installed. Sign in with Google when you start your first session."
-                                        showAlert = true
-                                    }
-                                } catch {
-                                    await MainActor.run {
-                                        isLoadingAntigravity = false
-                                        alertMessage = error.localizedDescription
-                                        showAlert = true
-                                    }
-                                }
-                            }
-                        } label: {
-                            if isLoadingAntigravity {
-                                ProgressView().scaleEffect(0.6).frame(height: 16)
-                            } else {
-                                Label("Install Managed Runtime", systemImage: "arrow.down.circle")
-                            }
-                        }
-                        .disabled(isLoadingAntigravity)
-                        .buttonStyle(CustomButtonStyle())
-                    }
-
-                    Button {
-                        Task { await viewModel.testAntigravityConnection() }
-                    } label: {
-                        if viewModel.isTestingAntigravity {
-                            ProgressView().scaleEffect(0.6).frame(height: 16)
-                        } else {
-                            Label("Check Connection", systemImage: "antenna.radiowaves.left.and.right")
-                        }
-                    }
-                    .disabled(viewModel.isTestingAntigravity || viewModel.antigravitySetupStatus == .notInstalled)
-                    .buttonStyle(CustomButtonStyle())
+            VStack(alignment: .leading) {
+                if connected {
+                    Button(check.title) { check.run?() }.disabled(check.run == nil)
                 }
-
                 if let error = viewModel.antigravityError {
                     Text(error)
                         .font(.caption)
@@ -732,55 +679,72 @@ extension CLIProvidersSettingsView {
                     Text("\(count) selectable models")
                         .font(.caption)
                         .foregroundColor(.secondary)
-                } else if viewModel.antigravitySetupStatus == .installed {
-                    Text("Check Connection may open Google sign-in. You can also sign in from Agent Mode.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                } else {
-                    Text("Install the Antigravity CLI, run agy to sign in, then test the connection.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                } else if known, !installed {
+                    Text("Or install the Antigravity CLI and run `agy` to sign in with Google.")
                 }
 
                 if viewModel.isAntigravityConnected {
                     directProviderPermissionsSummaryRow(for: .antigravity)
                 }
 
-                if viewModel.isAntigravityCLIInstalled {
-                    Text("Chat, Oracle and Context Builder use an empty folder. Your Antigravity CLI settings still apply. Global hooks and tools you already allow may run without asking, even if RepoPrompt rejects the response.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                } else if viewModel.isAntigravityRuntimeInstalled {
+                if !viewModel.isAntigravityCLIInstalled, installed {
                     Text("Install and sign in with agy to also use Antigravity in Oracle and Built-in Chat.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                }
+            }
+        }
+    }
+
+    private var antigravityNotice: String? {
+        if viewModel.isAntigravityCLIInstalled {
+            return "Checking may open Google sign-in. Chat, Oracle and Context Builder use an empty folder. CLI settings still apply. Allowed global hooks and tools may run without asking even if the response is rejected."
+        }
+        return viewModel.isAntigravityRuntimeInstalled ? "Checking may open Google sign-in. You can also sign in from Agent Mode." : nil
+    }
+
+    private func installAntigravity() {
+        isLoadingAntigravity = true
+        Task {
+            do {
+                _ = try await AntigravityRuntimeManager.shared.install()
+                await viewModel.refreshDirectCLIProviderConnectionState(afterProviderChange: true)
+                await MainActor.run {
+                    isLoadingAntigravity = false
+                    alertMessage = "Antigravity installed. Sign in with Google when you start your first session."
+                    showAlert = true
+                }
+            } catch {
+                await MainActor.run {
+                    isLoadingAntigravity = false
+                    alertMessage = error.localizedDescription
+                    showAlert = true
                 }
             }
         }
     }
 
     var devinCard: some View {
-        let isInstalled = viewModel.directConnectedCLIProviders.contains(.devin)
+        let enabled = viewModel.isOn(.devin)
+        let installed = enabled && viewModel.directConnectedCLIProviders.contains(.devin)
+        let status: String = if isLoadingDevin {
+            "Checking…"
+        } else if !enabled {
+            "Disabled"
+        } else if installed {
+            "Installed"
+        } else {
+            viewModel.isCLIAvailabilityInitialized ? "CLI not found" : "Not checked"
+        }
+        let check = ProviderAction(enabled ? "Check Installation" : "Enable & Check Installation", disabled: isLoadingDevin, action: checkDevin)
         return providerCard(
-            title: "Devin CLI",
-            subtitle: "Use `devin acp` for interactive Agent Mode and Oracle.",
-            infoURL: "https://docs.devin.ai/cli/acp/zed",
-            isConnected: isInstalled,
-            connectedLabel: "Installed",
-            disconnectedLabel: viewModel.isOn(.devin) ? "CLI not found" : "Off",
-            card: .devin
+            .devin,
+            title: "Devin",
+            status: status,
+            primary: installed ? nil : check,
+            infoURL: "https://docs.devin.ai/cli/acp/zed"
         ) {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(
-                    isInstalled
-                        ? "Installation detected. Sign in through Devin. Devin manages its tools; the app controls launch permissions."
-                        : "Install and authenticate Devin, then ensure `devin acp` is available."
-                )
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-                if isInstalled {
+            VStack(alignment: .leading) {
+                if installed {
+                    Text("Sign in through Devin. Devin manages its tools; the app controls launch permissions.")
                     HStack(spacing: 10) {
                         Button {
                             viewModel.refreshDevinModels(force: true)
@@ -792,7 +756,7 @@ extension CLIProvidersSettingsView {
                             }
                         }
                         .disabled(viewModel.isDiscoveringDevinModels)
-                        .buttonStyle(CustomButtonStyle())
+                        .buttonStyle(.bordered)
 
                         if let message = viewModel.devinModelDiscoveryMessage {
                             Text(message)
@@ -803,19 +767,7 @@ extension CLIProvidersSettingsView {
 
                     directProviderPermissionsSummaryRow(for: .devin)
                 } else {
-                    Button(viewModel.isOn(.devin) ? "Check Installation" : "Enable & Check Installation") {
-                        isLoadingDevin = true
-                        Task {
-                            defer { isLoadingDevin = false }
-                            do {
-                                try await viewModel.connectDevin()
-                            } catch {
-                                alertMessage = error.asFriendlyString()
-                                showAlert = true
-                            }
-                        }
-                    }
-                    .disabled(isLoadingDevin)
+                    Text("Install and sign in to Devin, then make sure `devin acp` is available.")
                 }
                 if viewModel.isOn(.devin) {
                     Button("Turn Off") { viewModel.turnOffCLI(.devin) }
@@ -824,82 +776,33 @@ extension CLIProvidersSettingsView {
         }
     }
 
-    // MARK: - Cursor Card
+    private func checkDevin() {
+        isLoadingDevin = true
+        Task {
+            defer { isLoadingDevin = false }
+            do {
+                try await viewModel.connectDevin()
+            } catch {
+                alertMessage = error.asFriendlyString()
+                showAlert = true
+            }
+        }
+    }
 
     var grokBuildCard: some View {
-        providerCard(
-            title: "Grok Build",
-            subtitle: "Use Grok Build (`grok agent stdio`) for Agent Mode and headless tasks with MCP tools.",
+        discoveryCard(
+            .grokBuild,
+            provider: .grokBuild,
             infoURL: "https://docs.x.ai/build/overview",
-            isConnected: viewModel.directConnectedCLIProviders.contains(.grokBuild),
-            disconnectedLabel: viewModel.isOn(.grokBuild) ? "Not connected" : "Off",
-            card: .grokBuild
+            setup: "Use the xAI installer or npm i -g @xai-official/grok. Run grok login or add a Grok key in API keys.",
+            error: viewModel.grokBuildError,
+            checking: isLoadingGrokBuild,
+            check: testGrokBuildConnection,
+            disconnect: disconnectGrokBuild
         ) {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("A Grok (xAI) API key saved under Providers → API keys is also passed to Grok Build for Agent Mode, Context Builder, Oracle and Chat, and model discovery (including setup), even when you're signed in with `grok login`. Grok chooses which credential each request uses; requests to the xAI API that use the key are billed to the xAI API account.")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if viewModel.directConnectedCLIProviders.contains(.grokBuild) {
-                    HStack(spacing: 8) {
-                        Button(action: { testGrokBuildConnection() }) {
-                            if isLoadingGrokBuild {
-                                ProgressView()
-                                    .scaleEffect(0.6)
-                                    .frame(height: 16)
-                            } else {
-                                Label("Check Connection", systemImage: "antenna.radiowaves.left.and.right")
-                            }
-                        }
-                        .disabled(isLoadingGrokBuild)
-                        .buttonStyle(CustomButtonStyle())
-
-                        Spacer()
-
-                        Button(action: { disconnectGrokBuild() }) {
-                            Text("Disconnect")
-                                .foregroundColor(.secondary)
-                        }
-                        .buttonStyle(CustomButtonStyle())
-                    }
-
-                    Text(grokBuildModelSummary)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    directProviderPermissionsSummaryRow(for: .grokBuild)
-                } else {
-                    HStack(spacing: 10) {
-                        Button(action: { testGrokBuildConnection() }) {
-                            if isLoadingGrokBuild {
-                                ProgressView()
-                                    .scaleEffect(0.6)
-                                    .frame(height: 16)
-                            } else {
-                                Label(viewModel.isOn(.grokBuild) ? "Check Connection" : "Enable & Fetch Models", systemImage: "link")
-                            }
-                        }
-                        .disabled(isLoadingGrokBuild)
-                        .buttonStyle(CustomButtonStyle())
-
-                        if let error = viewModel.grokBuildError, !error.isEmpty {
-                            Text(error)
-                                .font(.caption)
-                                .foregroundColor(.red)
-                                .fixedSize(horizontal: false, vertical: true)
-                        } else {
-                            Text("Install with `npm i -g @xai-official/grok` or the xAI installer. Authenticate with `grok login` or a Grok API key (Providers → API keys).")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    if viewModel.isOn(.grokBuild), !isLoadingGrokBuild {
-                        Button("Turn Off") { viewModel.turnOffCLI(.grokBuild) }
-                    }
-                }
-            }
+            Text(grokBuildModelSummary)
+            Text("Agent Mode and headless tasks use `grok agent stdio` with MCP tools.")
+            directProviderPermissionsSummaryRow(for: .grokBuild)
         }
     }
 
@@ -909,100 +812,46 @@ extension CLIProvidersSettingsView {
         if count <= 1 {
             return "Using Grok's configured default model; dynamic model discovery will refresh in the background."
         }
-        return count == 1 ? "1 model available." : "\(count) models available (including Default)."
+        return "\(count) models available (including Default)."
     }
 
     // MARK: - Cursor CLI / ACP card
 
     var cursorCard: some View {
-        providerCard(
-            title: "Cursor CLI",
-            subtitle: "Use Cursor for Agent Mode, headless tasks and chat. Only agent and headless runs get MCP tools.",
+        discoveryCard(
+            .cursor,
+            provider: .cursor,
             infoURL: "https://cursor.com/cli",
-            isConnected: viewModel.directConnectedCLIProviders.contains(.cursor),
-            disconnectedLabel: viewModel.isOn(.cursor) ? "Not connected" : "Off",
-            card: .cursor
+            setup: "Complete Cursor login or set CURSOR_API_KEY or CURSOR_AUTH_TOKEN. Agent Mode and chat default to Auto.",
+            error: viewModel.cursorError,
+            checking: isLoadingCursor,
+            discovering: viewModel.isDiscoveringCursorModels,
+            check: testCursorConnection,
+            disconnect: disconnectCursor
         ) {
-            VStack(alignment: .leading, spacing: 12) {
-                if viewModel.directConnectedCLIProviders.contains(.cursor) {
-                    HStack(spacing: 8) {
-                        Button(action: { testCursorConnection() }) {
-                            if isLoadingCursor {
-                                ProgressView()
-                                    .scaleEffect(0.6)
-                                    .frame(height: 16)
-                            } else {
-                                Label("Check Connection", systemImage: "antenna.radiowaves.left.and.right")
-                            }
-                        }
-                        .disabled(isLoadingCursor || viewModel.isDiscoveringCursorModels)
-                        .buttonStyle(CustomButtonStyle())
-
-                        Spacer()
-
-                        Button(action: { disconnectCursor() }) {
-                            Text("Disconnect")
-                                .foregroundColor(.secondary)
-                        }
-                        .buttonStyle(CustomButtonStyle())
-                    }
-
-                    HStack(spacing: 10) {
-                        Button {
-                            viewModel.refreshCursorModels()
-                        } label: {
-                            if viewModel.isDiscoveringCursorModels {
-                                ProgressView().scaleEffect(0.6).frame(height: 16)
-                            } else {
-                                Label("Refresh Models", systemImage: "arrow.clockwise")
-                            }
-                        }
-                        .disabled(viewModel.isDiscoveringCursorModels || isLoadingCursor)
-                        .buttonStyle(CustomButtonStyle())
-
-                        if let message = viewModel.cursorModelDiscoveryMessage {
-                            Text(message)
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-
-                    Text(cursorModelSummary)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    directProviderPermissionsSummaryRow(for: .cursor)
-                } else {
-                    HStack(spacing: 10) {
-                        Button(action: { testCursorConnection() }) {
-                            if isLoadingCursor {
-                                ProgressView()
-                                    .scaleEffect(0.6)
-                                    .frame(height: 16)
-                            } else {
-                                Label(viewModel.isOn(.cursor) ? "Check Connection" : "Enable & Fetch Models", systemImage: "link")
-                            }
-                        }
-                        .disabled(isLoadingCursor || viewModel.isDiscoveringCursorModels)
-                        .buttonStyle(CustomButtonStyle())
-
-                        if let error = viewModel.cursorError, !error.isEmpty {
-                            Text(error)
-                                .font(.caption)
-                                .foregroundColor(.red)
-                                .fixedSize(horizontal: false, vertical: true)
-                        } else {
-                            Text("Uses Auto by default for Agent Mode and chat. Set CURSOR_API_KEY/CURSOR_AUTH_TOKEN or complete Cursor login if prompted.")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    if viewModel.isOn(.cursor), !isLoadingCursor {
-                        Button("Turn Off") { viewModel.turnOffCLI(.cursor) }
+            HStack(spacing: 10) {
+                Button {
+                    viewModel.refreshCursorModels()
+                } label: {
+                    if viewModel.isDiscoveringCursorModels {
+                        ProgressView().scaleEffect(0.6).frame(height: 16)
+                    } else {
+                        Label("Refresh Models", systemImage: "arrow.clockwise")
                     }
                 }
+                .disabled(viewModel.isDiscoveringCursorModels || isLoadingCursor)
+                .buttonStyle(.bordered)
+
+                if let message = viewModel.cursorModelDiscoveryMessage {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
             }
+
+            Text(cursorModelSummary)
+            Text("Only Agent Mode and headless runs get MCP tools.")
+            directProviderPermissionsSummaryRow(for: .cursor)
         }
     }
 
@@ -1023,5 +872,46 @@ extension CLIProvidersSettingsView {
         }
         let base = count == 1 ? "1 model available." : "\(count) models available."
         return hasComposer2 ? "\(base) Composer 2 is available when selected." : "\(base) Auto is the built-in fallback."
+    }
+}
+
+extension ProviderAction {
+    static func codexSignIn(
+        signedIn: Bool,
+        unavailable: Bool,
+        loading: Bool,
+        flow: CodexManagedLoginFlow?,
+        canAttempt: Bool,
+        action: @escaping () -> Void
+    ) -> Self? {
+        guard !signedIn, !unavailable else { return nil }
+        return Self(
+            flow == .browser ? "Signing in…" : "Sign in with ChatGPT",
+            disabled: loading || flow == .browser || (flow == nil && !canAttempt),
+            action: action
+        )
+    }
+}
+
+struct ProviderDiscovery {
+    let status: String
+    let primary: ProviderAction?
+
+    init(enabled: Bool, verified: Bool, checking: Bool, discovering: Bool, error: String?, check: @escaping () -> Void) {
+        let failed = error?.isEmpty == false
+        if checking {
+            status = "Checking…"
+        } else if !enabled {
+            status = failed ? "Disabled · Check failed" : "Disabled"
+        } else if failed {
+            status = "Check failed"
+        } else {
+            status = verified ? "Connected" : "Not checked"
+        }
+        primary = enabled && verified && !failed ? nil : ProviderAction(
+            enabled ? "Check Connection" : "Enable & Fetch Models",
+            disabled: checking || discovering,
+            action: check
+        )
     }
 }

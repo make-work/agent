@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import MCP
@@ -7,11 +8,13 @@ import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
 import RepoPromptClaudeProvider
+import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 @testable import RepoPromptFoundation
 import RepoPromptHTTPProviders
 @testable import RepoPromptSecureStorage
 import RepoPromptSettingsCore
+import SwiftUI
 import XCTest
 
 /// Every "nothing starts while off" check is paired with "exactly one start while on".
@@ -1464,5 +1467,168 @@ final class ProviderFeatureSwitchTests: XCTestCase {
             defaults.removePersistentDomain(forName: suiteName)
             try? FileManager.default.removeItem(at: root)
         })
+    }
+}
+
+@MainActor
+final class ProviderRowTests: XCTestCase {
+    func testBrowserActionPreservesLoginInterlocksAndDeviceCodeRecovery() {
+        var starts = 0
+        func login(signedIn: Bool = false, unavailable: Bool = false, loading: Bool = false, flow: CodexManagedLoginFlow? = nil, allowed: Bool = true) -> ProviderAction? {
+            ProviderAction.codexSignIn(signedIn: signedIn, unavailable: unavailable, loading: loading, flow: flow, canAttempt: allowed) { starts += 1 }
+        }
+        XCTAssertNil(login(signedIn: true))
+        XCTAssertNil(login(unavailable: true))
+        login(loading: true)?.run?()
+        login(flow: .browser)?.run?()
+        login(allowed: false)?.run?()
+        XCTAssertEqual(starts, 0)
+        login()?.run?()
+        XCTAssertEqual(starts, 1)
+        login(flow: .deviceCode, allowed: false)?.run?()
+        XCTAssertEqual(starts, 2)
+    }
+
+    func testDiscoveryDoesNotRunOnReadOrDuplicateARefresh() {
+        var calls = 0
+        func row(enabled: Bool = true, verified: Bool = false, checking: Bool = false, discovering: Bool = false, error: String? = nil) -> ProviderDiscovery {
+            ProviderDiscovery(enabled: enabled, verified: verified, checking: checking, discovering: discovering, error: error) { calls += 1 }
+        }
+        let disabled = row(enabled: false, verified: true)
+        XCTAssertEqual(disabled.status, "Disabled")
+        XCTAssertEqual(row().status, "Not checked")
+        XCTAssertEqual(row(verified: true, error: "Failure").status, "Check failed")
+        XCTAssertNil(row(verified: true).primary)
+        row(checking: true).primary?.run?()
+        row(discovering: true).primary?.run?()
+        XCTAssertEqual(calls, 0)
+        disabled.primary?.run?()
+        XCTAssertEqual(calls, 1)
+    }
+
+    func testCachedConnectionCannotMaskMissingExecutableOrFailedCheck() {
+        XCTAssertEqual(ProviderStatus.codex(.idle, verified: false), "Not checked")
+        XCTAssertEqual(ProviderStatus.codex(.executableUnavailable(message: "Missing"), verified: true), "Runtime unavailable")
+        XCTAssertEqual(ProviderStatus.claude(.binaryMissing(message: "Missing"), verified: true, error: "Failure", testing: false), "CLI not found")
+        XCTAssertEqual(ProviderStatus.claude(.binaryPresent, verified: true, error: "Failure", testing: false), "Check failed")
+    }
+
+    func testBackendTestResultIsNotActivationAuthority() {
+        func status(active: Bool, passed: Bool?, cli: ClaudeCodeCLIStatus = .binaryPresent, secret: Bool? = true) -> String {
+            ProviderStatus.backend(ClaudeCodeCompatibleBackendID.kimi.defaultPreset, cli: cli, hasSecret: secret, active: active, testing: false, passed: passed)
+        }
+        XCTAssertEqual(status(active: false, passed: true), "Test passed · Not active")
+        XCTAssertEqual(status(active: true, passed: nil), "Active")
+        XCTAssertEqual(status(active: true, passed: false), "Active · Test failed")
+        XCTAssertEqual(status(active: true, passed: true, cli: .binaryMissing(message: "Missing")), "Claude CLI not found")
+        XCTAssertEqual(status(active: false, passed: true, secret: nil), "Not checked")
+        XCTAssertEqual(status(active: false, passed: true, secret: false), "Needs API key")
+    }
+
+    func testGroupedKeySearchTargetsTheRightEditor() {
+        XCTAssertEqual(APISettingsView.KeySection.otherProvider("Claude Code GLM"), .zAI)
+        XCTAssertEqual(APISettingsView.KeySection.otherProvider("Groq"), .groq)
+        XCTAssertEqual(APISettingsView.KeySection.otherProvider("xAI"), .grok)
+        XCTAssertNil(APISettingsView.KeySection.otherProvider("Other API providers"))
+    }
+
+    func testProviderConnectionPreviews() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("provider-previews", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        func capture(_ rows: some View, name: String, width: CGFloat) throws -> Data {
+            let host = NSHostingView(rootView: rows.frame(width: width).fixedSize(horizontal: false, vertical: true).background(Color(nsColor: .windowBackgroundColor)))
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.colorSpace = .sRGB
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            host.display()
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            try png.write(to: directory.appendingPathComponent(name + ".png"))
+            return png
+        }
+        // Default 960 pt window less 215 pt sidebar and divider.
+        for width in [CGFloat(744), CGFloat(340)] {
+            let size = width == 744 ? "native" : "narrow"
+            let off = ProviderRowsFixture(enabled: false, longName: false)
+            let on = ProviderRowsFixture(enabled: true, longName: width == 340)
+            let disabled = try capture(off.apps, name: "\(size)-off", width: width)
+            let enabled = try capture(on.apps, name: width == 744 ? "native-on" : "narrow-long", width: width)
+            XCTAssertNotEqual(disabled, enabled)
+            let apiOff = try capture(off.api, name: "api-\(size)-off", width: width)
+            let apiOn = try capture(on.api, name: "api-\(size)-on", width: width)
+            XCTAssertNotEqual(apiOff, apiOn)
+        }
+    }
+}
+
+@MainActor
+private struct ProviderRowsFixture {
+    let enabled: Bool
+    let longName: Bool
+
+    var apps: some View {
+        let login = ProviderAction.codexSignIn(signedIn: false, unavailable: false, loading: false, flow: nil, canAttempt: true) {}
+        let grok = ProviderDiscovery(enabled: enabled, verified: enabled, checking: false, discovering: false, error: nil) {}
+        let cursor = ProviderDiscovery(enabled: true, verified: false, checking: false, discovering: false, error: nil) {}
+        return VStack(alignment: .leading) {
+            Text("Agent CLIs").font(.title2.bold())
+            ProviderRow(title: "Codex", status: "Sign-in required", notice: ProviderNotice.codex, primary: login, expanded: .constant(false)) {}
+            Divider()
+            ProviderRow(title: "Claude Code", status: "Connected", expanded: .constant(false)) {}
+            Divider()
+            VStack(alignment: .leading) {
+                ProviderSwitch(title: "Z.ai, Kimi Code and Custom", notice: ProviderNotice.compatible(enabled: enabled), enabled: .constant(enabled))
+                if enabled {
+                    ProviderRow(title: "Z.ai", status: "Active", expanded: .constant(false)) {}
+                    ProviderRow(title: "Kimi Code", status: "Needs API key", disclosure: "Set Up", expanded: .constant(false)) {}
+                    ProviderRow(title: longName ? "Custom · SyntheticDevelopmentEndpointWithAnUnusuallyLongUnbrokenDisplayName" : "Custom", status: "Disabled", disclosure: "Set Up", expanded: .constant(false)) {}
+                }
+            }
+            Divider()
+            ProviderRow(title: "OpenCode", status: "Connected", expanded: .constant(false)) {}
+            Divider()
+            ProviderRow(title: "Cursor CLI", status: cursor.status, primary: cursor.primary, expanded: .constant(false)) {}
+            Divider()
+            ProviderRow(title: "Grok Build", status: grok.status, notice: enabled ? nil : ProviderNotice.grok, primary: grok.primary, expanded: .constant(false)) {}
+            Divider()
+            ProviderRow(title: "Google Antigravity", status: "Runtime not found", primary: ProviderAction("Install Managed Runtime") {}, expanded: .constant(false)) {}
+            Divider()
+            ProviderRow(title: "Devin", status: "Disabled", primary: ProviderAction("Enable & Check Installation") {}, expanded: .constant(false)) {}
+        }
+        .padding(16)
+    }
+
+    var api: some View {
+        VStack(alignment: .leading) {
+            Text("API keys").font(.title2.bold())
+            Text("Oracle and built-in chat can incur API charges separate from your subscription.").foregroundStyle(.secondary)
+            key("Anthropic", configured: true)
+            key("OpenAI")
+            key("Gemini")
+            ProviderSwitch(title: "Azure OpenAI", notice: "Enabling restores saved keys and settings.", enabled: .constant(false))
+            Divider()
+            ProviderSwitch(title: "Other API providers", notice: ProviderNotice.otherAPI(enabled: enabled), enabled: .constant(enabled))
+            if enabled {
+                VStack(alignment: .leading) {
+                    key("DeepSeek")
+                    key("Fireworks AI")
+                    key("Grok (xAI)", configured: true)
+                    key("Groq")
+                    key("Z.ai", configured: true)
+                    ProviderRow(title: "Ollama / LM Studio", status: "Set up a model", expanded: .constant(false)) {}
+                }
+            }
+        }
+        .padding()
+    }
+
+    @ViewBuilder
+    private func key(_ title: String, configured: Bool = false) -> some View {
+        ProviderRow(title: title, status: configured ? "Configured" : "No key entered", disclosure: configured ? "Manage" : "Add Key", expanded: .constant(false)) {}
+        Divider()
     }
 }

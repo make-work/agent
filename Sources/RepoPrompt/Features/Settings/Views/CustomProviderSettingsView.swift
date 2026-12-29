@@ -39,7 +39,7 @@ struct CustomProviderSettingsView: View {
 
     var body: some View {
         ScrollView {
-            APIProviderSetup(settings: viewModel.featureSettings, feature: .customEndpoint) {
+            APIProviderSetup(settings: viewModel.featureSettings, feature: .customEndpoint, configured: viewModel.isCustomProviderValid) {
                 settingsContent
             }
             .padding(.horizontal)
@@ -67,25 +67,8 @@ struct CustomProviderSettingsView: View {
 
     private var settingsContent: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center) {
-                Text("Custom API")
-                    .font(.headline)
-                Spacer()
-                Group {
-                    if isValidating {
-                        ProgressView()
-                            .progressViewStyle(CircularProgressViewStyle())
-                    } else if viewModel.isCustomProviderValid {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundColor(.green)
-                    }
-                }
-                .frame(width: 24, height: 24, alignment: .center) // Fixed width for status icon
-            }
-
-            Text("Enter an OpenAI-compatible base URL, for example `https://api.yourprovider.com/v1`.").font(.caption)
-
-            TextField("Provider URL", text: $viewModel.customProviderURL)
+            Text("Use a trusted OpenAI-compatible endpoint. It receives your key and prompts.")
+            TextField("https://api.example.com/v1", text: $viewModel.customProviderURL)
                 .textFieldStyle(RoundedBorderTextFieldStyle())
 
             ProviderHTTPConsentView(endpoint: viewModel.customProviderConsentURL, consentEndpoint: Binding(
@@ -107,7 +90,7 @@ struct CustomProviderSettingsView: View {
             SecureField("API Key", text: $viewModel.customProviderApiKey)
                 .textFieldStyle(RoundedBorderTextFieldStyle())
 
-            TextField("Optional: Preferred Model ID (leave blank to auto-detect)", text: $viewModel.customProviderUserModel)
+            TextField("Preferred model ID (optional)", text: $viewModel.customProviderUserModel)
                 .textFieldStyle(RoundedBorderTextFieldStyle())
             Text("Leave blank to fetch models. If the provider can’t list models, enter an ID to test it directly.").font(.caption).foregroundColor(.secondary)
 
@@ -135,6 +118,7 @@ struct CustomProviderSettingsView: View {
             }
             Text("Set to 0 for model default. Increase if outputs are cut off.").font(.caption).foregroundColor(.secondary)
 
+            Toggle("Content-Type header", isOn: $viewModel.customProviderIncludeContentType)
             HStack {
                 Group {
                     let model = viewModel.customProviderUserModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -147,7 +131,10 @@ struct CustomProviderSettingsView: View {
                     }
                 }
                 .disabled(isValidating)
-                .buttonStyle(CustomButtonStyle())
+                .buttonStyle(.bordered)
+                if isValidating {
+                    ProgressView().controlSize(.small)
+                }
 
                 Button("Delete Provider") {
                     Task {
@@ -161,18 +148,7 @@ struct CustomProviderSettingsView: View {
                     }
                 }
                 .disabled(!viewModel.isCustomProviderValid || isValidating)
-                .buttonStyle(CustomButtonStyle())
-
-                Spacer()
-
-                HStack(spacing: 4) {
-                    Text("Content-Type header")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    Toggle("", isOn: $viewModel.customProviderIncludeContentType)
-                        .toggleStyle(SwitchToggleStyle())
-                        .scaleEffect(0.8)
-                }
+                .buttonStyle(.bordered)
             }
 
             if viewModel.isCustomProviderValid {
@@ -186,7 +162,6 @@ struct CustomProviderSettingsView: View {
     private var modelListSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Available Models").font(.headline)
-            Text("Models reported by your provider. Enable the models you want to use.").font(.caption)
 
             TextField("Search models...", text: $searchText)
                 .textFieldStyle(RoundedBorderTextFieldStyle())
@@ -202,9 +177,7 @@ struct CustomProviderSettingsView: View {
                         modelRow(model)
                     }
 
-                    if !searchText.isEmpty, viewModel.availableCustomModels.count > 20 {
-                        Text("Showing first 20").font(.caption).foregroundColor(.secondary).padding(.vertical, 8)
-                    } else if searchText.isEmpty, viewModel.availableCustomModels.count > 20 {
+                    if viewModel.availableCustomModels.count > 20 {
                         Text("Showing first 20").font(.caption).foregroundColor(.secondary).padding(.vertical, 8)
                     }
                 }
