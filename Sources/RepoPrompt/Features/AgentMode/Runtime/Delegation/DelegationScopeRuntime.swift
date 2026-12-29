@@ -172,7 +172,7 @@ final class DelegationScopeRuntime {
 
     /// Global user setting (Settings › Agent Permissions), with a profile-specific fallback.
     /// When on, delegation requests are approved without a card. An agent cannot enable it via `app_settings`.
-    static let autoApproveAllRequestsKey = OverseerGlobalAutoApprove.defaultsKey
+    nonisolated static let autoApproveAllRequestsKey = OverseerGlobalAutoApprove.defaultsKey
     nonisolated static var autoApproveAllRequestsDefault: Bool {
         OverseerGlobalAutoApprove.userChoice
     }

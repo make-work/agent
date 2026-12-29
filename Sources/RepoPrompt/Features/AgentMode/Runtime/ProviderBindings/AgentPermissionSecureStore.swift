@@ -1439,7 +1439,7 @@ final class AgentPermissionSecureStore: @unchecked Sendable {
 
     // MARK: - Human-reviewed permission changes
 
-    struct ReviewedChange: Sendable {
+    struct ReviewedChange {
         let name: String
         let previous: String
         let proposed: String
@@ -1597,7 +1597,7 @@ final class AgentPermissionSecureStore: @unchecked Sendable {
         )
     }
 
-    struct ReviewedResult: Sendable {
+    struct ReviewedResult {
         var completed: [ReviewedChange] = []
         var skipped: [String] = []
         var failed: [String] = []

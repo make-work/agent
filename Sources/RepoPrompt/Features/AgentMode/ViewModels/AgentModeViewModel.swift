@@ -114,6 +114,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     nonisolated var sessionActivationGeneration: Int {
         activationGeneration.withLock { $0 }
     }
+
     var workspaceSwitchInFlight = false
 
     func advanceSessionActivationGeneration() -> Int {

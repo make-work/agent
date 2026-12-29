@@ -31,7 +31,7 @@ package enum CodexManagedLoginFlow: Equatable {
     case deviceCode
 }
 
-package struct CodexManagedAccount: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+package struct CodexManagedAccount: Equatable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     package let email: String?
     package let planType: String?
     package let accountType: String?

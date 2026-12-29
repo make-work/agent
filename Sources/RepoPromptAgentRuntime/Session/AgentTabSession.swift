@@ -1932,6 +1932,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             }
         }
     }
+
     package var persistedReasoningEffortRaw: String? {
         selectedAgent.usesClaudeTooling ? selectedClaudeEffortRaw : selectedReasoningEffortRaw
     }

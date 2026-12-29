@@ -8,8 +8,8 @@ import RepoPromptSettingsCore
 
 /// One pending settings edge per runtime. Even a pause immediately followed by Resume must
 /// retire old deadlines before automatic admission can reopen on the session actor.
-struct AutomaticWakePauseDelivery: Sendable {
-    enum Work: Equatable, Sendable { case pause, resume, pauseThenResume }
+struct AutomaticWakePauseDelivery {
+    enum Work: Equatable { case pause, resume, pauseThenResume }
     private let pending = OSAllocatedUnfairLock<Work?>(initialState: nil)
 
     var blocksAdmission: Bool {

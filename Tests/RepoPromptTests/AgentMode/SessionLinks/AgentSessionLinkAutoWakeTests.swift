@@ -14950,7 +14950,9 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         }
         scope.replaceSessions(chats)
         defer {
-            for chat in chats.values { chat.oversight.retirePeriodicScheduling() }
+            for chat in chats.values {
+                chat.oversight.retirePeriodicScheduling()
+            }
             scope.replaceSessions(original)
         }
         let endpoints = try chats.values.map { chat in
@@ -14965,7 +14967,9 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             defer { runtime.test_endpointRead = nil }
         #endif
         for _ in 0 ..< 4 {
-            for endpoint in endpoints { runtime.agentSessionLinkReconcilePeriodicWake(for: endpoint) }
+            for endpoint in endpoints {
+                runtime.agentSessionLinkReconcilePeriodicWake(for: endpoint)
+            }
         }
         #if DEBUG
             XCTAssertEqual(reads, 0, "Paused, unarmed chats need no repeated writer resolution")

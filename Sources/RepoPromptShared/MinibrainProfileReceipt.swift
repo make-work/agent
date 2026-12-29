@@ -133,7 +133,7 @@ public struct MinibrainProfileReceipt: Codable, Equatable, Sendable {
         // Codable ignores extra keys on read. Never erase them by re-encoding only the fields we know.
         if forReplacement {
             guard let fields = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
-                  fields.keys.allSatisfy({ CodingKeys(rawValue: $0) != nil })
+                  fields.keys.allSatisfy({ CodingKeys(stringValue: $0) != nil })
             else { throw Failure.unknownFields }
         }
         return receipt

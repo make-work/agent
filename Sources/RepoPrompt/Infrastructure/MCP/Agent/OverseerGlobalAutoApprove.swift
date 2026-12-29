@@ -23,7 +23,7 @@ enum OverseerGlobalAutoApprove {
         profileDefault.withLock { $0 = fallback(for: receipt, identity: .current) }
     }
 
-    struct Choice: Equatable, Sendable {
+    struct Choice: Equatable {
         let stored: Bool?
         let enabled: Bool
     }

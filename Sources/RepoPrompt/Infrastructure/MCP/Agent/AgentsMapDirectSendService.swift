@@ -95,12 +95,12 @@ actor AgentsMapDirectSendService {
 
     private enum Channel: String { case agentsMap, mapControls, externalClient }
 
-    struct ControlPeer: Sendable {
+    struct ControlPeer {
         let isCurrent: @Sendable () async -> Bool
         let whileConnected: @Sendable (@escaping @Sendable () async -> Confirmation) async -> Confirmation
     }
 
-    private struct ControlAccess: Sendable {
+    private struct ControlAccess {
         let peer: ControlPeer
         let backend: any AgentsMapControlBackend
         let reauthorize: @Sendable () async -> Wire.Reason.Code?
@@ -157,7 +157,7 @@ actor AgentsMapDirectSendService {
         )
     }
 
-    enum Confirmation: Sendable { case approved, refused(Wire.Reason.Code) }
+    enum Confirmation { case approved, refused(Wire.Reason.Code) }
     private var confirming = false
     private var mutatingSessions: Set<UUID> = []
 

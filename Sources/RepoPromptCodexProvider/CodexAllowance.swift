@@ -33,8 +33,8 @@ package final class CodexAllowanceEpoch: @unchecked Sendable {
     }
 }
 
-package struct CodexAllowance: Sendable {
-    package struct Window: Sendable {
+package struct CodexAllowance {
+    package struct Window {
         package let minutes: Int
         package let remaining: Int
         package let reset: Date

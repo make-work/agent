@@ -503,12 +503,14 @@ struct CLIProvidersSettingsView: View {
                             Button("Set Up…") { openURL("https://docs.claude.com/en/docs/claude-code/setup") }
                                 .accessibilityLabel("Open Claude Code setup instructions")
                         }
-                        Text(viewModel.claudeCodeCLIStatus.isKnownMissing
-                            ? "Install Claude Code or add it to PATH, then sign in and test."
-                            : "Sign in with `claude login` in Terminal, then test the connection.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        Text(
+                            viewModel.claudeCodeCLIStatus.isKnownMissing
+                                ? "Install Claude Code or add it to PATH, then sign in and test."
+                                : "Sign in with `claude login` in Terminal, then test the connection."
+                        )
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                         ProviderTestButton(provider: "Claude Code", isLoading: isLoadingClaudeCode, action: testClaudeCodeConnection)
                             .buttonStyle(CustomButtonStyle())
                     }

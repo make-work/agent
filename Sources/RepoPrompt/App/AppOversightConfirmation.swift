@@ -238,7 +238,7 @@ final class AppOversightConfirmation: ObservableObject {
 struct AgentsMapConfirmation: View {
     static let title = "Connect \(AgentsMapDirectSend.displayName)?"
     static let explanation = "\(AgentsMapDirectSend.shortName) can send messages, start chats, answer questions and stop turns. Approve permission requests in Agent."
-    struct Review: Sendable {
+    struct Review {
         let title: String
         let action: String
         let chat: String

@@ -1,4 +1,5 @@
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import SwiftUI
 
 /// Setup can use its window environment; standalone Settings supplies the same availability owner explicitly.
@@ -28,7 +29,7 @@ struct AgentFullAccessReviewButton: View {
                 }
                 if review.canUndo {
                     Button("Undo Full Access") { Task { await review.undo() } }
-                        .help("Restore unchanged settings from the last Apply. This cannot undo work already done.")
+                        .hoverTooltip("Restore unchanged settings from the last Apply. This cannot undo work already done.")
                 }
                 if review.busy {
                     ProgressView().controlSize(.small)
@@ -72,8 +73,10 @@ struct AgentFullAccessReviewButton: View {
                     preview = nil
                     Task { await review.apply(snapshot, excluding: exclusions, availability: { owner.agentAvailabilitySnapshot }) }
                 }
-                .disabled(review.busy || (!snapshot.rows.contains { $0.changesValue && !excluded.contains($0.name) }
-                        && (snapshot.overseer.enabled || excluded.contains("Overseer"))))
+                .disabled(review.busy || (
+                    !snapshot.rows.contains { $0.changesValue && !excluded.contains($0.name) }
+                        && (snapshot.overseer.enabled || excluded.contains("Overseer"))
+                ))
             }
         }
         .padding(24)
@@ -103,7 +106,7 @@ final class AgentFullAccessReview: ObservableObject {
     typealias Availability = AgentModelCatalog.AvailabilityContext
     typealias Row = AgentPermissionSecureStore.ReviewedChange
 
-    struct Preview: Identifiable, Sendable {
+    struct Preview: Identifiable {
         let id = UUID()
         let rows: [Row]
         let overseer: Choice

@@ -79,7 +79,7 @@ enum AgentsMapDirectSendRouting {
         let controlPresentation: ControlPresentation?
     }
 
-    struct ControlPresentation: Sendable {
+    struct ControlPresentation {
         let window: ObjectIdentifier
         let focusGeneration: Int?
         let attachment: AgentSessionPresentationRuntime.Attachment?

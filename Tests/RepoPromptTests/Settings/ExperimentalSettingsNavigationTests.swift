@@ -126,8 +126,8 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(id)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = GlobalSettingsStore(
-            defaults: try XCTUnwrap(UserDefaults(suiteName: id)),
+        let store = try GlobalSettingsStore(
+            defaults: XCTUnwrap(UserDefaults(suiteName: id)),
             fileStore: GlobalSettingsFileStore(fileURL: root.appendingPathComponent("settings.json"))
         )
         store.setAutomaticLinkTurnLimit(17, commit: false)
@@ -140,7 +140,10 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
                 if delivery.enqueue(paused: paused) { hops += 1 }
             }
         }
-        defer { limit.cancel(); tokens.forEach { $0.cancel() } }
+        defer {
+            limit.cancel()
+            tokens.forEach { $0.cancel() }
+        }
         // Hold the fake executor while toggles race. A final Resume cannot erase the pause fence.
         for _ in 0 ..< 10 {
             store.setAutomaticWakesPaused(true, commit: false)
