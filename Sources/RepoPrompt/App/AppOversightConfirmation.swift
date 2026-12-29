@@ -238,20 +238,38 @@ final class AppOversightConfirmation: ObservableObject {
 struct AgentsMapConfirmation: View {
     static let title = "Connect \(AgentsMapDirectSend.displayName)?"
     static let explanation = "\(AgentsMapDirectSend.shortName) can send messages, start chats, answer questions and stop turns. Approve permission requests in Agent."
+    struct Review: Sendable {
+        let title: String
+        let action: String
+        let chat: String
+        let sessionID: UUID
+        let effect: String
+    }
+
     let replacing: Bool
+    var review: Review?
     let answer: (Bool) -> Void
     @State private var connectEnabled = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(Self.title).font(.title2.bold())
-            Text("Only connect if you just clicked Connect in \(AgentsMapDirectSend.shortName). Agent can't verify which app asked.")
-            Text(Self.explanation)
-            if replacing { Text("This will replace your current connection. The old connection will stop working.").bold() }
+            Text(review?.title ?? Self.title).font(.title2.bold())
+            if let review {
+                Text("Only allow this if you just requested it in Map.")
+                Text(verbatim: review.chat).bold().lineLimit(2)
+                Text(verbatim: review.sessionID.uuidString).font(.caption.monospaced())
+                Text(verbatim: review.effect).fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("Only connect if you just clicked Connect in \(AgentsMapDirectSend.shortName). Agent can't verify which app asked.")
+                Text(Self.explanation)
+                if replacing {
+                    Text("This will replace your current connection. The old connection will stop working.").bold()
+                }
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { answer(false) }.keyboardShortcut(.defaultAction)
-                Button("Connect") { answer(true) }
+                Button(review?.action ?? "Connect") { answer(true) }
                     .disabled(!connectEnabled)
                     .task {
                         // Ignore a click already in progress when the panel comes forward.
@@ -264,12 +282,12 @@ struct AgentsMapConfirmation: View {
         .onExitCommand { answer(false) }
     }
 
-    static func present(replacing: Bool) async -> AgentsMapDirectSendService.Confirmation {
+    static func present(replacing: Bool, review: Review? = nil) async -> AgentsMapDirectSendService.Confirmation {
         guard !Task.isCancelled else { return .refused(.connectionDenied) }
-        let panel = AppOversightConfirmation.reviewPanel(title: Self.title)
+        let panel = AppOversightConfirmation.reviewPanel(title: review?.title ?? Self.title)
         let (answers, sender) = AsyncStream<Bool>.makeStream()
         let deadline = ContinuousClock.now.advanced(by: .seconds(120))
-        let host = NSHostingView(rootView: Self(replacing: replacing) { sender.yield($0) })
+        let host = NSHostingView(rootView: Self(replacing: replacing, review: review) { sender.yield($0) })
         panel.contentView = host
         panel.setContentSize(host.fittingSize)
         panel.center()

@@ -179,6 +179,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
 
     private struct PublishedSnapshot {
         var isActive = false
+        var globalLease: Lease?
         var entries: [UUID: PublishedEntry] = [:]
         var withdrawnAnnouncementSlots: Set<UUID> = []
     }
@@ -277,7 +278,11 @@ final class OperatorPresenceCoordinator: ObservableObject {
     func start(in manager: WindowStatesManager?) {
         guard !isActive else { return }
         isActive = true
-        published.withLock { $0.isActive = true }
+        let lease = global
+        published.withLock {
+            $0.isActive = true
+            $0.globalLease = lease
+        }
         if let manager, manager === WindowStatesManager.shared {
             Self.sharedValueCoordinator.withLock { $0 = self }
         }
@@ -367,6 +372,7 @@ final class OperatorPresenceCoordinator: ObservableObject {
         global = Lease()
         published.withLock {
             $0.isActive = false
+            $0.globalLease = nil
             $0.entries.removeAll()
             $0.withdrawnAnnouncementSlots.removeAll()
         }
@@ -403,16 +409,44 @@ final class OperatorPresenceCoordinator: ObservableObject {
         guard active, let entry, entry.isLive, entry.isTopLevel, tabID == nil || entry.endpoint.tabID == tabID else { return nil }
         let stored = OperatorPresencePreferences(defaults)
         let modes = OperatorPresencePreferences.sessionModes(in: defaults)
-        switch OperatorPresencePreferences.mode(for: sessionID, in: modes) {
-        case .on:
-            break
-        case .off, nil:
-            return nil
-        case .auto:
-            guard stored.scope == .allAgents || entry.role?.withLiveGrant({ true }) == true || entry.hasActiveParkedLink
-            else { return nil }
-        }
+        guard shares(entry, stored: stored, modes: modes) else { return nil }
         return entry.lease.state(at: now)
+    }
+
+    private nonisolated func shares(
+        _ entry: PublishedEntry, stored: OperatorPresencePreferences, modes: [String: String]?
+    ) -> Bool {
+        switch OperatorPresencePreferences.mode(for: entry.endpoint.sessionID, in: modes) {
+        case .on: true
+        case .off, nil: false
+        case .auto: stored.scope == .allAgents || entry.role?.withLiveGrant { true } == true || entry.hasActiveParkedLink
+        }
+    }
+
+    /// Silent snapshot. A targeted override is never evidence for the global lease. Sample
+    /// defaults once, outside the publication lock, even when no chat currently shares.
+    nonisolated func mapPresence(endpoint: Endpoint? = nil) -> OperatorPresenceState? {
+        let snapshot = published.withLock { $0 }
+        guard snapshot.isActive, let globalLease = snapshot.globalLease else { return nil }
+        let stored = OperatorPresencePreferences(defaults)
+        guard let modes = OperatorPresencePreferences.sessionModes(in: defaults) else { return nil }
+        func eligible(_ entry: PublishedEntry) -> Bool {
+            entry.isLive && shares(entry, stored: stored, modes: modes) && entry.isTopLevel
+        }
+        let entry: PublishedEntry
+        if let endpoint {
+            guard let exact = snapshot.entries[endpoint.sessionID], exact.endpoint == endpoint, eligible(exact) else { return nil }
+            entry = exact
+        } else {
+            guard let shared = snapshot.entries.values.first(where: { $0.lease === globalLease && eligible($0) }) else { return nil }
+            entry = shared
+        }
+        return entry.lease.state(at: clockForSampling())
+    }
+
+    nonisolated static func sharedMapPresence(endpoint: Endpoint? = nil) -> OperatorPresenceState? {
+        guard GlobalSettingsStore.sharedOptionalFeatures().isOn(.operatorPresence) else { return nil }
+        return sharedValueCoordinator.withLock { $0 }?.mapPresence(endpoint: endpoint)
     }
 
     /// Readable from any thread via the shared coordinator's lock-backed value.

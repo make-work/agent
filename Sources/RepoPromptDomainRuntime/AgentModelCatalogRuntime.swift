@@ -170,6 +170,18 @@ package final class ModelCatalogRuntime<ACPRegistry: AnyObject, CodexRegistry: A
     private var optionsByAgent: [AgentProviderKind: [String: Entry]] = [:]
     private var generationsByAgent: [AgentProviderKind: UInt64] = [:]
 
+    /// Full advertised choices, not the truncated recovery hints. Never warms a registry.
+    package func advertisedSelections(for agent: AgentProviderKind, availability: Availability) -> [Selection] {
+        ensureAdvertisedActive()
+        guard dependencies.isAgentAvailable(agent, availability),
+              let index = lock.withLock({ optionsByAgent[agent] }) else { return [] }
+        return index.keys.sorted().compactMap { raw in
+            guard let entry = index[raw], let id = AgentModelSelectionID.parse("\(agent.rawValue):\(raw)"),
+                  id.modelRaw == raw else { return nil }
+            return Selection(id: id, agent: agent, option: entry.option, reasoningEffortRaw: entry.reasoningEffortRaw)
+        }
+    }
+
     /// Capture before reading any source snapshot, not after options have been built.
     package func productionGeneration(for agent: AgentProviderKind) -> UInt64 {
         ensureAdvertisedActive()
