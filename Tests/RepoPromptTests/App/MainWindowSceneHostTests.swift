@@ -823,12 +823,12 @@ final class MainWindowSceneHostTests: XCTestCase {
         let sessionID = UUID()
         let tab = ComposeTabState(name: "Hidden", activeAgentSessionID: sessionID)
         let model = WorkspaceModel(name: "Hidden", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
+        @MainActor final class Progress {
+            var steps: [String] = []
+        }
         try await CanonicalSavedWorkspaceFixture.run(model) { workspace in
             try await saveChat(sessionID, in: tab, of: workspace, wakesPeriodically: true)
             let claude = MonitorFakeNativeController()
-            @MainActor final class Progress {
-                var steps: [String] = []
-            }
             let progress = Progress()
             await claude.installOwnedRouteConnector { receipt in
                 progress.steps.append("route requested")
@@ -847,6 +847,29 @@ final class MainWindowSceneHostTests: XCTestCase {
                     return claude
                 }
             }
+            let transport = state.mcpServer.service
+            let result: Result<Void, Error>
+            do {
+                try await exercise(workspace, host, state, window, claude, progress)
+                result = .success(())
+            } catch {
+                result = .failure(error)
+            }
+
+            window.contentView = nil
+            let runtime = state.agentModeViewModel.runtimeHost
+            await tearDown(owner, windows: [window])
+            await releaseWriters(of: [runtime])
+            // The scope requires a stopped listener on entry. Join the provider's
+            // transport before the fixture restores the previous runtime.
+            if await ServerNetworkManager.shared.isRunning() { await transport.fullShutdown() }
+            try result.get()
+        }
+
+        @MainActor func exercise(
+            _ workspace: WorkspaceModel, _ host: MainWindowSceneHost, _ state: WindowState,
+            _ window: AgentDetailTestWindow, _ claude: MonitorFakeNativeController, _ progress: Progress
+        ) async throws {
             let view = NSHostingView(rootView: HostedAgent(host: host))
             window.contentView = view
             let vm = state.agentModeViewModel
@@ -969,11 +992,6 @@ final class MainWindowSceneHostTests: XCTestCase {
             try await wait(for: "The wake finished") {
                 await AgentSessionActor.run { !session.runState.isActive }
             }
-
-            window.contentView = nil
-            let runtime = vm.runtimeHost
-            await tearDown(owner, windows: [window])
-            await releaseWriters(of: [runtime])
         }
     }
 
