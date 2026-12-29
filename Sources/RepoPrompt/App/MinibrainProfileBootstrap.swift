@@ -226,7 +226,8 @@ extension MinibrainProfileBootstrap {
         let lease = try MinibrainProfileAdmission.open(locations) {
             try beforeCreate()
             try clearOrphanedPreferences(locations: locations, defaults: defaults, discardsOrphanedStorage: discardsOrphanedStorage)
-            // A crash after atomic publication must not bring an orphaned opt-in back on restart.
+            // Flush the rollback-safe choice with orphan cleanup before publishing the fresh receipt.
+            OverseerGlobalAutoApprove.seedFreshProfile(in: defaults, identity: locations.identity)
             guard defaults.synchronize() else { throw CocoaError(.fileWriteUnknown) }
         }
         if let path = defaults.string(forKey: storageKey) {
