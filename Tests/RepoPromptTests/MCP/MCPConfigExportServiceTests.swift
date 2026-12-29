@@ -393,7 +393,13 @@ final class MinibrainAppIsolationTests: XCTestCase {
         // Start Fresh skips import discovery, not isolation of the protected CE root.
         XCTAssertThrowsError(try startFresh()) { error in
             guard case let ProfileLocationError.unavailable(path) = error else { return XCTFail("\(error)") }
-            XCTAssertEqual((path as NSString).standardizingPath, (source.path as NSString).standardizingPath)
+            // Resolve /var aliases on the existing parent, never the dangling link itself.
+            let refused = URL(fileURLWithPath: path, isDirectory: true)
+            XCTAssertEqual(
+                refused.deletingLastPathComponent().resolvingSymlinksInPath().path,
+                source.deletingLastPathComponent().resolvingSymlinksInPath().path
+            )
+            XCTAssertEqual(refused.lastPathComponent, source.lastPathComponent)
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: release.applicationSupportRoot.path))
         try FileManager.default.createDirectory(at: support.appendingPathComponent("missing"), withIntermediateDirectories: false)
