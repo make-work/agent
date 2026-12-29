@@ -73,7 +73,7 @@ struct CLIProvidersSettingsView: View {
 
     @ObservedObject var viewModel: APISettingsViewModel
     @ObservedObject var promptViewModel: PromptViewModel
-    @ObservedObject var codexSessionFence = CodexManagedSessionFence.shared
+    @ObservedObject var codexSessionFence: CodexManagedSessionFence
     let windowID: Int
     let codexRuntimeActiveSelection: CodexRuntimePreferences.Selection
     var onAPIKeyUpdated: (() -> Void)?
@@ -96,6 +96,7 @@ struct CLIProvidersSettingsView: View {
         revealProvider: ProviderReveal? = nil
     ) {
         self.viewModel = viewModel
+        codexSessionFence = viewModel.codexSessionFence
         self.promptViewModel = promptViewModel
         self.windowID = windowID
         codexRuntimeActiveSelection = CodexRuntimePreferences.activeSelection
@@ -165,9 +166,9 @@ struct CLIProvidersSettingsView: View {
         case .testingAppServer:
             "Testing Codex app-server…"
         case .loggingIn:
-            codexManagedDeviceCode == nil
-                ? "Waiting for ChatGPT login to complete…"
-                : "Waiting for device-code sign-in to complete…"
+            viewModel.codexManagedLoginFlow == .deviceCode
+                ? "Waiting for device-code sign-in to complete…"
+                : "Waiting for ChatGPT login to complete…"
         case let .authRequired(message):
             message.isEmpty ? nil : message
         case let .failed(message):

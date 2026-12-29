@@ -2,6 +2,7 @@ import AppKit
 import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
+import RepoPromptCodexProvider
 import RepoPromptProcess
 import SwiftUI
 
@@ -222,27 +223,36 @@ extension CLIProvidersSettingsView {
         onAPIKeyUpdated?()
     }
 
-    func testCodexConnection() {
+    var codexAccountActionsBlocked: Bool {
+        viewModel.codexAccountBusy || viewModel.windowCloseRequested || activeCodexManagedLoginFlow != nil || isSigningOutCodex
+    }
+
+    @discardableResult
+    func testCodexConnection() -> Task<Void, Never>? {
+        guard !codexAccountActionsBlocked, !isLoadingCodex else { return nil }
         isLoadingCodex = true
-        Task {
+        return Task {
+            defer { isLoadingCodex = false }
+            guard !codexAccountActionsBlocked, !Task.isCancelled else { return }
             do {
                 let ok = try await viewModel.testCodexConnection()
-                await MainActor.run {
-                    isLoadingCodex = false
-                    if ok {
-                        alertMessage = "Codex connection test passed."
-                        showCodexTraceDump = false
-                    }
-                    showAlert = true
+                guard !codexAccountActionsBlocked else { return }
+                if ok {
+                    alertMessage = "Codex connection test passed."
+                    showCodexTraceDump = false
                     onAPIKeyUpdated?()
-                }
-            } catch {
-                await MainActor.run {
-                    isLoadingCodex = false
-                    alertMessage = viewModel.codexError ?? error.asFriendlyString()
+                } else if let message = viewModel.codexError {
+                    alertMessage = message
                     showCodexTraceDump = viewModel.shouldOfferCodexTraceDump()
-                    showAlert = true
+                } else {
+                    return
                 }
+                showAlert = true
+            } catch {
+                guard !codexAccountActionsBlocked else { return }
+                alertMessage = viewModel.codexError ?? error.asFriendlyString()
+                showCodexTraceDump = viewModel.shouldOfferCodexTraceDump()
+                showAlert = true
             }
         }
     }
@@ -258,44 +268,40 @@ extension CLIProvidersSettingsView {
         setCodexRuntimeSelection(.external(path: url.path))
     }
 
-    func startCodexManagedChatgptLogin() {
-        guard activeCodexManagedLoginFlow != .browser else { return }
-        let operationID = UUID()
-        codexManagedLoginOperationID = operationID
-        activeCodexManagedLoginFlow = .browser
-        clearCodexManagedDeviceCode()
+    // Only the pane presenting a login can switch its method for recovery.
+    func canStartCodexLogin(_ flow: CodexManagedLoginFlow) -> Bool {
+        guard !isLoadingCodex, !isSigningOutCodex, !viewModel.windowCloseRequested, !codexSessionFence.isLogoutInProgress else { return false }
+        if let active = viewModel.codexManagedLoginFlow {
+            return activeCodexManagedLoginFlow == active && active != flow
+        }
+        return activeCodexManagedLoginFlow == nil && viewModel.canAttemptCodexManagedLogin
+    }
 
-        Task { @MainActor in
-            defer { finishCodexManagedLogin(operationID: operationID) }
-            do {
-                let ok = try await viewModel.startCodexManagedChatgptLogin { url in
-                    guard codexManagedLoginOperationID == operationID else { return }
-                    NSWorkspace.shared.open(url)
-                }
-                guard codexManagedLoginOperationID == operationID else { return }
-                if ok {
-                    alertMessage = "Signed in to Codex with ChatGPT."
-                    showCodexTraceDump = false
-                    showAlert = true
-                    onAPIKeyUpdated?()
-                }
-            } catch {
-                guard codexManagedLoginOperationID == operationID else { return }
-                alertMessage = viewModel.codexError ?? error.asFriendlyString()
-                showCodexTraceDump = false
-                showAlert = true
-            }
+    func startCodexManagedChatgptLogin(openURL: @escaping APISettingsViewModel.CodexLoginURLHandler) {
+        guard canStartCodexLogin(.browser) else { return }
+        let operationID = UUID()
+        viewModel.requestSettingsBrowserLogin(openURL: openURL) {
+            guard canStartCodexLogin(.browser) else { return false }
+            codexManagedLoginOperationID = operationID
+            activeCodexManagedLoginFlow = .browser
+            clearCodexManagedDeviceCode()
+            return true
+        } finish: { ok in
+            guard codexManagedLoginOperationID == operationID else { return }
+            finishCodexManagedLogin(operationID: operationID)
+            guard ok else { return } // Errors are already visible in the provider card.
+            onAPIKeyUpdated?()
         }
     }
 
     func startCodexManagedChatgptDeviceCodeLogin() {
-        guard activeCodexManagedLoginFlow != .deviceCode else { return }
-        let operationID = UUID()
-        codexManagedLoginOperationID = operationID
-        activeCodexManagedLoginFlow = .deviceCode
-        clearCodexManagedDeviceCode()
-
+        guard canStartCodexLogin(.deviceCode) else { return }
         Task { @MainActor in
+            guard canStartCodexLogin(.deviceCode) else { return }
+            let operationID = UUID()
+            codexManagedLoginOperationID = operationID
+            activeCodexManagedLoginFlow = .deviceCode
+            clearCodexManagedDeviceCode()
             defer { finishCodexManagedLogin(operationID: operationID) }
             do {
                 let ok = try await viewModel.startCodexManagedChatgptDeviceCodeLogin { code, shouldOpenVerificationURL in
@@ -341,16 +347,17 @@ extension CLIProvidersSettingsView {
 
     func requestCodexSignOutConfirmation() {
         guard viewModel.managedCodexAccount?.isConfirmedManagedAuthentication == true,
-              !codexSessionFence.isLogoutInProgress
+              !isLoadingCodex, !codexAccountActionsBlocked
         else { return }
         showCodexSignOutConfirmation = true
         showAlert = true
     }
 
     func stopCodexSessionsAndSignOut() {
-        guard CodexManagedSignOutConfirmation.shouldProceed(with: .stopSessionsAndSignOut) else { return }
-        isSigningOutCodex = true
+        guard CodexManagedSignOutConfirmation.shouldProceed(with: .stopSessionsAndSignOut), !isLoadingCodex, !codexAccountActionsBlocked else { return }
         Task { @MainActor in
+            guard !isLoadingCodex, !codexAccountActionsBlocked else { return }
+            isSigningOutCodex = true
             do {
                 try await viewModel.stopCodexSessionsAndSignOut(windowID: windowID)
                 isSigningOutCodex = false

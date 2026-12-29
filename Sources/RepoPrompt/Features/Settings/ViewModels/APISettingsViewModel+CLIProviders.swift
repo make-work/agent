@@ -454,12 +454,13 @@ extension APISettingsViewModel {
         phase: CodexConnectionPhase,
         updateModels: Bool,
         windowID: Int = 0,
-        publicationToken: CodexManagedSessionFence.Token? = nil
+        publicationToken: CodexManagedSessionFence.Token? = nil,
+        commitLogin: () -> Bool = { true }
     ) async {
         guard publicationToken.map { codexSessionFence.allowsAuthenticationPublication($0) } ?? true else { return }
         if connected {
             await codexModelPollingService.resumeAfterManagedAuthentication()
-            guard publicationToken.map { codexSessionFence.allowsAuthenticationPublication($0) } ?? true else { return }
+            guard publicationToken.map { codexSessionFence.allowsAuthenticationPublication($0) } ?? true, commitLogin() else { return }
         }
         isCodexConnected = connected
         setContextBuilderProviderVerified(.codexExec, verified: connected)
@@ -561,7 +562,24 @@ extension APISettingsViewModel {
 
     typealias CodexLoginURLHandler = @MainActor @Sendable (URL) -> Void
 
-    private func isCurrentBrowserLogin(_ id: UUID, _ generation: CodexManagedSessionFence.Token) -> Bool {
+    /// Only browser requests from Setup and Providers share this cancellation lifetime.
+    func requestSettingsBrowserLogin(
+        openURL: @escaping CodexLoginURLHandler, begin: @escaping () -> Bool, finish: @escaping (Bool) -> Void = { _ in }
+    ) {
+        guard setupSignInTask == nil else { return }
+        setupSignInTask = Task {
+            defer { setupSignInTask = nil }
+            guard !Task.isCancelled, begin() else { return }
+            // The service can deliver the URL from a task independent of the cancelled caller.
+            let ok = try? await startCodexManagedChatgptLogin { [weak self] url in
+                guard self?.setupSignInTask?.isCancelled == false else { return }
+                openURL(url)
+            }
+            finish(ok == true && !Task.isCancelled)
+        }
+    }
+
+    private func isCurrentManagedLogin(_ id: UUID, _ generation: CodexManagedSessionFence.Token) -> Bool {
         !Task.isCancelled && !windowCloseRequested && codexManagedLoginOperationID == id
             && codexSessionFence.allowsAuthenticationPublication(generation)
     }
@@ -571,8 +589,9 @@ extension APISettingsViewModel {
             throw AIProviderError.invalidConfiguration(detail: "Wait for Codex sign out to finish before signing in again.")
         }
         guard !Task.isCancelled, !windowCloseRequested, codexManagedLoginFlow != .browser else { return false }
+        // A superseded device-code prompt cannot be resumed by cancelling the browser.
+        let previous = (codexManagedLoginFlow == .deviceCode ? .idle : codexConnectionPhase, codexError)
         let operationID = beginCodexManagedLogin(flow: .browser)
-        let previous = (codexConnectionPhase, codexError)
         defer {
             if Task.isCancelled, codexManagedLoginOperationID == operationID, codexSessionFence.isCurrent(authenticationGeneration),
                codexConnectionPhase == .loggingIn || codexConnectionPhase == .resolvingExecutable {
@@ -581,11 +600,11 @@ extension APISettingsViewModel {
             finishCodexManagedLogin(operationID: operationID)
         }
         await CLIEnvironmentCache.shared.invalidate()
-        guard isCurrentBrowserLogin(operationID, authenticationGeneration) else { return false }
+        guard isCurrentManagedLogin(operationID, authenticationGeneration) else { return false }
         applyCodexConnectionPhase(.resolvingExecutable)
 
         let resolution = await codexExecutablePreflight(nil)
-        guard isCurrentBrowserLogin(operationID, authenticationGeneration) else { return false }
+        guard isCurrentManagedLogin(operationID, authenticationGeneration) else { return false }
         guard resolution.status == .available else {
             setManagedCodexAccount(nil)
             await applyCodexConnectionState(
@@ -601,54 +620,11 @@ extension APISettingsViewModel {
         applyCodexConnectionPhase(.loggingIn)
 
         let present: CodexLoginURLHandler = { [weak self] url in
-            guard let self, isCurrentBrowserLogin(operationID, authenticationGeneration) else { return }
+            guard let self, isCurrentManagedLogin(operationID, authenticationGeneration) else { return }
             openURL(url)
         }
         let result = await codexManagedAuthRecovery.startManagedChatgptLogin { await present($0) }
-        guard isCurrentBrowserLogin(operationID, authenticationGeneration) else { return false }
-        switch result {
-        case let .authenticated(account):
-            guard codexSessionFence.finishAuthentication(token: authenticationGeneration) else { return false }
-            setManagedCodexAccount(account)
-            await applyCodexConnectionState(
-                connected: true,
-                error: nil,
-                phase: .connected(resolvedExecutable: resolution.displayDescription),
-                updateModels: true,
-                publicationToken: authenticationGeneration
-            )
-            return codexSessionFence.allowsAuthenticationPublication(authenticationGeneration)
-        case .authenticatedWithoutManagedAccount:
-            guard codexSessionFence.finishAuthentication(token: authenticationGeneration) else { return false }
-            setManagedCodexAccount(nil)
-            await applyCodexConnectionState(
-                connected: true,
-                error: nil,
-                phase: .connected(resolvedExecutable: resolution.displayDescription),
-                updateModels: true,
-                publicationToken: authenticationGeneration
-            )
-            return codexSessionFence.allowsAuthenticationPublication(authenticationGeneration)
-        case let .failed(message):
-            await applyCodexConnectionState(
-                connected: false,
-                error: message,
-                phase: codexFailurePhase(for: message),
-                updateModels: true,
-                publicationToken: authenticationGeneration
-            )
-            throw AIProviderError.invalidConfiguration(detail: message)
-        case let .executableUnavailable(message):
-            setManagedCodexAccount(nil)
-            await applyCodexConnectionState(
-                connected: false,
-                error: message,
-                phase: .executableUnavailable(message: message),
-                updateModels: true,
-                publicationToken: authenticationGeneration
-            )
-            throw AIProviderError.invalidConfiguration(detail: message)
-        }
+        return try await applyManagedLogin(result, executable: resolution.displayDescription, operationID: operationID, generation: authenticationGeneration)
     }
 
     func startCodexManagedChatgptDeviceCodeLogin(
@@ -686,32 +662,17 @@ extension APISettingsViewModel {
         let result = await codexManagedAuthRecovery.startManagedChatgptDeviceCodeLogin { code, isInitiator in
             await presentDeviceCode(code, isInitiator)
         }
-        guard codexManagedLoginOperationID == operationID,
-              codexSessionFence.allowsAuthenticationPublication(authenticationGeneration)
-        else { return false }
+        return try await applyManagedLogin(result, executable: resolution.displayDescription, operationID: operationID, generation: authenticationGeneration)
+    }
+
+    private func applyManagedLogin(
+        _ result: CodexManagedChatgptLoginResult, executable: String?, operationID: UUID, generation authenticationGeneration: CodexManagedSessionFence.Token
+    ) async throws -> Bool {
+        guard isCurrentManagedLogin(operationID, authenticationGeneration) else { return false }
+        let account: CodexManagedAccount?
         switch result {
-        case let .authenticated(account):
-            guard codexSessionFence.finishAuthentication(token: authenticationGeneration) else { return false }
-            setManagedCodexAccount(account)
-            await applyCodexConnectionState(
-                connected: true,
-                error: nil,
-                phase: .connected(resolvedExecutable: resolution.displayDescription),
-                updateModels: true,
-                publicationToken: authenticationGeneration
-            )
-            return codexSessionFence.allowsAuthenticationPublication(authenticationGeneration)
-        case .authenticatedWithoutManagedAccount:
-            guard codexSessionFence.finishAuthentication(token: authenticationGeneration) else { return false }
-            setManagedCodexAccount(nil)
-            await applyCodexConnectionState(
-                connected: true,
-                error: nil,
-                phase: .connected(resolvedExecutable: resolution.displayDescription),
-                updateModels: true,
-                publicationToken: authenticationGeneration
-            )
-            return codexSessionFence.allowsAuthenticationPublication(authenticationGeneration)
+        case let .authenticated(value): account = value
+        case .authenticatedWithoutManagedAccount: account = nil
         case let .failed(message):
             await applyCodexConnectionState(
                 connected: false,
@@ -732,6 +693,16 @@ extension APISettingsViewModel {
             )
             throw AIProviderError.invalidConfiguration(detail: message)
         }
+        await applyCodexConnectionState(
+            connected: true, error: nil, phase: .connected(resolvedExecutable: executable),
+            updateModels: true, publicationToken: authenticationGeneration
+        ) {
+            guard isCurrentManagedLogin(operationID, authenticationGeneration),
+                  codexSessionFence.finishAuthentication(token: authenticationGeneration) else { return false }
+            setManagedCodexAccount(account)
+            return true
+        }
+        return isCurrentManagedLogin(operationID, authenticationGeneration)
     }
 
     func beginCodexManagedLogin(flow: CodexManagedLoginFlow) -> UUID {
@@ -751,6 +722,9 @@ extension APISettingsViewModel {
         guard let authenticationGeneration = codexSessionFence.beginAuthenticationAttempt() else {
             throw AIProviderError.invalidConfiguration(detail: "Wait for Codex sign out to finish before testing the connection.")
         }
+        guard !codexAccountBusy, !windowCloseRequested, !Task.isCancelled else { return false }
+        // Publish before the first suspension so a newly mounted pane cannot start a login mid-test.
+        applyCodexConnectionPhase(.resolvingExecutable)
         let collector = CLIProcessLogCollector()
         collector.append("Codex CLI connection test started")
         codexLogCollector = collector
@@ -759,7 +733,6 @@ extension APISettingsViewModel {
         await CLIEnvironmentCache.shared.invalidate()
         guard codexSessionFence.allowsAuthenticationPublication(authenticationGeneration) else { return false }
 
-        applyCodexConnectionPhase(.resolvingExecutable)
         collector.append("Resolving Codex CLI executable before authentication checks")
         let resolution = await codexExecutablePreflight(collector)
         guard codexSessionFence.allowsAuthenticationPublication(authenticationGeneration) else { return false }

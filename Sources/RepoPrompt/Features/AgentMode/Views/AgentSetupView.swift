@@ -128,7 +128,7 @@ struct AgentSetupView: View {
             }
         } else if apiSettingsVM.codexManagedLoginFlow != nil {
             ProgressView("Signing in to Codex…").controlSize(.small)
-            if apiSettingsVM.setupSignInTask != nil {
+            if apiSettingsVM.codexManagedLoginFlow == .browser, apiSettingsVM.setupSignInTask != nil {
                 Button("Cancel") { apiSettingsVM.setupSignInTask?.cancel() }
                     .accessibilityLabel("Cancel sign-in")
             }
@@ -153,17 +153,9 @@ struct AgentSetupView: View {
     }
 
     func signIn(openURL: @escaping APISettingsViewModel.CodexLoginURLHandler) {
-        // Retain only the caller's cancellation handle. Providers owns login state across panes.
-        guard apiSettingsVM.setupSignInTask == nil else { return }
-        apiSettingsVM.setupSignInTask = Task { [apiSettingsVM] in
-            defer { apiSettingsVM.setupSignInTask = nil }
-            guard !Task.isCancelled, apiSettingsVM.canAttemptCodexManagedLogin, apiSettingsVM.setupProviders.isEmpty else { return }
-            // The shared owner publishes errors as well as successful connections.
-            _ = try? await apiSettingsVM.startCodexManagedChatgptLogin { [weak apiSettingsVM] url in
-                guard apiSettingsVM?.setupSignInTask?.isCancelled == false else { return }
-                openURL(url)
-            }
-        }
+        apiSettingsVM.requestSettingsBrowserLogin(openURL: openURL, begin: { [apiSettingsVM] in
+            apiSettingsVM.canAttemptCodexManagedLogin && apiSettingsVM.setupProviders.isEmpty
+        })
     }
 
     private func perform(_ operation: @escaping @MainActor () async throws -> Void) {

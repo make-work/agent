@@ -581,14 +581,16 @@ public class APISettingsViewModel: ObservableObject {
         return nil
     }
 
-    var canAttemptCodexManagedLogin: Bool {
-        guard codexManagedLoginFlow == nil, !codexSessionFence.isLogoutInProgress else { return false }
+    var codexAccountBusy: Bool {
+        if codexManagedLoginFlow != nil || codexSessionFence.isLogoutInProgress { return true }
         return switch codexConnectionPhase {
-        case .resolvingExecutable, .testingAppServer, .loggingIn, .executableUnavailable:
-            false
-        case .idle, .refreshingAuth, .authRequired, .connected, .failed:
-            true
+        case .resolvingExecutable, .refreshingAuth, .testingAppServer, .loggingIn: true
+        case .idle, .authRequired, .connected, .failed, .executableUnavailable: false
         }
+    }
+
+    var canAttemptCodexManagedLogin: Bool {
+        !codexAccountBusy && !isCodexExecutableUnavailable
     }
 
     func installCLIConnectionObservers() {

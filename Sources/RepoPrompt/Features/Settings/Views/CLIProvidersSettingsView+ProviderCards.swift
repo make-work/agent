@@ -395,18 +395,25 @@ extension CLIProvidersSettingsView {
         }
     }
 
+    private var codexTestButton: some View {
+        ProviderTestButton(provider: "Codex", isLoading: isLoadingCodex) { testCodexConnection() }
+            .disabled(codexAccountActionsBlocked)
+            .buttonStyle(.bordered)
+    }
+
     var codexCard: some View {
         // A cached hint must not hide manual sign-in while automatic verification is deferred.
         let unverified = AgentOnboardingGate.isSetupPending && !viewModel.isVerifiedContextBuilderProvider(.codexExec)
         let signedIn = viewModel.isCodexConnected && !unverified
         let unavailable = viewModel.isCodexExecutableUnavailable
-        let login = ProviderAction.codexSignIn(
+        let loginElsewhere = viewModel.codexManagedLoginFlow != nil && activeCodexManagedLoginFlow == nil
+        let login = loginElsewhere ? nil : ProviderAction.codexSignIn(
             signedIn: signedIn,
             unavailable: unavailable,
             loading: isLoadingCodex,
             flow: activeCodexManagedLoginFlow,
-            canAttempt: viewModel.canAttemptCodexManagedLogin,
-            action: startCodexManagedChatgptLogin
+            canAttempt: canStartCodexLogin(.browser),
+            action: { startCodexManagedChatgptLogin { url in NSWorkspace.shared.open(url) } }
         )
         return providerCard(
             .codex,
@@ -415,7 +422,7 @@ extension CLIProvidersSettingsView {
                 viewModel.codexConnectionPhase,
                 verified: signedIn && viewModel.isVerifiedContextBuilderProvider(.codexExec)
             ),
-            notice: signedIn || unavailable ? nil : ProviderNotice.codex,
+            notice: signedIn || unavailable || loginElsewhere ? nil : ProviderNotice.codex,
             primary: login,
             disclosure: unavailable ? "Runtime Settings" : "Manage",
             infoURL: "https://developers.openai.com/codex/cli/"
@@ -427,9 +434,7 @@ extension CLIProvidersSettingsView {
                     }
 
                     VStack(alignment: .leading) {
-                        ProviderTestButton(provider: "Codex", isLoading: isLoadingCodex, action: testCodexConnection)
-                            .disabled(isSigningOutCodex || codexSessionFence.isLogoutInProgress)
-                            .buttonStyle(.bordered)
+                        codexTestButton
 
                         if viewModel.managedCodexAccount?.isConfirmedManagedAuthentication == true {
                             Button(action: requestCodexSignOutConfirmation) {
@@ -442,7 +447,7 @@ extension CLIProvidersSettingsView {
                                         .foregroundColor(.secondary)
                                 }
                             }
-                            .disabled(isLoadingCodex || isSigningOutCodex || codexSessionFence.isLogoutInProgress)
+                            .disabled(isLoadingCodex || codexAccountActionsBlocked)
                             .buttonStyle(.bordered)
                         }
                     }
@@ -470,11 +475,7 @@ extension CLIProvidersSettingsView {
                                 Text(CodexManagedAuthRecoveryClassifier.deviceCodeActionTitle)
                             }
                         }
-                        .disabled(
-                            isLoadingCodex
-                                || activeCodexManagedLoginFlow == .deviceCode
-                                || (activeCodexManagedLoginFlow == nil && !viewModel.canAttemptCodexManagedLogin)
-                        )
+                        .disabled(!canStartCodexLogin(.deviceCode))
                         .buttonStyle(.bordered)
                     }
 
@@ -524,9 +525,7 @@ extension CLIProvidersSettingsView {
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    ProviderTestButton(provider: "Codex", isLoading: isLoadingCodex, action: testCodexConnection)
-                        .disabled(activeCodexManagedLoginFlow != nil || codexSessionFence.isLogoutInProgress)
-                        .buttonStyle(.bordered)
+                    codexTestButton
                 }
 
                 SavedSubscriptionAccounts(store: viewModel.featureSettings, backend: .codex)
@@ -582,7 +581,7 @@ extension CLIProvidersSettingsView {
             card,
             title: provider.displayName,
             status: row.status,
-            notice: provider == .grokBuild && !enabled ? ProviderNotice.grok : nil,
+            notice: provider == .grokBuild ? ProviderNotice.grok : nil,
             primary: row.primary,
             infoURL: infoURL
         ) {
