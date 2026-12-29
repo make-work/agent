@@ -7,11 +7,16 @@ on:
         type: boolean
         default: false
       publish_release:
-        description: Publish a GitHub Release after qualification
+        description: Publish an alpha after qualification (not Latest)
         type: boolean
         default: false
       release_tag:
-        description: Optional new release tag (defaults to version, build and short SHA)
+        description: Optional neutral tag for a new alpha (defaults to version, build and short SHA)
+        type: string
+        required: false
+        default: ''
+      promote_alpha:
+        description: After dogfooding, promote this exact current alpha tag to Latest. Leave other inputs at defaults.
         type: string
         required: false
         default: ''
@@ -21,7 +26,7 @@ permissions:
 
 jobs:
   build:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'make-work/agent' && github.ref == 'refs/heads/main' && github.ref_protected
+    if: inputs.promote_alpha == '' && github.event_name == 'workflow_dispatch' && github.repository == 'make-work/agent' && github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: macos-26
     timeout-minutes: 180
     # Chooses what this job compiles. The signing jobs take the product from the reviewed checkout.
@@ -183,9 +188,13 @@ jobs:
   sign_updates:
     needs: [build, sign]
     if: >-
-      success() && inputs.publish_release && github.event_name == 'workflow_dispatch' && github.repository == 'make-work/agent' &&
-      github.ref == 'refs/heads/main' && github.ref_protected && needs.build.outputs.predecessor != '' &&
-      needs.build.outputs.artifact != '' && needs.build.outputs.digest != '' && needs.sign.outputs.artifact != '' && needs.sign.outputs.receipt != ''
+      !cancelled() && github.event_name == 'workflow_dispatch' && github.repository == 'make-work/agent' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      ((!inputs.publish_release && inputs.promote_alpha != '' && inputs.release_tag == '' && !inputs.clean_cache &&
+      needs.build.result == 'skipped' && needs.sign.result == 'skipped') ||
+      (inputs.promote_alpha == '' && inputs.publish_release && needs.build.result == 'success' && needs.sign.result == 'success' &&
+      needs.build.outputs.predecessor != '' && needs.build.outputs.artifact != '' && needs.build.outputs.digest != '' &&
+      needs.sign.outputs.artifact != '' && needs.sign.outputs.receipt != ''))
     runs-on: macos-26
     environment: makework-sparkle-signing
     timeout-minutes: 20
@@ -195,18 +204,25 @@ jobs:
       RECEIPT_SHA256: ${{ needs.sign.outputs.receipt }}
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
-      digest: ${{ steps.sign.outputs.digest }}
+      digest: ${{ steps.sign.outputs.digest || steps.prepare.outputs.digest }}
+      predecessor: ${{ steps.prepare.outputs.predecessor || needs.build.outputs.predecessor }}
     steps:
       - *checkout
       - &transfer
+        if: inputs.promote_alpha == ''
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           artifact-ids: ${{ needs.sign.outputs.artifact }}
           merge-multiple: true
           path: ${{ runner.temp }}/return
-      - run: python3 -I -B Scripts/makework_updates.py prepare
-      - id: sign
+      - id: prepare
         env:
+          GH_TOKEN: ${{ inputs.promote_alpha != '' && github.token || '' }}
+        run: python3 -I -B Scripts/makework_updates.py prepare
+      - id: sign
+        if: steps.prepare.outputs.digest == ''
+        env:
+          PREDECESSOR: ${{ steps.prepare.outputs.predecessor || needs.build.outputs.predecessor }}
           MAKEWORK_SPARKLE_SEED: ${{ secrets.MAKEWORK_SPARKLE_SEED }}
         run: |
           set +x
@@ -242,7 +258,7 @@ jobs:
           persist-credentials: false
       - *transfer
       - &xml
-        if: inputs.publish_release
+        if: inputs.publish_release || inputs.promote_alpha != ''
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           artifact-ids: ${{ needs.sign_updates.outputs.artifact }}
@@ -277,15 +293,18 @@ jobs:
   publish:
     needs: [build, sign, sign_updates, qualify]
     if: >-
-      success() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_release &&
-      github.repository == 'make-work/agent' && github.ref_protected && needs.qualify.outputs.artifact != '' &&
-      needs.build.outputs.artifact != '' && needs.build.outputs.digest != '' && needs.build.outputs.predecessor != '' &&
-      needs.sign.outputs.artifact != '' && needs.sign.outputs.receipt != '' &&
-      needs.sign_updates.outputs.artifact != '' && needs.sign_updates.outputs.digest != ''
+      !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.repository == 'make-work/agent' && github.ref_protected && needs.sign_updates.result == 'success' &&
+      needs.sign_updates.outputs.artifact != '' && needs.sign_updates.outputs.digest != '' && needs.sign_updates.outputs.predecessor != '' &&
+      ((inputs.publish_release && inputs.promote_alpha == '' && needs.build.result == 'success' && needs.sign.result == 'success' &&
+      needs.qualify.result == 'success' && needs.qualify.outputs.artifact != '' && needs.build.outputs.artifact != '' &&
+      needs.build.outputs.digest != '' && needs.build.outputs.predecessor != '' && needs.sign.outputs.artifact != '' && needs.sign.outputs.receipt != '') ||
+      (!inputs.publish_release && inputs.promote_alpha != '' && inputs.release_tag == '' && !inputs.clean_cache &&
+      needs.build.result == 'skipped' && needs.sign.result == 'skipped' && needs.qualify.result == 'skipped'))
     environment: makework-updates-publish
     concurrency: {group: makework-updates-publish, cancel-in-progress: false}
     env:
-      PREDECESSOR: ${{ needs.build.outputs.predecessor }}
+      PREDECESSOR: ${{ needs.sign_updates.outputs.predecessor }}
       STAGE_SHA256: ${{ needs.build.outputs.digest }}
       RECEIPT_SHA256: ${{ needs.sign.outputs.receipt }}
       XML_SHA256: ${{ needs.sign_updates.outputs.digest }}
@@ -301,6 +320,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        if: inputs.publish_release
         with:
           artifact-ids: ${{ needs.qualify.outputs.artifact }}
           merge-multiple: true
@@ -312,21 +332,20 @@ jobs:
       - id: reserve
         env: {MAKEWORK_UPDATES_TOKEN: '${{ secrets.MAKEWORK_UPDATES_TOKEN }}', EXPECTED_HEAD: '${{ steps.inspect.outputs.head }}'}
         run: python3 -I -B Scripts/makework_updates.py reserve
-      - name: Create a new tag and publish qualified files
+      - name: Publish qualified alpha or promote the pinned immutable release
         env: {GH_TOKEN: '${{ github.token }}', EXPECTED_HEAD: '${{ steps.reserve.outputs.head }}'}
         run: python3 -I -B Scripts/makework_updates.py release
       - id: advance
         env: {MAKEWORK_UPDATES_TOKEN: '${{ secrets.MAKEWORK_UPDATES_TOKEN }}', EXPECTED_HEAD: '${{ steps.reserve.outputs.head }}'}
         run: python3 -I -B Scripts/makework_updates.py advance
-      - name: Verify qualified assets and render the cask
+      - name: Render the cask only after verified promotion
+        if: inputs.promote_alpha != ''
         env:
-          REQUESTED_TAG: ${{ inputs.release_tag }}
+          REQUESTED_TAG: ${{ inputs.promote_alpha }}
+          DMG_SHA256: ${{ steps.advance.outputs.dmg_sha256 }}
         run: |
           set -euo pipefail
-          assets="$RUNNER_TEMP/return"
-          python3 -I Scripts/makework_artifact.py verify-return "$assets" "$GITHUB_SHA" "$STAGE_SHA256" "$RECEIPT_SHA256"
-          tag=$(python3 -I Scripts/makework_artifact.py release-tag "$assets" "$REQUESTED_TAG")
-          python3 -I Scripts/makework_artifact.py render-cask "$assets" "$tag" > "$RUNNER_TEMP/minibrain-agent.rb"
+          python3 -I Scripts/makework_artifact.py render-cask "$RUNNER_TEMP/alpha" "$REQUESTED_TAG" "$DMG_SHA256" > "$RUNNER_TEMP/minibrain-agent.rb"
           {
             echo '### make-work/homebrew-tap — Casks/minibrain-agent.rb'
             echo '```ruby'
@@ -334,6 +353,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: inputs.promote_alpha != ''
         with:
           name: MakeWork-Cask-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/minibrain-agent.rb
