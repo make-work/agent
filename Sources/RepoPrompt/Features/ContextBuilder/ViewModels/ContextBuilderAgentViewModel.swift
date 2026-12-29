@@ -934,7 +934,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         guard !hasPreparedForWindowClose else { return }
         guard openCodeModelsSubscriptionTask == nil else { return }
         let workspacePath = currentWorkspacePath
-        openCodeModelsSubscriptionTask = Task { [weak self, workspacePath] in
+        openCodeModelsSubscriptionTask = AgentOnboardingGate.discoveryTask { [weak self, workspacePath] in
             let stream = await OpenCodeACPModelPollingService.shared.subscribe(workspacePath: workspacePath)
             for await _ in stream {
                 guard !Task.isCancelled else { return }
@@ -970,7 +970,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         guard !hasPreparedForWindowClose else { return }
         guard cursorModelsSubscriptionTask == nil else { return }
         let workspacePath = currentWorkspacePath
-        cursorModelsSubscriptionTask = Task { [weak self, workspacePath] in
+        cursorModelsSubscriptionTask = AgentOnboardingGate.discoveryTask { [weak self, workspacePath] in
             let stream = await CursorACPModelPollingService.shared.subscribe(workspacePath: workspacePath)
             for await _ in stream {
                 guard !Task.isCancelled else { return }
@@ -1006,7 +1006,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         guard !hasPreparedForWindowClose else { return }
         guard grokBuildModelsSubscriptionTask == nil else { return }
         let workspacePath = currentWorkspacePath
-        grokBuildModelsSubscriptionTask = Task { [weak self, workspacePath] in
+        grokBuildModelsSubscriptionTask = AgentOnboardingGate.discoveryTask { [weak self, workspacePath] in
             let stream = await GrokBuildACPModelPollingService.shared.subscribe(workspacePath: workspacePath)
             for await _ in stream {
                 guard !Task.isCancelled else { return }

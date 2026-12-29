@@ -804,6 +804,86 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         XCTAssertNil(model.azureModelsTask)
     }
 
+    #if DEBUG
+        func testPendingSetupLoadsSavedEndpointLocallyBeforeDiscovery() async throws {
+            let setup = HeldResponse()
+            let calls = Counter()
+            let client = HeldResponse { _ in calls.add() }
+            client.answer.finish()
+            let settings = try makeSettings(on: [.customEndpoint], values: [.customProviderAPI: "saved"], endpointModelClient: client)
+            let config = try CustomProviderConfiguration(url: "https://saved.invalid", defaultModel: "default", headers: [:], name: "Custom")
+            try CustomProviderConfiguration.save(config)
+            let model = settings.model
+            await AgentOnboardingGate.$testSetupWait.withValue({ await setup.wait() }) {
+                await model.loadStoredData { XCTAssertEqual(model.customProviderApiKey, "saved") }
+                await model.loadStoredDataIfNeeded()
+            }
+            await fulfillment(of: [setup.started], timeout: 2)
+            XCTAssertTrue(model.hasLoadedStoredData)
+            XCTAssertEqual(calls.value, 0)
+            setup.answer.finish()
+            await model.customModelsTask?.value
+            XCTAssertEqual(calls.value, 1)
+            XCTAssertEqual(model.availableCustomModels, ["late"])
+        }
+
+        func testPendingSetupReplacesBulkHTTPDiscoveryBeforeRelease() async throws {
+            preserveDefaults(["customBaseURLOpenAI"])
+            UserDefaults.standard.set("https://saved.invalid", forKey: "customBaseURLOpenAI")
+            let calls = Counter()
+            let client = HeldResponse { _ in calls.add() }
+            client.answer.finish()
+            let model = try makeSettings(values: [.openAIAPI: "saved"], endpointModelClient: client).model
+            let first = HeldResponse()
+            await AgentOnboardingGate.$testSetupWait.withValue({ await first.wait() }) {
+                await model.loadStoredDataIfNeeded()
+            }
+            await fulfillment(of: [first.started], timeout: 2)
+            let previous = try XCTUnwrap(model.openAIModelsTask)
+            let next = HeldResponse()
+            await AgentOnboardingGate.$testSetupWait.withValue({ await next.wait() }) {
+                await model.loadStoredData { XCTAssertEqual(model.openAIApiKey, "saved") }
+            }
+            await fulfillment(of: [next.started], timeout: 2)
+            first.answer.finish()
+            await previous.value
+            XCTAssertTrue(previous.isCancelled)
+            XCTAssertEqual(calls.value, 0)
+            next.answer.finish()
+            await model.openAIModelsTask?.value
+            XCTAssertEqual(calls.value, 1)
+        }
+
+        func testPendingSetupDefersRestoredOpenCodeCatalogSubscription() async throws {
+            let key = AgentModeViewModel.lastUsedAgentKey
+            preserveDefaults([key])
+            UserDefaults.standard.set(AgentProviderKind.openCode.rawValue, forKey: key)
+            let setup = HeldResponse()
+            let calls = Counter()
+            let agent = AgentOnboardingGate.$testSetupWait.withValue({ await setup.wait() }) {
+                AgentModeViewModel(
+                    testWorkspacePath: "/saved",
+                    codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("No session should start") },
+                    testUsesProductionAgentDefaultsAndModelPolling: true,
+                    testOpenCodeCatalogStream: { workspace in
+                        XCTAssertEqual(workspace, "/saved")
+                        calls.add()
+                        return AsyncStream { $0.finish() }
+                    },
+                    testOpenCodeModelParameterStreamProvider: { _, _ in AsyncStream { $0.finish() } }
+                )
+            }
+            defer { agent.stopOpenCodeModelsSubscription() }
+            XCTAssertEqual(agent.selectedAgent, .openCode)
+            let subscription = try XCTUnwrap(agent.openCodeModelsSubscriptionTask)
+            await fulfillment(of: [setup.started], timeout: 2)
+            XCTAssertEqual(calls.value, 0)
+            setup.answer.finish()
+            await subscription.value
+            XCTAssertEqual(calls.value, 1)
+        }
+    #endif
+
     func testReplacingCustomKeyDiscardsInFlightDiscoveryInAnotherWindow() async throws {
         let client = HeldResponse()
         let settings = try makeSettings(on: [.customEndpoint], values: [.customProviderAPI: "old"], endpointModelClient: client)

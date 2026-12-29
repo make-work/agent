@@ -27,7 +27,23 @@ enum AgentOnboardingGate {
     /// Window claims come and go. Only a durable acknowledgement releases automatic discovery.
     private static let setupFinished = PassthroughSubject<Void, Never>()
 
+    #if DEBUG
+        @TaskLocal static var testSetupWait: (@Sendable () async -> Void)?
+    #endif
+
+    /// Use the owner's existing task slot so replacement, deselection and close cancel the wait too.
+    static func discoveryTask(_ discover: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        Task {
+            await waitForSetupIfNeeded()
+            guard !Task.isCancelled else { return }
+            await discover()
+        }
+    }
+
     static func waitForSetupIfNeeded() async {
+        #if DEBUG
+            if let testSetupWait { return await testSetupWait() }
+        #endif
         guard isSetupPending else { return }
         for await _ in setupFinished.values {
             return

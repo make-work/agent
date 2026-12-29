@@ -596,7 +596,7 @@ extension APISettingsViewModel {
               AntigravityRuntimeManager.installedRuntimeSync() == nil,
               antigravityModelsTask == nil
         else { return }
-        antigravityModelsTask = Task { [weak self] in
+        antigravityModelsTask = AgentOnboardingGate.discoveryTask { [weak self] in
             let snapshots = await AntigravityACPModelPollingService.shared.subscribe(workspacePath: nil)
             for await snapshot in snapshots {
                 guard let self, !Task.isCancelled, !hasPreparedForWindowClose else { return }

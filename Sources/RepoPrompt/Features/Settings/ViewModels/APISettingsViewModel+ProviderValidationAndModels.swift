@@ -891,7 +891,8 @@ extension APISettingsViewModel {
                 defaultModel: "gpt-3.5-turbo",
                 defaultTemperature: 0.7,
                 apiVersion: version,
-                httpCredentialConsentEndpoint: openAIHTTPConsentEndpoint
+                httpCredentialConsentEndpoint: openAIHTTPConsentEndpoint,
+                httpClient: endpointModelClient ?? DefaultHTTPClient.aiClient
             )
             let models = try await provider.getAvailableModels()
             await MainActor.run { availableOpenAIModels = models }

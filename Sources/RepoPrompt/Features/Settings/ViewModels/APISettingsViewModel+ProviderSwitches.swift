@@ -52,13 +52,13 @@ extension APISettingsViewModel {
                 applyCustomProviderConfiguration(config, key: value)
                 guard let config else { return }
                 let current = endpointCheck(for: provider, revision: revision)
-                customModelsTask = Task { await self.fetchCustomModels(config, key: value, ifCurrent: current) }
+                customModelsTask = AgentOnboardingGate.discoveryTask { await self.fetchCustomModels(config, key: value, ifCurrent: current) }
             } else {
                 azureModelsTask?.cancel()
                 setStoredAzureConfiguration(value)
                 guard isAzureKeyValid else { return }
                 let current = endpointCheck(for: provider, revision: revision)
-                azureModelsTask = Task { await self.updateAzureModels(ifCurrent: current) }
+                azureModelsTask = AgentOnboardingGate.discoveryTask { await self.updateAzureModels(ifCurrent: current) }
             }
             return
         case let .found(value):
@@ -153,19 +153,31 @@ extension APISettingsViewModel {
     }
 
     func startModelFetchIfNeeded(for provider: AIProviderType) {
+        /// A delayed lookup must not send edits made to a form while Setup was open.
+        func fetch(_ slot: inout Task<Void, Never>?, _ key: KeyPath<APISettingsViewModel, String>, _ run: @escaping (APISettingsViewModel) async -> Void) {
+            let saved = self[keyPath: key]
+            let base = openAIBaseURL
+            // Bulk reads can overlap across an await before reaching this slot.
+            slot?.cancel()
+            slot = AgentOnboardingGate.discoveryTask { [weak self] in
+                guard let self, isOn(provider.optionalFeature), self[keyPath: key] == saved,
+                      provider != .openAI || openAIBaseURL == base else { return }
+                await run(self)
+            }
+        }
         switch provider {
         case .openAI where isOpenAIKeyValid:
-            openAIModelsTask = Task { await self.updateOpenAIModels() }
+            fetch(&openAIModelsTask, \.openAIApiKey) { await $0.updateOpenAIModels() }
         case .deepseek where isDeepSeekKeyValid:
-            deepSeekModelsTask = Task { await self.updateDeepSeekModels() }
+            fetch(&deepSeekModelsTask, \.deepSeekApiKey) { await $0.updateDeepSeekModels() }
         case .fireworks where isFireworksKeyValid:
-            fireworksModelsTask = Task { await self.updateFireworksModels() }
+            fetch(&fireworksModelsTask, \.fireworksApiKey) { await $0.updateFireworksModels() }
         case .grok where isGrokKeyValid:
-            grokModelsTask = Task { await self.updateGrokModels() }
+            fetch(&grokModelsTask, \.grokApiKey) { await $0.updateGrokModels() }
         case .groq where isGroqKeyValid:
-            groqModelsTask = Task { await self.updateGroqModels() }
+            fetch(&groqModelsTask, \.groqApiKey) { await $0.updateGroqModels() }
         case .openRouter where isOpenRouterKeyValid:
-            openRouterModelsTask = Task { await self.fetchOpenRouterModels() }
+            fetch(&openRouterModelsTask, \.openRouterApiKey) { await $0.fetchOpenRouterModels() }
         default:
             break
         }
