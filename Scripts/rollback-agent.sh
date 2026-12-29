@@ -68,8 +68,9 @@ idle() {
         {sub(/[[:space:]]+$/, ""); $0=tolower($0)}
         /^\/[^\/[:space:]]/ {paths=1}
         /^(minibrainagent|repoprompt-mcp|unknown|\(unknown\)|<unknown>|\?+|-)$/ {bad=1}
+        /\/contents\/macos\/minibrainagent$/ {busy=1}
         sub(/^.*\/minibrain agent\.app\/contents\//, "") {
-            if ($0 == "macos/minibrainagent" || $0 == "macos/repoprompt-mcp" ||
+            if ($0 == "macos/repoprompt-mcp" ||
                 index($0, "frameworks/sparkle.framework/")==1 ||
                 index($0, "resources/bundledruntimes/codex/")==1) busy=1
         }
