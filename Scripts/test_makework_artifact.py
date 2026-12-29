@@ -1474,8 +1474,10 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(up.ALPHA_FEED, 'https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/alpha/appcast.xml')
         channel = (mw.ROOT / 'Sources/RepoPrompt/App/Sparkle/UpdateChannel.swift').read_text()
         self.assertIn(f'lastSharedIdentityBuild = {up.ANCHOR_BUILD}\n', channel)
-        # Each feed is spelled once in Swift and once here. A literal elsewhere could disagree.
-        for path in ('Sources/RepoPrompt/App/Sparkle/UpdateChannel.swift', 'Scripts/release.sh', 'AppBundle/Info.plist.template'):
+        alpha_literal = f'"{up.ALPHA_FEED}"'
+        self.assertEqual(channel.count(alpha_literal), 1)
+        self.assertNotIn('agent-updates/', channel.replace(alpha_literal, '', 1), 'UpdateChannel.swift')
+        for path in ('Scripts/release.sh', 'AppBundle/Info.plist.template'):
             self.assertNotIn('agent-updates/', (mw.ROOT / path).read_text(), path)
 
     def test_missing_metadata_branch_never_falls_back(self):
