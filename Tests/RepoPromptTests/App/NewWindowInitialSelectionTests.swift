@@ -135,6 +135,34 @@ import XCTest
             }
         }
 
+        func testSetupActivationIgnoresOnlyTheDeferredGitDataRoot() async throws {
+            try await Fixture.run { f in
+                let manager = f.makeManager(withAuthority: false)
+                let primary = WorkspaceRootRecord(name: "_git_data", fullPath: f.base.appendingPathComponent("project/_git_data").path)
+                let secondary = WorkspaceRootRecord(name: "other", fullPath: f.base.appendingPathComponent("other").path)
+                let workspace = WorkspaceModel(name: "Project", repoPaths: [primary.fullPath, secondary.fullPath])
+                manager.workspaces = [workspace]
+                manager.setActiveWorkspaceID(workspace.id)
+                let expected = WorkspaceRootSetKey(paths: [primary.fullPath])
+                let capture = { manager.captureFolderOpenActivationState(excludingGitData: true) }
+                XCTAssertFalse(capture().contains(expected))
+                try manager.fileManager.attachRootShell(for: primary, workspaceID: workspace.id)
+                try manager.fileManager.attachRootShell(for: secondary, workspaceID: workspace.id)
+                let before = capture()
+                XCTAssertTrue(before.contains(expected), "A project named _git_data is still a project")
+
+                let git = WorkspaceRootRecord(name: "_git_data", fullPath: manager.gitDataDirectory(for: workspace).path, kind: .workspaceGitData)
+                try manager.fileManager.attachRootShell(for: git, workspaceID: workspace.id)
+                XCTAssertNotEqual(manager.captureFolderOpenActivationState(), before)
+                XCTAssertEqual(capture(), before)
+                manager.fileManager.detachRootShell(id: secondary.id, dropSelections: false)
+                XCTAssertNotEqual(capture(), before, "Losing a secondary project root must invalidate the handoff")
+                try manager.fileManager.attachRootShell(for: secondary, workspaceID: workspace.id)
+                manager.workspaces[0].repoPaths = [secondary.fullPath]
+                XCTAssertFalse(capture().contains(expected), "Loaded alone is not enough")
+            }
+        }
+
         func testSetupEmptyFolderCreatesOneUnsentComposerAndRedirectsOnceOnReopen() async throws {
             try await Fixture.run { f in
                 let root = f.base.appendingPathComponent("empty", isDirectory: true)

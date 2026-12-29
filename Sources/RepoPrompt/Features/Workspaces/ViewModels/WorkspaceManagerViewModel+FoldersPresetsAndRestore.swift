@@ -809,11 +809,13 @@ extension WorkspaceManagerViewModel {
         }
     }
 
-    func captureFolderOpenActivationState() -> FolderOpenActivationState {
+    func captureFolderOpenActivationState(excludingGitData: Bool = false) -> FolderOpenActivationState {
         FolderOpenActivationState(
             workspaceID: activeWorkspaceID,
             declaredRoots: WorkspaceRootSetKey(paths: activeWorkspace?.repoPaths ?? []),
-            loadedRoots: WorkspaceRootSetKey(paths: fileManager.rootFolders.map(\.standardizedFullPath))
+            loadedRoots: WorkspaceRootSetKey(paths: fileManager.rootFolders.compactMap { root in
+                excludingGitData && root.kind == .workspaceGitData ? nil : root.standardizedFullPath
+            })
         )
     }
 
