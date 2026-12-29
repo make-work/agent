@@ -31,7 +31,7 @@ package enum CodexManagedLoginFlow: Equatable {
     case deviceCode
 }
 
-package struct CodexManagedAccount: Equatable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+package struct CodexManagedAccount: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     package let email: String?
     package let planType: String?
     package let accountType: String?
@@ -282,7 +282,24 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         self.retirementSleep = retirementSleep
     }
 
+    package nonisolated let allowanceEpoch = CodexAllowanceEpoch()
+
+    package func checkAllowance() async -> CodexAllowance? {
+        guard inFlightLogin == nil, inFlightRefresh == nil, inFlightLogout == nil else { return nil }
+        let generation = allowanceEpoch.beginCheck()
+        let client = clientFactory()
+        let report = await CodexAllowance.read(client: client, timeout: refreshRequestTimeout, generation: generation, now: now)
+        await client.stop()
+        guard !Task.isCancelled, let report, report.isCurrent(at: now(), epoch: allowanceEpoch) else { return nil }
+        if let active = latestManagedAccount {
+            guard active.email == report.account.email, active.accountID == report.account.accountID,
+                  active.planType == report.account.planType, active.isConfirmedManagedAuthentication else { return nil }
+        }
+        return report
+    }
+
     package func refreshManagedAccount() async -> CodexManagedAuthRefreshResult {
+        allowanceEpoch.invalidate()
         if let inFlightLogout {
             switch await inFlightLogout.task.value {
             case .signedOut:
@@ -445,6 +462,7 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
             _ = await inFlightLogout.task.value
         }
         let operationGeneration = authMutationGeneration
+        allowanceEpoch.invalidate()
         var waitedForRefresh = false
         while true {
             guard operationGeneration == authMutationGeneration else {
@@ -530,6 +548,7 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
             return await inFlightLogout.task.value
         }
 
+        allowanceEpoch.invalidate()
         authMutationGeneration &+= 1
         let loginTask = inFlightLogin?.task
         loginTask?.cancel()
