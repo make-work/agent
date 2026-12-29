@@ -40,7 +40,6 @@ struct AgentDirectProviderPermissionsView: View {
 
         AgentPermissionSettingsGroupBox(
             title: "Provider Permissions",
-            subtitle: "Applies to agents launched directly from RepoPrompt.",
             accent: .secondary,
             contentSpacing: AgentPermissionSettingsLayout.controlSpacing
         ) {

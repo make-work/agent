@@ -80,8 +80,6 @@ struct AgentsMapConnectionSection: View {
                 }
             }
             if snapshot?.state == .notConnected {
-                Text("Click Connect in Map, then approve in Agent only if you just requested it. Agent can’t verify which app asked.")
-                    .font(fontPreset.captionFont)
                 if pairing == .unavailable {
                     Text("Map didn’t respond. Open it and retry, or use the setup prompt below.")
                 } else if pairing == .openFailed {
