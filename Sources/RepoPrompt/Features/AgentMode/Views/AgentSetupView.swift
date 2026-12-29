@@ -14,8 +14,6 @@ struct AgentSetupView: View {
     private let windowID: Int
     let onNavigate: (SettingsTab) -> Void
     let firstLaunch: FirstLaunch?
-    @StateObject private var direct = AgentProviderPermissionsSettingsViewModel()
-    @StateObject private var subagents = AgentSubagentPermissionsSettingsViewModel()
     @AppStorage(DelegationScopeRuntime.autoApproveAllRequestsKey) private var storedOverseerChoice: Bool?
     private var overseer: Bool {
         storedOverseerChoice ?? DelegationScopeRuntime.autoApproveAllRequestsDefault
@@ -102,11 +100,8 @@ struct AgentSetupView: View {
                     Text(current.map { "\(agent.displayName) · \($0.title)" } ?? (request == nil ? "Choose after connecting" : "Checking…"))
                     Button("Review") { onNavigate(.agentModels) }.accessibilityLabel("Review default models")
                 }
-                LabeledContent("Permissions") {
-                    Text("\(agent.displayName) · \(direct.directPermissionSummary(for: agent.providerBindingID).levelTitle)")
-                    Button("Review") { onNavigate(.agentPermissions) }.accessibilityLabel("Review permissions")
-                }
-                Text("Subagents: \(subagents.globalPolicy.displayName). \(overseer ? "Overseers have full access." : "Overseers need approval for broader access.")")
+                Button("Review permissions") { onNavigate(.agentPermissions) }.buttonStyle(.link)
+                Text(overseer ? "Overseers have full access." : "Overseers need approval for broader access.")
                 AgentFullAccessReviewButton(apiSettingsVM: apiSettingsVM)
             }
             Section { AgentsMapConnectionSection() }

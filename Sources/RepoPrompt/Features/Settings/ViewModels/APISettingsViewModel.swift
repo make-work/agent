@@ -750,9 +750,9 @@ public class APISettingsViewModel: ObservableObject {
         }
         if loadStoredDataOnInit {
             initialLoadTask = Task { [weak self] in
-                guard let self else { return }
-                _ = await refreshCLIAvailability()
-                guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
+                _ = await self?.refreshCLIAvailability()
+                await AgentOnboardingGate.waitForSetupIfNeeded()
+                guard let self, !Task.isCancelled, !hasPreparedForWindowClose else { return }
                 await loadStoredDataIfNeeded()
                 guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
                 refreshDevinModels()

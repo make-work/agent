@@ -174,6 +174,9 @@ final class CodexManagedAccountRefreshTests: XCTestCase {
         private let lock = NSLock()
         private var accountReads: [String?]
         private let readError: Error
+        var remainingReads: Int {
+            lock.withLock { accountReads.count }
+        }
 
         init(accountReads: [String?], readError: Error = URLError(.timedOut)) {
             self.accountReads = accountReads
@@ -251,7 +254,80 @@ final class CodexManagedAccountRefreshTests: XCTestCase {
         }
     }
 
-    @MainActor
+    private actor ModelSpy: CodexModelListingClient {
+        let listed = XCTestExpectation(description: "model discovery resumed")
+        private(set) var calls = 0
+
+        func listModels(limit _: Int) async throws -> [CodexAppServerClient.RemoteModel] {
+            calls += 1
+            listed.fulfill()
+            return []
+        }
+
+        func stop() async {}
+    }
+}
+
+@MainActor
+extension CodexManagedAccountRefreshTests {
+    func testPendingSetupDefersCachedCodexValidationAndSharedPollingAcrossWindows() async {
+        let key = "CodexCLIConnected"
+        let previous = UserDefaults.standard.object(forKey: key)
+        UserDefaults.standard.set(true, forKey: key)
+        defer { UserDefaults.standard.set(previous, forKey: key) }
+
+        let account = ScriptedAccountClient(accountReads: ["cached"])
+        let recovery = CodexManagedAuthRecoveryService(clientFactory: { account })
+        let models = ModelSpy()
+        let waiting = expectation(description: "shared poller waiting for Setup")
+        let (completion, signal) = AsyncStream<Void>.makeStream()
+        let poller = CodexModelPollingService(client: models, waitForSetup: {
+            waiting.fulfill()
+            for await _ in completion {
+                return
+            }
+        })
+        let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+        let windows = (0 ..< 2).map { _ in
+            APISettingsViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false,
+                codexModelPollingService: poller, codexManagedAuthRecovery: recovery, codexSessionFence: CodexManagedSessionFence(),
+                antigravityRuntimeInstalledProvider: { false }, antigravityCLIInstalledProvider: { false }, devinRuntimeInstalledProvider: { false }
+            )
+        }
+        defer { windows.forEach { $0.prepareForWindowClose() } }
+        for settings in windows {
+            settings.isClaudeCodeConnected = false
+            settings.isOpenCodeConnected = false
+            settings.isCursorConnected = false
+            settings.isGrokBuildConnected = false
+            XCTAssertTrue(settings.isCodexConnected)
+            await settings.validateCachedContextBuilderProvidersIfNeeded(setupPending: true)
+            XCTAssertFalse(settings.isContextBuilderProviderValidationComplete)
+            XCTAssertFalse(settings.isVerifiedContextBuilderProvider(.codexExec))
+            XCTAssertTrue(settings.canAttemptCodexManagedLogin)
+            XCTAssertNil(settings.codexModelsTask)
+            // Even a separate subscriber (Agent or Context Builder) cannot start a model probe.
+            settings.startCodexModelsSubscriptionIfNeeded()
+        }
+        await fulfillment(of: [waiting], timeout: 2)
+        XCTAssertEqual(account.remainingReads, 1)
+        let pendingCalls = await models.calls
+        XCTAssertEqual(pendingCalls, 0)
+
+        windows[1].prepareForWindowClose()
+        signal.finish()
+        for settings in windows {
+            await settings.validateCachedContextBuilderProvidersIfNeeded(setupPending: false)
+        }
+        await fulfillment(of: [models.listed], timeout: 2)
+        XCTAssertEqual(account.remainingReads, 0)
+        XCTAssertEqual(windows[0].managedCodexAccount?.accountID, "cached")
+        XCTAssertTrue(windows[0].isContextBuilderProviderValidationComplete)
+        XCTAssertNil(windows[1].managedCodexAccount)
+        await poller.shutdown()
+    }
+
     func testColdConnectionCheckKeepsThePersistedCodexConnectionWhenRefreshTimesOut() async {
         let defaults = UserDefaults.standard
         let key = "CodexCLIConnected"

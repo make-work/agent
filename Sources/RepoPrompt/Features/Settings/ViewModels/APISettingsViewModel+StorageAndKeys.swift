@@ -105,8 +105,9 @@ extension APISettingsViewModel {
     /// bounded, non-generation checks and the shared single-flight ACP pollers, so restoration
     /// cannot reject a saved dynamic model before discovery has had a chance to run.
     @MainActor
-    func validateCachedContextBuilderProvidersIfNeeded() async {
-        guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
+    func validateCachedContextBuilderProvidersIfNeeded(setupPending: Bool = AgentOnboardingGate.isSetupPending) async {
+        // Independent restoration callers must not bypass the deferred initial load.
+        guard !setupPending, !Task.isCancelled, !hasPreparedForWindowClose else { return }
         if isContextBuilderProviderValidationComplete { return }
         if let contextBuilderProviderValidationTask {
             await contextBuilderProviderValidationTask.value

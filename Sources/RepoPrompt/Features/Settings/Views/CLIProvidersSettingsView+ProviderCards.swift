@@ -400,11 +400,13 @@ extension CLIProvidersSettingsView {
     }
 
     var codexCard: some View {
-        providerCard(
+        // A cached hint must not hide manual sign-in while automatic verification is deferred.
+        let unverified = AgentOnboardingGate.isSetupPending && !viewModel.isVerifiedContextBuilderProvider(.codexExec)
+        return providerCard(
             title: "Codex CLI",
             subtitle: "Sign in here with ChatGPT. Managed Codex uses a separate sign-in from ~/.codex.",
             infoURL: "https://developers.openai.com/codex/cli/",
-            isConnected: viewModel.directConnectedCLIProviders.contains(.codexExec),
+            isConnected: !unverified && viewModel.directConnectedCLIProviders.contains(.codexExec),
             disconnectedLabel: viewModel.isCodexExecutableUnavailable ? "Runtime unavailable" : "Not connected",
             card: .codex
         ) {
@@ -422,7 +424,7 @@ extension CLIProvidersSettingsView {
                     .buttonStyle(PlainButtonStyle())
                 }
 
-                if viewModel.isCodexConnected {
+                if viewModel.isCodexConnected, !unverified {
                     Divider()
 
                     if let account = viewModel.managedCodexAccount {
