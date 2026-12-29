@@ -1849,7 +1849,13 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     /// The user's saved choice, or `nil` if they have not made one.
     package func storedFeatureChoice(_ feature: OptionalFeature) -> Bool? {
         guard let key = Self.legacyFeatureDefaultsKey(feature) else {
-            return scalarPreferences.features?[feature.rawValue]
+            let features = scalarPreferences.features
+            if OptionalFeature.compatibleConnectors.contains(feature), let legacy = features?["compatibleBackends"] {
+                // Keep inherited values out of the typed migration baseline until the first split write.
+                if !legacy, scalarPreferences.compatibleSplitSavedAt == nil { return false }
+                return features?[feature.rawValue] ?? legacy
+            }
+            return features?[feature.rawValue]
         }
         return defaults.object(forKey: key) == nil ? nil : defaults.bool(forKey: key)
     }
@@ -1873,7 +1879,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             }
             features["compatibleBackends"] = children.allSatisfy { features[$0.rawValue] == true }
         }
-        if features != scalarPreferences.features ?? [:] {
+        let changesAnswer = split && children.contains { features[$0.rawValue] != optionalFeatures().isOn($0) }
+        if features != scalarPreferences.features ?? [:] || changesAnswer {
             if choices.keys.contains(where: \.isAgentConnector) {
                 var preferences = scalarPreferences
                 preferences.features = features
@@ -1899,17 +1906,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
 
     private static func resolvedPreferences(_ document: GlobalSettingsDocument) -> GlobalScalarPreferences {
         var preferences = document.scalarPreferences ?? GlobalScalarPreferences()
-        guard var features = preferences.features, let legacy = features["compatibleBackends"] else { return preferences }
-        let mixed = preferences.compatibleSplitSavedAt == document.updatedAt
-        for child in OptionalFeature.compatibleConnectors {
-            if !legacy, !mixed {
-                features[child.rawValue] = false
-            } else if features[child.rawValue] == nil {
-                features[child.rawValue] = legacy
-            }
-        }
-        if !mixed { preferences.compatibleSplitSavedAt = nil }
-        preferences.features = features
+        if preferences.compatibleSplitSavedAt != document.updatedAt { preferences.compatibleSplitSavedAt = nil }
         return preferences
     }
 

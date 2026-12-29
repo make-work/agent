@@ -10,7 +10,7 @@ import SwiftUI
 extension CLIProvidersSettingsView {
     var claudeCompatibleBackendsSection: some View {
         VStack(alignment: .leading) {
-            Text("Uses the Claude Code CLI with each provider’s own API key. Charges may apply.")
+            Text(ProviderNotice.compatible)
                 .font(.callout).fixedSize(horizontal: false, vertical: true)
             claudeCompatibleBackendCard(for: .glmZAI, name: "Z.ai")
             Divider()
@@ -42,7 +42,7 @@ extension CLIProvidersSettingsView {
                 passed: viewModel.compatibleBackendLastTestResult[id]?.isSuccess
             ),
             saved: config.map { $0 != id.defaultPreset } ?? false,
-            notice: id == .glmZAI ? ProviderNotice.zai : id == .custom ? ProviderNotice.endpoint : nil,
+            notice: id == .custom ? ProviderNotice.endpoint : nil,
             revokeEndpoint: revoke,
             infoURL: claudeCompatibleBackendInfoURL(for: id)
         ) {
@@ -188,6 +188,7 @@ extension CLIProvidersSettingsView {
                 }
             }
 
+            Text(ProviderNotice.zai).font(.callout).fixedSize(horizontal: false, vertical: true)
             SecureField("Enter Z.ai API key", text: $viewModel.zaiApiKey)
                 .textFieldStyle(RoundedBorderTextFieldStyle())
 

@@ -1627,7 +1627,7 @@ final class ProviderRowTests: XCTestCase {
             let names = elements.map(self.accessibleName)
             XCTAssertFalse(names.contains("Sign In with ChatGPT"))
             let button = try XCTUnwrap(elements.first { self.accessibleName($0) == "Open Providers…" })
-            XCTAssertTrue(button.accessibilityPerformPress())
+            XCTAssertTrue(self.press(button))
         }
         XCTAssertEqual(destination, .cliProviders)
     }
@@ -1648,7 +1648,7 @@ final class ProviderRowTests: XCTestCase {
             let names = elements.map(self.accessibleName)
             XCTAssertTrue(names.contains("Codex details, Off · Configuration saved"))
             XCTAssertFalse(names.contains("Sign In, Codex"))
-            XCTAssertTrue(elements.contains { self.accessibleName($0) == "Turn on to set up." || $0.accessibilityValue() as? String == "Turn on to set up." })
+            XCTAssertTrue(elements.contains { self.accessibleName($0) == "Turn on to set up." || self.axValue($0) as? String == "Turn on to set up." })
         }
         XCTAssertEqual(builds, 0)
         _ = try capture(row(on: true), name: "codex-enabled", width: 340)
@@ -1666,12 +1666,12 @@ final class ProviderRowTests: XCTestCase {
         _ = try capture(row, name: "kimi-save-error", width: 340) { elements in
             let details = try XCTUnwrap(elements.first { self.accessibleName($0) == "Kimi Code details, Off" })
             let toggle = try XCTUnwrap(elements.first { self.accessibleName($0) == "Kimi Code connector" })
-            XCTAssertEqual(details.accessibilityValue() as? String, "Collapsed")
-            XCTAssertNotNil(toggle.accessibilityValue())
-            XCTAssertTrue(details.accessibilityPerformPress())
+            XCTAssertEqual(self.axValue(details) as? String, "Collapsed")
+            XCTAssertNotNil(self.axValue(toggle))
+            XCTAssertTrue(self.press(details))
             XCTAssertTrue(expanded)
             XCTAssertFalse(enabled)
-            XCTAssertTrue(toggle.accessibilityPerformPress())
+            XCTAssertTrue(self.press(toggle))
             XCTAssertTrue(enabled)
             XCTAssertTrue(expanded)
         }
@@ -1688,23 +1688,45 @@ final class ProviderRowTests: XCTestCase {
         _ = try capture(permission, name: "custom-revoke", width: 340) { elements in
             XCTAssertTrue(decisions.isEmpty)
             let revoke = try XCTUnwrap(elements.first { self.accessibleName($0) == "Revoke endpoint permission" })
-            XCTAssertTrue(revoke.accessibilityPerformPress())
+            XCTAssertTrue(self.press(revoke))
         }
         XCTAssertEqual(decisions, [false])
     }
 
-    private func accessibleName(_ element: any NSAccessibilityProtocol) -> String {
-        element.accessibilityLabel() ?? element.accessibilityTitle() ?? ""
+    /// SwiftUI nodes support AppKit's attribute and action selectors, but do not
+    /// formally conform to NSAccessibilityProtocol. Do not drop them during traversal.
+    private func accessibleName(_ element: AnyObject) -> String {
+        if let label = element.accessibilityLabel?(), !label.isEmpty { return label }
+        return element.accessibilityTitle?() ?? ""
     }
 
-    private func descendants(_ parent: any NSAccessibilityProtocol) -> [any NSAccessibilityProtocol] {
-        let children = (parent.accessibilityChildren() ?? []).compactMap { $0 as? any NSAccessibilityProtocol }
-        return children.flatMap { [$0] + descendants($0) }
+    private func axValue(_ element: AnyObject) -> Any? {
+        let getter: (() -> Any?)? = element.accessibilityValue
+        return getter?()
+    }
+
+    private func press(_ element: AnyObject) -> Bool {
+        element.accessibilityPerformPress?() == true
+    }
+
+    private func descendants(_ parent: AnyObject) -> [AnyObject] {
+        let children = parent.accessibilityChildren?() ?? []
+        return children.map { $0 as AnyObject }.flatMap { [$0] + descendants($0) }
+    }
+
+    private final class PreviewWindow: NSWindow {
+        override var isKeyWindow: Bool {
+            true
+        }
+
+        override var isMainWindow: Bool {
+            true
+        }
     }
 
     private func capture(
-        _ rows: some View, name: String, width: CGFloat,
-        inspect: (([any NSAccessibilityProtocol]) throws -> Void)? = nil
+        _ rows: some View, name: String, width: CGFloat, scheme: ColorScheme = .dark,
+        inspect: (([AnyObject]) throws -> Void)? = nil
     ) throws -> Data {
         // Local reviewers can pre-create this ignored directory to retain synthetic renders
         // after the test runner removes its temporary home.
@@ -1713,12 +1735,31 @@ final class ProviderRowTests: XCTestCase {
         let directory = FileManager.default.fileExists(atPath: previews.path)
             ? previews : FileManager.default.temporaryDirectory.appendingPathComponent("provider-previews", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let host = NSHostingView(rootView: rows.frame(width: width).fixedSize(horizontal: false, vertical: true).background(Color(nsColor: .windowBackgroundColor)))
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: .borderless, backing: .buffered, defer: false)
+        // Request the test process's in-memory accessibility hierarchy only.
+        let app = NSApplication.shared
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = app.accessibilityAttributeValue(enhanced) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { app.accessibilitySetValue(previous, forAttribute: enhanced) }
+        let root = rows.frame(width: width).fixedSize(horizontal: false, vertical: true)
+            .background(Color(nsColor: .windowBackgroundColor)).environment(\.colorScheme, scheme)
+            .environment(\.controlActiveState, .key)
+            .tint(.blue)
+        let controller = NSHostingController(rootView: root)
+        let host = controller.view
+        let window = PreviewWindow(contentViewController: controller)
+        window.appearance = NSAppearance(named: scheme == .light ? .aqua : .darkAqua)
         window.isReleasedWhenClosed = false
         defer { window.close() }
         window.colorSpace = .sRGB
-        window.contentView = host
+        window.setContentSize(host.fittingSize)
+        window.setFrameOrigin(NSPoint(x: -20000, y: -20000))
+        window.displayIfNeeded()
+        _ = host.accessibilityHitTest(window.convertPoint(toScreen: NSPoint(x: 16, y: 16)))
+        let deadline = Date(timeIntervalSinceNow: 1)
+        while inspect != nil, host.accessibilityChildren()?.isEmpty != false, Date() < deadline {
+            _ = RunLoop.main.run(mode: .default, before: deadline)
+        }
         host.layoutSubtreeIfNeeded()
         host.display()
         let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
@@ -1731,7 +1772,7 @@ final class ProviderRowTests: XCTestCase {
 
     func testEnabledGrokBuildNoticePreview() throws {
         let row = ProviderRowsFixture(enabled: true, longName: false).grokRow(verified: false)
-        XCTAssertEqual(row.notice, ProviderNotice.grok)
+        XCTAssertEqual(row.notice, ProviderNotice.grokCLI)
         XCTAssertEqual(row.primary?.title, "Check Connection")
         XCTAssertNotNil(row.primary?.run)
         _ = try capture(row.padding(16), name: "grok-build-enabled-unverified", width: 744)
@@ -1744,13 +1785,13 @@ final class ProviderRowTests: XCTestCase {
             let off = ProviderRowsFixture(enabled: false, longName: false)
             let on = ProviderRowsFixture(enabled: true, longName: width == 340)
             for scheme in [ColorScheme.light, .dark] {
-                let disabled = try capture(off.apps.environment(\.colorScheme, scheme), name: "\(size)-off-\(scheme)", width: width) { elements in
+                let disabled = try capture(off.apps, name: "\(size)-off-\(scheme)", width: width, scheme: scheme) { elements in
                     XCTAssertEqual(elements.count(where: { self.accessibleName($0).hasSuffix(" connector") }), 10)
                 }
-                let enabled = try capture(on.apps.environment(\.colorScheme, scheme), name: "\(size)-mixed-\(scheme)", width: width) { elements in
+                let enabled = try capture(on.apps, name: "\(size)-mixed-\(scheme)", width: width, scheme: scheme) { elements in
                     let names = elements.map(self.accessibleName)
                     XCTAssertEqual(names.count(where: { $0.hasSuffix(" connector") }), 10)
-                    let text = names + elements.compactMap { $0.accessibilityValue() as? String }
+                    let text = names + elements.compactMap { self.axValue($0) as? String }
                     XCTAssertEqual(text.count(where: { $0 == ProviderNotice.runs }), 1)
                     XCTAssertTrue(text.contains(ProviderNotice.endpoint))
                     XCTAssertTrue(text.contains(ProviderNotice.test))
@@ -1777,7 +1818,7 @@ private struct ProviderRowsFixture {
     func grokRow(verified: Bool) -> ProviderRow<EmptyView> {
         let grok = ProviderDiscovery(enabled: enabled, verified: verified, checking: false, discovering: false, error: nil) {}
         return ProviderRow(
-            title: "Grok Build", status: grok.status, notice: ProviderNotice.grok, primary: grok.primary,
+            title: "Grok Build", status: grok.status, notice: ProviderNotice.grokCLI, primary: grok.primary,
             cli: CLIProviderControls(enabled: .constant(enabled)), expanded: .constant(false)
         ) {}
     }
@@ -1795,11 +1836,12 @@ private struct ProviderRowsFixture {
         return VStack(alignment: .leading) {
             Text("Agent CLIs").font(.title2.bold())
             Text(ProviderNotice.runs)
-            row("Codex", "Connected", on: false, saved: true, notice: ProviderNotice.codex)
+            row("Codex", "Connected", on: false, saved: true)
             Divider()
-            row("Claude Code", "CLI not found", on: enabled)
+            row("Claude Code", "Sign-in required", on: enabled)
             Divider()
-            row("Z.ai", "Active", on: enabled, notice: ProviderNotice.zai)
+            Text(ProviderNotice.compatible)
+            row("Z.ai", "Active", on: enabled)
             Divider()
             row("Kimi Code", "Connected", on: false, saved: true)
             Divider()

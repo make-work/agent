@@ -434,7 +434,6 @@ extension CLIProvidersSettingsView {
                 verified: signedIn && viewModel.isVerifiedContextBuilderProvider(.codexExec)
             ),
             saved: viewModel.isCodexConnected || viewModel.managedCodexAccount != nil,
-            notice: ProviderNotice.codex,
             primary: login,
             infoURL: "https://developers.openai.com/codex/cli/"
         ) {
@@ -589,7 +588,7 @@ extension CLIProvidersSettingsView {
             title: provider.displayName,
             status: row.status,
             saved: saved,
-            notice: provider == .grokBuild ? ProviderNotice.grok : nil,
+            notice: provider == .grokBuild ? ProviderNotice.grokCLI : nil,
             primary: row.primary,
             infoURL: infoURL
         ) {

@@ -338,6 +338,7 @@ struct CLIProvidersSettingsView: View {
                 }
             ),
             saved: saved,
+            setupNotice: card == .codex && primary != nil ? ProviderNotice.codex : nil,
             focus: ($focusedCard, card),
             error: editedCard == card ? viewModel.connectorSaveError : nil,
             revokeEndpoint: revokeEndpoint
