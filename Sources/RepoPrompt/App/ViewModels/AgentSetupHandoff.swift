@@ -59,7 +59,8 @@ extension ContentViewModel {
         guard let local = window.apiSettingsViewModel.setupTarget(for: target.model), local.account == target.account else {
             throw SetupHandoffFailure.changed
         }
-        let roots = window.workspaceManager.captureFolderOpenActivationState()
+        // The switch attaches its derived Git root asynchronously, even for an empty project.
+        let roots = window.workspaceManager.captureFolderOpenActivationState(excludingGitData: true)
         guard roots.contains(WorkspaceRootSetKey(paths: [primary])), await folder.isCurrent(in: roots.loadedRoots.normalizedPaths) else {
             throw SetupHandoffFailure.activation
         }
@@ -67,7 +68,7 @@ extension ContentViewModel {
             !Task.isCancelled && !source.isClosing && isCurrentSetupWindow && (window === source || originIsEmpty())
                 && window.kind == .standard && !window.isProcessingCommandQueue && window.isSettledShowingWorkspace(workspaceID)
                 && window.workspaceManager.workspaceHydrationGeneration == activation && agent.workspacePathProvider() == primary
-                && window.workspaceManager.captureFolderOpenActivationState() == roots
+                && window.workspaceManager.captureFolderOpenActivationState(excludingGitData: true) == roots
                 && source.apiSettingsViewModel.isCurrentSetupTarget(target) && window.apiSettingsViewModel.isCurrentSetupTarget(local)
         }
         guard isCurrent(), await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceID),

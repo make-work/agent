@@ -384,10 +384,20 @@ final class MinibrainAppIsolationTests: XCTestCase {
         guard case .offerSetup = try MinibrainProfileBootstrap.admit(nil, locations: release, defaults: defaults) else {
             return XCTFail("A broken link is not evidence of absence")
         }
-        guard case .opened = try MinibrainProfileBootstrap.admit(nil, locations: release, defaults: defaults, startsFresh: true, sourceExists: { _ in
-            XCTFail("Explicit Start Fresh already decided the question")
-            return true
-        }) else { return XCTFail("Explicit Start Fresh must open the profile") }
+        func startFresh() throws -> MinibrainProfileBootstrap.Admission {
+            try MinibrainProfileBootstrap.admit(nil, locations: release, defaults: defaults, startsFresh: true, sourceExists: { _ in
+                XCTFail("Explicit Start Fresh already decided the question")
+                return true
+            })
+        }
+        // Start Fresh skips import discovery, not isolation of the protected CE root.
+        XCTAssertThrowsError(try startFresh()) { error in
+            guard case let ProfileLocationError.unavailable(path) = error else { return XCTFail("\(error)") }
+            XCTAssertEqual((path as NSString).standardizingPath, (source.path as NSString).standardizingPath)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: release.applicationSupportRoot.path))
+        try FileManager.default.createDirectory(at: support.appendingPathComponent("missing"), withIntermediateDirectories: false)
+        guard case .opened = try startFresh() else { return XCTFail("Explicit Start Fresh must open the profile") }
         let admitted = try MinibrainProfileReceipt.requireReady(in: release.applicationSupportRoot, domain: release.preferencesDomain)
         XCTAssertEqual(admitted.setupPending, true)
         XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: source.path), "missing")
