@@ -16,6 +16,7 @@ enum SparkleAppcastCheckState: Equatable {
     case notChecked
     case checking
     case succeeded
+    case noNewerStableBuild
     case failed
 }
 
@@ -255,6 +256,8 @@ final class SparkleUpdaterManager: ObservableObject {
             "Checking for Updates…"
         case .succeeded:
             "Check for Updates… (Up to Date)"
+        case .noNewerStableBuild:
+            "Check for Updates… (No newer stable build)"
         case .failed:
             "Check for Updates… (Last Check Failed)"
         }
@@ -274,6 +277,8 @@ final class SparkleUpdaterManager: ObservableObject {
             return "Checking for updates…"
         case .succeeded:
             return "You have the latest version"
+        case .noNewerStableBuild:
+            return "No newer stable build"
         case .failed:
             return "Unable to check for updates"
         }
@@ -650,21 +655,27 @@ final class SparkleUpdaterManager: ObservableObject {
         }
 
         if isNoUpdateError {
-            let verifiedNonStale = completedCycle.appcastValidated
-                && !completedCycle.proceedVetoed
-                && completedCycle.validatedAppcastItem.map {
-                    $0.buildNumber >= $0.installedBuildNumber
-                        && isNotOlderThanKnownNotice($0.buildNumber, on: completedCycle.channel)
-                } == true
-            if verifiedNonStale, !probeOptedOut {
+            if probeOptedOut {
+                appcastCheckState = completedCycle.previousCheckState
+                return
+            }
+            guard completedCycle.appcastValidated,
+                  !completedCycle.proceedVetoed,
+                  let item = completedCycle.validatedAppcastItem,
+                  isNotOlderThanKnownNotice(item.buildNumber, on: completedCycle.channel)
+            else {
+                appcastCheckState = .failed
+                return
+            }
+            if item.buildNumber >= item.installedBuildNumber {
                 verifiedOfferBuildByFeed[completedCycle.channel] = nil
                 availableUpdate = nil
                 appcastCheckState = .succeeded
                 if completedCycle.reservation.isPassiveProbe {
                     defaults.set(clock().timeIntervalSince1970, forKey: Self.lastCheckKey)
                 }
-            } else if probeOptedOut {
-                appcastCheckState = completedCycle.previousCheckState
+            } else if completedCycle.channel == .stable, availableUpdate == nil {
+                appcastCheckState = .noNewerStableBuild
             } else {
                 appcastCheckState = .failed
             }
