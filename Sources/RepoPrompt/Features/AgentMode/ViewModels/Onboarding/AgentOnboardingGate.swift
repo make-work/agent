@@ -21,7 +21,10 @@ enum AgentOnboardingGate {
     }
 
     static var isSetupPending: Bool {
-        MinibrainProfileBootstrap.pendingSetupTransaction != nil
+        #if DEBUG
+            if testSetupWait != nil { return true }
+        #endif
+        return MinibrainProfileBootstrap.pendingSetupTransaction != nil
     }
 
     /// Window claims come and go. Only a durable acknowledgement releases automatic discovery.

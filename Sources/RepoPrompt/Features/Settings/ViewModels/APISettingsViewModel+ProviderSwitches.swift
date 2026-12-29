@@ -50,15 +50,15 @@ extension APISettingsViewModel {
             if provider == .customProvider {
                 customModelsTask?.cancel()
                 applyCustomProviderConfiguration(config, key: value)
-                guard let config else { return }
+                guard let config, !AgentOnboardingGate.isSetupPending else { return }
                 let current = endpointCheck(for: provider, revision: revision)
-                customModelsTask = AgentOnboardingGate.discoveryTask { await self.fetchCustomModels(config, key: value, ifCurrent: current) }
+                customModelsTask = Task { await self.fetchCustomModels(config, key: value, ifCurrent: current) }
             } else {
                 azureModelsTask?.cancel()
                 setStoredAzureConfiguration(value)
-                guard isAzureKeyValid else { return }
+                guard isAzureKeyValid, !AgentOnboardingGate.isSetupPending else { return }
                 let current = endpointCheck(for: provider, revision: revision)
-                azureModelsTask = AgentOnboardingGate.discoveryTask { await self.updateAzureModels(ifCurrent: current) }
+                azureModelsTask = Task { await self.updateAzureModels(ifCurrent: current) }
             }
             return
         case let .found(value):
@@ -153,31 +153,21 @@ extension APISettingsViewModel {
     }
 
     func startModelFetchIfNeeded(for provider: AIProviderType) {
-        /// A delayed lookup must not send edits made to a form while Setup was open.
-        func fetch(_ slot: inout Task<Void, Never>?, _ key: KeyPath<APISettingsViewModel, String>, _ run: @escaping (APISettingsViewModel) async -> Void) {
-            let saved = self[keyPath: key]
-            let base = openAIBaseURL
-            // Bulk reads can overlap across an await before reaching this slot.
-            slot?.cancel()
-            slot = AgentOnboardingGate.discoveryTask { [weak self] in
-                guard let self, isOn(provider.optionalFeature), self[keyPath: key] == saved,
-                      provider != .openAI || openAIBaseURL == base else { return }
-                await run(self)
-            }
-        }
+        // Only a fresh load should start HTTP discovery, never Setup completion.
+        guard !AgentOnboardingGate.isSetupPending else { return }
         switch provider {
         case .openAI where isOpenAIKeyValid:
-            fetch(&openAIModelsTask, \.openAIApiKey) { await $0.updateOpenAIModels() }
+            openAIModelsTask = Task { await self.updateOpenAIModels() }
         case .deepseek where isDeepSeekKeyValid:
-            fetch(&deepSeekModelsTask, \.deepSeekApiKey) { await $0.updateDeepSeekModels() }
+            deepSeekModelsTask = Task { await self.updateDeepSeekModels() }
         case .fireworks where isFireworksKeyValid:
-            fetch(&fireworksModelsTask, \.fireworksApiKey) { await $0.updateFireworksModels() }
+            fireworksModelsTask = Task { await self.updateFireworksModels() }
         case .grok where isGrokKeyValid:
-            fetch(&grokModelsTask, \.grokApiKey) { await $0.updateGrokModels() }
+            grokModelsTask = Task { await self.updateGrokModels() }
         case .groq where isGroqKeyValid:
-            fetch(&groqModelsTask, \.groqApiKey) { await $0.updateGroqModels() }
+            groqModelsTask = Task { await self.updateGroqModels() }
         case .openRouter where isOpenRouterKeyValid:
-            fetch(&openRouterModelsTask, \.openRouterApiKey) { await $0.fetchOpenRouterModels() }
+            openRouterModelsTask = Task { await self.fetchOpenRouterModels() }
         default:
             break
         }
