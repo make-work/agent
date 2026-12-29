@@ -159,7 +159,10 @@ struct DelegationActiveScopesSection: View {
     let runtime: DelegationScopeRuntime
     @ObservedObject private var presentation: AgentSessionLinkPresentation
     @AppStorage(DelegationScopeRuntime.autoApproveAllRequestsKey)
-    private var globalAutoApprove = DelegationScopeRuntime.autoApproveAllRequestsDefault
+    private var storedOverseerChoice: Bool?
+    private var globalAutoApprove: Bool {
+        storedOverseerChoice ?? DelegationScopeRuntime.autoApproveAllRequestsDefault
+    }
 
     init(runtime: DelegationScopeRuntime) {
         self.runtime = runtime

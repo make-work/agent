@@ -234,6 +234,19 @@ final class MinibrainAppIsolationTests: XCTestCase {
             super.init(suiteName: "minibrain-isolation-\(UUID().uuidString)")!
         }
 
+        var canFlush = true
+        override func synchronize() -> Bool {
+            canFlush
+        }
+
+        override func object(forKey defaultName: String) -> Any? {
+            values[defaultName]
+        }
+
+        override func bool(forKey defaultName: String) -> Bool {
+            values[defaultName] as? Bool ?? false
+        }
+
         override func string(forKey defaultName: String) -> String? {
             values[defaultName] as? String
         }
@@ -306,6 +319,45 @@ final class MinibrainAppIsolationTests: XCTestCase {
         defaults.values["b15.agentModeAutoEditEnabled"] = true
         _ = try MinibrainProfileBootstrap.open(locations: release, defaults: defaults)
         XCTAssertEqual(defaults.values["b15.agentModeAutoEditEnabled"] as? Bool, true, "A live profile keeps its grants")
+    }
+
+    func testOnlyNewFreshReceiptsRequireOverseerOptInEvenAfterInterruptedPublication() throws {
+        let identity = release.identity
+        let plain = "agentMode.delegation.autoApproveAllRequests"
+        let key = identity.authorityPreferenceKey(plain)
+        let defaults = MemoryDefaults([key: true, plain: true])
+        func enabled(_ receipt: MinibrainProfileReceipt) -> Bool {
+            OverseerGlobalAutoApprove.choice(
+                in: defaults, identity: identity, fallback: OverseerGlobalAutoApprove.fallback(for: receipt, identity: identity)
+            ).enabled
+        }
+
+        defaults.canFlush = false
+        XCTAssertThrowsError(try MinibrainProfileBootstrap.open(locations: release, defaults: defaults))
+        XCTAssertNil(try MinibrainProfileReceipt.load(from: release.applicationSupportRoot, domain: release.preferencesDomain))
+        defaults.canFlush = true
+        _ = try MinibrainProfileBootstrap.open(locations: release, defaults: defaults)
+        // Restart immediately after the rename, before any in-process launch default could be installed.
+        for stored in [nil, true, false, nil] as [Bool?] {
+            defaults.values[key] = stored
+            _ = try MinibrainProfileBootstrap.open(locations: release, defaults: defaults)
+            let receipt = try MinibrainProfileReceipt.requireReady(in: release.applicationSupportRoot, domain: release.preferencesDomain)
+            XCTAssertEqual(enabled(receipt), stored ?? false)
+            XCTAssertEqual(defaults.values[key] as? Bool, stored)
+        }
+
+        for kind in [MinibrainProfileReceipt.Kind.fresh, .imported] {
+            let old = MinibrainProfileReceipt(kind: kind, domain: release.preferencesDomain, phase: .ready)
+            let receipt = try JSONDecoder().decode(MinibrainProfileReceipt.self, from: JSONEncoder().encode(old))
+            defaults.values = [:]
+            XCTAssertTrue(enabled(receipt), "Old unset and imported unset both retain full access")
+            defaults.values[plain] = false
+            XCTAssertFalse(enabled(receipt), "A legacy opt-out remains effective")
+            for value in [true, false] {
+                defaults.values[key] = value
+                XCTAssertEqual(enabled(receipt), value)
+            }
+        }
     }
 
     func testLostProfileWithACustomFolderStopsUntilTheUserDecides() throws {

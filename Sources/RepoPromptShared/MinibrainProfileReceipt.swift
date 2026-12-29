@@ -51,6 +51,8 @@ public struct MinibrainProfileReceipt: Codable, Equatable, Sendable {
     public let version: Int
     public let transactionID: UUID
     public let kind: Kind
+    /// Absent on earlier profiles, including ones originally created fresh. Never infer this from kind alone.
+    public let requiresOverseerOptIn: Bool?
     public let createdAt: Date
     public let domain: String
     public private(set) var phase: Phase
@@ -61,11 +63,13 @@ public struct MinibrainProfileReceipt: Codable, Equatable, Sendable {
 
     public init(
         transactionID: UUID = UUID(), kind: Kind, createdAt: Date = Date(), domain: String, phase: Phase,
-        pendingPreferences: [String: PreferenceValue]? = nil, chooserPending: Bool? = nil
+        pendingPreferences: [String: PreferenceValue]? = nil, chooserPending: Bool? = nil,
+        requiresOverseerOptIn: Bool? = nil
     ) {
         version = Self.currentVersion
         self.transactionID = transactionID
         self.kind = kind
+        self.requiresOverseerOptIn = requiresOverseerOptIn
         // The stored form has whole seconds; keep the value equal to what a reader decodes.
         self.createdAt = Date(timeIntervalSince1970: createdAt.timeIntervalSince1970.rounded(.down))
         self.domain = domain

@@ -855,3 +855,168 @@ final class AgentPermissionSecureStoreTests: XCTestCase {
         return try decoder.decode(Document.self, from: Data(payload.utf8))
     }
 }
+
+@MainActor
+final class AgentFullAccessReviewTests: XCTestCase {
+    private typealias Choice = OverseerGlobalAutoApprove.Choice
+    private typealias Availability = AgentModelCatalog.AvailabilityContext
+    private let all = Availability(cursorAvailable: true, grokBuildAvailable: true, antigravityAvailable: true, devinAvailable: true)
+    private let storage = FakeSecurePlainStringStore()
+    private let center = NotificationCenter()
+    private let choice = OSAllocatedUnfairLock(initialState: Choice(stored: nil, enabled: false))
+    private lazy var store = AgentPermissionSecureStore(secureStrings: storage, notificationCenter: center)
+    private lazy var review = AgentFullAccessReview(
+        store: store, choice: { [choice] in choice.withLock { $0 } },
+        write: { [choice] value in choice.withLock { $0 = Choice(stored: value, enabled: value ?? false) } }
+    )
+
+    private func preview(_ availability: Availability) async throws -> AgentFullAccessReview.Preview {
+        let result = await review.preview(availability)
+        return try XCTUnwrap(result)
+    }
+
+    func testPreviewHasNoWritesAndRoundTripsPreviousChoicesIncludingUnrelatedFields() async throws {
+        store.updateCodexPermissions {
+            $0.setLevel(.readOnly)
+            $0.bashToolEnabled = false
+            $0.mcpServerTogglesByNormalizedName = ["local": false]
+        }
+        store.updateClaudePermissions {
+            $0.bashToolEnabled = false
+            $0.mcpStrictModeEnabled = false
+        }
+        store.updateSubagentPermissions {
+            $0.globalPolicyRaw = AgentSubagentPermissionPolicy.custom.rawValue
+            $0.providerPermissionLevelsRawByProviderID = ["codex": "readOnly"]
+        }
+        let original = storage.plainValues
+        let plan = try await preview(all)
+        XCTAssertEqual(plan.rows.count, 8)
+        XCTAssertEqual(plan.rows.first { $0.name == "Google Antigravity" }?.proposed, "YOLO")
+        XCTAssertEqual(plan.rows.first { $0.name == "Devin CLI" }?.proposed, "Full Approval")
+        XCTAssertEqual(storage.plainValues, original)
+        XCTAssertFalse(review.canUndo)
+        XCTAssertNil(choice.withLock { $0.stored })
+
+        await review.apply(plan, excluding: [], availability: { [all] in all })
+        XCTAssertEqual(store.codexPermissions().permissionLevel(), .fullAccess)
+        XCTAssertEqual(store.codexPermissions().bashToolEnabled, false)
+        XCTAssertEqual(store.codexPermissions().mcpServerTogglesByNormalizedName, ["local": false])
+        XCTAssertEqual(store.claudePermissions().permissionLevel(), .fullAccess)
+        XCTAssertEqual(store.claudePermissions().bashToolEnabled, false)
+        XCTAssertEqual(store.claudePermissions().mcpStrictModeEnabled, false)
+        XCTAssertEqual(store.antigravityPermissions().permissionLevel(), .yolo)
+        XCTAssertEqual(store.devinPermissions().permissionLevel(), .fullApproval)
+        XCTAssertEqual(store.grokBuildPermissions().permissionLevel(), .fullAccess)
+        XCTAssertEqual(store.openCodePermissions().permissionLevel(), .fullAccess)
+        XCTAssertEqual(store.cursorPermissions().permissionLevel(), .fullAccess)
+        XCTAssertEqual(store.subagentPolicy(), .inheritProviderSettings)
+        XCTAssertEqual(store.subagentPermissions().providerPermissionLevelsRawByProviderID, ["codex": "readOnly"])
+        XCTAssertTrue(choice.withLock { $0.enabled })
+        await review.undo()
+        XCTAssertEqual(storage.plainValues, original)
+        XCTAssertEqual(store.codexPermissions().permissionLevel(), .readOnly)
+        XCTAssertNil(choice.withLock { $0.stored })
+        XCTAssertFalse(review.canUndo)
+    }
+
+    func testDisconnectedProvidersStayUntouchedAndExplicitOptOutRoundTrips() async throws {
+        let available = Availability(claudeCodeAvailable: false, openCodeAvailable: false)
+        choice.withLock { $0 = Choice(stored: false, enabled: false) }
+        let plan = try await preview(available)
+        XCTAssertEqual(plan.rows.map(\.name), ["Codex CLI", "Subagents"])
+        await review.apply(plan, excluding: [], availability: { available })
+        XCTAssertEqual(choice.withLock { $0.stored }, true)
+        XCTAssertEqual(Set(storage.plainValues.keys), [AgentPermissionSecureDomain.codex.storageKey, AgentPermissionSecureDomain.subagent.storageKey])
+        await review.undo()
+        XCTAssertEqual(choice.withLock { $0.stored }, false)
+        XCTAssertTrue(storage.plainValues.isEmpty)
+    }
+
+    func testStaleProviderAvailabilityAndSameEffectiveButExplicitOverseerVetoEntireApply() async throws {
+        let plan = try await preview(all)
+        await review.apply(plan, excluding: [], availability: { .none })
+        XCTAssertTrue(storage.plainSaveAccessModes.isEmpty)
+        choice.withLock { $0 = Choice(stored: false, enabled: false) }
+        await review.apply(plan, excluding: [], availability: { [all] in all })
+        XCTAssertTrue(storage.plainSaveAccessModes.isEmpty)
+        let next = try await preview(all)
+        store.setDevinPermissionLevel(.smart)
+        let updated = storage.plainValues
+        await review.apply(next, excluding: [], availability: { [all] in all })
+        XCTAssertEqual(storage.plainValues, updated)
+        XCTAssertFalse(choice.withLock { $0.enabled })
+        XCTAssertFalse(review.canUndo)
+    }
+
+    func testUndoSkipsLaterEditsAndOnlyRestoresSuccessfulChanges() async throws {
+        let plan = try await preview(all)
+        await review.apply(plan, excluding: ["Devin CLI", "Subagents"], availability: { [all] in all })
+        XCTAssertNil(storage.plainValues[AgentPermissionSecureDomain.devin.storageKey])
+        XCTAssertNil(storage.plainValues[AgentPermissionSecureDomain.subagent.storageKey])
+        store.setCodexPermissionLevel(.readOnly)
+        review.setOverseer(false)
+        await review.undo()
+        XCTAssertEqual(Set(storage.plainValues.keys), [AgentPermissionSecureDomain.codex.storageKey])
+        XCTAssertEqual(store.codexPermissions().permissionLevel(), .readOnly)
+        XCTAssertEqual(choice.withLock { $0.stored }, false)
+        XCTAssertTrue(review.message?.contains("Codex CLI") == true)
+    }
+
+    func testPartialFailureStopsBeforeSubagentsAndOverseerAndLeavesUndoForSuccessfulRows() async throws {
+        storage.failSaveKeys = [AgentPermissionSecureDomain.claude.storageKey]
+        let plan = try await preview(all)
+        await review.apply(plan, excluding: [], availability: { [all] in all })
+        XCTAssertEqual(Set(storage.plainValues.keys), [AgentPermissionSecureDomain.codex.storageKey])
+        XCTAssertFalse(choice.withLock { $0.enabled })
+        XCTAssertTrue(review.message?.contains("Claude Code") == true)
+        XCTAssertTrue(review.canUndo)
+        await review.undo()
+        XCTAssertTrue(storage.plainValues.isEmpty)
+    }
+
+    func testUnsupportedDocumentsAreNeverRewrittenByReview() async throws {
+        for field in ["futureFlag", "schemaVersion"] {
+            var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(SecureCodexPermissionDocument())) as? [String: Any])
+            json[field] = 999
+            storage.plainValues[AgentPermissionSecureDomain.codex.storageKey] = try String(decoding: JSONSerialization.data(withJSONObject: json), as: UTF8.self)
+            let result = await review.preview(all)
+            XCTAssertNil(result)
+            XCTAssertTrue(storage.plainSaveAccessModes.isEmpty)
+        }
+    }
+
+    func testOneBatchRefreshPerWindowNoLiveControllerUpdatesOrPerChatStorageWork() async throws {
+        let windows = OSAllocatedUnfairLock(initialState: 0)
+        let hotChanges = OSAllocatedUnfairLock(initialState: 0)
+        let tokens = (0 ..< 35).map { _ in
+            center.addObserver(forName: .agentPermissionSecureStoreDidChange, object: nil, queue: nil) { note in
+                windows.withLock { $0 += 1 }
+                if note.userInfo?[AgentPermissionSecureStoreNotificationKey.domain] != nil {
+                    hotChanges.withLock { $0 += 1 }
+                }
+            }
+        }
+        defer { for token in tokens {
+            center.removeObserver(token)
+        } }
+        let plan = try await preview(all)
+        XCTAssertEqual(storage.plainGetAccessModes.count, 8)
+        XCTAssertTrue(storage.savedPlainValues.isEmpty)
+        await review.apply(plan, excluding: [], availability: { [all] in all })
+        for _ in 0 ..< 300 {
+            XCTAssertEqual(store.presentationDocuments(for: .codex).codex?.permissionLevel(), .fullAccess)
+            XCTAssertEqual(store.subagentPolicy(), .inheritProviderSettings)
+        }
+        XCTAssertEqual(storage.plainGetAccessModes.count, 16)
+        XCTAssertEqual(storage.savedPlainValues.count, 8)
+        XCTAssertEqual(windows.withLock { $0 }, 35)
+        await review.undo()
+        XCTAssertEqual(store.subagentPolicy(), .safeManaged)
+        XCTAssertTrue(storage.plainValues.isEmpty)
+        XCTAssertEqual(storage.plainGetAccessModes.count, 24)
+        XCTAssertEqual(storage.plainDeleteAccessModes.count, 8)
+        XCTAssertEqual(windows.withLock { $0 }, 70)
+        XCTAssertEqual(hotChanges.withLock { $0 }, 0)
+    }
+}
