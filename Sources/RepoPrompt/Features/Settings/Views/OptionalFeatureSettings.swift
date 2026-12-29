@@ -5,40 +5,30 @@ import RepoPromptSettingsUI
 import RepoPromptShared
 import SwiftUI
 
-struct ExperimentalSettingsView: View {
+struct FeatureSwitch: View {
+    let feature: OptionalFeature
+    @ObservedObject private var settings = GlobalSettingsStore.shared
+
+    var body: some View {
+        SettingToggle(
+            title: feature.name,
+            description: feature.effectOfTurningOff,
+            isOn: Binding(
+                get: { settings.optionalFeatures().isOn(feature) },
+                set: { settings.setFeatures([feature: $0]) }
+            )
+        )
+    }
+}
+
+struct ToolbarSettingsView: View {
     @ObservedObject private var settings = GlobalSettingsStore.shared
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
-    static let displayedFeatures = OptionalFeature.allCases.filter { !$0.isProvider }
-
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                SettingSection(
-                    title: "Features",
-                    description: "Turning something off stops its work. Your chats, keys and choices are kept."
-                ) {
-                    ForEach(Self.displayedFeatures, id: \.self) { feature in
-                        SettingToggle(
-                            title: feature.name,
-                            description: feature.effectOfTurningOff,
-                            isOn: Binding(
-                                get: { settings.optionalFeatures().isOn(feature) },
-                                set: { settings.setFeatures([feature: $0]) }
-                            )
-                        )
-                    }
-                }
-                SettingSection(
-                    title: "Toolbar buttons",
-                    description: "Show optional buttons in the composer and context controls. Hiding a button does not turn off its feature. Active composer controls stay available."
-                ) {
-                    toolbarToggle("Interview", button: .interview)
-                    toolbarToggle("Codex Computer Use", button: .computerUse)
-                }
-            }
-            .padding(fontPreset.scaledClamped(20, max: 28))
-            .frame(maxWidth: .infinity, alignment: .topLeading)
+        SettingSection(title: "Toolbar buttons", description: "Hiding a button leaves its feature enabled. Active controls stay available.") {
+            toolbarToggle("Interview", button: .interview)
+            toolbarToggle("Codex Computer Use", button: .computerUse)
         }
     }
 

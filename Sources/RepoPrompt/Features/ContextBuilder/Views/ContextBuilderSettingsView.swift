@@ -1,5 +1,6 @@
 import AppKit
 import RepoPromptDesignSystem
+import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import SwiftUI
 
@@ -15,7 +16,6 @@ import SwiftUI
 ///
 /// Related:
 /// - Agent Models (owns CB agent/model): /RepoPrompt/Views/Settings/AgentModelsSettingsView.swift
-/// - Agent Mode Overview summary:        /RepoPrompt/Views/Settings/AgentModeGeneralSettingsView.swift
 /// - Context Builder VM:                        /RepoPrompt/Features/ContextBuilder/ViewModels/ContextBuilderAgentViewModel.swift
 /// - Plan:                               /docs/plans/settings-ui-agent-mode-progressive-disclosure-plan-2026-04-17.md
 struct ContextBuilderSettingsView: View {
@@ -48,14 +48,12 @@ struct ContextBuilderSettingsView: View {
     private var overviewSection: some View {
         Section {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Context Builder explores your codebase and generates an optimized prompt. Agents run it through the MCP tool.")
-                    .font(fontPreset.font)
-                    .foregroundColor(.secondary)
+                FeatureSwitch(feature: .contextBuilder)
 
                 agentModelsLinkRow
             }
         } header: {
-            Text("About")
+            Text("Context Builder")
                 .font(fontPreset.headlineFont)
         }
     }
@@ -70,10 +68,10 @@ struct ContextBuilderSettingsView: View {
                     .frame(width: 18, alignment: .center)
                     .foregroundColor(.accentColor)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Context Builder Agent")
+                    Text("Default Models")
                         .font(fontPreset.font).bold()
                         .foregroundColor(.primary)
-                    Text("Currently: \(promptVM.contextBuilderTitle). Configure which CLI agent and model Context Builder uses in Agent Models.")
+                    Text(promptVM.contextBuilderTitle)
                         .font(fontPreset.captionFont)
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

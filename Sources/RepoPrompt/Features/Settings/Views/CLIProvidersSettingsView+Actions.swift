@@ -155,7 +155,7 @@ extension CLIProvidersSettingsView {
                 let isConnected = try await viewModel.testClaudeCodeConnection()
                 await MainActor.run {
                     if isConnected {
-                        alertMessage = "Claude Code CLI is connected and ready to use!"
+                        alertMessage = "Claude Code connection test passed."
                         showClaudeCodeTraceDump = false
                     } else {
                         alertMessage = viewModel.claudeCodeError ?? "The Claude Code CLI connection check failed."
@@ -216,7 +216,7 @@ extension CLIProvidersSettingsView {
         viewModel.claudeCodeError = nil
         UserDefaults.standard.set(false, forKey: "ClaudeCodeConnected")
         NotificationCenter.default.post(name: .claudeCodeConnectionChanged, object: nil, userInfo: ["windowID": windowID])
-        alertMessage = "Signed out from Claude Code CLI"
+        alertMessage = "Claude Code disconnected. Your CLI sign-in hasn’t changed."
         showClaudeCodeTraceDump = false
         showAlert = true
         onAPIKeyUpdated?()
@@ -230,7 +230,7 @@ extension CLIProvidersSettingsView {
                 await MainActor.run {
                     isLoadingCodex = false
                     if ok {
-                        alertMessage = "Codex CLI connected."
+                        alertMessage = "Codex connection test passed."
                         showCodexTraceDump = false
                     }
                     showAlert = true
@@ -274,7 +274,7 @@ extension CLIProvidersSettingsView {
                 }
                 guard codexManagedLoginOperationID == operationID else { return }
                 if ok {
-                    alertMessage = "Codex ChatGPT login completed."
+                    alertMessage = "Signed in to Codex with ChatGPT."
                     showCodexTraceDump = false
                     showAlert = true
                     onAPIKeyUpdated?()
@@ -307,7 +307,7 @@ extension CLIProvidersSettingsView {
                 }
                 guard codexManagedLoginOperationID == operationID else { return }
                 if ok {
-                    alertMessage = "Codex ChatGPT device-code login completed."
+                    alertMessage = "Signed in to Codex with a device code."
                     showCodexTraceDump = false
                     showAlert = true
                     onAPIKeyUpdated?()

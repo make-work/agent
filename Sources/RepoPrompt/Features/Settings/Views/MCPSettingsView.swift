@@ -105,7 +105,7 @@ struct MCPSettingsView: View {
                         get: { globalSettings.mcpStrictConnectionApproval() },
                         set: { globalSettings.setMCPStrictConnectionApproval($0) }
                     ))
-                    Text("Off (default): \"Always allow\" saves approvals by app name, and common clients are approved automatically. This trusts apps by name, so any program using an approved app's name is let in. On: saved and built-in names are ignored and each app is asked once per run; reconnects from the same running app are not re-asked, and nothing is saved across RepoPrompt restarts. Agents started inside RepoPrompt never prompt. Applies to new connections.")
+                    Text("Ask each external app once per run. Forget approvals on restart. When off, common and saved app names are trusted automatically. Any program using a trusted name can connect. Applies to new external connections only.")
                         .font(fontPreset.captionFont)
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -129,7 +129,9 @@ struct MCPSettingsView: View {
             updateActiveToolCount()
         }
         .onChange(of: vm.activeToolName) { _, newValue in
-            if newValue != nil { didCancelTool = false }
+            if newValue != nil {
+                didCancelTool = false
+            }
         }
         .onChange(of: toolStore.disabledTools) { updateActiveToolCount() }
         .onChange(of: toolStore.toolSummaries.count) { updateActiveToolCount() }
@@ -150,7 +152,7 @@ struct MCPSettingsView: View {
                     .foregroundColor(.secondary)
             }
 
-            Text("Model-Context-Protocol server enables external tools to interact with your codebase.")
+            Text("Connect external tools to this window.")
                 .font(fontPreset.captionFont)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -161,29 +163,6 @@ struct MCPSettingsView: View {
                     .foregroundColor(.orange)
             }
         }
-    }
-
-    // MARK: - Pro Lock
-
-    private var proLockSection: some View {
-        VStack(alignment: .center, spacing: 12) {
-            Image(systemName: "lock.circle.fill")
-                .font(.system(size: 40 * fontPreset.scaleFactor))
-                .foregroundColor(.orange)
-
-            Text("Feature")
-                .font(fontPreset.headlineFont)
-
-            Text("MCP Server integration is available in \(MCPFilesystemIdentity.current.sentenceName)")
-                .font(fontPreset.captionFont)
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
-
-            Button("OK") {}
-                .buttonStyle(CustomButtonStyle())
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 8)
     }
 
     // MARK: - Server Control
@@ -201,6 +180,7 @@ struct MCPSettingsView: View {
                             .font(.system(size: 14))
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("View error details")
                     .hoverTooltip("View error details")
                     .popover(isPresented: $showErrorPopover) {
                         errorDetailsPopover
@@ -221,16 +201,16 @@ struct MCPSettingsView: View {
                     .hoverTooltip("Abort the current tool call")
                 }
 
-                Toggle("", isOn: windowToolsEnabledBinding)
+                Toggle("MCP tools in this window", isOn: windowToolsEnabledBinding)
                     .toggleStyle(SwitchToggleStyle())
                     .hoverTooltip("Enable MCP tools for this window")
             }
 
             // Auto-start and connections
             HStack {
-                Toggle("Auto-Start", isOn: autoStartServerBinding)
+                Toggle("Start automatically", isOn: autoStartServerBinding)
                     .font(fontPreset.font)
-                    .hoverTooltip("Automatically start the MCP server when RepoPrompt launches")
+                    .hoverTooltip("Start the MCP server when the app launches")
 
                 Spacer()
 
@@ -317,7 +297,7 @@ struct MCPSettingsView: View {
                 .buttonStyle(CustomButtonStyle())
             }
 
-            Toggle("Use Oracle Model Presets for MCP", isOn: showModelPresetsBinding)
+            Toggle("Use Oracle presets", isOn: showModelPresetsBinding)
                 .font(fontPreset.font)
                 .hoverTooltip("When enabled, list_models returns user-defined presets. When disabled, returns only the current oracle model.")
                 .onChange(of: showModelPresets) {
@@ -417,7 +397,7 @@ struct MCPSettingsView: View {
                         Text(promptVM.contextBuilderTitle)
                             .font(fontPreset.font).bold()
                             .foregroundColor(.primary)
-                        Text("Used by the context_builder MCP tool. Configure in Agent Models.")
+                        Text("Used by the context_builder MCP tool. Configure in Default Models.")
                             .font(fontPreset.captionFont)
                             .foregroundColor(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -765,7 +745,9 @@ struct MCPSettingsView: View {
             }
 
             if let event = vm.recentExternalClientEvent {
-                if vm.lastErrorMessage != nil { Divider() }
+                if vm.lastErrorMessage != nil {
+                    Divider()
+                }
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {

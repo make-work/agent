@@ -30,7 +30,9 @@ struct APIProviderSetup<Content: View>: View {
                     settings.setFeatures([feature: !enabled])
                 }
             }
-            if enabled { content() }
+            if enabled {
+                content()
+            }
         }
     }
 }
@@ -38,6 +40,38 @@ struct APIProviderSetup<Content: View>: View {
 struct APISettingsView: View {
     @ObservedObject var viewModel: APISettingsViewModel
     var onAPIKeyUpdated: (() -> Void)?
+    var revealProvider: ProviderReveal?
+
+    enum KeySection: Hashable {
+        case anthropic, openAI, baseURL, gemini, azure, other
+
+        static func matching(_ query: String?) -> Self? {
+            guard let query else { return nil }
+            let text = query.lowercased()
+            if text.contains("azure") {
+                return .azure
+            }
+            if text.contains("base url") {
+                return .baseURL
+            }
+            if text.contains("openai") || text.contains("gpt") || text.contains("service tier") {
+                return .openAI
+            }
+            if text.contains("glm") {
+                return .other
+            }
+            if ["anthropic", "claude", "sonnet", "opus", "haiku"].contains(where: { text.contains($0) }) {
+                return .anthropic
+            }
+            if text.contains("google") || text.contains("gemini") {
+                return .gemini
+            }
+            if ["other api", "deepseek", "fireworks", "grok", "xai", "groq", "z.ai", "ollama"].contains(where: { text.contains($0) }) {
+                return .other
+            }
+            return nil
+        }
+    }
 
     @StateObject private var secureStorageRepairViewModel = SecureStorageRepairViewModel()
     @State private var showSecureStorageRepair = false
@@ -64,163 +98,15 @@ struct APISettingsView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                // Header — framing as Oracle + API Providers.
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("API Providers")
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 22, weight: .semibold))
-
-                    Text("API keys for direct model access — primarily used by the Oracle Model, built-in chat, and legacy integrations. To add CLI-backed agents (Claude Code, Codex, OpenCode, Cursor), use CLI Providers under Agent Mode.")
-                        .font(fontPreset.subheadlineFont)
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                if secureStorageRepairViewModel.isAvailable {
-                    SecureStorageRepairBanner {
-                        showSecureStorageRepair = true
+        ScrollViewReader { proxy in
+            ScrollView { sections }
+                .onChange(of: revealProvider, initial: true) {
+                    guard let section = KeySection.matching(revealProvider?.query) else { return }
+                    if section == .baseURL {
+                        showOpenAIAdvanced = true
                     }
+                    proxy.scrollTo(section, anchor: .top)
                 }
-
-                // Anthropic
-                apiKeySection(
-                    title: "Anthropic API Key",
-                    key: $viewModel.anthropicApiKey,
-                    isValid: $viewModel.isAnthropicKeyValid,
-                    saveAction: validateAndSaveAnthropicKey,
-                    deleteAction: deleteAnthropicKey,
-                    isLoading: isLoadingAnthropic,
-                    infoURL: "https://console.anthropic.com/settings/keys",
-                    customModel: $viewModel.anthropicCustomModel
-                )
-
-                Divider()
-                    .padding(.horizontal, -24)
-
-                // OpenAI
-                apiKeySection(
-                    title: "OpenAI API Key",
-                    key: $viewModel.openAIApiKey,
-                    isValid: $viewModel.isOpenAIKeyValid,
-                    saveAction: validateAndSaveOpenAIKey,
-                    deleteAction: deleteOpenAIKey,
-                    isLoading: isLoadingOpenAI,
-                    infoURL: "https://platform.openai.com/docs/overview",
-                    serviceTier: $viewModel.openAIServiceTier,
-                    onServiceTierChange: { viewModel.saveOpenAIServiceTier() },
-                    availableModels: viewModel.availableOpenAIModels,
-                    selectedModel: $viewModel.openAICustomModel
-                )
-
-                // Advanced: Custom Base URL
-                VStack(alignment: .leading, spacing: 10) {
-                    Button(action: {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            showOpenAIAdvanced.toggle()
-                        }
-                    }) {
-                        HStack(spacing: 8) {
-                            Image(systemName: showOpenAIAdvanced ? "chevron.down" : "chevron.right")
-                                .font(fontPreset.swiftUIFont(sizeAtNormal: 12, weight: .medium))
-                                .foregroundColor(.secondary)
-                                .frame(width: fontPreset.scaledMetric(16))
-                            Text("Advanced (Custom Base URL)")
-                                .font(fontPreset.swiftUIFont(sizeAtNormal: 13, weight: .medium))
-                                .foregroundColor(.primary)
-                            Spacer()
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PlainButtonStyle())
-                    .padding(.vertical, 4)
-                    .padding(.horizontal, 2)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(Color.gray.opacity(0.05))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 4)
-                            .stroke(Color.gray.opacity(0.1), lineWidth: 0.5)
-                    )
-
-                    if showOpenAIAdvanced {
-                        ProviderHTTPConsentView(endpoint: viewModel.openAIConsentURL, consentEndpoint: Binding(
-                            get: { viewModel.openAIHTTPConsentEndpoint },
-                            set: { viewModel.setOpenAIHTTPConsent($0) }
-                        ))
-                        .disabled(isLoadingOpenAIBaseURL || isLoadingOpenAI)
-                        apiKeySection(
-                            title: "OpenAI Base URL",
-                            key: $viewModel.openAIBaseURL,
-                            isValid: $viewModel.isOpenAIBaseURLValid,
-                            saveAction: {
-                                isLoadingOpenAIBaseURL = true
-                                Task {
-                                    do {
-                                        let ok = try await viewModel.validateAndSaveOpenAIBaseURL()
-                                        await MainActor.run {
-                                            alertMessage = ok ? "OpenAI Base URL saved." : "Could not validate the Base URL."
-                                            showAlert = true
-                                            isLoadingOpenAIBaseURL = false
-                                        }
-                                    } catch {
-                                        await MainActor.run {
-                                            alertMessage = error.asFriendlyString()
-                                            showAlert = true
-                                            isLoadingOpenAIBaseURL = false
-                                        }
-                                    }
-                                }
-                            },
-                            deleteAction: {
-                                Task {
-                                    await viewModel.resetOpenAIBaseURL()
-                                    await MainActor.run {
-                                        alertMessage = "OpenAI Base URL reset to default."
-                                        showAlert = true
-                                    }
-                                }
-                            },
-                            isURL: true,
-                            isLoading: isLoadingOpenAIBaseURL,
-                            infoURL: "https://platform.openai.com/docs/api-reference/introduction",
-                            caption: "Optional. Defaults to https://api.openai.com/v1. If your proxy expects a different path, include it here."
-                        )
-                        .padding(.leading, 4)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                    }
-                }
-                .padding(.top, 6)
-
-                Divider()
-                    .padding(.horizontal, -24)
-
-                // Gemini
-                apiKeySection(
-                    title: "Gemini API Key",
-                    key: $viewModel.geminiApiKey,
-                    isValid: $viewModel.isGeminiKeyValid,
-                    saveAction: validateAndSaveGeminiKey,
-                    deleteAction: deleteGeminiKey,
-                    isLoading: isLoadingGemini,
-                    infoURL: "https://aistudio.google.com",
-                    customModel: $viewModel.geminiCustomModel
-                )
-
-                Divider()
-                    .padding(.horizontal, -24)
-
-                APIProviderSetup(settings: viewModel.featureSettings, feature: .azure) {
-                    azureSettingsView
-                }
-
-                Divider()
-                    .padding(.horizontal, -24)
-
-                otherHTTPProviders
-            }
-            .padding()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .sheet(isPresented: $showSecureStorageRepair) {
@@ -239,6 +125,176 @@ struct APISettingsView: View {
                 dismissButton: .default(Text("OK"))
             )
         }
+    }
+
+    private var sections: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("API keys")
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 22, weight: .semibold))
+
+                Text("Use API keys for Oracle and built-in chat. Set up command-line agents separately in Providers → Agent CLIs.")
+                    .font(fontPreset.subheadlineFont)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if secureStorageRepairViewModel.isAvailable {
+                SecureStorageRepairBanner {
+                    showSecureStorageRepair = true
+                }
+            }
+
+            // Anthropic
+            apiKeySection(
+                title: "Anthropic API Key",
+                key: $viewModel.anthropicApiKey,
+                isValid: $viewModel.isAnthropicKeyValid,
+                saveAction: validateAndSaveAnthropicKey,
+                deleteAction: deleteAnthropicKey,
+                isLoading: isLoadingAnthropic,
+                infoURL: "https://console.anthropic.com/settings/keys",
+                customModel: $viewModel.anthropicCustomModel
+            )
+            .id(KeySection.anthropic)
+
+            Divider()
+                .padding(.horizontal, -24)
+
+            // OpenAI
+            apiKeySection(
+                title: "OpenAI API Key",
+                key: $viewModel.openAIApiKey,
+                isValid: $viewModel.isOpenAIKeyValid,
+                saveAction: validateAndSaveOpenAIKey,
+                deleteAction: deleteOpenAIKey,
+                isLoading: isLoadingOpenAI,
+                infoURL: "https://platform.openai.com/docs/overview",
+                serviceTier: $viewModel.openAIServiceTier,
+                onServiceTierChange: { viewModel.saveOpenAIServiceTier() },
+                availableModels: viewModel.availableOpenAIModels,
+                selectedModel: $viewModel.openAICustomModel
+            )
+            .id(KeySection.openAI)
+
+            // Advanced: Custom Base URL
+            VStack(alignment: .leading, spacing: 10) {
+                Button(action: {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showOpenAIAdvanced.toggle()
+                    }
+                }) {
+                    HStack(spacing: 8) {
+                        Image(systemName: showOpenAIAdvanced ? "chevron.down" : "chevron.right")
+                            .font(fontPreset.swiftUIFont(sizeAtNormal: 12, weight: .medium))
+                            .foregroundColor(.secondary)
+                            .frame(width: fontPreset.scaledMetric(16))
+                        Text("Custom base URL")
+                            .font(fontPreset.swiftUIFont(sizeAtNormal: 13, weight: .medium))
+                            .foregroundColor(.primary)
+                        Spacer()
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PlainButtonStyle())
+                .accessibilityValue(showOpenAIAdvanced ? "Expanded" : "Collapsed")
+                .padding(.vertical, 4)
+                .padding(.horizontal, 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(Color.gray.opacity(0.05))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4)
+                        .stroke(Color.gray.opacity(0.1), lineWidth: 0.5)
+                )
+
+                if showOpenAIAdvanced {
+                    ProviderHTTPConsentView(endpoint: viewModel.openAIConsentURL, consentEndpoint: Binding(
+                        get: { viewModel.openAIHTTPConsentEndpoint },
+                        set: { viewModel.setOpenAIHTTPConsent($0) }
+                    ))
+                    .disabled(isLoadingOpenAIBaseURL || isLoadingOpenAI)
+                    apiKeySection(
+                        title: "OpenAI Base URL",
+                        key: $viewModel.openAIBaseURL,
+                        isValid: $viewModel.isOpenAIBaseURLValid,
+                        saveAction: {
+                            let key = viewModel.openAIApiKey
+                            isLoadingOpenAIBaseURL = true
+                            Task {
+                                // A key arriving after a URL-only save would turn it into a model test.
+                                guard viewModel.openAIApiKey == key else {
+                                    isLoadingOpenAIBaseURL = false
+                                    return
+                                }
+                                do {
+                                    let ok = try await viewModel.validateAndSaveOpenAIBaseURL()
+                                    await MainActor.run {
+                                        alertMessage = ok ? "OpenAI Base URL saved." : "Could not validate the Base URL."
+                                        showAlert = true
+                                        isLoadingOpenAIBaseURL = false
+                                    }
+                                } catch {
+                                    await MainActor.run {
+                                        alertMessage = error.asFriendlyString()
+                                        showAlert = true
+                                        isLoadingOpenAIBaseURL = false
+                                    }
+                                }
+                            }
+                        },
+                        deleteAction: {
+                            Task {
+                                await viewModel.resetOpenAIBaseURL()
+                                await MainActor.run {
+                                    alertMessage = "OpenAI Base URL reset to default."
+                                    showAlert = true
+                                }
+                            }
+                        },
+                        isURL: true,
+                        isLoading: isLoadingOpenAIBaseURL,
+                        infoURL: "https://platform.openai.com/docs/api-reference/introduction",
+                        caption: "Optional. Defaults to https://api.openai.com/v1. If your proxy expects a different path, include it here."
+                    )
+                    .padding(.leading, 4)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+            }
+            .padding(.top, 6)
+            .id(KeySection.baseURL)
+
+            Divider()
+                .padding(.horizontal, -24)
+
+            // Gemini
+            apiKeySection(
+                title: "Gemini API Key",
+                key: $viewModel.geminiApiKey,
+                isValid: $viewModel.isGeminiKeyValid,
+                saveAction: validateAndSaveGeminiKey,
+                deleteAction: deleteGeminiKey,
+                isLoading: isLoadingGemini,
+                infoURL: "https://aistudio.google.com",
+                customModel: $viewModel.geminiCustomModel
+            )
+            .id(KeySection.gemini)
+
+            Divider()
+                .padding(.horizontal, -24)
+
+            APIProviderSetup(settings: viewModel.featureSettings, feature: .azure) {
+                azureSettingsView
+            }
+            .id(KeySection.azure)
+
+            Divider()
+                .padding(.horizontal, -24)
+
+            otherHTTPProviders.id(KeySection.other)
+        }
+        .padding()
     }
 
     private var otherHTTPProviders: some View {
@@ -285,7 +341,7 @@ struct APISettingsView: View {
                     deleteAction: deleteGrokKey,
                     isLoading: isLoadingGrok,
                     infoURL: "https://console.x.ai/",
-                    caption: "Also passed to Grok Build for Agent Mode, Context Builder, Oracle and Chat, and model discovery (including Connect), even when you're signed in with grok login. Grok chooses which credential each request uses; requests to the xAI API that use the key are billed to the xAI API account.",
+                    caption: "Also passed to Grok Build for Agent Mode, Context Builder, Oracle and Chat, and model discovery (including setup), even when you're signed in with grok login. Grok chooses which credential each request uses; requests to the xAI API that use the key are billed to the xAI API account.",
                     availableModels: viewModel.availableGrokModels,
                     selectedModel: $viewModel.grokCustomModel
                 )
@@ -318,7 +374,7 @@ struct APISettingsView: View {
                     deleteAction: deleteZAIKey,
                     isLoading: isLoadingZAI,
                     infoURL: "https://z.ai/manage-apikey/apikey-list",
-                    caption: "This key is shared with CC Zai in Settings → CLI Providers.",
+                    caption: "This key is shared with CC Zai in Providers → Agent CLIs.",
                     availableModels: viewModel.availableZAIModels,
                     selectedModel: $viewModel.zaiCustomModel
                 )
@@ -349,7 +405,7 @@ struct APISettingsView: View {
                     .foregroundColor(.secondary)
             }
             if viewModel.availableAzureModels.isEmpty {
-                Text("No deployments discovered yet. Validate to refresh.")
+                Text("No deployments found. Use Test & Save to refresh.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             } else {
@@ -418,6 +474,7 @@ struct APISettingsView: View {
                         .foregroundColor(.blue)
                 }
                 .buttonStyle(PlainButtonStyle())
+                .accessibilityLabel("More information about \(title)")
             }
             if let caption {
                 Text(caption)
@@ -428,9 +485,11 @@ struct APISettingsView: View {
             HStack {
                 if isURL {
                     TextField("Enter URL", text: key)
+                        .accessibilityLabel(title)
                         .textFieldStyle(RoundedBorderTextFieldStyle())
                 } else {
                     SecureField("Enter key", text: key)
+                        .accessibilityLabel(title)
                         .textFieldStyle(RoundedBorderTextFieldStyle())
                 }
                 if isLoading {
@@ -444,9 +503,15 @@ struct APISettingsView: View {
             }
 
             HStack(spacing: 10) {
-                Button(action: saveAction) {
-                    Text(isValid.wrappedValue ? "Change" : "Validate & Save")
-                        .frame(maxWidth: .infinity)
+                Group {
+                    if isURL, viewModel.openAIApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button(action: {
+                            guard viewModel.openAIApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                            saveAction()
+                        }) { Text("Save URL").frame(maxWidth: .infinity) }
+                    } else {
+                        ProviderTestButton(provider: title, savesSettings: true, action: saveAction)
+                    }
                 }
                 .disabled(key.wrappedValue.isEmpty || isLoading)
                 .buttonStyle(CustomButtonStyle())
@@ -506,7 +571,7 @@ struct APISettingsView: View {
 
             if let selectedModel {
                 if availableModels.isEmpty {
-                    Text("No models available. Validate your API key first to fetch available models.")
+                    Text("Test and save your API key to fetch models.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else {
@@ -720,17 +785,14 @@ struct APISettingsView: View {
             }
 
             HStack(spacing: 10) {
-                Button(action: validateAndSaveAzureKey) {
-                    Text(viewModel.isAzureKeyValid ? "Change" : "Validate & Save")
-                        .frame(maxWidth: .infinity)
-                }
-                .disabled(
-                    viewModel.azureBaseURL.isEmpty
-                        || viewModel.azureApiKey.isEmpty
-                        || viewModel.azureApiVersion.isEmpty
-                        || isLoadingAzure
-                )
-                .buttonStyle(CustomButtonStyle())
+                ProviderTestButton(provider: "Azure OpenAI", savesSettings: true, action: validateAndSaveAzureKey)
+                    .disabled(
+                        viewModel.azureBaseURL.isEmpty
+                            || viewModel.azureApiKey.isEmpty
+                            || viewModel.azureApiVersion.isEmpty
+                            || isLoadingAzure
+                    )
+                    .buttonStyle(CustomButtonStyle())
 
                 Button(action: deleteAzureKey) {
                     Text("Delete")

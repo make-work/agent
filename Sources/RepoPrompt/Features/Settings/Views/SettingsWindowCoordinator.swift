@@ -5,10 +5,25 @@ import SwiftUI
 
 @MainActor
 final class SettingsWindowModel: ObservableObject {
-    @Published var selectedTab: SettingsTab
+    private static let lastPageKey = "settings.lastPage"
+    private let preferences: UserDefaults?
 
-    init(selectedTab: SettingsTab = .appearance) {
-        self.selectedTab = selectedTab
+    @Published var selectedTab: SettingsTab {
+        didSet { rememberPage() }
+    }
+
+    init(selectedTab: SettingsTab? = nil, preferences: UserDefaults? = nil) {
+        self.preferences = preferences
+        let saved = preferences?.string(forKey: Self.lastPageKey).flatMap(SettingsTab.init(rawValue:))
+        self.selectedTab = selectedTab ?? saved ?? .setupWizard
+        if selectedTab != nil {
+            rememberPage()
+        }
+    }
+
+    private func rememberPage() {
+        guard selectedTab.section != nil else { return }
+        preferences?.set(selectedTab.rawValue, forKey: Self.lastPageKey)
     }
 }
 
@@ -67,7 +82,7 @@ final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDeleg
         .showManageWorkspacesTab: .manageWorkspaces,
         .showMCPSettingsTab: .mcp,
         .showCLIProvidersTab: .cliProviders,
-        .showAgentModeSettingsTab: .agentMode,
+        .showAgentModeSettingsTab: .setupWizard,
         .showAgentsMapSettingsTab: .agentsMap,
         .showModelPresetsTab: .modelPresets,
         .showChatPresetsTab: .chatPresets,
@@ -90,7 +105,9 @@ final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDeleg
         let windows = manager.allWindows.filter { !$0.isClosing }
         guard let window = windows.first(where: \.isCurrentlyFocused) ?? windows.last else {
             manager.pendingURLs.append(url)
-            if manager === WindowStatesManager.shared { AppWindowOpener.shared.requestWindowForQueuedURLs(in: manager) }
+            if manager === WindowStatesManager.shared {
+                AppWindowOpener.shared.requestWindowForQueuedURLs(in: manager)
+            }
             return
         }
         NotificationCenter.default.post(name: .showAgentsMapSettingsTab, object: window)
@@ -212,7 +229,7 @@ final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDeleg
             return model
         }
 
-        let model = SettingsWindowModel(selectedTab: selectedTab ?? .appearance)
+        let model = SettingsWindowModel(selectedTab: selectedTab, preferences: .standard)
         self.model = model
         return model
     }
@@ -272,7 +289,7 @@ final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDeleg
     /// plain "Settings" label if the tab's title is empty, which should not
     /// happen in practice but keeps the chrome sensible if it ever does.
     private static func windowTitle(for tab: SettingsTab) -> String {
-        let tabTitle = tab.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tabTitle = tab.sidebarTab.title.trimmingCharacters(in: .whitespacesAndNewlines)
         return tabTitle.isEmpty ? "Settings" : "Settings — \(tabTitle)"
     }
 

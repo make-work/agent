@@ -843,7 +843,7 @@ struct AgentMessageBubble: View {
             }
             do {
                 guard let codexManagedLoginAction else {
-                    codexManagedLoginFeedback = "Codex login is unavailable in this view. Open CLI Providers to sign in."
+                    codexManagedLoginFeedback = "Codex login is unavailable in this view. Open Providers → Agent CLIs to sign in."
                     return
                 }
                 let authenticated = try await codexManagedLoginAction.browser { url in
@@ -852,7 +852,7 @@ struct AgentMessageBubble: View {
                 }
                 guard codexManagedLoginOperationID == operationID else { return }
                 guard authenticated else {
-                    codexManagedLoginFeedback = "Codex login did not complete. Retry the login or open CLI Providers."
+                    codexManagedLoginFeedback = "Codex login did not complete. Retry the login or open Providers → Agent CLIs."
                     return
                 }
                 codexManagedLoginCompleted = true
@@ -883,7 +883,7 @@ struct AgentMessageBubble: View {
             }
             do {
                 guard let codexManagedLoginAction else {
-                    codexManagedLoginFeedback = "Codex login is unavailable in this view. Open CLI Providers to sign in."
+                    codexManagedLoginFeedback = "Codex login is unavailable in this view. Open Providers → Agent CLIs to sign in."
                     return
                 }
                 let authenticated = try await codexManagedLoginAction.deviceCode { code, shouldOpenVerificationURL in
@@ -896,7 +896,7 @@ struct AgentMessageBubble: View {
                 }
                 guard codexManagedLoginOperationID == operationID else { return }
                 guard authenticated else {
-                    codexManagedLoginFeedback = "Codex device-code login did not complete. Request a new code or open CLI Providers."
+                    codexManagedLoginFeedback = "Codex device-code login did not complete. Request a new code or open Providers → Agent CLIs."
                     return
                 }
                 codexManagedLoginCompleted = true

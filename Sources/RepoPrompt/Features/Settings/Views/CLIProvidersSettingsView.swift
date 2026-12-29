@@ -9,6 +9,53 @@ import RepoPromptProcess
 import RepoPromptSettingsUI
 import SwiftUI
 
+enum CLIProviderCard: Hashable {
+    case codex, claude, compatible, backend(ClaudeCodeCompatibleBackendID)
+    case openCode, cursor, grokBuild, antigravity, devin
+
+    static func matching(_ query: String?) -> Self? {
+        guard let query else { return nil }
+        let key = query.lowercased().filter { $0.isLetter || $0.isNumber }
+        func matches(_ aliases: String...) -> Bool {
+            aliases.contains { key.contains($0) }
+        }
+        if matches("kimi", "moonshot") {
+            return .backend(.kimi)
+        }
+        if matches("glm", "zai") {
+            return .backend(.glmZAI)
+        }
+        if matches("codex", "chatgpt", "contextwindow", "customexecutable", "runtime", "devicecode", "quota", "allowance", "subscription") {
+            return .codex
+        }
+        if key == "custom" || matches("cccustom", "customclaude", "customcompatible", "custombackend", "compatiblecustom") {
+            return .backend(.custom)
+        }
+        if matches("compatible") {
+            return .compatible
+        }
+        if matches("claude", "anthropic", "syspromptpackaging") {
+            return .claude
+        }
+        if matches("opencode") {
+            return .openCode
+        }
+        if matches("cursor") {
+            return .cursor
+        }
+        if matches("grok", "xai") {
+            return .grokBuild
+        }
+        if matches("antigravity", "google") || key == "agy" {
+            return .antigravity
+        }
+        if matches("devin") {
+            return .devin
+        }
+        return nil
+    }
+}
+
 struct CLIProvidersSettingsView: View {
     func compatibleHTTPConsentView(for id: ClaudeCodeCompatibleBackendID) -> some View {
         ProviderHTTPConsentView(
@@ -35,6 +82,7 @@ struct CLIProvidersSettingsView: View {
     ///
     /// SEARCH-HELPER: Open Agent Permissions, Configure in Agent Permissions, A4 progressive disclosure
     var onNavigate: ((SettingsTab) -> Void)?
+    let revealProvider: ProviderReveal?
 
     @StateObject var providerPermissionsVM: AgentProviderPermissionsSettingsViewModel
 
@@ -44,7 +92,8 @@ struct CLIProvidersSettingsView: View {
         windowID: Int,
         providerPermissionsViewModel: @MainActor @escaping () -> AgentProviderPermissionsSettingsViewModel,
         onAPIKeyUpdated: (() -> Void)? = nil,
-        onNavigate: ((SettingsTab) -> Void)? = nil
+        onNavigate: ((SettingsTab) -> Void)? = nil,
+        revealProvider: ProviderReveal? = nil
     ) {
         self.viewModel = viewModel
         self.promptViewModel = promptViewModel
@@ -52,6 +101,7 @@ struct CLIProvidersSettingsView: View {
         codexRuntimeActiveSelection = CodexRuntimePreferences.activeSelection
         self.onAPIKeyUpdated = onAPIKeyUpdated
         self.onNavigate = onNavigate
+        self.revealProvider = revealProvider
         _providerPermissionsVM = StateObject(wrappedValue: providerPermissionsViewModel())
     }
 
@@ -70,7 +120,6 @@ struct CLIProvidersSettingsView: View {
     @State var isLoadingGrokBuild = false
     @State var isLoadingDevin = false
     @State var isLoadingAntigravity = false
-    @State var isAntigravityExpanded = false
     @State var isLoadingZAI = false
     @State var showClaudeCodeTraceDump = false
     @State var showCodexTraceDump = false
@@ -82,11 +131,7 @@ struct CLIProvidersSettingsView: View {
 
     // Progressive disclosure state stays user-controlled. Async provider refreshes must not
     // expand or collapse cards after the user starts interacting with this view.
-    @State var isClaudeCodeExpanded: Bool = false
-    @State var isClaudeCodeGLMExpanded: Bool = false
-    @State var isKimiCodeExpanded: Bool = false
-    @State var isCustomCompatibleExpanded: Bool = false
-    @State var isCodexExpanded: Bool = false
+    @State private var expandedCards: Set<CLIProviderCard> = []
     @State var confirmsCodexMCPImport = false
     @State var isImportingCodexMCP = false
     @State var codexMCPImportStatus: String?
@@ -98,10 +143,6 @@ struct CLIProvidersSettingsView: View {
     @State var isLoadingCodexRuntimePreflight = false
     @State var detectedCodexExecutables: [CLIExecutableDiscovery.DetectedExecutable]?
     @State var isDetectingCodexExecutables = false
-    @State var isOpenCodeExpanded: Bool = false
-    @State var isCursorExpanded: Bool = false
-    @State var isGrokBuildExpanded: Bool = false
-    @State var isDevinExpanded: Bool = false
 
     // Per-backend secret text entry buffers (GLM uses viewModel.zaiApiKey directly).
     // SEARCH-HELPER: Claude-Compatible Backends settings, Kimi API key entry, Custom backend key entry
@@ -128,7 +169,7 @@ struct CLIProvidersSettingsView: View {
                 ? "Waiting for ChatGPT login to complete…"
                 : "Waiting for device-code sign-in to complete…"
         case .authRequired:
-            "Codex authentication needs attention. Use Login with ChatGPT, then retry."
+            "Sign in with ChatGPT to use Codex."
         case let .failed(message):
             message.isEmpty ? nil : message
         case .idle, .executableUnavailable, .connected:
@@ -136,39 +177,35 @@ struct CLIProvidersSettingsView: View {
         }
     }
 
+    private func revealCard(in proxy: ScrollViewProxy) {
+        guard let card = CLIProviderCard.matching(revealProvider?.query) else { return }
+        // Hidden backend cards only become scroll targets after an explicit opt-in.
+        if case .backend = card, !viewModel.isOn(.compatibleBackends) {
+            proxy.scrollTo(CLIProviderCard.compatible, anchor: .top)
+            return
+        }
+        if card != .compatible {
+            expandedCards.insert(card)
+        }
+        let query = revealProvider?.query.lowercased() ?? ""
+        if card == .codex, query.contains("executable") {
+            isCodexRuntimeAdvancedExpanded = true
+        }
+        if card == .claude, query.contains("prompt") {
+            isClaudePromptSettingsExpanded = true
+        }
+        proxy.scrollTo(card, anchor: .top)
+    }
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                // Header — CLI Providers is the primary way to add agent-mode model support.
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("CLI Providers")
-                        .font(.title2)
-                        .fontWeight(.semibold)
-
-                    Text("Primary way to add Agent Mode model support. Connect Claude Code, Codex, OpenCode, Cursor, or Devin to leverage your existing subscriptions — OpenCode can also proxy any API key.")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+        ScrollViewReader { proxy in
+            ScrollView { providerCards }
+                .onChange(of: revealProvider, initial: true) { revealCard(in: proxy) }
+                .onChange(of: viewModel.isOn(.compatibleBackends)) {
+                    if case .backend? = CLIProviderCard.matching(revealProvider?.query) {
+                        revealCard(in: proxy)
+                    }
                 }
-                .padding(.bottom, 4)
-
-                AgentPermissionSecureStorageDegradedBanner(diagnostics: providerPermissionsVM.diagnostics)
-
-                // Provider cards
-                // Codex leads the list (default model for most users); Claude Code and its
-                // Claude-compatible backends are grouped together, followed by the remaining
-                // CLI providers.
-                codexCard
-                claudeCodeCard
-                SubscriptionAccountsReadOnlySection()
-                claudeCompatibleBackendsSection
-                openCodeCard
-                cursorCard
-                grokBuildCard
-                antigravityCard
-                devinCard
-            }
-            .padding(16)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task {
@@ -176,6 +213,33 @@ struct CLIProvidersSettingsView: View {
             viewModel.refreshDevinModels()
             viewModel.refreshSettingsCLIStatus()
         }
+    }
+
+    private var providerCards: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Agent CLIs")
+                    .font(.title2)
+                    .fontWeight(.semibold)
+                Text("Choose a command-line agent to set up. Installing a CLI doesn’t sign you in.")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.bottom, 4)
+
+            AgentPermissionSecureStorageDegradedBanner(diagnostics: providerPermissionsVM.diagnostics)
+            codexCard
+            claudeCodeCard
+            SubscriptionAccountsReadOnlySection()
+            claudeCompatibleBackendsSection.id(CLIProviderCard.compatible)
+            openCodeCard
+            cursorCard
+            grokBuildCard
+            antigravityCard
+            devinCard
+        }
+        .padding(16)
         .alert(isPresented: $showAlert) {
             if showCodexSignOutConfirmation {
                 Alert(
@@ -189,35 +253,35 @@ struct CLIProvidersSettingsView: View {
                 )
             } else if showClaudeCodeTraceDump, viewModel.hasClaudeCodeTrace() {
                 Alert(
-                    title: Text("CLI Provider Management"),
+                    title: Text("Agent CLIs"),
                     message: Text(alertMessage),
                     primaryButton: .default(Text("Save Trace to Downloads"), action: dumpClaudeTrace),
                     secondaryButton: .cancel(Text("OK"), action: { showClaudeCodeTraceDump = false })
                 )
             } else if showCodexTraceDump, viewModel.hasCodexTrace() {
                 Alert(
-                    title: Text("CLI Provider Management"),
+                    title: Text("Agent CLIs"),
                     message: Text(alertMessage),
                     primaryButton: .default(Text("Save Trace to Downloads"), action: dumpCodexTrace),
                     secondaryButton: .cancel(Text("OK"), action: { showCodexTraceDump = false })
                 )
             } else if showOpenCodeTraceDump, viewModel.hasOpenCodeTrace() {
                 Alert(
-                    title: Text("CLI Provider Management"),
+                    title: Text("Agent CLIs"),
                     message: Text(alertMessage),
                     primaryButton: .default(Text("Save Trace to Downloads"), action: dumpOpenCodeTrace),
                     secondaryButton: .cancel(Text("OK"), action: { showOpenCodeTraceDump = false })
                 )
             } else if showCursorTraceDump, viewModel.hasCursorTrace() {
                 Alert(
-                    title: Text("CLI Provider Management"),
+                    title: Text("Agent CLIs"),
                     message: Text(alertMessage),
                     primaryButton: .default(Text("Save Trace to Downloads"), action: dumpCursorTrace),
                     secondaryButton: .cancel(Text("OK"), action: { showCursorTraceDump = false })
                 )
             } else {
                 Alert(
-                    title: Text("CLI Provider Management"),
+                    title: Text("Agent CLIs"),
                     message: Text(alertMessage),
                     dismissButton: .default(Text("OK"))
                 )
@@ -256,51 +320,53 @@ struct CLIProvidersSettingsView: View {
         isConnected: Bool,
         connectedLabel: String = "Connected",
         disconnectedLabel: String = "Not Connected",
-        isExpanded: Binding<Bool>,
+        card: CLIProviderCard,
         @ViewBuilder expandedContent: () -> some View
     ) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // Collapsed header — always visible
+        let expanded = expandedCards.contains(card)
+        return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                // Provider name
-                Text(title)
-                    .font(.headline)
-                    .foregroundColor(.primary)
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        if expanded {
+                            expandedCards.remove(card)
+                        } else {
+                            expandedCards.insert(card)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(expanded ? 90 : 0))
+                        Text(title).font(.headline)
+                        Spacer()
+                        connectionBadge(
+                            isConnected: isConnected,
+                            connectedLabel: connectedLabel,
+                            disconnectedLabel: disconnectedLabel
+                        )
+                    }
+                    .padding(.vertical, 10)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(title)
+                .accessibilityValue("\(isConnected ? connectedLabel : disconnectedLabel), \(expanded ? "expanded" : "collapsed")")
+                .accessibilityHint(expanded ? "Collapse provider settings" : "Expand provider settings")
 
-                // Info link (separate button, not nested)
                 Button(action: { openURL(infoURL) }) {
                     Image(systemName: "info.circle")
                         .font(.system(size: 12))
                         .foregroundColor(.secondary)
                 }
-                .buttonStyle(PlainButtonStyle())
-
-                Spacer()
-
-                // Status badge
-                connectionBadge(
-                    isConnected: isConnected,
-                    connectedLabel: connectedLabel,
-                    disconnectedLabel: disconnectedLabel
-                )
-
-                // Chevron
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(Color(NSColor.tertiaryLabelColor))
-                    .rotationEffect(.degrees(isExpanded.wrappedValue ? 90 : 0))
+                .buttonStyle(.plain)
+                .accessibilityLabel("More information about \(title)")
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    isExpanded.wrappedValue.toggle()
-                }
-            }
 
-            // Expanded detail
-            if isExpanded.wrappedValue {
+            if expanded {
                 VStack(alignment: .leading, spacing: 12) {
                     Divider()
                         .padding(.horizontal, 12)
@@ -323,6 +389,7 @@ struct CLIProvidersSettingsView: View {
             RoundedRectangle(cornerRadius: 8)
                 .stroke(Color(NSColor.separatorColor).opacity(0.5), lineWidth: 0.5)
         )
+        .id(card)
     }
 
     func connectionBadge(
@@ -370,7 +437,7 @@ struct CLIProvidersSettingsView: View {
                     AgentPermissionsScopeRouter.shared.requestScope(.directAgents)
                     onNavigate(.agentPermissions)
                 } label: {
-                    Label("Open Agent Permissions", systemImage: "arrow.up.forward.app")
+                    Label("Open Permissions", systemImage: "arrow.up.forward.app")
                         .font(.caption)
                 }
                 .buttonStyle(.bordered)
@@ -386,35 +453,36 @@ struct CLIProvidersSettingsView: View {
 
     // MARK: - Claude Code Card
 
+    private var claudeSetupStatus: String {
+        if viewModel.claudeCodeCLIStatus.isKnownMissing {
+            return "CLI not found"
+        }
+        if viewModel.claudeCodeError != nil {
+            return "Check failed"
+        }
+        return viewModel.isClaudeCodeBinaryPresent ? "Installed · Not connected" : "Not connected"
+    }
+
     var claudeCodeCard: some View {
         providerCard(
             title: "Claude Code CLI",
-            subtitle: "Uses your Claude Code CLI login for Anthropic models. Compatible backends below only need the `claude` binary and their own API keys.",
+            subtitle: "Use your Claude Code sign-in for Anthropic models. Compatible backends use their own keys.",
             infoURL: "https://docs.claude.com/en/docs/claude-code/setup",
             isConnected: viewModel.showsClaudeCodeConnectedBadge,
-            disconnectedLabel: viewModel.claudeCodeError == nil ? "Not Connected" : "Check Failed",
-            isExpanded: $isClaudeCodeExpanded
+            disconnectedLabel: claudeSetupStatus,
+            card: .claude
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 if viewModel.isClaudeCodeConnected {
                     // Actions
                     HStack(spacing: 8) {
-                        Button(action: { testClaudeCodeConnection() }) {
-                            if isLoadingClaudeCode {
-                                ProgressView()
-                                    .scaleEffect(0.6)
-                                    .frame(height: 16)
-                            } else {
-                                Label("Test Connection", systemImage: "antenna.radiowaves.left.and.right")
-                            }
-                        }
-                        .disabled(isLoadingClaudeCode)
-                        .buttonStyle(CustomButtonStyle())
+                        ProviderTestButton(provider: "Claude Code", isLoading: isLoadingClaudeCode, action: testClaudeCodeConnection)
+                            .buttonStyle(CustomButtonStyle())
 
                         Spacer()
 
                         Button(action: { signOutFromClaudeCode() }) {
-                            Text("Sign Out")
+                            Text("Disconnect")
                                 .foregroundColor(.secondary)
                         }
                         .buttonStyle(CustomButtonStyle())
@@ -430,34 +498,19 @@ struct CLIProvidersSettingsView: View {
                     // Advanced prompt settings — tucked away
                     claudeCodePromptSettingsDisclosure
                 } else {
-                    // Not connected — show connect action
                     HStack(spacing: 10) {
-                        Button(action: { testClaudeCodeConnection() }) {
-                            if isLoadingClaudeCode {
-                                ProgressView()
-                                    .scaleEffect(0.6)
-                                    .frame(height: 16)
-                            } else {
-                                Label("Connect", systemImage: "link")
-                            }
+                        if viewModel.claudeCodeCLIStatus.isKnownMissing {
+                            Button("Set Up…") { openURL("https://docs.claude.com/en/docs/claude-code/setup") }
+                                .accessibilityLabel("Open Claude Code setup instructions")
                         }
-                        .disabled(isLoadingClaudeCode)
-                        .buttonStyle(CustomButtonStyle())
-
-                        if viewModel.claudeCodeError == nil {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(
-                                    viewModel.claudeCodeCLIStatus.isKnownMissing
-                                        ? "Claude Code CLI isn't installed or isn't on PATH. Install it to use Claude-based backends."
-                                        : "Run `claude login` in your terminal to authenticate Anthropic Claude models."
-                                )
-                                Text("CC Zai, CC Moonshot, and CC Custom below use their own API keys and work independently when `claude` is installed.")
-                                    .foregroundColor(.secondary)
-                            }
+                        Text(viewModel.claudeCodeCLIStatus.isKnownMissing
+                            ? "Install Claude Code or add it to PATH, then sign in and test."
+                            : "Sign in with `claude login` in Terminal, then test the connection.")
                             .font(.caption)
-                            .foregroundColor(viewModel.claudeCodeCLIStatus.isKnownMissing ? .red : .secondary)
+                            .foregroundColor(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
-                        }
+                        ProviderTestButton(provider: "Claude Code", isLoading: isLoadingClaudeCode, action: testClaudeCodeConnection)
+                            .buttonStyle(CustomButtonStyle())
                     }
                 }
 

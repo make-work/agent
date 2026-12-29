@@ -9,7 +9,6 @@ struct SettingsWindowRootView: View {
 
     var body: some View {
         SettingsView(
-            fileManager: windowState.workspaceFilesViewModel,
             promptViewModel: windowState.promptManager,
             apiSettingsViewModel: windowState.apiSettingsViewModel,
             windowState: windowState,
@@ -21,6 +20,8 @@ struct SettingsWindowRootView: View {
             selectedTab: $model.selectedTab,
             closeAction: nil
         )
+        // Retargeting must also discard editors bound to the previous window.
+        .id(ObjectIdentifier(windowState))
         .safeAreaInset(edge: .top) { GlobalSettingsPersistenceBlockBanner(allowsSessionDismissal: false) }
         .environmentObject(windowState)
         .environmentObject(windowState.workspaceManager)

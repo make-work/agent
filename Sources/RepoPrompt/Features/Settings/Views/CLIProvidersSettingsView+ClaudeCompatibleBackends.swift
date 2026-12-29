@@ -60,9 +60,9 @@ extension CLIProvidersSettingsView {
                 .fixedSize(horizontal: false, vertical: true)
 
             if enabled {
-                claudeCompatibleBackendCard(for: .glmZAI, isExpanded: $isClaudeCodeGLMExpanded)
-                claudeCompatibleBackendCard(for: .kimi, isExpanded: $isKimiCodeExpanded)
-                claudeCompatibleBackendCard(for: .custom, isExpanded: $isCustomCompatibleExpanded)
+                claudeCompatibleBackendCard(for: .glmZAI)
+                claudeCompatibleBackendCard(for: .kimi)
+                claudeCompatibleBackendCard(for: .custom)
             }
         }
         .padding(12)
@@ -117,10 +117,7 @@ extension CLIProvidersSettingsView {
     // MARK: - Compatible Backend Card (shared)
 
     @ViewBuilder
-    func claudeCompatibleBackendCard(
-        for backendID: ClaudeCodeCompatibleBackendID,
-        isExpanded: Binding<Bool>
-    ) -> some View {
+    func claudeCompatibleBackendCard(for backendID: ClaudeCodeCompatibleBackendID) -> some View {
         let config = viewModel.compatibleBackendConfig(for: backendID)
         let testResult = viewModel.compatibleBackendLastTestResult[backendID]
         let active = testResult?.isSuccess == true
@@ -133,7 +130,7 @@ extension CLIProvidersSettingsView {
             isConnected: active,
             connectedLabel: "Active · Tested",
             disconnectedLabel: disconnectedLabel,
-            isExpanded: isExpanded
+            card: .backend(backendID)
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 claudeCompatibleBackendPrerequisiteRow()
@@ -215,7 +212,7 @@ extension CLIProvidersSettingsView {
         } else if viewModel.isClaudeCodeAccountAuthorized {
             claudeCompatibleBackendPrerequisiteRowContent(
                 title: "Claude CLI",
-                detail: "Claude CLI ready. Both this backend and Anthropic Claude models are available.",
+                detail: "Claude Code is installed and connected. This backend uses its own API key.",
                 systemImage: "checkmark.circle.fill",
                 tint: .green
             )
@@ -283,20 +280,16 @@ extension CLIProvidersSettingsView {
         let canAttempt = viewModel.canTestCompatibleBackend(backendID)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Button(action: { testCompatibleBackend(backendID) }) {
-                    if isTesting {
-                        ProgressView()
-                            .scaleEffect(0.6)
-                            .frame(height: 16)
-                    } else {
-                        Label("Test Backend", systemImage: "antenna.radiowaves.left.and.right")
-                    }
+                ProviderTestButton(provider: config.normalizedDisplayName, isLoading: isTesting) {
+                    testCompatibleBackend(backendID)
                 }
                 .disabled(isTesting || !canAttempt)
                 .buttonStyle(CustomButtonStyle())
                 .onDisappear { testingCompatibleBackends[backendID]?.cancel() }
                 .onChange(of: canAttempt) { _, allowed in
-                    if !allowed { testingCompatibleBackends[backendID]?.cancel() }
+                    if !allowed {
+                        testingCompatibleBackends[backendID]?.cancel()
+                    }
                 }
 
                 Spacer()
@@ -330,10 +323,18 @@ extension CLIProvidersSettingsView {
 
     func compatibleBackendTestDisabledReason(for backendID: ClaudeCodeCompatibleBackendID) -> String {
         let config = viewModel.compatibleBackendConfig(for: backendID)
-        if backendID == .custom, !config.isEnabled { return "Enable this backend before testing." }
-        if viewModel.claudeCodeCLIStatus.isKnownMissing { return "Install Claude Code CLI before testing this backend." }
-        if !config.isValid { return "Complete the backend configuration before testing." }
-        if !viewModel.compatibleBackendHasSecret(backendID) { return "Save an API key before testing this backend." }
+        if backendID == .custom, !config.isEnabled {
+            return "Enable this backend before testing."
+        }
+        if viewModel.claudeCodeCLIStatus.isKnownMissing {
+            return "Install Claude Code CLI before testing this backend."
+        }
+        if !config.isValid {
+            return "Complete the backend configuration before testing."
+        }
+        if !viewModel.compatibleBackendHasSecret(backendID) {
+            return "Save an API key before testing this backend."
+        }
         return "Complete setup before testing this backend."
     }
 
@@ -397,10 +398,12 @@ extension CLIProvidersSettingsView {
                 .textFieldStyle(RoundedBorderTextFieldStyle())
 
             HStack(spacing: 10) {
-                Button(action: validateAndSaveZAIKey) {
-                    Text(hasSecret ? "Change" : "Validate & Save")
-                        .frame(maxWidth: .infinity)
-                }
+                ProviderTestButton(
+                    provider: "Z.ai Coding Plan",
+                    savesSettings: true,
+                    detail: "If the plan check fails and other API providers are enabled, this also tests the key with the general Z.ai API.",
+                    action: validateAndSaveZAIKey
+                )
                 .disabled(viewModel.zaiApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoadingZAI)
                 .buttonStyle(CustomButtonStyle())
 
@@ -413,7 +416,7 @@ extension CLIProvidersSettingsView {
                 .buttonStyle(CustomButtonStyle())
             }
 
-            Text("Editing this key also updates the Z.AI API key in API Providers — it's the same secret.")
+            Text("This key is shared with Z.ai in Providers → API keys. Changing it here changes it there too.")
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -787,7 +790,9 @@ extension CLIProvidersSettingsView {
         func updateSlot(_ slot: ClaudeSlot, value: String) {
             var updated = viewModel.compatibleBackendConfig(for: backendID)
             var editableMapping: ClaudeCodeCompatibleBackendConfig.ClaudeSlotMapping = {
-                if case let .claudeSlotMapping(current) = updated.modelBehavior { return current }
+                if case let .claudeSlotMapping(current) = updated.modelBehavior {
+                    return current
+                }
                 return mapping
             }()
             switch slot {

@@ -42,17 +42,27 @@ package enum OptionalFeature: String, CaseIterable {
         }
     }
 
-    package var isProvider: Bool { providerSettingsPage != nil }
-
-    fileprivate var providerSettingsPage: String? {
+    package var isProvider: Bool {
         switch self {
-        case .mobileRemote, .contextBuilder, .spotlight, .operatorPresence, .agentsMapLiveState, .history, .branchSwitcher: nil
-        case .openCode, .cursor, .devin, .grokBuild: "CLI Providers"
-        case .compatibleBackends: "CLI Providers → Claude Code–Compatible Backends"
-        case .openRouter: "OpenRouter"
-        case .customEndpoint: "Custom API"
-        case .azure: "API Providers"
-        case .otherHTTP: "API Providers → Other API providers"
+        case .mobileRemote, .contextBuilder, .spotlight, .operatorPresence, .agentsMapLiveState, .history, .branchSwitcher: false
+        case .openCode, .cursor, .devin, .grokBuild, .compatibleBackends, .openRouter, .customEndpoint, .azure, .otherHTTP: true
+        }
+    }
+
+    fileprivate var settingsPage: String {
+        switch self {
+        case .openCode, .cursor, .devin, .grokBuild: "Providers → Agent CLIs"
+        case .compatibleBackends: "Providers → Agent CLIs → Claude Code–Compatible Backends"
+        case .openRouter: "Providers → OpenRouter"
+        case .customEndpoint: "Providers → Custom API"
+        case .azure: "Providers → API keys"
+        case .otherHTTP: "Providers → API keys → Other API providers"
+        case .mobileRemote: "Remote Access"
+        case .contextBuilder: "Context Builder"
+        case .spotlight, .history: "Chats"
+        case .operatorPresence: "My Presence"
+        case .agentsMapLiveState: AgentsMapDirectSend.displayName
+        case .branchSwitcher: "Appearance"
         }
     }
 
@@ -141,10 +151,10 @@ package struct OptionalFeatureSnapshot: Equatable, Sendable {
     /// Why a request for this feature is refused, or `nil` while it is on.
     package func refusal(for feature: OptionalFeature) -> String? {
         guard !isOn(feature) else { return nil }
-        guard let page = feature.providerSettingsPage else {
-            return "\(feature.name) is turned off. Turn it on in Settings → Experimental."
+        if !feature.isProvider {
+            return "\(feature.name) is turned off. Turn it on in Settings → \(feature.settingsPage)."
         }
-        return "\(feature.name) is turned off. Enable it in Settings → \(page) or choose another model."
+        return "\(feature.name) is turned off. Enable it in Settings → \(feature.settingsPage) or choose another model."
     }
 
     private static func resolve(_ stored: [OptionalFeature: Bool]) -> Set<OptionalFeature> {

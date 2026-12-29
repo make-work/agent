@@ -48,18 +48,18 @@ struct RemoteSettingsView: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Connect your devices")
+            Text("Remote Access")
                 .font(.largeTitle.weight(.semibold))
-            Text("Connect RepoPrompt Remote to this Mac. Your Mac remains in control of its projects and agents.")
+            Text("Turning off remote access prevents devices from connecting to this Mac.")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
 
     private var gatewaySection: some View {
-        GroupBox("Remote access") {
+        GroupBox("Connection") {
             VStack(alignment: .leading, spacing: 14) {
-                Toggle("Enable Remote", isOn: Binding(
+                Toggle("Allow remote connections", isOn: Binding(
                     get: { gateway.isEnabled },
                     set: { enabled in
                         gateway.objectWillChange.send()
@@ -134,7 +134,9 @@ struct RemoteSettingsView: View {
         GroupBox("Paired devices") {
             VStack(alignment: .leading, spacing: 12) {
                 ForEach(gateway.pairedDevices) { device in
-                    if device.id != gateway.pairedDevices.first?.id { Divider() }
+                    if device.id != gateway.pairedDevices.first?.id {
+                        Divider()
+                    }
                     RemoteDeviceRow(device: device, gateway: gateway)
                 }
                 if gateway.isRunning, gateway.isPaired, gateway.phoneReadiness == .offline {
@@ -327,7 +329,9 @@ private struct RemoteDeviceRow: View {
     @FocusState private var focused: Bool
 
     private var status: String {
-        if device.isExpired { return "Expired" }
+        if device.isExpired {
+            return "Expired"
+        }
         return switch gateway.irohDiagnostics.peers[device.id]?.readiness ?? .offline {
         case .offline: "Offline"
         case .syncing: "Syncing"

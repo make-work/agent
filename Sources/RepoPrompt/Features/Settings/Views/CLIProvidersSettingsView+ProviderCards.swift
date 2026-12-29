@@ -369,7 +369,7 @@ extension CLIProvidersSettingsView {
                             do {
                                 let source = CodexUserMCPImport.sourceConfigURL()
                                 let result = try CodexIntegrationConfiguration.importUserMCPServers(sourceURL: source)
-                                return result.summary + " Existing and reserved entries were preserved. New entries are disabled. Review MCP permissions in Agent Permissions, then start a new session."
+                                return result.summary + " Existing and reserved entries were preserved. New entries are disabled. Review MCP permissions in Permissions, then start a new session."
                             } catch {
                                 // Only our sanitized, content-free errors may reach the UI.
                                 return (error as? CodexUserMCPImport.Failure)?.localizedDescription
@@ -402,10 +402,11 @@ extension CLIProvidersSettingsView {
     var codexCard: some View {
         providerCard(
             title: "Codex CLI",
-            subtitle: "Runs \(MCPFilesystemIdentity.current.sentenceName)'s managed Codex runtime with a separate sign-in from ~/.codex.",
+            subtitle: "Sign in here with ChatGPT. Managed Codex uses a separate sign-in from ~/.codex.",
             infoURL: "https://developers.openai.com/codex/cli/",
             isConnected: viewModel.directConnectedCLIProviders.contains(.codexExec),
-            isExpanded: $isCodexExpanded
+            disconnectedLabel: viewModel.isCodexExecutableUnavailable ? "Runtime unavailable" : "Not connected",
+            card: .codex
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 // KYC note
@@ -421,24 +422,6 @@ extension CLIProvidersSettingsView {
                     .buttonStyle(PlainButtonStyle())
                 }
 
-                Divider()
-                codexRuntimeSelectionControl
-                Divider()
-                VStack(alignment: .leading, spacing: 4) {
-                    Picker("Context window", selection: Binding(
-                        get: { CodexContextWindowPreferences.selection(raw: codexContextWindowSelectionRaw) },
-                        set: { CodexContextWindowPreferences.setSelection($0) }
-                    )) {
-                        ForEach(CodexContextWindowPreferences.Selection.allCases, id: \.self) { selection in
-                            Text(selection.label).tag(selection)
-                        }
-                    }
-                    Text("Larger windows use more plan usage per turn. Chats following Global Default apply changes on the next turn.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
                 if viewModel.isCodexConnected {
                     Divider()
 
@@ -452,17 +435,9 @@ extension CLIProvidersSettingsView {
                     }
 
                     HStack(spacing: 8) {
-                        Button(action: { testCodexConnection() }) {
-                            if isLoadingCodex {
-                                ProgressView()
-                                    .scaleEffect(0.6)
-                                    .frame(height: 16)
-                            } else {
-                                Label("Test Connection", systemImage: "antenna.radiowaves.left.and.right")
-                            }
-                        }
-                        .disabled(isLoadingCodex || isSigningOutCodex || codexSessionFence.isLogoutInProgress)
-                        .buttonStyle(CustomButtonStyle())
+                        ProviderTestButton(provider: "Codex", isLoading: isLoadingCodex, action: testCodexConnection)
+                            .disabled(isSigningOutCodex || codexSessionFence.isLogoutInProgress)
+                            .buttonStyle(CustomButtonStyle())
 
                         Spacer()
 
@@ -496,29 +471,13 @@ extension CLIProvidersSettingsView {
                     directProviderPermissionsSummaryRow(for: .codex)
                 } else {
                     HStack(spacing: 8) {
-                        Button(action: { testCodexConnection() }) {
-                            if isLoadingCodex {
-                                ProgressView()
-                                    .scaleEffect(0.6)
-                                    .frame(height: 16)
-                            } else {
-                                Label("Connect", systemImage: "link")
-                            }
-                        }
-                        .disabled(
-                            isLoadingCodex
-                                || activeCodexManagedLoginFlow != nil
-                                || codexSessionFence.isLogoutInProgress
-                        )
-                        .buttonStyle(CustomButtonStyle())
-
                         Button(action: { startCodexManagedChatgptLogin() }) {
                             if activeCodexManagedLoginFlow == .browser {
                                 ProgressView()
                                     .scaleEffect(0.6)
                                     .frame(height: 16)
                             } else {
-                                Text(CodexManagedAuthRecoveryClassifier.loginActionTitle)
+                                Text("Sign in with ChatGPT")
                             }
                         }
                         .disabled(
@@ -526,7 +485,7 @@ extension CLIProvidersSettingsView {
                                 || activeCodexManagedLoginFlow == .browser
                                 || (activeCodexManagedLoginFlow == nil && !viewModel.canAttemptCodexManagedLogin)
                         )
-                        .buttonStyle(CustomButtonStyle())
+                        .buttonStyle(.borderedProminent)
 
                         Button(action: { startCodexManagedChatgptDeviceCodeLogin() }) {
                             if activeCodexManagedLoginFlow == .deviceCode {
@@ -563,7 +522,7 @@ extension CLIProvidersSettingsView {
                                 }
                                 .buttonStyle(CustomButtonStyle())
                             }
-                            Text("Open the verification page in a browser, enter the code, and leave this panel open. \(MCPFilesystemIdentity.current.sentenceName) will keep checking this separate Codex sign-in until it completes or expires.")
+                            Text("Leave this panel open until sign-in completes or the code expires.")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -579,7 +538,7 @@ extension CLIProvidersSettingsView {
                             .foregroundColor(.red)
                             .fixedSize(horizontal: false, vertical: true)
                         if viewModel.isCodexExecutableUnavailable {
-                            Text("Choose another custom executable under Advanced or restore the included runtime, then relaunch RepoPrompt. After relaunch, click Connect to check again.")
+                            Text("Choose another executable under Advanced or restore the included runtime, then relaunch the app and sign in.")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -589,12 +548,31 @@ extension CLIProvidersSettingsView {
                             .font(.caption)
                             .foregroundColor(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
-                    } else {
-                        Text(CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
                     }
+
+                    ProviderTestButton(provider: "Codex", isLoading: isLoadingCodex, action: testCodexConnection)
+                        .disabled(activeCodexManagedLoginFlow != nil || codexSessionFence.isLogoutInProgress)
+                        .buttonStyle(CustomButtonStyle())
                 }
+
+                CodexAllowanceView()
+                Divider()
+                VStack(alignment: .leading, spacing: 4) {
+                    Picker("Context window", selection: Binding(
+                        get: { CodexContextWindowPreferences.selection(raw: codexContextWindowSelectionRaw) },
+                        set: { CodexContextWindowPreferences.setSelection($0) }
+                    )) {
+                        ForEach(CodexContextWindowPreferences.Selection.allCases, id: \.self) { selection in
+                            Text(selection.label).tag(selection)
+                        }
+                    }
+                    Text("Larger windows use more of your plan per turn. Chats following Global Default change on the next turn.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Divider()
+                codexRuntimeSelectionControl
             }
         }
     }
@@ -604,10 +582,11 @@ extension CLIProvidersSettingsView {
     var openCodeCard: some View {
         providerCard(
             title: "OpenCode CLI",
-            subtitle: "Uses OpenCode's ACP runtime for Agent Mode; headless OpenCode runs use a managed no-native-tools mode.",
+            subtitle: "Use OpenCode for Agent Mode. Headless runs disable native tools.",
             infoURL: "https://opencode.ai/",
             isConnected: viewModel.directConnectedCLIProviders.contains(.openCode),
-            isExpanded: $isOpenCodeExpanded
+            disconnectedLabel: viewModel.isOn(.openCode) ? "Not connected" : "Off",
+            card: .openCode
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 if viewModel.directConnectedCLIProviders.contains(.openCode) {
@@ -618,7 +597,7 @@ extension CLIProvidersSettingsView {
                                     .scaleEffect(0.6)
                                     .frame(height: 16)
                             } else {
-                                Label("Test Connection", systemImage: "antenna.radiowaves.left.and.right")
+                                Label("Check Connection", systemImage: "antenna.radiowaves.left.and.right")
                             }
                         }
                         .disabled(isLoadingOpenCode)
@@ -647,7 +626,7 @@ extension CLIProvidersSettingsView {
                                     .scaleEffect(0.6)
                                     .frame(height: 16)
                             } else {
-                                Label("Connect", systemImage: "link")
+                                Label(viewModel.isOn(.openCode) ? "Check Connection" : "Enable & Fetch Models", systemImage: "link")
                             }
                         }
                         .disabled(isLoadingOpenCode)
@@ -694,7 +673,7 @@ extension CLIProvidersSettingsView {
             infoURL: "https://antigravity.google/docs/cli/acp",
             isConnected: viewModel.antigravitySetupStatus == .connected,
             disconnectedLabel: viewModel.antigravitySetupStatus.rawValue,
-            isExpanded: $isAntigravityExpanded
+            card: .antigravity
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 10) {
@@ -707,7 +686,7 @@ extension CLIProvidersSettingsView {
                                     await viewModel.refreshDirectCLIProviderConnectionState(afterProviderChange: true)
                                     await MainActor.run {
                                         isLoadingAntigravity = false
-                                        alertMessage = "Antigravity runtime installed. It will be authenticated when you start the first session."
+                                        alertMessage = "Antigravity installed. Sign in with Google when you start your first session."
                                         showAlert = true
                                     }
                                 } catch {
@@ -732,8 +711,11 @@ extension CLIProvidersSettingsView {
                     Button {
                         Task { await viewModel.testAntigravityConnection() }
                     } label: {
-                        if viewModel.isTestingAntigravity { ProgressView().scaleEffect(0.6).frame(height: 16) }
-                        else { Label("Test Connection", systemImage: "antenna.radiowaves.left.and.right") }
+                        if viewModel.isTestingAntigravity {
+                            ProgressView().scaleEffect(0.6).frame(height: 16)
+                        } else {
+                            Label("Check Connection", systemImage: "antenna.radiowaves.left.and.right")
+                        }
                     }
                     .disabled(viewModel.isTestingAntigravity || viewModel.antigravitySetupStatus == .notInstalled)
                     .buttonStyle(CustomButtonStyle())
@@ -749,7 +731,7 @@ extension CLIProvidersSettingsView {
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else if viewModel.antigravitySetupStatus == .installed {
-                    Text("Use Test Connection or start an Agent Mode session to complete Google sign-in if needed.")
+                    Text("Check Connection may open Google sign-in. You can also sign in from Agent Mode.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else {
@@ -779,15 +761,17 @@ extension CLIProvidersSettingsView {
         let isInstalled = viewModel.directConnectedCLIProviders.contains(.devin)
         return providerCard(
             title: "Devin CLI",
-            subtitle: "Uses the installed `devin acp` runtime for interactive Agent Mode and Oracle.",
+            subtitle: "Use `devin acp` for interactive Agent Mode and Oracle.",
             infoURL: "https://docs.devin.ai/cli/acp/zed",
             isConnected: isInstalled,
-            isExpanded: $isDevinExpanded
+            connectedLabel: "Installed",
+            disconnectedLabel: viewModel.isOn(.devin) ? "CLI not found" : "Off",
+            card: .devin
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 Text(
                     isInstalled
-                        ? "Devin owns authentication and internal tools; RepoPrompt controls interactive launch permissions."
+                        ? "Installation detected. Sign in through Devin. Devin manages its tools; the app controls launch permissions."
                         : "Install and authenticate Devin, then ensure `devin acp` is available."
                 )
                 .font(.caption)
@@ -817,7 +801,7 @@ extension CLIProvidersSettingsView {
 
                     directProviderPermissionsSummaryRow(for: .devin)
                 } else {
-                    Button("Connect") {
+                    Button(viewModel.isOn(.devin) ? "Check Installation" : "Enable & Check Installation") {
                         isLoadingDevin = true
                         Task {
                             defer { isLoadingDevin = false }
@@ -832,7 +816,7 @@ extension CLIProvidersSettingsView {
                     .disabled(isLoadingDevin)
                 }
                 if viewModel.isOn(.devin) {
-                    Button(isInstalled ? "Disconnect" : "Turn Off") { viewModel.turnOffCLI(.devin) }
+                    Button("Turn Off") { viewModel.turnOffCLI(.devin) }
                 }
             }
         }
@@ -843,13 +827,14 @@ extension CLIProvidersSettingsView {
     var grokBuildCard: some View {
         providerCard(
             title: "Grok Build",
-            subtitle: "Uses xAI's Grok Build ACP runtime (`grok agent stdio`) for Agent Mode and headless tasks. RepoPrompt MCP tools are added through the ACP session.",
+            subtitle: "Use Grok Build (`grok agent stdio`) for Agent Mode and headless tasks with MCP tools.",
             infoURL: "https://docs.x.ai/build/overview",
             isConnected: viewModel.directConnectedCLIProviders.contains(.grokBuild),
-            isExpanded: $isGrokBuildExpanded
+            disconnectedLabel: viewModel.isOn(.grokBuild) ? "Not connected" : "Off",
+            card: .grokBuild
         ) {
             VStack(alignment: .leading, spacing: 12) {
-                Text("A Grok (xAI) API key saved under Settings → API Providers is also passed to Grok Build for Agent Mode, Context Builder, Oracle and Chat, and model discovery (including Connect), even when you're signed in with `grok login`. Grok chooses which credential each request uses; requests to the xAI API that use the key are billed to the xAI API account.")
+                Text("A Grok (xAI) API key saved under Providers → API keys is also passed to Grok Build for Agent Mode, Context Builder, Oracle and Chat, and model discovery (including setup), even when you're signed in with `grok login`. Grok chooses which credential each request uses; requests to the xAI API that use the key are billed to the xAI API account.")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -862,7 +847,7 @@ extension CLIProvidersSettingsView {
                                     .scaleEffect(0.6)
                                     .frame(height: 16)
                             } else {
-                                Label("Test Connection", systemImage: "antenna.radiowaves.left.and.right")
+                                Label("Check Connection", systemImage: "antenna.radiowaves.left.and.right")
                             }
                         }
                         .disabled(isLoadingGrokBuild)
@@ -891,7 +876,7 @@ extension CLIProvidersSettingsView {
                                     .scaleEffect(0.6)
                                     .frame(height: 16)
                             } else {
-                                Label("Connect", systemImage: "link")
+                                Label(viewModel.isOn(.grokBuild) ? "Check Connection" : "Enable & Fetch Models", systemImage: "link")
                             }
                         }
                         .disabled(isLoadingGrokBuild)
@@ -903,7 +888,7 @@ extension CLIProvidersSettingsView {
                                 .foregroundColor(.red)
                                 .fixedSize(horizontal: false, vertical: true)
                         } else {
-                            Text("Install with `npm i -g @xai-official/grok` or the xAI installer. Authenticate with `grok login` or a Grok API key (stored under API Providers).")
+                            Text("Install with `npm i -g @xai-official/grok` or the xAI installer. Authenticate with `grok login` or a Grok API key (Providers → API keys).")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -930,10 +915,11 @@ extension CLIProvidersSettingsView {
     var cursorCard: some View {
         providerCard(
             title: "Cursor CLI",
-            subtitle: "Uses Cursor's ACP runtime for Agent Mode, headless tasks, and chat. RepoPrompt MCP tools are added only for agent/headless runs.",
+            subtitle: "Use Cursor for Agent Mode, headless tasks and chat. Only agent and headless runs get MCP tools.",
             infoURL: "https://cursor.com/cli",
             isConnected: viewModel.directConnectedCLIProviders.contains(.cursor),
-            isExpanded: $isCursorExpanded
+            disconnectedLabel: viewModel.isOn(.cursor) ? "Not connected" : "Off",
+            card: .cursor
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 if viewModel.directConnectedCLIProviders.contains(.cursor) {
@@ -944,7 +930,7 @@ extension CLIProvidersSettingsView {
                                     .scaleEffect(0.6)
                                     .frame(height: 16)
                             } else {
-                                Label("Test Connection", systemImage: "antenna.radiowaves.left.and.right")
+                                Label("Check Connection", systemImage: "antenna.radiowaves.left.and.right")
                             }
                         }
                         .disabled(isLoadingCursor || viewModel.isDiscoveringCursorModels)
@@ -993,7 +979,7 @@ extension CLIProvidersSettingsView {
                                     .scaleEffect(0.6)
                                     .frame(height: 16)
                             } else {
-                                Label("Connect", systemImage: "link")
+                                Label(viewModel.isOn(.cursor) ? "Check Connection" : "Enable & Fetch Models", systemImage: "link")
                             }
                         }
                         .disabled(isLoadingCursor || viewModel.isDiscoveringCursorModels)

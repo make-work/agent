@@ -20,7 +20,7 @@ struct OpenRouterSettingsView: View {
         }
         .alert(isPresented: $showAlert) {
             Alert(
-                title: Text("OpenRouter Settings"),
+                title: Text("OpenRouter"),
                 message: Text(alertMessage),
                 dismissButton: .default(Text("OK"))
             )
@@ -90,14 +90,14 @@ extension OpenRouterSettingsView {
     private var headerSection: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text("OpenRouter Configuration")
+                Text("OpenRouter Models")
                     .font(.headline)
                 if viewModel.isOpenRouterKeyValid {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundColor(.green)
                 }
             }
-            Text("Use your OpenRouter key to fetch a list of available models.\nPick or remove which ones you want to appear in your final list.")
+            Text("Fetch the catalog and choose which models to show. Fetching the list doesn’t test a model.")
                 .font(.caption)
                 .foregroundColor(.secondary)
         }
@@ -111,7 +111,7 @@ extension OpenRouterSettingsView {
 
             HStack(spacing: 10) {
                 Button(action: validateAndFetchOpenRouterKey) {
-                    Text(viewModel.isOpenRouterKeyValid ? "Change Key & Refresh" : "Validate & Fetch")
+                    Text("Save Key & Fetch Models")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(CustomButtonStyle())
@@ -311,6 +311,7 @@ extension OpenRouterSettingsView {
                 }
             }
             .buttonStyle(PlainButtonStyle())
+            .accessibilityLabel(viewModel.customOpenRouterModels.contains(model) ? "Remove \(model)" : "Add \(model)")
             Text("\(model)")
             Spacer()
         }
@@ -347,7 +348,7 @@ extension OpenRouterSettingsView {
             do {
                 let isValid = try await viewModel.validateOpenRouterKey()
                 if isValid {
-                    alertMessage = "OpenRouter key validated. Models updated."
+                    alertMessage = "OpenRouter key saved. Models updated."
                 } else {
                     alertMessage = viewModel.lastErrorMessage ?? "Invalid or unreachable key"
                 }

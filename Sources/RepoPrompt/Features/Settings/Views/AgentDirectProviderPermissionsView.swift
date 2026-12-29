@@ -53,7 +53,7 @@ struct AgentDirectProviderPermissionsView: View {
                     Image(systemName: "info.circle")
                         .font(.title3)
                         .foregroundColor(.secondary)
-                    Text("No CLI providers connected. Connect one in CLI Providers to configure its permissions here.")
+                    Text("Connect an agent provider to manage its permissions.")
                         .font(.body)
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -92,7 +92,7 @@ struct AgentDirectProviderPermissionsView: View {
                 Button {
                     onNavigate?(.cliProviders)
                 } label: {
-                    Label("Open CLI Providers", systemImage: "terminal")
+                    Label("Open Providers", systemImage: "terminal")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)

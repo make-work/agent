@@ -33,14 +33,14 @@ final class OptionalFeatureTests: XCTestCase {
         XCTAssertNil(snapshot.refusal(for: .cursor))
         XCTAssertEqual(
             snapshot.refusal(for: .history),
-            "Session history is turned off. Turn it on in Settings → Experimental."
+            "Session history is turned off. Turn it on in Settings → Chats."
         )
 
         let destinations: [OptionalFeature: String] = [
-            .openCode: "CLI Providers", .cursor: "CLI Providers", .devin: "CLI Providers", .grokBuild: "CLI Providers",
-            .compatibleBackends: "CLI Providers → Claude Code–Compatible Backends",
-            .openRouter: "OpenRouter", .customEndpoint: "Custom API", .azure: "API Providers",
-            .otherHTTP: "API Providers → Other API providers"
+            .openCode: "Providers → Agent CLIs", .cursor: "Providers → Agent CLIs", .devin: "Providers → Agent CLIs", .grokBuild: "Providers → Agent CLIs",
+            .compatibleBackends: "Providers → Agent CLIs → Claude Code–Compatible Backends",
+            .openRouter: "Providers → OpenRouter", .customEndpoint: "Providers → Custom API", .azure: "Providers → API keys",
+            .otherHTTP: "Providers → API keys → Other API providers"
         ]
         XCTAssertEqual(Set(destinations.keys), Set(OptionalFeature.allCases.filter(\.isProvider)))
         for (feature, page) in destinations {

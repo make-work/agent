@@ -775,7 +775,6 @@ struct AgentWorkspaceRootsSectionView: View {
 
             Spacer()
 
-            // Settings gear — opens Agent Mode Overview for everything else
             Button(action: {
                 NotificationCenter.default.post(
                     name: .showAgentModeSettingsTab,
@@ -787,7 +786,8 @@ struct AgentWorkspaceRootsSectionView: View {
                     .font(.system(size: gearIconSize))
             }
             .buttonStyle(CustomButtonStyle(verticalPadding: 0, horizontalPadding: 6, height: 24))
-            .hoverTooltip("Agent Mode Settings", .top)
+            .accessibilityLabel("Open Setup Wizard")
+            .hoverTooltip("Setup Wizard", .top)
         }
     }
 }

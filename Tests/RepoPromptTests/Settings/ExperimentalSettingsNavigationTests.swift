@@ -7,16 +7,57 @@ import XCTest
 
 @MainActor
 final class ExperimentalSettingsNavigationTests: XCTestCase {
-    func testExperimentalIsInGeneralAndSearchableByButtonName() {
-        XCTAssertEqual(SettingsTab.experimental.title, "Experimental")
-        XCTAssertEqual(SettingsTab.experimental.section, .general)
-        XCTAssertTrue(SettingsTab.experimental.searchTags.contains("interview"))
-        XCTAssertTrue(SettingsTab.experimental.searchTags.contains("computer use"))
+    func testSidebarOrderAndLabels() {
+        let sections = SettingsView.sidebarSectionOrder
+        XCTAssertEqual(sections.map(\.rawValue), ["Setup", "Agents", "Content", "App"])
+        XCTAssertEqual(sections.map { $0.tabs.map(\.title) }, [
+            ["Setup Wizard", "Providers", "Default Models", "Permissions", "minibrain Map", "MCP Server", "Remote Access"],
+            ["Chats", "Workflows", "Context Builder", "Auto-wake", "My Presence"],
+            ["Workspaces", "Files & Folders", "Prompts"],
+            ["Appearance", "Notifications", "Keyboard Shortcuts", "Updates"]
+        ])
+    }
+
+    func testOldPagesFindTheControlsAtTheirNewHomes() {
+        XCTAssertEqual(SettingsView.searchResults(for: " Overview "), [.setupWizard])
+        XCTAssertEqual(Set(SettingsView.searchResults(for: "Advanced")), [.packaging, .workspaceLinks, .filesAndFolders, .chats, .keyboardShortcuts])
+        XCTAssertEqual(Set(SettingsView.searchResults(for: "Experimental")), [.appearance, .chats, .contextBuilder, .operatorPresence, .remote, .agentsMap])
+        let cases: [(String, SettingsTab)] = [
+            ("Interview", .appearance), ("computer use", .appearance), ("handoff", .chats), ("idle threshold", .chats),
+            ("default subagent wait", .chats), ("MCP-created chats", .chats), ("provider conversation cleanup", .chats),
+            ("environment variables", .environment), ("project hooks", .projectHooks), ("url opener", .workspaceLinks),
+            (".repo_ignore", .filesAndFolders), ("path display", .packaging), ("saved prompts", .packaging),
+            ("model config", .modelOverrides), ("copy prompt order", .promptOrder), ("quota", .cliProviders)
+        ]
+        for (query, page) in cases {
+            XCTAssertTrue(SettingsView.searchResults(for: query).contains(page), query)
+        }
+        XCTAssertEqual(SettingsView.searchResults(for: "Chat Presets"), [.chatPresets])
+        XCTAssertEqual(SettingsView.searchResults(for: "Copy Presets"), [.copyPresets])
+        XCTAssertTrue(SettingsView.searchResults(for: "  ").isEmpty)
+    }
+
+    func testExplicitRequestWinsOverRememberedDetailAndLegacyAliasesRemainAddressable() throws {
+        let suite = "SettingsNavigation.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = SettingsWindowModel(preferences: defaults)
+        XCTAssertEqual(first.selectedTab, .setupWizard)
+        first.selectedTab = .openRouter
+        XCTAssertEqual(SettingsWindowModel(preferences: defaults).selectedTab, .openRouter)
+        let requested = SettingsWindowModel(selectedTab: .chatPresets, preferences: defaults)
+        XCTAssertEqual(requested.selectedTab, .chatPresets)
+        XCTAssertEqual(requested.selectedTab.sidebarTab, .workflowPresets)
+        requested.selectedTab = .experimental
+        XCTAssertEqual(SettingsWindowModel(preferences: defaults).selectedTab, .chatPresets)
+        defaults.set("future-page", forKey: "settings.lastPage")
+        XCTAssertEqual(SettingsWindowModel(preferences: defaults).selectedTab, .setupWizard)
+        XCTAssertEqual(defaults.string(forKey: "settings.lastPage"), "future-page")
     }
 
     func testOperatorPresenceIsItsOwnAgentModePage() {
-        XCTAssertEqual(SettingsTab.operatorPresence.title, "Operator Presence")
-        XCTAssertEqual(SettingsTab.operatorPresence.section, .agentMode)
+        XCTAssertEqual(SettingsTab.operatorPresence.title, "My Presence")
+        XCTAssertEqual(SettingsTab.operatorPresence.section, .agents)
         for term in ["operator presence", "here", "away", "inactivity", "i'm here", "i'm away"] {
             XCTAssertEqual(SettingsTab.allCases.filter { $0.searchTags.contains(term) }, [.operatorPresence], term)
         }
@@ -25,10 +66,8 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
         }
     }
 
-    func testAgentsMapFollowsOperatorPresenceAndIsSearchable() throws {
-        let pages = SettingsView.tabs(in: .agentMode)
-        let presence = try XCTUnwrap(pages.firstIndex(of: .operatorPresence))
-        XCTAssertEqual(pages.dropFirst(presence + 1).first, .agentsMap)
+    func testAgentsMapIsSearchableInSetup() {
+        XCTAssertTrue(SettingsView.tabs(in: .setup).contains(.agentsMap))
         XCTAssertEqual(SettingsTab.agentsMap.title, "minibrain Map")
         XCTAssertEqual(OptionalFeature.agentsMapLiveState.name, "minibrain Map live updates")
         XCTAssertEqual(AgentsMapConfirmation.title, "Connect minibrain Map?")
@@ -42,9 +81,9 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
     }
 
     func testAutomaticWakesIsItsOwnAgentModePage() {
-        XCTAssertEqual(SettingsTab.automaticWakes.title, "Automatic Wakes")
-        XCTAssertEqual(SettingsTab.automaticWakes.section, .agentMode)
-        XCTAssertTrue(SettingsView.tabs(in: .agentMode).contains(.automaticWakes))
+        XCTAssertEqual(SettingsTab.automaticWakes.title, "Auto-wake")
+        XCTAssertEqual(SettingsTab.automaticWakes.section, .agents)
+        XCTAssertTrue(SettingsView.tabs(in: .agents).contains(.automaticWakes))
         for term in ["automatic wakes", "wake settings", "auto-wake", "keep-alive", "pause all automatic wakes", "automatic turns per linked pair", "turn limit"] {
             XCTAssertEqual(SettingsTab.allCases.filter { $0.searchTags.contains(term) }, [.automaticWakes], term)
         }
@@ -66,7 +105,13 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
         }
         let listed = SettingsView.sidebarSectionOrder.flatMap(SettingsView.tabs(in:))
         XCTAssertEqual(listed.count, Set(listed).count)
-        XCTAssertEqual(Set(SettingsTab.allCases).subtracting(listed), [.copyPresets, .chatPresets])
+        let routed = listed.flatMap(\.pages)
+        XCTAssertEqual(routed.count, Set(routed).count)
+        XCTAssertEqual(Set(SettingsTab.allCases).subtracting(routed), [.advanced, .experimental, .agentMode, .copyPresets, .chatPresets])
+        for page in routed {
+            XCTAssertTrue(listed.contains(page.sidebarTab), page.rawValue)
+            XCTAssertTrue(page.sidebarTab.pages.contains(page), page.rawValue)
+        }
     }
 
     func testOperatorPresenceOverviewSummaryFollowsStoredPreferences() {
@@ -143,13 +188,18 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
         }
     }
 
-    func testExperimentalShowsOnlyNonProviderFeatures() {
-        XCTAssertEqual(
-            ExperimentalSettingsView.displayedFeatures,
-            [.mobileRemote, .contextBuilder, .spotlight, .operatorPresence, .agentsMapLiveState, .history, .branchSwitcher]
-        )
-        XCTAssertFalse(SettingsTab.experimental.searchTags.contains("providers"))
-        XCTAssertFalse(SettingsView.searchResults(for: "providers").contains(.experimental))
+    func testNonProviderSwitchesAreSearchableWhereTheyAreEdited() {
+        let destinations: [OptionalFeature: SettingsTab] = [
+            .mobileRemote: .remote, .contextBuilder: .contextBuilder, .spotlight: .chats,
+            .operatorPresence: .operatorPresence, .agentsMapLiveState: .agentsMap,
+            .history: .chats, .branchSwitcher: .appearance
+        ]
+        XCTAssertEqual(Set(destinations.keys), Set(OptionalFeature.allCases.filter { !$0.isProvider }))
+        for (feature, page) in destinations {
+            XCTAssertTrue(SettingsView.searchResults(for: feature.name).contains(page), feature.name)
+            let off = OptionalFeatureSnapshot(stored: [feature: false])
+            XCTAssertTrue(off.refusal(for: feature)?.contains("Settings → \(page.title)") == true)
+        }
     }
 
     func testProviderNamesRouteToOwningSettingsTabs() {
@@ -180,11 +230,16 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
         XCTAssertEqual(SettingsView.searchResults(for: "OpenRouter"), [.openRouter])
     }
 
-    func testOverviewProviderStatusRowsCoverAllBindings() {
-        for (capacity, counts) in [(7, [7]), (4, [4, 3]), (3, [3, 3, 1]), (2, [2, 2, 2, 1]), (1, [1, 1, 1, 1, 1, 1, 1])] {
-            let rows = AgentModeGeneralSettingsView.providerStatusRows(maxPerRow: capacity)
-            XCTAssertEqual(rows.map(\.count), counts)
-            XCTAssertEqual(rows.flatMap(\.self), AgentProviderBindingID.allCases)
+    func testLegacyLinksKeepTheirSubpageAndScope() throws {
+        for (id, owner) in [
+            ("agentMode", SettingsTab.setupWizard), ("apiGeneral", .cliProviders), ("openRouter", .cliProviders),
+            ("customProvider", .cliProviders), ("modelOverrides", .agentModels), ("modelPresets", .agentModels),
+            ("permissions", .mcp), ("mcpTools", .mcp), ("managePresets", .manageWorkspaces),
+            ("promptOrder", .workflowPresets), ("copyPresets", .workflowPresets), ("chatPresets", .workflowPresets)
+        ] {
+            let page = try XCTUnwrap(SettingsTab(rawValue: id))
+            XCTAssertEqual(page.sidebarTab, owner, id)
+            XCTAssertEqual(SettingsWindowModel(selectedTab: page).selectedTab, page, id)
         }
     }
 }

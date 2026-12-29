@@ -1494,7 +1494,7 @@ final class WorkflowAvailabilityTests: XCTestCase {
     }
 
     func testBuiltInWorkflowsNameTheSwitchedOffFeature() {
-        let refusal = "Context Builder is turned off. Turn it on in Settings → Experimental."
+        let refusal = "Context Builder is turned off. Turn it on in Settings → Context Builder."
         let features = OptionalFeatureSnapshot(stored: [.contextBuilder: false])
         for workflow in AgentWorkflow.allCases {
             XCTAssertEqual(AgentWorkflowAvailability.evaluate(

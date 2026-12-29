@@ -8,7 +8,6 @@ struct CustomProviderSettingsView: View {
     @State private var showAlert = false
     @State private var alertMessage = ""
     @State private var searchText = ""
-    /// Shows a spinner while "Validate & Save" is running
     @State private var isValidating = false
 
     private var filteredModels: [String] {
@@ -46,14 +45,30 @@ struct CustomProviderSettingsView: View {
             .padding(.horizontal)
         }
         .alert(isPresented: $showAlert) {
-            Alert(title: Text("Custom Provider"), message: Text(alertMessage), dismissButton: .default(Text("OK")))
+            Alert(title: Text("Custom API"), message: Text(alertMessage), dismissButton: .default(Text("OK")))
+        }
+    }
+
+    private func validateProvider(model: String) {
+        isValidating = true
+        Task {
+            defer { isValidating = false }
+            // A catalog fetch must never become a model test after a field change.
+            guard viewModel.customProviderUserModel.trimmingCharacters(in: .whitespacesAndNewlines) == model else { return }
+            do {
+                guard try await viewModel.validateCustomProvider() else { return }
+                alertMessage = "Custom provider saved."
+            } catch {
+                alertMessage = "Error validating custom provider: \(error.localizedDescription)"
+            }
+            showAlert = true
         }
     }
 
     private var settingsContent: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center) {
-                Text("OpenAI-Compatible Provider Configuration")
+                Text("Custom API")
                     .font(.headline)
                 Spacer()
                 Group {
@@ -68,7 +83,7 @@ struct CustomProviderSettingsView: View {
                 .frame(width: 24, height: 24, alignment: .center) // Fixed width for status icon
             }
 
-            Text("Configure a custom provider with an OpenAI-compatible API. Enter the **Provider URL** (e.g., `https://api.yourprovider.com/v1`).\n\nIf model listing is supported, models will appear after validation. Otherwise, specify a **Preferred Model ID**.").font(.caption)
+            Text("Enter an OpenAI-compatible base URL, for example `https://api.yourprovider.com/v1`.").font(.caption)
 
             TextField("Provider URL", text: $viewModel.customProviderURL)
                 .textFieldStyle(RoundedBorderTextFieldStyle())
@@ -94,7 +109,7 @@ struct CustomProviderSettingsView: View {
 
             TextField("Optional: Preferred Model ID (leave blank to auto-detect)", text: $viewModel.customProviderUserModel)
                 .textFieldStyle(RoundedBorderTextFieldStyle())
-            Text("Enter a model ID to use directly, or leave blank to auto-detect from the provider.").font(.caption).foregroundColor(.secondary)
+            Text("Leave blank to fetch models. If the provider can’t list models, enter an ID to test it directly.").font(.caption).foregroundColor(.secondary)
 
             HStack {
                 Text("Default Output Max Tokens:")
@@ -121,18 +136,14 @@ struct CustomProviderSettingsView: View {
             Text("Set to 0 for model default. Increase if outputs are cut off.").font(.caption).foregroundColor(.secondary)
 
             HStack {
-                Button("Validate & Save") {
-                    isValidating = true
-                    Task {
-                        defer { isValidating = false }
-                        do {
-                            let ok = try await viewModel.validateCustomProvider()
-                            guard ok else { return }
-                            alertMessage = "Custom provider configured successfully"
-                        } catch {
-                            alertMessage = "Error validating custom provider: \(error.localizedDescription)"
+                Group {
+                    let model = viewModel.customProviderUserModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if model.isEmpty {
+                        Button("Fetch Models & Save") { validateProvider(model: "") }
+                    } else {
+                        ProviderTestButton(provider: "custom model \(model)", savesSettings: true) {
+                            validateProvider(model: model)
                         }
-                        showAlert = true
                     }
                 }
                 .disabled(isValidating)
