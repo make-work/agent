@@ -121,24 +121,6 @@ package enum MCPRouteToolSupport: Hashable, Sendable {
                 description += " Use list_workflows to discover workflows available in this session."
             }
         }
-        // Only the independent live-run projection offers this action. Replace repeated
-        // operation lists with the enum; keep outcome choices in the on-demand reply.
-        if name == MCPWindowToolName.agentManage, projection.operations?.contains("suggest_policy") == true,
-           case var .object(op)? = properties["op"], var operations = op["enum"]?.arrayValue {
-            operations.append(.string("suggest_policy"))
-            op["enum"] = .array(operations)
-            op.removeValue(forKey: "description")
-            properties["op"] = .object(op)
-            if case var .object(roles)? = properties["roles_only"] {
-                roles.removeValue(forKey: "description")
-                properties["roles_only"] = .object(roles)
-            }
-            properties["evidence"] = .object(["type": .string("string")])
-            properties["edit"] = .object(["type": .string("string")])
-            schema["properties"] = .object(properties)
-            schema.removeValue(forKey: "description")
-            description = "list_agents: task_labels and model IDs; roles_only: role mapping. list_workflows: available workflows. suggest_policy: propose a workspace model preference for review; omit inputs for choices."
-        }
         return .init(
             name: definition.name, description: description, inputSchema: .object(schema),
             annotations: definition.annotations, isEnabledByDefault: definition.isEnabledByDefault

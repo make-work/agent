@@ -642,18 +642,14 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     ) -> Bool {
         guard acceptsDeferredProfileSaves else { return false }
         updateGlobalAgentModelsProfile(profile, contextBuilderWriteIntent: contextBuilderWriteIntent)
-        enqueueSettingsSnapshot()
-        objectWillChange.send()
-        postAgentModelsSettingsDidChange(scope: .global)
-        return true
-    }
-
-    private func enqueueSettingsSnapshot() {
         let id = UUID()
         pendingProfileSave = (id, isPendingPreservingMigrationRetry)
         persistence.enqueueSave(makeDocument()) { [weak self] blockReason in
             self?.completeProfileSave(id: id, blockReason: blockReason)
         }
+        objectWillChange.send()
+        postAgentModelsSettingsDidChange(scope: .global)
+        return true
     }
 
     private func updateGlobalAgentModelsProfile(
@@ -2076,27 +2072,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         objectWillChange.send()
         scalarPreferences = preferences
         return result
-    }
-
-    // Use the same generation-checked commit boundary for the suggestion inbox.
-    func commitPolicyInbox(deferred: Bool = false, _ change: (inout GlobalScalarPreferences.AgentModeSettings) -> Void) -> Bool {
-        guard persistenceBlockReason == nil, !isPendingPreservingMigrationRetry, acceptsDeferredProfileSaves else { return false }
-        var preferences = scalarPreferences
-        var agent = preferences.agentMode ?? .init()
-        change(&agent)
-        preferences.agentMode = agent
-        if deferred {
-            scalarPreferences = preferences
-            enqueueSettingsSnapshot()
-            objectWillChange.send()
-            return true
-        }
-        var document = makeDocument()
-        document.scalarPreferences = preferences
-        guard persist({ try $0.save(document) }) else { return false }
-        objectWillChange.send()
-        scalarPreferences = preferences
-        return true
     }
 
     // MARK: - Worktree Visual Identity

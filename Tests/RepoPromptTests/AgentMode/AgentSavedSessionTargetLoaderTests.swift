@@ -1684,8 +1684,6 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         defer { switchingOracle.cancel() }
                         try await AsyncTestWait.waitUntil("Oracle admitted on workspace A", timeout: 15) { await oracleTransport.isWaitingForSwitch }
                         let activation = try XCTUnwrap(host.workspaceActivation)
-                        let choices = try await invoke("agent_manage", ["op": .string("suggest_policy")])
-                        XCTAssertTrue(choices.objectValue?["evidence"]?.arrayValue?.contains(.string("patch_tests_passed")) == true)
                         let beforeSwitchRead = await activation.authority.canonicalWorkspaceSnapshot(workspace.id)
                         let beforeSwitch = try XCTUnwrap(beforeSwitchRead)
                         var departingWorkspace = try JSONDecoder().decode(WorkspaceModel.self, from: beforeSwitch.document.documentBytes)
@@ -1709,12 +1707,6 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         XCTAssertEqual(switchedWorkspaceID, otherWorkspace.id)
                         XCTAssertFalse(activation.isPresenterCurrent)
                         XCTAssertTrue(activation.owns(scope: writer.scope, route: host.route))
-                        do {
-                            _ = try await host.executeHostAgentManage(
-                                ["op": .string("suggest_policy")], invocation: .trustedLocal(toolName: "agent_manage", metadata: metadata)
-                            )
-                            XCTFail("A retained writer must not offer policy suggestions after the presenter switches workspace")
-                        } catch MCPFileToolAuthorityFailure.superseded {}
                         await oracleTransport.finishSwitch()
                         let switched = try await switchingOracle.value
                         XCTAssertEqual(switched.objectValue?["context_id"], .string(stash.tab.id.uuidString))

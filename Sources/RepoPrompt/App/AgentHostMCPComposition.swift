@@ -17,9 +17,7 @@ extension AgentSessionRuntimeHost {
         guard let activation = workspaceActivation, activation.owns(scope: scope, route: route),
               let workspaceID = activation.key.owner.workspaceID, activation.workspaceLease?.rootsAreCurrent == true
         else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-        let suggestions = await modelRouterSettingsStore.modelPolicySuggestionsEnabled
-        guard activation.owns(scope: scope, route: route) else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-        try await route.registerHostCapabilities(service: service, workspaceID: { workspaceID }, suggestions: suggestions)
+        try await route.registerHostCapabilities(service: service, workspaceID: workspaceID)
         guard activation.owns(scope: scope, route: route), !Task.isCancelled else {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
@@ -41,8 +39,7 @@ extension MCPHostRouteResources {
         service: MCPService,
         workspaceID: @escaping @Sendable () -> UUID?,
         tabClients: MCPTabClientResources? = nil,
-        runRouting: RunRouting? = nil,
-        suggestions: Bool = false
+        runRouting: RunRouting? = nil
     ) async throws -> MCPDomainToolRegistrationHandle {
         guard identity.kind == .independent,
               await ensureRegistered(workspaceID: workspaceID(), contextID: nil, revision: 0) != nil
@@ -50,7 +47,7 @@ extension MCPHostRouteResources {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
         let routeToolSupport: MCPRouteToolSupport = tabClients == nil
-            ? MCPIndependentHostCapabilities.runSupport(suggestions: suggestions)
+            ? MCPIndependentHostCapabilities.independentRouteToolSupport
             : .unrestricted
         if usesHostCapabilities, let existing = catalogHandle, await hasActiveCatalog() {
             guard hasHostTransport(service) else { throw RegistrationFailure.differentCatalog }
@@ -280,8 +277,6 @@ extension AgentSessionRuntimeHost {
         }
         guard let command = await hostInteractionCommand(invocation.metadata) else { throw MCPFileToolAuthorityFailure.superseded }
         switch operation {
-        case .suggestPolicy:
-            return try await ModelPolicyProposalAction.execute(args, host: self, command: command, invocation: invocation)
         case .listWorkflows:
             guard args["roles_only"] == nil else { throw MCPError.invalidParams("roles_only applies to list_agents.") }
             let disabledTools = await ToolAvailability.disabledTools()
