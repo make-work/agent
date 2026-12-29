@@ -43,17 +43,23 @@ enum MCPIndependentHostCapabilities {
     enum HostAgentManageOperation: String, CaseIterable {
         case listAgents = "list_agents"
         case listWorkflows = "list_workflows"
+        case suggestPolicy = "suggest_policy"
     }
 
     static let hostTools = Set(HostTool.allCases.map(\.rawValue))
     static let fileTools = MCPFileReadResources.contentToolNames.union(MCPFileReadResources.toolNames)
-    static let independentRouteToolSupport = MCPRouteToolSupport.restricted(
-        supportedToolNames: hostTools.union(fileTools).union([MCPWindowToolName.history]),
-        projections: [
-            HostTool.fileActions.rawValue: .init(operations: ["create", "move", "delete"]),
-            HostTool.sessionAdmin.rawValue: .init(operations: MCPDomainSessionAdminToolDefinition.implementedOperations),
-            HostTool.agentManage.rawValue: .init(operations: Set(HostAgentManageOperation.allCases.map(\.rawValue)), allowedParameters: ["op", "roles_only"])
-        ],
-        contextBuilderCapabilities: .init(responseTypes: [.clarify, .plan, .question, .review], supportsExport: true)
-    )
+    static let independentRouteToolSupport = runSupport(suggestions: false)
+
+    static func runSupport(suggestions: Bool) -> MCPRouteToolSupport {
+        let operations = HostAgentManageOperation.allCases.filter { suggestions || $0 != .suggestPolicy }
+        return MCPRouteToolSupport.restricted(
+            supportedToolNames: hostTools.union(fileTools).union([MCPWindowToolName.history]),
+            projections: [
+                HostTool.fileActions.rawValue: .init(operations: ["create", "move", "delete"]),
+                HostTool.sessionAdmin.rawValue: .init(operations: MCPDomainSessionAdminToolDefinition.implementedOperations),
+                HostTool.agentManage.rawValue: .init(operations: Set(operations.map(\.rawValue)), allowedParameters: suggestions ? ["op", "roles_only", "evidence", "edit"] : ["op", "roles_only"])
+            ],
+            contextBuilderCapabilities: .init(responseTypes: [.clarify, .plan, .question, .review], supportsExport: true)
+        )
+    }
 }

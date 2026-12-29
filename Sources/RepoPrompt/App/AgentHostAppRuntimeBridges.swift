@@ -246,6 +246,25 @@ enum W25AppHostMainActorBridge {
         static var discoveryFactories: [ObjectIdentifier: AgentSessionRuntimeHost.DiscoveryProviderFactory] = [:]
     #endif
 
+    /// Recheck the presenter epoch and opt-out after the actor hop, without suspending before enqueue.
+    static func submitModelPolicyProposal(
+        _ request: ModelPolicyProposalAction.Request,
+        workspaceID: UUID,
+        author: UUID,
+        store: GlobalSettingsStore,
+        isCurrent: @Sendable () -> Bool
+    ) throws {
+        try Task.checkCancellation()
+        guard isCurrent() else { throw MCPFileToolAuthorityFailure.superseded }
+        guard store.modelPolicySuggestionsEnabled else {
+            throw MCPError.invalidRequest("Policy suggestions unavailable.")
+        }
+        guard case let .proposal(evidence, edit) = request else { return }
+        guard store.proposePolicy(workspaceID: workspaceID, author: author, evidence: evidence, edit: edit) else {
+            throw MCPError.invalidRequest("Policy suggestion not queued.")
+        }
+    }
+
     static func restrictMCPAgentDiscoveryToRoleLabels(
         store: GlobalSettingsStore,
         workspaceID: UUID

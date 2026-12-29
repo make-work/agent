@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptCodexProvider
@@ -112,6 +113,58 @@ private final class ManagedLogoutParticipant: CodexManagedSessionShutdownPartici
 
     func stopCodexSessionsForManagedLogout() async {
         stopCount += 1
+    }
+}
+
+@MainActor
+final class CodexAllowanceStoreTests: XCTestCase {
+    private final class Client: CodexManagedAuthRPCClient {
+        let requests = OSAllocatedUnfairLock(initialState: 0)
+        func updateDefaultRequestTimeout(_: TimeInterval?) async {}
+        func startIfNeeded() async throws {}
+        func stop() async {}
+        func subscribeNotifications() async -> AsyncStream<CodexAppServerClient.Notification> {
+            AsyncStream { $0.finish() }
+        }
+
+        func request(method: String, params _: [String: Any]?, timeout _: TimeInterval?) async throws -> [String: Any] {
+            requests.withLock { $0 += 1 }
+            switch method {
+            case "account/read":
+                return ["account": ["type": "chatgpt", "email": "private@example.invalid", "accountId": "fixture"]]
+            case "account/rateLimits/read":
+                let reset = Int(Date().timeIntervalSince1970) + 3600
+                return ["accountId": "fixture", "rateLimits": ["primary": ["usedPercent": 40, "windowDurationMins": 300, "resetsAt": reset]]]
+            default: throw URLError(.badServerResponse)
+            }
+        }
+    }
+
+    func testNoChooserReadsAndDisconnectOrLogoutWithoutNotification() async {
+        let client = Client()
+        let service = CodexManagedAuthRecoveryService(clientFactory: { client })
+        let fence = CodexManagedSessionFence()
+        var connected = true
+        var checks = 0
+        let store = CodexAllowanceStore(service: service, fence: fence, checkConnection: {
+            checks += 1
+            return true
+        }, connected: { connected })
+        XCTAssertNil(store.chooserAllowance())
+        await store.check()
+        let initialChecks = checks
+        for _ in 0 ..< 1000 {
+            XCTAssertEqual(store.chooserAllowance(), "5h 60% remaining")
+        }
+        XCTAssertEqual(checks, initialChecks)
+        XCTAssertEqual(client.requests.withLock { $0 }, 3)
+        connected = false
+        XCTAssertNil(store.chooserAllowance())
+        connected = true
+        await store.check()
+        let token = fence.beginLogout()
+        fence.finishLogout(token: token, succeeded: false)
+        XCTAssertNil(store.chooserAllowance())
     }
 }
 

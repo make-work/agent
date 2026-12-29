@@ -133,7 +133,11 @@ public class APISettingsViewModel: ObservableObject {
 
     /// Codex CLI
     @Published var isCodexConnected: Bool = UserDefaults.standard.bool(forKey: "CodexCLIConnected") {
-        didSet { if oldValue != isCodexConnected { connectionFlagChanged() } }
+        didSet {
+            guard oldValue != isCodexConnected else { return }
+            if !isCodexConnected { CodexManagedAuthRecoveryService.shared.allowanceEpoch.invalidate() }
+            connectionFlagChanged()
+        }
     }
 
     @Published var codexError: String? = nil

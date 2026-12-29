@@ -489,6 +489,9 @@ extension CodexNativeSessionController {
     }
 
     func handleNotification(_ notification: CodexAppServerClient.Notification) async {
+        if notification.method == "account/updated" || notification.method == "account/rateLimits/updated" {
+            CodexManagedAuthRecoveryService.shared.allowanceEpoch.invalidate()
+        }
         guard let threadID else { return }
         let params = decodeParams(notification.params)
         #if DEBUG

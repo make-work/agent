@@ -1142,6 +1142,8 @@ package struct GlobalScalarPreferences: Codable, Equatable {
         package var automaticWakesPaused: Bool?
         package var automaticLinkTurnLimit: Int?
         package var allowsSelfWakeConfiguration: Bool?
+        package var modelPolicySuggestionsEnabled: Bool?
+        package var modelPolicyInboxes: [String: ModelPolicyInbox]?
         package var claudeWakeCompactionThresholdPercent: Int?
         package var subagentDefaultWaitSeconds: Int?
         /// App-global UI preference; skips only the confirmation dialog, never authority.

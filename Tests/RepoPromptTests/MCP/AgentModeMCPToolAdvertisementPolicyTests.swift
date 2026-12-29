@@ -10,6 +10,70 @@ import RepoPromptShared
 import RepoPromptVCS
 import XCTest
 
+@MainActor
+final class ModelPolicyProposalActionTests: XCTestCase {
+    func testOnlyOptedInRunProjectionOffersAction() throws {
+        let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "agent_manage"))
+        for enabled in [false, true] {
+            let support = MCPIndependentHostCapabilities.runSupport(suggestions: enabled)
+            let schema = support.project(definition).inputSchema
+            let fields = try XCTUnwrap(schema.objectValue?["properties"]?.objectValue)
+            let ops = try XCTUnwrap(fields["op"]?.objectValue?["enum"]?.arrayValue)
+            XCTAssertEqual(ops.contains(.string("suggest_policy")), enabled)
+            XCTAssertEqual(fields["evidence"] != nil, enabled)
+            XCTAssertEqual(fields["edit"] != nil, enabled)
+            XCTAssertNil(fields["workspace_id"])
+            XCTAssertNil(fields["author"])
+        }
+    }
+
+    func testNoSpoofedAuthorWorkspaceOrFreeTextAndStaleRouteOptOut() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("globalSettings.json")
+        try GlobalSettingsFileStore(fileURL: url).save(GlobalSettingsDocument())
+        let owner = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: url))
+        let workspace = UUID(), author = UUID()
+        let valid: [String: Value] = ["op": .string("suggest_policy"), "evidence": .string("patch_tests_passed"), "edit": .string("engineer")]
+        func send(_ args: [String: Value], current: Bool = true) async throws -> Value {
+            try await ModelPolicyProposalAction.submit(args, workspaceID: workspace, author: author, settings: owner) { current }
+        }
+        do {
+            _ = try await send(valid, current: false)
+            XCTFail("A superseded presenter must not queue proposals")
+        } catch MCPFileToolAuthorityFailure.superseded {}
+        for key in ["author", "workspace_id", "session_id", "roles_only"] {
+            var spoof = valid
+            spoof[key] = .string(UUID().uuidString)
+            do {
+                _ = try await send(spoof)
+                XCTFail("Unexpected proposal parameter accepted: \(key)")
+            } catch MCPError.invalidParams {}
+        }
+        let secret = "secret-placeholder@example.invalid"
+        for key in ["edit", "evidence"] {
+            var unsafe = valid
+            unsafe[key] = .string(secret)
+            let choices = try await send(unsafe)
+            XCTAssertNotNil(choices.objectValue?["evidence"]?.arrayValue)
+            XCTAssertFalse(String(describing: choices).contains(secret))
+        }
+        XCTAssertTrue(owner.policyInbox(workspace).pending.isEmpty)
+        _ = try await send(valid)
+        await owner.settleDeferredProfileSavesForTermination()
+        XCTAssertEqual(owner.policyInbox(workspace).pending.map(\.author), [author])
+        XCTAssertFalse(try String(contentsOf: url, encoding: .utf8).contains(secret))
+        XCTAssertTrue(owner.setModelPolicySuggestionsEnabled(false))
+        for args in [valid, ["op": .string("suggest_policy")]] {
+            do {
+                _ = try await send(args)
+                XCTFail("Opt-out must block both proposals and choices on an existing route")
+            } catch MCPError.invalidRequest {}
+        }
+    }
+}
+
 final class AgentModeMCPToolAdvertisementPolicyTests: XCTestCase {
     func testDelegationAdvertisementRequiresTopLevelNonExploreControl() {
         let roleCases: [(AgentModelCatalog.TaskLabelKind, String)] = [
