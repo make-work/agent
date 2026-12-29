@@ -148,7 +148,7 @@ import XCTest
                     windows.unregisterWindowState(owner)
                 }
                 var reveals: [UUID] = []
-                func open(_ source: WindowState, focusSucceeds: Bool = true) async throws -> UUID {
+                @MainActor func open(_ source: WindowState, focusSucceeds: Bool = true) async throws -> UUID {
                     let host = SetupHost(state: source)
                     host.pick = { root }
                     host.reveal = { window, id in
