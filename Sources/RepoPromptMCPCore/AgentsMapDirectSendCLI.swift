@@ -61,6 +61,7 @@ package enum AgentsMapDirectSendCLI {
         case connect
         case lookup
         case pending
+        case controls
         case receipt
     }
 
@@ -70,7 +71,10 @@ package enum AgentsMapDirectSendCLI {
             case resolve
             case revoke
             case pending
-            case receiptShaped
+            case presence
+            case controls(AgentsMapDirectSend.Target)
+            case setControl(AgentsMapDirectSend.Target)
+            case receiptShaped(connectedReceipt: Bool = false)
         }
 
         let id: UUID?
@@ -81,9 +85,10 @@ package enum AgentsMapDirectSendCLI {
         var replyShape: ReplyShape {
             switch kind {
             case .connect: .connect
-            case .resolve, .revoke: .lookup
+            case .resolve, .revoke, .presence: .lookup
             case .pending: .pending
-            case .receiptShaped: .receipt
+            case .controls: .controls
+            case .setControl, .receiptShaped: .receipt
             }
         }
 
@@ -95,10 +100,20 @@ package enum AgentsMapDirectSendCLI {
                 status != .revoked
             case let (.revoke, .resolve(status, _, _)):
                 status != .ready
+            case (.presence, .presence), (.presence, .resolve(.error, nil, _?)):
+                true
             case (.pending, .pending):
                 true
-            case let (.receiptShaped, .receipt(replyID, _, _, _, _, _, _, _)):
-                replyID == id
+            case let (.controls(expected), .controls(.controls, target, _?, nil)):
+                target == expected
+            case let (.controls, .controls(status, nil, nil, _?)):
+                [AgentsMapDirectSend.Status.error, .busy, .closedOrMissing, .needsApproval].contains(status)
+            case let (.setControl(expected), .receipt(replyID, .accepted, true, false, false, nil, target, nil)):
+                replyID == id && target == expected
+            case let (.setControl, .receipt(replyID, status, false, false, false, nil, nil, _?)):
+                replyID == id && [AgentsMapDirectSend.Status.error, .busy, .closedOrMissing, .needsApproval].contains(status)
+            case let (.receiptShaped(connectedReceipt), .receipt(replyID, status, _, _, _, _, _, _)):
+                replyID == id && (status != .accepted || connectedReceipt)
             default:
                 false
             }
@@ -121,8 +136,8 @@ package enum AgentsMapDirectSendCLI {
                 let decoded = try AgentsMapDirectSend.Document.decodeDocument(document)
                 outbound = .agentsMap(decoded)
                 switch decoded {
-                case let .request(request, _):
-                    shape = operationShape(for: request)
+                case let .request(request, token):
+                    shape = operationShape(for: request, connected: token != nil)
                 case let .connect(id):
                     shape = OperationShape(id: id, kind: .connect, unknownBeforeSend: false, unknownOnUncertainOutcome: true)
                 case .revoke:
@@ -146,10 +161,12 @@ package enum AgentsMapDirectSendCLI {
             else { return failure(code) }
             let id = (object["request_id"] as? String).flatMap(UUID.init(uuidString:))
             let op = object["op"] as? String
-            let replyShape: ReplyShape = if op == "resolve" || (!externalClient && op == "revoke") {
+            let replyShape: ReplyShape = if op == "resolve" || (!externalClient && (op == "revoke" || op == "presence")) {
                 .lookup
             } else if !externalClient, op == "connect" {
                 .connect
+            } else if !externalClient, op == "controls" {
+                .controls
             } else if !externalClient, op == "pending" {
                 .pending
             } else {
@@ -224,17 +241,23 @@ package enum AgentsMapDirectSendCLI {
         }
     }
 
-    private static func operationShape(for request: AgentsMapDirectSend.Request) -> OperationShape {
+    private static func operationShape(for request: AgentsMapDirectSend.Request, connected: Bool = false) -> OperationShape {
         switch request {
+        case .presence:
+            OperationShape(id: nil, kind: .presence, unknownBeforeSend: false, unknownOnUncertainOutcome: false)
+        case let .controls(target):
+            OperationShape(id: nil, kind: .controls(target), unknownBeforeSend: false, unknownOnUncertainOutcome: false)
+        case let .setControl(id, target, _, _):
+            OperationShape(id: id, kind: .setControl(target), unknownBeforeSend: false, unknownOnUncertainOutcome: true)
         case .resolve:
             OperationShape(id: nil, kind: .resolve, unknownBeforeSend: false, unknownOnUncertainOutcome: false)
         case .pending:
             OperationShape(id: nil, kind: .pending, unknownBeforeSend: false, unknownOnUncertainOutcome: false)
         case let .submit(requestID, _, _, _), let .respond(requestID, _, _, _),
              let .stop(requestID, _, _), let .create(requestID, _, _):
-            OperationShape(id: requestID, kind: .receiptShaped, unknownBeforeSend: false, unknownOnUncertainOutcome: true)
+            OperationShape(id: requestID, kind: .receiptShaped(), unknownBeforeSend: false, unknownOnUncertainOutcome: true)
         case let .receipt(requestID, _):
-            OperationShape(id: requestID, kind: .receiptShaped, unknownBeforeSend: true, unknownOnUncertainOutcome: true)
+            OperationShape(id: requestID, kind: .receiptShaped(connectedReceipt: connected), unknownBeforeSend: true, unknownOnUncertainOutcome: true)
         }
     }
 
@@ -247,6 +270,8 @@ package enum AgentsMapDirectSendCLI {
             return .connect(id: id, connection: nil, reason: reason)
         case .lookup:
             return .resolve(status: .error, target: nil, reason: reason)
+        case .controls:
+            return .controls(status: .error, target: nil, controls: nil, reason: reason)
         case .pending:
             return .pending(status: .error, target: nil, interaction: nil, reason: reason)
         case .receipt:

@@ -198,11 +198,11 @@ struct KeyboardShortcutsSettingsView: View {
             VStack(alignment: .leading, spacing: 16) {
                 SettingSection(
                     title: "Keyboard Shortcuts",
-                    description: "Customize shortcuts used while RepoPrompt is active. Clear a binding before assigning its keys to another action. Session and workspace actions require a focused main window; standard text editing and dialog keys remain native."
+                    description: "Clear a shortcut before reassigning it. Chat and workspace actions require a focused main window."
                 ) {
                     SettingToggle(
                         title: "Enable keyboard shortcuts",
-                        description: "When disabled, none of these shortcuts run (your custom bindings stay saved).",
+                        description: "Turning this off keeps your custom shortcuts.",
                         isOn: enableKeyboardShortcutsBinding
                     )
                 }

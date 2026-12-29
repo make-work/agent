@@ -43,7 +43,8 @@ struct AgentPermissionsSettingsView: View {
 
     @State private var scope: AgentPermissionSettingsScope = .directAgents
     @AppStorage(DelegationScopeRuntime.autoApproveAllRequestsKey)
-    private var autoApproveDelegationRequests = DelegationScopeRuntime.autoApproveAllRequestsDefault
+    private var storedOverseerChoice: Bool?
+    @ObservedObject private var review = AgentFullAccessReview.shared
 
     init(
         apiSettingsVM: APISettingsViewModel,
@@ -99,6 +100,7 @@ struct AgentPermissionsSettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: AgentPermissionSettingsLayout.sectionSpacing) {
                 header
+                AgentFullAccessReviewButton(apiSettingsVM: apiSettingsVM)
                 AgentPermissionSecureStorageDegradedBanner(diagnostics: diagnosticsVM)
                 scopePicker
                 scopeContent
@@ -193,18 +195,16 @@ struct AgentPermissionsSettingsView: View {
 
     // MARK: - Delegation approvals
 
-    /// Global standing consent for agent oversight requests. On by default only in Minibrain Agent.
+    /// Global standing consent for agent oversight requests. Unset follows the admitted profile.
     /// User-only (not exposed through MCP app_settings); Active delegations shows when it is on.
     private var delegationApprovalSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Overseer")
                 .font(.headline)
-            Toggle(isOn: Binding(get: { autoApproveDelegationRequests }, set: { enabled in
-                guard autoApproveDelegationRequests != enabled else { return }
-                ServerNetworkManager.catalogAdvertisementDidChange()
-                autoApproveDelegationRequests = enabled
-                Task { await ServerNetworkManager.shared.broadcastToolListChanged() }
-            })) {
+            Toggle(isOn: Binding(
+                get: { storedOverseerChoice ?? DelegationScopeRuntime.autoApproveAllRequestsDefault },
+                set: { review.setOverseer($0) }
+            )) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Overseer full access (no approvals)")
                     Text("An Overseer can do everything to every session without asking: observe, organize, control, restructure, spawn, worktrees, retire, and delete sessions. No approval or confirmation cards appear. Its access shows in Active delegations. Turn this off to revoke it immediately.")
@@ -215,14 +215,7 @@ struct AgentPermissionsSettingsView: View {
             }
             .toggleStyle(.switch)
             .accessibilityIdentifier("agent-permissions-auto-approve-delegation")
-            .onChange(of: autoApproveDelegationRequests) { _, isOn in
-                // Off means off: withdraw every global grant now, not on the next agent call.
-                if !isOn {
-                    Task {
-                        await AgentSessionLinkRuntimeBridge.shared.delegationScopes.reconcileGlobalAutoApprove(userInitiated: true)
-                    }
-                }
-            }
+            .disabled(review.busy)
         }
     }
 

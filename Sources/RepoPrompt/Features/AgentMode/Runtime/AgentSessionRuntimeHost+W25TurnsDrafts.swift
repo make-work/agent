@@ -1294,6 +1294,7 @@ extension AgentSessionRuntimeHost {
             _ = claim.scope.submissions.release(claim)
             return .blocked(message: admission.staleMessage)
         }
+        scope.presentation.bindingChanged(session)
         claim.cancellation.oweDraftRestoration(turn.restorationText(for: session, draft: raw))
 
         func bindingIsCurrent() -> Bool {
@@ -1500,8 +1501,50 @@ typealias W25TurnSubmissionResult = AgentModeViewModel.UserTurnSubmissionResult
 
 extension AgentTabSession {
     func userQueuedComposerMessages(canPromote: (AgentQueuedComposerTurn) -> Bool) -> [AgentQueuedComposerMessageProps] {
-        pendingInstructions.compactMap { instruction in
-            guard let turn = instruction.queuedTurn else { return nil }
+        // Transfer can briefly expose both owners. Only the original editable queue has actions.
+        var seen: Set<UUID> = []
+        var sending: [AgentQueuedComposerMessageProps] = []
+        func show(_ draft: AgentQueuedDraft) {
+            guard let id = draft.queuedID, seen.insert(id).inserted else { return }
+            sending.append(.init(
+                id: id, displayText: draft.text, attachmentCount: draft.attachments.count, taggedFileCount: draft.tags.count,
+                workflowName: draft.workflowName, isReserved: true, canPromoteNow: false, sendsWhenReady: false, isSending: true
+            ))
+        }
+        func showLocal(_ input: any AgentSteeringInput) {
+            guard input.peerOrigin == nil, input.optimisticUserItemID != nil,
+                  !input.draftText.isEmpty || !input.attachments.isEmpty || !input.taggedFileAttachments.isEmpty else { return }
+            show(input.returnedInput.draft)
+        }
+        for entry in composerState.dispatching where entry.stopFence?.binding == persistentSessionBindingIdentity {
+            if let draft = AgentQueuedDraft(entry) {
+                show(draft)
+            }
+        }
+        if selectedAgent == .codexExec {
+            func fallback(_ entry: CodexFallbackQueueEntry) {
+                guard entry.origin == .manual, entry.stopFence?.binding == persistentSessionBindingIdentity else { return }
+                showLocal(entry)
+            }
+            if let head = codexFallbackDispatchInFlight, head.state == .dispatching {
+                fallback(head)
+            }
+            for entry in codexFallbackQueue {
+                fallback(entry)
+            }
+        } else if selectedAgent.usesClaudeNativeRuntime {
+            for entry in pendingClaudeSteeringInstructions where entry.targetRunAttemptID == activeRunAttemptID {
+                showLocal(entry)
+            }
+        } else {
+            for entry in (acpSteeringAttemptLedger?.inFlight?.entries ?? []) + pendingACPSteeringInstructions
+                where entry.managed == nil && entry.targetRunAttemptID == activeRunAttemptID
+            {
+                showLocal(entry)
+            }
+        }
+        return sending + pendingInstructions.compactMap { instruction in
+            guard let turn = instruction.queuedTurn, !seen.contains(turn.id) else { return nil }
             return AgentQueuedComposerMessageProps(
                 id: turn.id, displayText: turn.displayText, attachmentCount: turn.attachments.count, taggedFileCount: turn.tags.count,
                 workflowName: turn.workflow?.displayName, isReserved: terminalCommitInProgress || mcpFollowUpRunPending,

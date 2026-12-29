@@ -389,7 +389,11 @@ class WindowState: ObservableObject {
 
     /// Command queue to store all pending commands
     var commandQueue: [AppCommandLifetime] = []
-    var isProcessingCommandQueue = false
+    let commandQueueDidDrain = PassthroughSubject<Void, Never>()
+    var isProcessingCommandQueue = false {
+        didSet { if oldValue, !isProcessingCommandQueue { commandQueueDidDrain.send() } }
+    }
+
     #if DEBUG
         var automaticallyProcessesEnqueuedCommands = true
         var commandFilesResolvedForTesting: (@MainActor () async -> Void)?
@@ -452,6 +456,7 @@ class WindowState: ObservableObject {
             }
         }
         isClosing = true
+        AgentOnboardingPresentationCoordinator.shared.releaseSetup(windowID: windowID)
         // Runs a waiting refresh while this window still has its sessions.
         agentModeViewModel.ui.screenUpdates.attach(to: nil)
         operatorPresence.clear()

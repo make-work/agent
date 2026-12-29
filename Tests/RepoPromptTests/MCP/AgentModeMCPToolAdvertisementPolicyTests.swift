@@ -220,8 +220,8 @@ final class AgentSessionLinkToolSchemaCacheTests: XCTestCase {
             let settings = GlobalSettingsStore.shared
             defer { settings.setFeatures([.contextBuilder: true, .history: false]) }
             let refusals = [
-                "context_builder": "Context Builder is turned off. Turn it on in Settings → Experimental.",
-                "history": "Session history is turned off. Turn it on in Settings → Experimental."
+                "context_builder": "Context Builder is turned off. Turn it on in Settings → Context Builder.",
+                "history": "Session history is turned off. Turn it on in Settings → Chats."
             ]
             try await withPhysicalAndIndependentClients { physical, independent in
                 for isOn in [true, false, true] {

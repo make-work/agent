@@ -44,7 +44,9 @@ final class AppDomainRuntimeComposition: Sendable {
         epoch: UUID = appEpoch,
         connection: AgentsMapConnection = .shared
     ) -> AgentsMapDirectSendService {
-        AgentsMapDirectSendService(epoch: epoch, connection: connection, backend: AgentsMapDirectSendRoutingBackend())
+        AgentsMapDirectSendService(
+            epoch: epoch, connection: connection, backend: AgentsMapDirectSendRoutingBackend(), controlBackend: AgentsMapLiveControls()
+        )
     }
 
     private static let legacyRuntimeDefaultKeys = [

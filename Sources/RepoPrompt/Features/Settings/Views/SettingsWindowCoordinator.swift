@@ -5,10 +5,33 @@ import SwiftUI
 
 @MainActor
 final class SettingsWindowModel: ObservableObject {
-    @Published var selectedTab: SettingsTab
+    private static let lastPageKey = "settings.lastPage"
+    private let preferences: UserDefaults?
+    private weak var presentation: AgentOnboardingPresentationCoordinator?
 
-    init(selectedTab: SettingsTab = .appearance) {
-        self.selectedTab = selectedTab
+    @Published var selectedTab: SettingsTab {
+        didSet { rememberPage() }
+    }
+
+    init(selectedTab: SettingsTab? = nil, preferences: UserDefaults? = nil, presentation: AgentOnboardingPresentationCoordinator? = nil) {
+        self.presentation = presentation
+        self.preferences = preferences
+        let saved = preferences?.string(forKey: Self.lastPageKey).flatMap(SettingsTab.init(rawValue:))
+        self.selectedTab = selectedTab ?? saved ?? .setupWizard
+        if selectedTab != nil {
+            rememberPage()
+        }
+    }
+
+    /// An editor can stay open alongside first launch. Its wizard row returns to the claimant.
+    func select(_ page: SettingsTab) {
+        if page.destination == .setupWizard, presentation?.routeSettings(.setupWizard) == true { return }
+        selectedTab = page
+    }
+
+    private func rememberPage() {
+        guard selectedTab.section != nil else { return }
+        preferences?.set(selectedTab.rawValue, forKey: Self.lastPageKey)
     }
 }
 
@@ -25,7 +48,10 @@ final class SettingsWindowModel: ObservableObject {
 /// Settings window autosave, modeless settings, dedicated settings window.
 @MainActor
 final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDelegate {
-    static let shared = SettingsWindowCoordinator()
+    static let shared = SettingsWindowCoordinator(presentation: .shared, preferences: .standard)
+
+    private let presentation: AgentOnboardingPresentationCoordinator
+    private let preferences: UserDefaults?
 
     /// Key used to persist the window frame between launches via
     /// `setFrameAutosaveName(_:)`.
@@ -60,14 +86,18 @@ final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDeleg
     private weak var targetedWindowState: WindowState?
     private var cancellables: Set<AnyCancellable> = []
 
-    override private init() {}
+    init(presentation: AgentOnboardingPresentationCoordinator, preferences: UserDefaults? = nil) {
+        self.presentation = presentation
+        self.preferences = preferences
+        super.init()
+    }
 
     private static let requestedPages: [Notification.Name: SettingsTab] = [
         .showAPISettingsTab: .apiGeneral,
         .showManageWorkspacesTab: .manageWorkspaces,
         .showMCPSettingsTab: .mcp,
         .showCLIProvidersTab: .cliProviders,
-        .showAgentModeSettingsTab: .agentMode,
+        .showAgentModeSettingsTab: .setupWizard,
         .showAgentsMapSettingsTab: .agentsMap,
         .showModelPresetsTab: .modelPresets,
         .showChatPresetsTab: .chatPresets,
@@ -90,7 +120,9 @@ final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDeleg
         let windows = manager.allWindows.filter { !$0.isClosing }
         guard let window = windows.first(where: \.isCurrentlyFocused) ?? windows.last else {
             manager.pendingURLs.append(url)
-            if manager === WindowStatesManager.shared { AppWindowOpener.shared.requestWindowForQueuedURLs(in: manager) }
+            if manager === WindowStatesManager.shared {
+                AppWindowOpener.shared.requestWindowForQueuedURLs(in: manager)
+            }
             return
         }
         NotificationCenter.default.post(name: .showAgentsMapSettingsTab, object: window)
@@ -116,14 +148,22 @@ final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDeleg
         return target.map { ($0, page) }
     }
 
-    func open(windowState: WindowState, selectedTab: SettingsTab? = nil) {
+    /// Resolve the request before constructing a second window or touching its saved page.
+    func route(windowState: WindowState, selectedTab: SettingsTab? = nil, hasAttachedSheet: Bool = false) -> SettingsWindowRootView? {
+        // Global commands and the wizard belong to the claim. Never retarget another workspace's page.
+        if selectedTab == nil || selectedTab?.destination == .setupWizard || presentation.setupWindowID == windowState.windowID,
+           presentation.routeSettings(selectedTab) { return nil }
+        if presentation.setupWindowID != nil, hasAttachedSheet { return nil }
         let model = ensureModel(selectedTab: selectedTab)
         targetedWindowState = windowState
+        return SettingsWindowRootView(model: model, windowState: windowState)
+    }
 
-        let rootView = SettingsWindowRootView(
-            model: model,
-            windowState: windowState
-        )
+    func open(windowState: WindowState, selectedTab: SettingsTab? = nil) {
+        guard let rootView = route(
+            windowState: windowState, selectedTab: selectedTab, hasAttachedSheet: windowController?.window?.attachedSheet != nil
+        ) else { return }
+        let model = rootView.model
 
         if let hostingController, let windowController {
             hostingController.rootView = rootView
@@ -189,6 +229,22 @@ final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDeleg
         open(windowState: windowState, selectedTab: selectedTab)
     }
 
+    var standaloneWizard: NSWindow? {
+        model?.selectedTab.destination == .setupWizard ? windowController?.window : nil
+    }
+
+    func pickProject(for state: WindowState) async -> URL? {
+        guard targetedWindowState === state, let window = standaloneWizard, window.isKeyWindow, window.attachedSheet == nil else { return nil }
+        let folder = await OpenPanelService.shared.pickFolder(title: "Open Folder", attachedTo: window)
+        guard targetedWindowState === state, standaloneWizard === window, !Task.isCancelled else { return nil }
+        return folder
+    }
+
+    func closeStandaloneWizard() {
+        guard model?.selectedTab.destination == .setupWizard, standaloneWizard?.attachedSheet == nil else { return }
+        close()
+    }
+
     func closeIfTargeting(_ windowState: WindowState) {
         guard targetedWindowState === windowState else { return }
         close()
@@ -212,7 +268,7 @@ final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDeleg
             return model
         }
 
-        let model = SettingsWindowModel(selectedTab: selectedTab ?? .appearance)
+        let model = SettingsWindowModel(selectedTab: selectedTab, preferences: preferences, presentation: presentation)
         self.model = model
         return model
     }
@@ -272,11 +328,12 @@ final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDeleg
     /// plain "Settings" label if the tab's title is empty, which should not
     /// happen in practice but keeps the chrome sensible if it ever does.
     private static func windowTitle(for tab: SettingsTab) -> String {
-        let tabTitle = tab.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tabTitle = tab.sidebarTab.title.trimmingCharacters(in: .whitespacesAndNewlines)
         return tabTitle.isEmpty ? "Settings" : "Settings — \(tabTitle)"
     }
 
     private func clearWindowReferences() {
+        targetedWindowState?.apiSettingsViewModel.cancelSettingsLogin()
         windowController?.window?.delegate = nil
         windowController = nil
         hostingController = nil

@@ -60,14 +60,14 @@ struct AgentsMapDirectSendRoutingBackend: AgentsMapDirectSendBackend {
 enum AgentsMapDirectSendRouting {
     typealias Wire = AgentsMapDirectSend
 
-    private struct CaptureFailure: Error {
+    struct CaptureFailure: Error {
         let code: Wire.Reason.Code
         init(_ code: Wire.Reason.Code) {
             self.code = code
         }
     }
 
-    private struct HostCapture {
+    struct HostCapture {
         let target: Wire.Target
         let session: AgentTabSession
         let host: AgentSessionRuntimeHost
@@ -76,6 +76,15 @@ enum AgentsMapDirectSendRouting {
         let writer: AgentSessionRuntimeStore.Command
         let workspaceRevision: UInt64
         let isPresentedByVisualWindow: Bool
+        let controlPresentation: ControlPresentation?
+    }
+
+    struct ControlPresentation {
+        let window: ObjectIdentifier
+        let focusGeneration: Int?
+        let attachment: AgentSessionPresentationRuntime.Attachment?
+        let toolsAllowed: @Sendable () -> Bool
+        let focusIsCurrent: @Sendable () -> Bool
     }
 
     static func resolve(_ lookup: Wire.Lookup, epoch: UUID) async -> Wire.Response {
@@ -580,12 +589,12 @@ enum AgentsMapDirectSendRouting {
 
     // MARK: - Single windowless host resolver
 
-    private static func resolveExactHost(expected: Wire.Target) async -> Result<HostCapture, CaptureFailure> {
+    static func resolveExactHost(expected: Wire.Target, forControls: Bool = false) async -> Result<HostCapture, CaptureFailure> {
         switch await captureHost(
             sessionID: expected.sessionID,
             workspaceID: expected.workspaceID,
             tabID: expected.tabID,
-            epoch: expected.appEpoch
+            epoch: expected.appEpoch, forControls: forControls
         ) {
         case let .failure(failure):
             return .failure(failure)
@@ -602,7 +611,7 @@ enum AgentsMapDirectSendRouting {
     }
 
     private static func captureHost(
-        sessionID: UUID, workspaceID: UUID?, tabID: UUID?, epoch: UUID
+        sessionID: UUID, workspaceID: UUID?, tabID: UUID?, epoch: UUID, forControls: Bool = false
     ) async -> Result<HostCapture, CaptureFailure> {
         guard !MCPRoutingInventory.shared.snapshot.isTerminating else { return .failure(.init(.targetUnavailable)) }
         let host: AgentSessionRuntimeHost
@@ -636,14 +645,17 @@ enum AgentsMapDirectSendRouting {
         )
         let effectiveWindowID: Int
         let isPresentedByVisualWindow: Bool
+        var controlPresentation: ControlPresentation?
         if !MCPRoutingInventory.shared.snapshot.windows.isEmpty {
             let overlay = await WindowStatesManager.shared.agentsMapVisualOverlay(
                 host: host,
                 workspaceID: resolvedWorkspaceID,
                 tabID: session.tabID,
                 sessionID: sessionID,
-                isRetainedCarrier: activation.retainedCarrierSessionID != nil
+                isRetainedCarrier: activation.retainedCarrierSessionID != nil,
+                controlSession: forControls ? ObjectIdentifier(session) : nil
             )
+            controlPresentation = overlay.controlPresentation
             if overlay.presentingWindowIsAmbiguous {
                 return .failure(.init(.ambiguousTarget))
             }
@@ -729,13 +741,13 @@ enum AgentsMapDirectSendRouting {
         return .success(HostCapture(
             target: target, session: session, host: host, executor: executor, endpoint: endpoint,
             writer: writer, workspaceRevision: carrier.workspaceRevision,
-            isPresentedByVisualWindow: isPresentedByVisualWindow
+            isPresentedByVisualWindow: isPresentedByVisualWindow, controlPresentation: controlPresentation
         ))
     }
 
     /// Final synchronous fence. Uses only lock-backed inventory and session-runtime state so it
     /// never hops to main. The admitted writer keeps its host when a window opens on it mid-send.
-    private static func hostTargetIsCurrent(
+    static func hostTargetIsCurrent(
         _ target: Wire.Target, endpoint: DomainAgentSessionLinkEndpointIdentity, session: AgentTabSession,
         host: AgentSessionRuntimeHost, workspaceRevision: UInt64
     ) -> Bool {
@@ -1054,6 +1066,7 @@ extension WindowStatesManager {
         let presentingWindowOwnsOpenTab: Bool
         /// With no current owner, read the last departing window's setting after the actor hop.
         let toolsAllowed: Bool?
+        var controlPresentation: AgentsMapDirectSendRouting.ControlPresentation?
     }
 
     struct AgentsMapCreateVisualOverlay {
@@ -1070,7 +1083,8 @@ extension WindowStatesManager {
         workspaceID: UUID,
         tabID: UUID,
         sessionID: UUID,
-        isRetainedCarrier: Bool
+        isRetainedCarrier: Bool,
+        controlSession: ObjectIdentifier? = nil
     ) -> AgentsMapVisualWindowOverlay {
         let hostOwners = allWindows.filter {
             !$0.isClosing && $0.agentModeViewModel.runtimeHost === host
@@ -1101,7 +1115,19 @@ extension WindowStatesManager {
                 presentingWindowWorkspaceInitialized: manager.isInitialized,
                 presentingWindowWorkspaceID: manager.activeWorkspaceID,
                 presentingWindowOwnsOpenTab: ownsOpenTab,
-                toolsAllowed: !window.mcpServer.windowToolsExplicitlyDisabled
+                toolsAllowed: !window.mcpServer.windowToolsExplicitlyDisabled,
+                controlPresentation: controlSession.map { identity in
+                    let vm = window.agentModeViewModel
+                    let current = vm.currentTabID == tabID && vm.sessions[tabID].map(ObjectIdentifier.init) == identity
+                        && !vm.isAwaitingWorkspaceAdoption && !vm.workspaceSwitchInFlight
+                    let generation = current ? vm.sessionActivationGeneration : nil
+                    return .init(
+                        window: ObjectIdentifier(window), focusGeneration: generation,
+                        attachment: current ? vm.runPresentationAttachments[identity] : nil,
+                        toolsAllowed: { [weak server = window.mcpServer] in server?.windowToolsExplicitlyDisabled == false },
+                        focusIsCurrent: { [weak vm] in generation != nil && vm?.sessionActivationGeneration == generation }
+                    )
+                }
             )
         }
         let workspaceOwners = isRetainedCarrier ? allWindows.filter {

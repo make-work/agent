@@ -403,6 +403,13 @@ def finish_dmg(directory, commit, stage_hash, result):
             os.fchmod(stream.fileno(), 0o644)
 
 
+def verify_manifest(directory, build, version):
+    manifest = json.loads((directory / MANIFEST).read_bytes())
+    require(manifest['bundle'] == dict(identifier=BUNDLE, build_number=str(build), marketing_version=version,
+            signing_mode='makework-developer-id', architecture_policy='host-native', architectures=[ARCHS]),
+            'signed manifest')
+
+
 def verify_return(directory, commit, stage_hash, receipt_hash):
     reviewed(commit)
     require(directory.is_dir() and not directory.is_symlink(), 'invalid return directory')
@@ -410,10 +417,7 @@ def verify_return(directory, commit, stage_hash, receipt_hash):
     require({p.name for p in files} == {ZIP, DMG, MANIFEST, 'SHA256SUMS', 'receipt.json'} and
             all(not p.is_symlink() and p.is_file() and p.stat().st_nlink == 1 for p in files), 'unexpected files')
     if os.environ.get('GITHUB_ACTIONS') == 'true':
-        manifest = json.loads((directory / MANIFEST).read_bytes())
-        require(manifest['bundle'] == dict(identifier=BUNDLE, build_number=build_number(), marketing_version=marketing(),
-                signing_mode='makework-developer-id', architecture_policy='host-native', architectures=[ARCHS]),
-                'signed manifest')
+        verify_manifest(directory, build_number(), marketing())
     path = directory / 'receipt.json'
     receipt_bytes = path.read_bytes()
     require(hashlib.sha256(receipt_bytes).hexdigest() == receipt_hash, 'return digest')
@@ -470,11 +474,16 @@ def validate_tag(requested):
     return requested
 
 
-def render_cask(directory, requested):
-    tag = release_tag(directory, requested)
-    receipt = json.loads((directory / 'receipt.json').read_bytes())
+def render_cask(directory, requested, promoted_digest=None):
+    if promoted_digest is None:
+        tag = release_tag(directory, requested)
+        expected = json.loads((directory / 'receipt.json').read_bytes())['dmg']
+    else:
+        # Promotion pins the public DMG via the completed qualification record, not an expiring receipt.
+        tag = validate_tag(requested)
+        expected = promoted_digest
     sha = digest(directory / DMG)
-    require(sha == receipt['dmg'], 'cask image digest')
+    require(sha == expected, 'cask image digest')
     return f"""cask "{CASK}" do
   version "{tag}"
   sha256 "{sha}"
@@ -552,7 +561,7 @@ if __name__ == '__main__':
     elif command == 'release-tag':
         print(release_tag(Path(args[0]), args[1]))
     elif command == 'render-cask':
-        print(render_cask(Path(args[0]), args[1]), end='')
+        print(render_cask(Path(args[0]), *args[1:]), end='')
     elif command == 'verify-return':
         verify_return(Path(args[0]), *args[1:])
     elif command == 'qualify':

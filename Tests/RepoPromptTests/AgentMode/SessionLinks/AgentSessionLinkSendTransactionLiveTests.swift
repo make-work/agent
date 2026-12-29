@@ -296,6 +296,74 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         return nil
     }
 
+    func testMapModelWriterRefusesChangedEffortAndBusyAfterAuthorization() async throws {
+        for busy in [true, false] {
+            let fixture = try await makeFixture()
+            let session = fixture.session
+            seedSwitchSource(fixture, agent: .codexExec)
+            let modelID = advertiseModel("test-native-high", agent: .codexExec)
+            defer {
+                session.saveDebounceTask?.cancel()
+                AgentModelCatalogRuntime.shared.invalidate(.codexExec)
+            }
+            let before = session.selectedModelRaw
+            let generation = session.controlGeneration
+            var reachedFence = false
+            let result = await setModel(fixture, modelID: modelID, liveness: {
+                AgentsMapDirectSendRouting.modelLiveness(session, switching: false, isCurrent: session.controlGeneration == generation)
+            }, fence: {
+                reachedFence = true
+                if busy {
+                    session.runState = .waitingForUser
+                } else {
+                    let effort = session.selectedReasoningEffortRaw
+                    session.selectedReasoningEffortRaw = effort == "low" ? "high" : "low"
+                    session.selectedReasoningEffortRaw = effort
+                }
+                return .committed
+            })
+            XCTAssertTrue(reachedFence)
+            XCTAssertEqual(result, .blocked(.endpointInvalidated))
+            XCTAssertEqual(session.selectedModelRaw, before)
+            XCTAssertFalse(fixture.events.contains(.providerControllerCreated))
+        }
+    }
+
+    func testMapSwitchAcceptsOwnClaimButFencesRetirement() async throws {
+        for revoked in [false, true] {
+            let fixture = try await makeFixture()
+            let session = fixture.session
+            seedSwitchSource(fixture, agent: .codexExec)
+            let modelID = advertiseModel("test-destination", agent: .antigravity)
+            defer {
+                session.saveDebounceTask?.cancel()
+                AgentModelCatalogRuntime.shared.invalidate(.antigravity)
+            }
+            let generation = session.controlGeneration
+            var fences = 0
+            let result = await fixture.viewModel.test_linkExecution.agentSessionLinkPerformSetModel(
+                to: fixture.candidate, modelID: modelID,
+                liveness: {
+                    AgentsMapDirectSendRouting.modelLiveness(session, switching: true, isCurrent: session.controlGeneration == generation)
+                },
+                availability: { Self.everyAgent }, reauthorize: {
+                    fences += 1
+                    return revoked && fences == 2 ? .linkRevoked : .committed
+                }
+            )
+            XCTAssertEqual(fences, 2)
+            if revoked {
+                XCTAssertEqual(result, .blocked(.linkRevoked))
+                XCTAssertEqual(session.selectedAgent, .codexExec)
+            } else {
+                guard case .accepted = result else { return XCTFail("Own switch claim was refused: \(result)") }
+                XCTAssertEqual(session.selectedAgent, .antigravity)
+            }
+            XCTAssertNil(session.activeComposerSubmitAttempt)
+            XCTAssertFalse(fixture.events.contains(.providerControllerCreated))
+        }
+    }
+
     func testSetModelSwitchesIdleSessionAcrossProvidersWithOneSave() async throws {
         for (source, destination) in [
             (AgentProviderKind.claudeCode, AgentProviderKind.codexExec), (.codexExec, .claudeCode),

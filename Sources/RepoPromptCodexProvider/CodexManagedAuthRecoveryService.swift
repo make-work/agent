@@ -234,6 +234,7 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         let task: Task<CodexManagedChatgptLoginResult, Never>
         var presenters: [DeviceCodePresenter]
         var deviceCode: CodexManagedChatgptDeviceCode?
+        var switchingMethod = false
     }
 
     private struct InFlightLogout {
@@ -282,7 +283,24 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         self.retirementSleep = retirementSleep
     }
 
+    package nonisolated let allowanceEpoch = CodexAllowanceEpoch()
+
+    package func checkAllowance() async -> CodexAllowance? {
+        guard inFlightLogin == nil, inFlightRefresh == nil, inFlightLogout == nil else { return nil }
+        let generation = allowanceEpoch.beginCheck()
+        let client = clientFactory()
+        let report = await CodexAllowance.read(client: client, timeout: refreshRequestTimeout, generation: generation, now: now)
+        await client.stop()
+        guard !Task.isCancelled, let report, report.isCurrent(at: now(), epoch: allowanceEpoch) else { return nil }
+        if let active = latestManagedAccount {
+            guard active.email == report.account.email, active.accountID == report.account.accountID,
+                  active.planType == report.account.planType, active.isConfirmedManagedAuthentication else { return nil }
+        }
+        return report
+    }
+
     package func refreshManagedAccount() async -> CodexManagedAuthRefreshResult {
+        allowanceEpoch.invalidate()
         if let inFlightLogout {
             switch await inFlightLogout.task.value {
             case .signedOut:
@@ -445,16 +463,18 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
             _ = await inFlightLogout.task.value
         }
         let operationGeneration = authMutationGeneration
+        allowanceEpoch.invalidate()
         var waitedForRefresh = false
         while true {
             guard operationGeneration == authMutationGeneration else {
                 return .failed(message: "Codex sign-in was canceled because sign out started.")
             }
+            if Task.isCancelled { return .failed(message: "Codex sign-in was canceled.") }
             if let slot = inFlightLogin {
-                if slot.flow == flow {
-                    guard !slot.task.isCancelled else {
-                        return .failed(message: "A different Codex sign-in method was selected.")
-                    }
+                if slot.flow == flow, slot.switchingMethod {
+                    return .failed(message: "A different Codex sign-in method was selected.")
+                }
+                if slot.flow == flow, !slot.task.isCancelled {
                     // The async presenter can outlive sign out or a browser replacement.
                     // Always join this exact attempt, including after a suspended presentation.
                     if let presenter {
@@ -470,8 +490,14 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
                     }
                     return result
                 }
-                slot.task.cancel()
-                _ = await slot.task.value
+                if slot.flow != flow {
+                    inFlightLogin?.switchingMethod = true
+                    slot.task.cancel()
+                }
+                // A presenter can ignore cancellation. Timeout ends this request, not ownership of the old login.
+                guard await Self.awaitCancelledWorkRetirement([slot.task], timeout: cancelledWorkRetirementTimeout, sleep: retirementSleep) else {
+                    return .failed(message: "The previous Codex sign-in is still closing. Try again shortly.")
+                }
                 if inFlightLogin?.id == slot.id {
                     inFlightLogin = nil
                 }
@@ -501,10 +527,16 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
 
             let id = UUID()
             let task = Task<CodexManagedChatgptLoginResult, Never> {
-                await operation()
+                let result = await operation()
+                return Task.isCancelled ? .failed(message: "Codex sign-in was canceled.") : result
             }
             inFlightLogin = InFlightLogin(id: id, flow: flow, task: task, presenters: presenter.map { [$0] } ?? [])
-            let result = await task.value
+            // Only the initiator owns cancellation. Same-flow joiners above never cancel the shared attempt.
+            let result = await withTaskCancellationHandler {
+                await task.value
+            } onCancel: {
+                task.cancel()
+            }
             if inFlightLogin?.id == id {
                 inFlightLogin = nil
             }
@@ -530,6 +562,7 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
             return await inFlightLogout.task.value
         }
 
+        allowanceEpoch.invalidate()
         authMutationGeneration &+= 1
         let loginTask = inFlightLogin?.task
         loginTask?.cancel()
@@ -602,7 +635,7 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
     }
 
     private static func awaitCancelledWorkRetirement(
-        _ tasks: [Task<Void, Never>],
+        _ tasks: [Task<some Sendable, Never>],
         timeout: TimeInterval,
         sleep: @escaping @Sendable (TimeInterval) async throws -> Void
     ) async -> Bool {
@@ -610,7 +643,7 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         let signal = RetirementSignal()
         let retirementTask = Task {
             for task in tasks {
-                await task.value
+                _ = await task.value
             }
             await signal.resolve(true)
         }

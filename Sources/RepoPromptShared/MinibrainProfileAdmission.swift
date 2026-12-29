@@ -69,7 +69,10 @@ public enum MinibrainProfileAdmission {
     /// Builds the directory out of sight and renames it into place, so a crash leaves either no
     /// profile or a complete one. An abandoned stage is never read as a profile.
     private static func publishFresh(_ locations: AppProfileLocations) throws {
-        let receipt = MinibrainProfileReceipt(kind: .fresh, domain: locations.preferencesDomain, phase: .ready)
+        let receipt = MinibrainProfileReceipt(
+            kind: .fresh, domain: locations.preferencesDomain, phase: .ready,
+            requiresOverseerOptIn: true, setupPending: true
+        )
         let transaction = try makeTransactionDirectory(locations, id: receipt.transactionID)
         let payload = transaction.appendingPathComponent("payload", isDirectory: true)
         try makePrivateDirectory(payload)

@@ -715,7 +715,7 @@ extension WindowState {
         guard !isClosing, let window = nsWindow, window.attachedSheet == nil else { return }
         let alert = NSAlert()
         alert.messageText = "Handoff Instructions Too Long"
-        alert.informativeText = "The saved default contains \(count) characters; the maximum is \(maximum). Shorten or clear it in Settings → Agent Mode → Handoff Instructions, then try again."
+        alert.informativeText = "The saved default contains \(count) characters; the maximum is \(maximum). Shorten or clear it in Settings → Chats → Handoff Instructions, then try again."
         alert.alertStyle = .warning
         alert.addButton(withTitle: "OK")
         alert.beginSheetModal(for: window)

@@ -33,6 +33,7 @@ final class SparkleVersionDisplay: NSObject, SPUStandardUserDriverDelegate, SUVe
     ) -> String {
         Self.apply(
             availableBuild: update.versionString,
+            isAlpha: MakeWorkReleasePolicy.releaseChannel(from: update) == .alpha,
             installedBuild: bundleVersion,
             toInstalledDisplayVersion: inOutBundleDisplayVersion
         )
@@ -40,10 +41,12 @@ final class SparkleVersionDisplay: NSObject, SPUStandardUserDriverDelegate, SUVe
 
     static func apply(
         availableBuild: String,
+        isAlpha: Bool = false,
         installedBuild: String,
         toInstalledDisplayVersion installedDisplayVersion: AutoreleasingUnsafeMutablePointer<NSString>
     ) -> String {
         installedDisplayVersion.pointee = buildLabel(installedBuild) as NSString
-        return buildLabel(availableBuild)
+        let available = buildLabel(availableBuild)
+        return isAlpha ? "alpha \(available)" : available
     }
 }

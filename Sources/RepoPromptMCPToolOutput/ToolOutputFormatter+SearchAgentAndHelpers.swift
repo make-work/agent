@@ -708,6 +708,12 @@ package extension ToolOutputFormatter {
         }
         let agentsArray = object["agents"]?.arrayValue
         let taskLabels = object["task_labels"]?.arrayValue
+        if let guidance = object["model_guidance"]?.stringValue {
+            lines.append("Model preference only. No new permissions or spending. \(String(reflecting: guidance))")
+            if let allowance = object["codex_allowance"]?.stringValue {
+                lines.append("Codex · \(allowance)")
+            }
+        }
         if agentsArray != nil || (taskLabels?.isEmpty == false) {
             // Render resolved task labels if available, otherwise fall back to static list.
             // `task_labels` is the authoritative role-label surface; per-agent models below

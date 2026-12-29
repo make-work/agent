@@ -4543,6 +4543,257 @@ final class AgentsMapDirectSendTests: XCTestCase {
         XCTAssertNotNil(board.data(forType: AgentsMapConnectionClipboard.concealedType))
     }
 
+    private struct FakeControls: AgentsMapControlBackend {
+        enum Call: Equatable {
+            case presence, read, confirm(Wire.ControlChange), commit(Wire.ControlChange)
+        }
+
+        let enabled = OSAllocatedUnfairLock(initialState: true)
+        let calls = OSAllocatedUnfairLock(initialState: [Call]())
+        let snapshot: AgentsMapDirectSend.Controls
+        var decision: AgentsMapDirectSendService.Confirmation = .refused(.declined)
+        var onConfirm: @Sendable () async -> Void = {}
+        var beforeCommit: @Sendable () async -> Void = {}
+
+        var controlsEnabled: Bool {
+            enabled.withLock { $0 }
+        }
+
+        func sharedPresence() async -> Wire.Presence? {
+            calls.withLock { $0.append(.presence) }
+            return .away
+        }
+
+        func controls(for _: Wire.Target) async -> Result<Wire.Controls, AgentsMapControlFailure> {
+            calls.withLock { $0.append(.read) }
+            return .success(snapshot)
+        }
+
+        func prepare(_ change: Wire.ControlChange, target _: Wire.Target, current: Wire.Controls) async -> AgentsMapPreparedControl? {
+            XCTAssertEqual(current, snapshot)
+            return .init(confirm: { [self] in
+                calls.withLock { $0.append(.confirm(change)) }
+                await onConfirm()
+                return decision
+            }, commit: { [self] reauthorize in
+                await beforeCommit()
+                if let code = await reauthorize() {
+                    return .init(status: .error, code: code)
+                }
+                guard current.revision == snapshot.revision else { return .init(status: .closedOrMissing, code: .targetChanged) }
+                calls.withLock { $0.append(.commit(change)) }
+                return nil
+            })
+        }
+    }
+
+    private func controlSnapshot(armed: Bool = false) throws -> Wire.Controls {
+        try Wire.Controls(
+            revision: "r1", modelID: "codexExec:example-low", modelIDs: ["codexExec:example-high", "other:example"],
+            canSetModel: true, computerUseEnabled: armed, canSetComputerUse: true, presence: .here
+        )
+    }
+
+    func testMapReviewedDestinationRejectsSameIDReplacementDuringApproval() async throws {
+        enum Update: CaseIterable { case generation, option, effort, unrelated }
+        let effort = OSAllocatedUnfairLock(initialState: "high")
+        let catalog = AgentModelCatalogRuntime(dependencies: .init(
+            makeACPRegistry: { _ in preconditionFailure("No discovery") },
+            makeCodexRegistry: { _ in preconditionFailure("No discovery") },
+            isAgentAvailable: AgentModelCatalog.isAgentAvailable,
+            reasoningEffortRaw: { _, _ in effort.withLock { $0 } }
+        ), registerBackendChanges: { _ in })
+        func advertise(_ agent: AgentProviderKind, name: String = "Original") {
+            let option = AgentModelOption(
+                rawValue: "example-high", displayName: name, description: nil, isPlaceholderDefault: false, isProviderDefault: false
+            )
+            catalog.record([option], for: agent, generation: catalog.productionGeneration(for: agent))
+        }
+        for update in Update.allCases {
+            effort.withLock { $0 = "high" }
+            advertise(.codexExec)
+            let destination = try await AgentSessionActor.run {
+                try XCTUnwrap(AgentsMapDirectSendRouting.ReviewedModel("codexExec:example-high", availability: .init(), catalog: catalog))
+            }
+            let gate = Gate()
+            let approval = Task { @AgentSessionActor in
+                await gate.hold()
+                return destination.isCurrent(availability: .init())
+            }
+            await gate.waitForAdmission()
+            switch update {
+            case .generation:
+                catalog.invalidate(.codexExec)
+                advertise(.codexExec)
+            case .option:
+                advertise(.codexExec, name: "Replaced")
+            case .effort:
+                effort.withLock { $0 = "low" }
+                advertise(.codexExec)
+            case .unrelated:
+                advertise(.openCode)
+            }
+            await gate.release()
+            let accepted = await approval.value
+            XCTAssertEqual(accepted, update == .unrelated, "\(update)")
+        }
+    }
+
+    func testMapSwitchPermissionProbesOnlyAvailableAdvertisedProviders() async {
+        let catalog = AgentModelCatalogRuntime(registerBackendChanges: { _ in })
+        let option = AgentModelOption(
+            rawValue: "example", displayName: "Example", description: nil, isPlaceholderDefault: false, isProviderDefault: false
+        )
+        for provider in [AgentProviderKind.openCode, .cursor, .customClaudeCompatible] {
+            catalog.record([option], for: provider, generation: catalog.productionGeneration(for: provider))
+        }
+        await AgentSessionActor.run {
+            let ids = AgentsMapDirectSendRouting.switchModelIDs(from: .codexExec, availability: .init(), catalog: catalog) { candidates in
+                XCTAssertEqual(candidates, [.openCode], "No disconnected, unconfigured or cold providers")
+                return candidates
+            }
+            XCTAssertEqual(ids, ["openCode:example"])
+            let none = AgentsMapDirectSendRouting.switchModelIDs(from: .codexExec, availability: .none, catalog: catalog) { _ in
+                XCTFail("An empty candidate set must not run permission checks")
+                return []
+            }
+            XCTAssertTrue(none.isEmpty)
+        }
+    }
+
+    func testControlsRequireConnectedMapIncludingReceiptAndReplay() async throws {
+        let connection = makeTestConnection()
+        let token = try await connectToken(connection)
+        let backend = try FakeControls(snapshot: controlSnapshot(), decision: .approved)
+        let service = AgentsMapDirectSendService(connection: connection, controlBackend: backend)
+        let peer = AgentsMapDirectSendService.ControlPeer(isCurrent: { true }, whileConnected: { await $0() })
+        let target = try target(epoch: service.epoch)
+        let id = UUID()
+        let change = Wire.ControlChange.model("other:example")
+        let request = Wire.Request.setControl(id: id, target: target, expectedRevision: "r1", change: change)
+        let receipt = Wire.Request.receipt(id: id, appEpoch: service.epoch)
+        func send(_ request: Wire.Request, _ bearer: String?) async -> Wire.Response {
+            await service.handle(.request(request, bearerToken: bearer), controlPeer: peer)
+        }
+        for op in [Wire.Request.presence, .controls(target), request] {
+            for bearer in [nil, "wrong"] as [String?] {
+                let reply = await send(op, bearer)
+                XCTAssertEqual(reply, AgentsMapDirectSendService.refusal(op, status: .error, code: .invalidBearerToken))
+            }
+            let unverified = await service.handle(.request(op, bearerToken: token))
+            XCTAssertEqual(unverified, AgentsMapDirectSendService.refusal(op, status: .error, code: .unauthorized))
+        }
+        let stale = try self.target(epoch: UUID())
+        let staleReply = await send(.controls(stale), token)
+        XCTAssertEqual(staleReply, .controls(status: .closedOrMissing, target: nil, controls: nil, reason: .init(.epochMismatch)))
+        XCTAssertTrue(backend.calls.withLock { $0.isEmpty })
+        let presence = await send(.presence, token)
+        XCTAssertEqual(presence, .presence(.away))
+        let snapshot = await send(.controls(target), token)
+        XCTAssertEqual(snapshot, .controls(status: .controls, target: target, controls: backend.snapshot, reason: nil))
+        let accepted = await send(request, token)
+        XCTAssertEqual(accepted, .receipt(
+            id: id, status: .accepted, accepted: true, persisted: false, dispatched: false,
+            transcriptItemID: nil, target: target, reason: nil
+        ))
+        let noBearer = await service.handle(receipt)
+        XCTAssertEqual(reason(noBearer), .init(.invalidBearerToken, acceptanceUnknown: true))
+        let external = await service.handleExternalClient(.receipt(id: id, appEpoch: service.epoch))
+        XCTAssertEqual(reason(external), .init(.receiptUnavailable, acceptanceUnknown: true))
+        let replacement = try await connectToken(connection)
+        for op in [request, receipt] {
+            let old = await send(op, token)
+            XCTAssertEqual(reason(old), .init(.invalidBearerToken, acceptanceUnknown: op.isReceipt))
+            let replay = await send(op, replacement)
+            XCTAssertEqual(replay, accepted)
+        }
+        for conflict in [
+            Wire.Request.setControl(id: id, target: target, expectedRevision: "r2", change: change),
+            .setControl(id: id, target: target, expectedRevision: "r1", change: .computerUse(true)),
+            .setControl(id: id, target: target, expectedRevision: "r1", change: .model("codexExec:example-high"))
+        ] {
+            let reply = await send(conflict, replacement)
+            XCTAssertEqual(reason(reply), .init(.keyConflict))
+        }
+        XCTAssertEqual(backend.calls.withLock { $0 }, [.presence, .read, .read, .confirm(change), .commit(change)])
+    }
+
+    func testControlConsentAndRevisionBeforeCommit() async throws {
+        let connection = makeTestConnection()
+        let token = try await connectToken(connection)
+        let backend = try FakeControls(snapshot: controlSnapshot())
+        let service = AgentsMapDirectSendService(connection: connection, controlBackend: backend)
+        let target = try target(epoch: service.epoch)
+        func send(_ change: Wire.ControlChange, revision: String = "r1") async -> Wire.Response {
+            let request = Wire.Request.setControl(id: UUID(), target: target, expectedRevision: revision, change: change)
+            return await service.handle(.request(request, bearerToken: token), controlPeer: .init(isCurrent: { true }, whileConnected: { await $0() }))
+        }
+        let stale = await send(.computerUse(true), revision: "r0")
+        XCTAssertEqual(reason(stale), .init(.targetChanged))
+        let forbidden = await send(.model("codexExec:unlisted"))
+        XCTAssertEqual(reason(forbidden), .init(.notSendable))
+        let model = Wire.ControlChange.model("codexExec:example-high")
+        for change in [model, .computerUse(true)] {
+            let refused = await send(change)
+            XCTAssertEqual(reason(refused), .init(.declined))
+        }
+        let off = await send(.computerUse(false))
+        guard case .receipt(_, .accepted, true, false, false, nil, target, nil) = off else { return XCTFail() }
+        XCTAssertEqual(backend.calls.withLock { $0 }, [
+            .read, .read, .read, .confirm(model), .read, .confirm(.computerUse(true)), .read
+        ], "Already off never reaches the writer")
+        let armed = try FakeControls(snapshot: controlSnapshot(armed: true))
+        let active = AgentsMapDirectSendService(epoch: service.epoch, connection: connection, controlBackend: armed)
+        let disable = Wire.Request.setControl(id: UUID(), target: target, expectedRevision: "r1", change: .computerUse(false))
+        let disabled = await active.handle(
+            .request(disable, bearerToken: token), controlPeer: .init(isCurrent: { true }, whileConnected: { await $0() })
+        )
+        guard case .receipt(_, .accepted, true, false, false, nil, target, nil) = disabled else { return XCTFail() }
+        XCTAssertEqual(armed.calls.withLock { $0 }, [.read, .commit(.computerUse(false))])
+    }
+
+    func testControlRechecksAfterPromptAndAtWriterFence() async throws {
+        let connection = makeTestConnection()
+        let token = try await connectToken(connection)
+        let peerLive = OSAllocatedUnfairLock(initialState: true)
+        let peer = AgentsMapDirectSendService.ControlPeer(isCurrent: { peerLive.withLock { $0 } }, whileConnected: { await $0() })
+        let gate = Gate()
+        let backend = try FakeControls(snapshot: controlSnapshot(), decision: .approved, onConfirm: { await gate.hold() })
+        let service = AgentsMapDirectSendService(connection: connection, controlBackend: backend)
+        let target = try target(epoch: service.epoch)
+        let request = Wire.Request.setControl(id: UUID(), target: target, expectedRevision: "r1", change: .computerUse(true))
+        let document = Wire.Document.request(request, bearerToken: token)
+        let pending = Task { await service.handle(document, controlPeer: peer) }
+        await gate.waitForAdmission()
+        let duplicate = await service.handle(document, controlPeer: peer)
+        XCTAssertEqual(reason(duplicate), .init(.inProgress, acceptanceUnknown: true))
+        let racingOff = Wire.Request.setControl(id: UUID(), target: target, expectedRevision: "r1", change: .computerUse(false))
+        let blocked = await service.handle(.request(racingOff, bearerToken: token), controlPeer: peer)
+        XCTAssertEqual(reason(blocked), .init(.notSendable))
+        peerLive.withLock { $0 = false }
+        await gate.release()
+        let disconnected = await pending.value
+        XCTAssertEqual(reason(disconnected), .init(.unauthorized))
+        XCTAssertEqual(backend.calls.withLock { $0.count }, 2)
+
+        peerLive.withLock { $0 = true }
+        for disableFeature in [true, false] {
+            var writer = try FakeControls(snapshot: controlSnapshot(), decision: .approved)
+            let enabled = writer.enabled
+            writer.beforeCommit = {
+                if disableFeature {
+                    enabled.withLock { $0 = false }
+                } else {
+                    do { _ = try await connection.revoke(token) } catch { XCTFail("Test revoke failed") }
+                }
+            }
+            let other = AgentsMapDirectSendService(epoch: service.epoch, connection: connection, controlBackend: writer)
+            let reply = await other.handle(document, controlPeer: peer)
+            XCTAssertEqual(reason(reply), .init(disableFeature ? .unauthorized : .invalidBearerToken))
+            XCTAssertEqual(writer.calls.withLock { $0 }, [.read, .confirm(.computerUse(true))])
+        }
+    }
+
     func testV11OpsAuthBoundariesIdempotencyAndConflicts() async throws {
         actor MockBackend: AgentsMapDirectSendBackend {
             var pendingCalls = 0
@@ -6172,7 +6423,13 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             let directory = try makeDirectory()
             let script = try AgentSessionLinkACPServerScript.write(to: directory)
             let provider = AgentSessionLinkCapturingACPProvider(providerID: .openCode, commandPath: script.path)
-            let fixture = try await makeFixture(directory: directory, provider: provider)
+            let fixture = try await makeFixture(directory: directory, acpFactory: { requested, _ in
+                guard requested == .openCode else {
+                    XCTFail("Expected OpenCode at launch, got \(requested)")
+                    return nil
+                }
+                return provider
+            })
             let token = try await fixture.connectToken()
 
             // Unloaded workspace fails closed with workspace_not_active.
@@ -6184,10 +6441,16 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
             XCTAssertEqual(unloadedReason.code, .workspaceNotActive)
 
-            let window = try await openWindow(fixture)
-            window.apiSettingsViewModel.isOpenCodeConnected = true
-            window.agentModeViewModel.selectedAgent = .openCode
-            window.agentModeViewModel.selectedModelRaw = window.agentModeViewModel.defaultModelRaw(for: .openCode)
+            // Create reads the visible picker. Restore its bound source instead of changing providers mid-load.
+            let window = try await openIdleSession(fixture)
+            try await window.apiSettingsViewModel.awaitInitialCLIAvailability()
+            let model = window.agentModeViewModel
+            try await model.applySessionToBindingsAsync(fixture.liveSession())
+            XCTAssertEqual(model.currentTabID, fixture.tabID)
+            XCTAssertTrue(window.apiSettingsViewModel.agentAvailabilitySnapshot.openCodeAvailable)
+            guard model.selectedAgent == .openCode else {
+                return XCTFail("Expected OpenCode in the source picker, got \(model.selectedAgent)")
+            }
             let tabsBefore = window.workspaceManager.activeWorkspace?.composeTabs.count ?? 0
 
             let createID = UUID()
@@ -6195,7 +6458,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             let created = try await createStartingProvider(
                 .request(createReq, bearerToken: token),
                 in: fixture,
-                host: window.agentModeViewModel.runtimeHost
+                host: model.runtimeHost
             )
             guard case .receipt(createID, .sent, true, true, true, let itemID?, let newTarget?, nil) = created else {
                 return XCTFail("Expected created session receipt, got \(created)")
@@ -6210,9 +6473,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             XCTAssertEqual(replayed, created)
             XCTAssertEqual(window.workspaceManager.activeWorkspace?.composeTabs.count, tabsBefore + 1)
 
-            let model = window.agentModeViewModel
             let (newSession, agentTask) = try await AgentSessionActor.run {
                 let newSession = try XCTUnwrap(model.test_sessions[newTarget.tabID])
+                XCTAssertEqual(newSession.selectedAgent, .openCode)
                 return (newSession, newSession.agentTask)
             }
             await agentTask?.value
@@ -6780,7 +7043,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
 
         private func makeFixture(
             directory provided: URL? = nil, provider: AgentSessionLinkCapturingACPProvider? = nil,
-            inBackgroundTab: Bool = false
+            acpFactory: AgentRunExecutionContracts.ACPProviderFactory? = nil, inBackgroundTab: Bool = false
         ) async throws -> Fixture {
             let directory = try provided ?? makeDirectory()
             let root = directory.appendingPathComponent("repo", isDirectory: true)
@@ -6805,7 +7068,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             )
             let providers = AgentRunProviderComposition(
                 headless: { _, _ in preconditionFailure("unused") },
-                acp: { _, _ in provider },
+                acp: acpFactory ?? { _, _ in provider },
                 controller: { try ACPAgentSessionController(provider: $0, runRequest: $1, allowsProviderProcessLaunchForTesting: true) }
             )
             let fixture = Fixture(

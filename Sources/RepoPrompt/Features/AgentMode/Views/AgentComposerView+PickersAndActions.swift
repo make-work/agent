@@ -88,7 +88,7 @@ extension AgentComposerView {
 
     var connectAgentProvidersButton: some View {
         Button(action: actions.openCLIProvidersSettings) {
-            accentChipLabel(icon: "terminal", title: "Connect CLI Providers")
+            accentChipLabel(icon: "terminal", title: "Connect a provider")
         }
         .buttonStyle(.plain)
         .hoverTooltip("Open Settings to connect Claude Code, Codex, OpenCode, or Cursor for Agent Mode")

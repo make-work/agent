@@ -1,6 +1,7 @@
 import AppKit
 import RepoPromptDesignSystem
-import RepoPromptShared
+import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 import SwiftUI
 
 /// Sidebar vibrancy wrapper so the Settings search bar area blends with the
@@ -19,69 +20,45 @@ private struct SettingsSidebarMaterialView: NSViewRepresentable {
 }
 
 struct SettingsView: View {
-    let fileManager: WorkspaceFilesViewModel
     let promptViewModel: PromptViewModel
     let apiSettingsViewModel: APISettingsViewModel
     let windowState: WindowState
     var onAPIKeyUpdated: (() -> Void)?
 
     @Binding var selectedTab: SettingsTab
+    private let firstLaunch: AgentSetupView.FirstLaunch?
     @State private var searchText: String = ""
+    @State private var providerReveal: ProviderReveal?
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     /// Add a closure to handle closing/dismissing this view.
     var closeAction: (() -> Void)?
 
-    /// Computed properties to access managers
-    private var sparkleManager: SparkleUpdaterManager {
-        SparkleUpdaterManager.shared
+    static let sidebarSectionOrder = TabSection.allCases
+
+    static func tabs(in section: TabSection) -> [SettingsTab] {
+        section.tabs
     }
 
-    /// Canonical sidebar order. Agent-mode first, then General (app-wide
-    /// preferences), MCP, models/providers, workspaces, and the copy-&-chat
-    /// workflow.
-    static let sidebarSectionOrder: [TabSection] = [
-        .agentMode, .general, .mcp, .api, .workspaces, .copyChat
-    ]
-
-    /// Legacy alias tabs that are kept in the enum for deep-link and
-    /// search-tag compatibility but should not appear in the sidebar —
-    /// their content is rendered by another tab case.
-    private static let legacyAliasTabs: Set<SettingsTab> = [.copyPresets, .chatPresets]
-
-    /// Flat sorted list of tabs that match the current search text. When
-    /// `searchText` is empty this is empty — sectioned rendering is used in
-    /// that case. Matches the existing `title` + `searchTags` semantics and
-    /// sorts by title so search results mirror Xcode / System Settings.
     static func searchResults(for searchText: String) -> [SettingsTab] {
-        guard !searchText.isEmpty else { return [] }
-        let searchLower = searchText.lowercased()
-        return SettingsTab.allCases
-            .filter { !Self.legacyAliasTabs.contains($0) }
-            .filter { tab in
-                if tab.title.lowercased().contains(searchLower) { return true }
-                return tab.searchTags.contains { tag in
-                    tag.lowercased().contains(searchLower)
-                }
-            }
-            .sorted { $0.title < $1.title }
+        SettingsTab.searchResults(for: searchText)
     }
 
     init(
-        fileManager: WorkspaceFilesViewModel,
         promptViewModel: PromptViewModel,
         apiSettingsViewModel: APISettingsViewModel,
         windowState: WindowState,
         onAPIKeyUpdated: (() -> Void)?,
         selectedTab: Binding<SettingsTab>,
+        firstLaunch: AgentSetupView.FirstLaunch? = nil,
         closeAction: (() -> Void)? = nil
     ) {
-        self.fileManager = fileManager
         self.promptViewModel = promptViewModel
         self.apiSettingsViewModel = apiSettingsViewModel
         self.windowState = windowState
         self.onAPIKeyUpdated = onAPIKeyUpdated
         _selectedTab = selectedTab
+        self.firstLaunch = firstLaunch
         self.closeAction = closeAction
     }
 
@@ -107,33 +84,49 @@ struct SettingsView: View {
             Divider()
 
             // Right side with content
-            SettingsDetailViewport {
-                selectedDetailContent
-                    .id(selectedTab)
+            VStack(spacing: 0) {
+                pagePicker
+                SettingsDetailViewport {
+                    contentView
+                        .id(selectedTab)
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear {
-            Task {
-                await apiSettingsViewModel.loadStoredDataIfNeeded()
+        .task(id: selectedTab.destination == .setupWizard) {
+            guard selectedTab.destination != .setupWizard else { return }
+            await apiSettingsViewModel.loadStoredDataIfNeeded()
+        }
+        .onDisappear { apiSettingsViewModel.cancelSettingsLogin() }
+        .onChange(of: searchText) { providerReveal = nil }
+        .onChange(of: selectedTab) { _, page in
+            if providerReveal?.tab != page {
+                providerReveal = nil
+            }
+            if !searchText.isEmpty, !Self.searchResults(for: searchText).contains(page) {
+                searchText = ""
             }
         }
     }
 
     // MARK: - Sidebar (native sectioned list)
 
-    /// Native sidebar selection binding. Legacy alias deep-links
-    /// (`.copyPresets` / `.chatPresets`) are normalized to `.workflowPresets`
-    /// for the sidebar highlight only; the real `selectedTab` remains the
-    /// alias so the detail pane keeps rendering the correct scoped content.
     private var sidebarSelection: Binding<SettingsTab?> {
         Binding(
             get: {
-                if Self.legacyAliasTabs.contains(selectedTab) { return .workflowPresets }
+                if searchText.isEmpty {
+                    return selectedTab.sidebarTab
+                }
+                // A new provider search can target a different card on the same page.
+                if selectedTab == .cliProviders || selectedTab == .apiGeneral, providerReveal?.forPage(selectedTab)?.query != searchText {
+                    return nil
+                }
                 return selectedTab
             },
-            set: { newValue in
-                if let newValue { selectedTab = newValue }
+            set: { tab in
+                guard let tab else { return }
+                providerReveal = ProviderReveal(tab: tab, query: searchText)
+                selectedTab = tab
             }
         )
     }
@@ -150,7 +143,7 @@ struct SettingsView: View {
                                 .tag(Optional(tab))
                         }
                     } header: {
-                        Text(section.title)
+                        Text(section.rawValue)
                             .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .semibold))
                             .textCase(.uppercase)
                             .tracking(0.8)
@@ -174,16 +167,15 @@ struct SettingsView: View {
 
     private func sidebarRow(for tab: SettingsTab) -> some View {
         HStack(spacing: fontPreset.scaledClamped(6, max: 9)) {
-            Label(tab.title, systemImage: tab.iconName)
+            Label(searchText.isEmpty ? tab.title : tab.searchTitle, systemImage: tab.iconName)
                 .labelStyle(.titleAndIcon)
                 .font(fontPreset.swiftUIFont(sizeAtNormal: 13))
-                .lineLimit(1)
+                .lineLimit(searchText.isEmpty ? 1 : 3)
                 .truncationMode(.tail)
             Spacer(minLength: 0)
         }
         .contentShape(Rectangle())
-        .hoverTooltip(tab.title)
-        .accessibilityHint(Text(""))
+        .hoverTooltip(tab.searchTitle)
     }
 
     private var sidebarSearchBox: some View {
@@ -196,6 +188,11 @@ struct SettingsView: View {
                 .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
                 .foregroundColor(Color(NSColor.labelColor))
                 .accessibilityLabel("Search settings")
+                .onSubmit {
+                    if let first = Self.searchResults(for: searchText).first {
+                        sidebarSelection.wrappedValue = first
+                    }
+                }
                 .onKeyPress(.escape) {
                     if !searchText.isEmpty {
                         searchText = ""
@@ -239,42 +236,25 @@ struct SettingsView: View {
         .padding(.vertical, fontPreset.scaledClamped(28, max: 38))
     }
 
-    /// Canonical per-section tab order. Kept here (not on the enum) so display
-    /// order is easy to tweak without touching the enum declaration.
-    static func tabs(in section: TabSection) -> [SettingsTab] {
-        switch section {
-        case .agentMode:
-            // Overview (formerly "Behavior") is the top-level entry point that
-            // deep-links into each of the other Agent Mode settings surfaces, so
-            // it sits first in the sidebar.
-            [
-                .agentMode, .cliProviders, .agentModels, .agentPermissions, .agentWorkflows,
-                .contextBuilder, .automaticWakes, .operatorPresence, .agentsMap
-            ]
-        case .mcp:
-            [.mcp, .mcpTools, .permissions, .modelPresets]
-        case .api:
-            [.apiGeneral, .openRouter, .customProvider, .modelOverrides]
-        case .workspaces:
-            [.manageWorkspaces, .managePresets]
-        case .general:
-            [.appearance, .notifications, .licenseUpdates, .keyboardShortcuts, .advanced, .experimental, .remote]
-        case .copyChat:
-            // `.copyPresets` and `.chatPresets` are intentionally omitted from the
-            // sidebar – they now resolve to the unified Workflow Presets surface.
-            // The enum cases remain so existing deep-links / search tags still land
-            // in a sensible place (see `contentView`).
-            [.workflowPresets, .promptOrder]
-        }
-    }
-
-    private var selectedDetailContent: some View {
-        SettingsObservingContent(
-            fileManager: fileManager,
-            promptViewModel: promptViewModel,
-            apiSettingsViewModel: apiSettingsViewModel
-        ) {
-            contentView
+    @ViewBuilder
+    private var pagePicker: some View {
+        let pages = selectedTab.pages
+        if pages.count > 1 {
+            let picker = Picker(selectedTab.sidebarTab.title, selection: Binding(
+                get: { selectedTab.destination },
+                set: { selectedTab = $0 }
+            )) {
+                ForEach(pages, id: \.self) { page in
+                    Text(page.pageTitle).tag(page)
+                }
+            }
+            ViewThatFits(in: .horizontal) {
+                picker.labelsHidden().pickerStyle(.segmented).fixedSize()
+                picker.pickerStyle(.menu)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity)
+            Divider()
         }
     }
 
@@ -283,12 +263,10 @@ struct SettingsView: View {
         switch selectedTab {
         case .appearance:
             AppearanceSettingsView(promptViewModel: promptViewModel)
-                .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .licenseUpdates:
             LicenseUpdatesSettingsView(
                 closeAction: closeAction
             )
-            .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .mcp:
             MCPSettingsView(
                 vm: windowState.mcpServer,
@@ -297,25 +275,30 @@ struct SettingsView: View {
                 onNavigate: { tab in selectedTab = tab },
                 closeAction: closeAction
             )
-            .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .mcpTools:
             MCPToolsSettingsView(server: windowState.mcpServer)
-                .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .permissions:
             PermissionsSettingsView()
-                .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .keyboardShortcuts:
             KeyboardShortcutsSettingsView()
-                .transition(.opacity.animation(.easeInOut(duration: 0.15)))
-        case .advanced:
-            AdvancedSettingsView(
-                fileManager: fileManager,
-                promptViewModel: promptViewModel,
-                windowID: windowState.windowID
-            )
-            .transition(.opacity.animation(.easeInOut(duration: 0.15)))
-        case .experimental:
-            ExperimentalSettingsView()
+        case .advanced, .experimental:
+            List(Self.searchResults(for: selectedTab.title), id: \.self) { result in
+                Button(result.searchTitle) { selectedTab = result }
+            }
+        case .chats:
+            ChatSettingsView()
+        case .filesAndFolders:
+            ScrollView { FilesAndFoldersSettingsView().padding() }
+        case .workspaceLinks:
+            ScrollView { WorkspaceLinksSettingsView().padding() }
+        case .packaging:
+            ScrollView { PromptPackagingSettingsView(promptViewModel: promptViewModel).padding() }
+        case .projectHooks:
+            WorkspaceSettingsContent { workspace in
+                ScrollView { ProjectHooksSettingsView(workspaceID: workspace?.id).padding() }
+            }
+        case .environment:
+            ScrollView { ProviderEnvironmentFilteringSettingsView(settings: .shared).padding() }
         case .remote:
             if let runtimeHost = SettingsProviderRuntimeAccess.current {
                 RemoteSettingsView(
@@ -324,28 +307,23 @@ struct SettingsView: View {
                         runtimeHost.configureRemoteGateway()
                     }
                 )
-                .transition(.opacity.animation(.easeInOut(duration: 0.15)))
             }
         case .notifications:
             NotificationSettingsView()
-                .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .apiGeneral:
             APISettingsView(
                 viewModel: apiSettingsViewModel,
-                onAPIKeyUpdated: onAPIKeyUpdated
+                onAPIKeyUpdated: onAPIKeyUpdated,
+                revealProvider: providerReveal?.forPage(selectedTab)
             )
-            .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .openRouter:
             OpenRouterSettingsView(viewModel: apiSettingsViewModel)
                 .padding(.top)
-                .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .customProvider:
             CustomProviderSettingsView(viewModel: apiSettingsViewModel)
                 .padding(.top)
-                .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .modelOverrides:
             ModelOverridesSettingsView(apiSettingsViewModel: apiSettingsViewModel)
-                .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .cliProviders:
             CLIProvidersSettingsView(
                 viewModel: apiSettingsViewModel,
@@ -353,52 +331,47 @@ struct SettingsView: View {
                 windowID: windowState.windowID,
                 providerPermissionsViewModel: { makeAgentProviderPermissionsSettingsViewModel() },
                 onAPIKeyUpdated: onAPIKeyUpdated,
-                onNavigate: { tab in selectedTab = tab }
+                onNavigate: { tab in selectedTab = tab },
+                revealProvider: providerReveal?.forPage(selectedTab)
             )
-            .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .promptOrder:
             ScrollView {
                 PromptOrderSettingsView(promptViewModel: promptViewModel)
             }
-            .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .manageWorkspaces:
             ManageWorkspacesView(isPresented: .constant(true), showCloseButton: false)
                 .environmentObject(windowState.workspaceManager)
-                .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .managePresets:
-            if let activeWorkspace = windowState.workspaceManager.activeWorkspace {
-                ManagePresetsView(
-                    isPresented: .constant(true),
-                    showCloseButton: false,
-                    workspace: activeWorkspace
-                )
-                .environmentObject(windowState.workspaceManager)
-                .transition(.opacity.animation(.easeInOut(duration: 0.15)))
-            } else {
-                VStack {
-                    Text("No Active Workspace")
-                        .font(.headline)
-                    Text("Please open or create a workspace to manage its presets.")
-                        .foregroundColor(.secondary)
+            WorkspaceSettingsContent { workspace in
+                if let activeWorkspace = workspace {
+                    ManagePresetsView(
+                        isPresented: .constant(true),
+                        showCloseButton: false,
+                        workspace: activeWorkspace
+                    )
+                    .id(activeWorkspace.id)
+                } else {
+                    VStack {
+                        Text("No Active Workspace")
+                            .font(.headline)
+                        Text("Open a workspace to manage its file presets.")
+                            .foregroundColor(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         case .modelPresets:
             ModelPresetsSettingsView(promptViewModel: promptViewModel)
-                .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .workflowPresets:
             WorkflowPresetsSettingsView(promptViewModel: promptViewModel)
-                .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .copyPresets:
             // Legacy deep-link target: render the unified Workflow Presets
             // surface with the Copy scope preselected.
             WorkflowPresetsSettingsView(promptViewModel: promptViewModel, initialScope: .copy)
-                .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .chatPresets:
             // Legacy deep-link target: render the unified Workflow Presets
             // surface with the Chat scope preselected.
             WorkflowPresetsSettingsView(promptViewModel: promptViewModel, initialScope: .chat)
-                .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .contextBuilder:
             ContextBuilderSettingsView(
                 contextBuilderVM: windowState.contextBuilderAgentViewModel,
@@ -407,35 +380,41 @@ struct SettingsView: View {
                 windowID: windowState.windowID,
                 onNavigate: { tab in selectedTab = tab }
             )
-            .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .automaticWakes:
             AutomaticWakesSettingsView()
-                .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .operatorPresence:
             OperatorPresenceSettingsView()
-                .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .agentsMap:
-            AgentsMapSettingsView()
-                .transition(.opacity.animation(.easeInOut(duration: 0.15)))
-        case .agentMode:
-            AgentModeGeneralSettingsView(
-                promptVM: promptViewModel,
+            VStack(spacing: 0) {
+                AgentsMapSettingsView()
+                Divider()
+                FeatureSwitch(feature: .agentsMapLiveState)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+            }
+        case .setupWizard, .agentMode:
+            AgentSetupView(
                 apiSettingsVM: apiSettingsViewModel,
-                workspaceID: windowState.workspaceManager.activeWorkspace?.id,
+                firstLaunch: firstLaunch,
+                openProject: {
+                    try await windowState.openSettingsProject(routing: WindowState.sharedMCPWindowRouting) {
+                        await SettingsWindowCoordinator.shared.pickProject(for: windowState)
+                    }
+                },
                 onNavigate: { tab in selectedTab = tab }
             )
-            .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .agentModels:
-            AgentModelsSettingsView(
-                promptVM: promptViewModel,
-                apiSettingsVM: apiSettingsViewModel,
-                windowID: windowState.windowID,
-                workspaceID: windowState.workspaceManager.activeWorkspace?.id,
-                workspaceName: windowState.workspaceManager.activeWorkspace?.name,
-                settingsManager: windowState.settingsManager,
-                onNavigate: { tab in selectedTab = tab }
-            )
-            .transition(.opacity.animation(.easeInOut(duration: 0.15)))
+            WorkspaceSettingsContent { workspace in
+                AgentModelsSettingsView(
+                    promptVM: promptViewModel,
+                    apiSettingsVM: apiSettingsViewModel,
+                    windowID: windowState.windowID,
+                    workspaceID: workspace?.id,
+                    workspaceName: workspace?.name,
+                    settingsManager: windowState.settingsManager,
+                    onNavigate: { tab in selectedTab = tab }
+                )
+            }
         case .agentPermissions:
             let shellVMs = makeAgentPermissionsShellViewModels()
             AgentPermissionsSettingsView(
@@ -445,13 +424,11 @@ struct SettingsView: View {
                 diagnosticsViewModel: shellVMs.diagnostics,
                 onNavigate: { tab in selectedTab = tab }
             )
-            .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .agentWorkflows:
             AgentModeWorkflowsSettingsView(
                 workflowStore: .shared,
                 onNavigate: { tab in selectedTab = tab }
             )
-            .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         }
     }
 
@@ -532,763 +509,12 @@ struct SettingsDetailViewport<Content: View>: View {
     }
 }
 
-private struct SettingsObservingContent<Content: View>: View {
-    @ObservedObject private var fileManager: WorkspaceFilesViewModel
-    @ObservedObject private var promptViewModel: PromptViewModel
-    @ObservedObject private var apiSettingsViewModel: APISettingsViewModel
-    private let content: () -> Content
-
-    init(
-        fileManager: WorkspaceFilesViewModel,
-        promptViewModel: PromptViewModel,
-        apiSettingsViewModel: APISettingsViewModel,
-        @ViewBuilder content: @escaping () -> Content
-    ) {
-        _fileManager = ObservedObject(wrappedValue: fileManager)
-        _promptViewModel = ObservedObject(wrappedValue: promptViewModel)
-        _apiSettingsViewModel = ObservedObject(wrappedValue: apiSettingsViewModel)
-        self.content = content
-    }
+/// Only workspace-scoped panes need to follow a switch in the target window.
+private struct WorkspaceSettingsContent<Content: View>: View {
+    @EnvironmentObject private var manager: WorkspaceManagerViewModel
+    @ViewBuilder let content: (WorkspaceModel?) -> Content
 
     var body: some View {
-        content()
-    }
-}
-
-enum TabSection: String, Identifiable {
-    case agentMode
-    case mcp
-    case api
-    case workspaces
-    case general
-    case copyChat
-
-    var id: String {
-        rawValue
-    }
-
-    var title: String {
-        switch self {
-        case .agentMode: "Agent Mode"
-        case .mcp: "MCP Server"
-        case .api: "Models & Providers"
-        case .workspaces: "Workspaces"
-        case .general: "General"
-        // Display label intentionally shorter than the enum name so it fits the
-        // native sidebar rhythm; enum case `copyChat` is preserved for routing.
-        case .copyChat: "Prompting"
-        }
-    }
-}
-
-enum SettingsTab: String, CaseIterable {
-    case appearance
-    case licenseUpdates
-    case mcp
-    case mcpTools
-    case permissions // Workspace approvals (RepoPrompt-mutating operations)
-    case keyboardShortcuts
-    case advanced
-    case experimental
-    case remote
-    case notifications
-    case apiGeneral
-    case openRouter
-    case customProvider
-    case modelOverrides
-    case cliProviders // CLI Providers
-    case promptOrder
-    case manageWorkspaces
-    case managePresets
-    case modelPresets // Model presets for MCP
-    case workflowPresets // Unified Copy + Chat preset management
-    case copyPresets // Copy presets management (legacy deep-link → workflowPresets with Copy scope)
-    case chatPresets // Chat presets management (legacy deep-link → workflowPresets with Chat scope)
-    case contextBuilder // Context builder settings
-    case automaticWakes
-    case operatorPresence
-    case agentsMap
-    case agentMode // Agent Mode "Overview" tab (formerly labeled "Agent Mode Behavior")
-    case agentModels // NEW: Unified model config shell (Phase 1 IA scaffolding)
-    case agentPermissions // NEW: Unified permissions shell (Phase 1 IA scaffolding)
-    case agentWorkflows // Agent Mode workflow prompts and featured/custom workflows
-
-    var title: String {
-        switch self {
-        case .appearance: "Appearance"
-        case .licenseUpdates: "Updates"
-        case .mcp: "MCP Server"
-        case .mcpTools: "Tools"
-        case .permissions: "Workspace Approvals"
-        case .keyboardShortcuts: "Keyboard Shortcuts"
-        case .advanced: "Advanced"
-        case .experimental: "Experimental"
-        case .remote: "Remote"
-        case .notifications: "Notifications"
-        case .apiGeneral: "API Providers"
-        case .openRouter: "OpenRouter"
-        case .customProvider: "Custom API"
-        case .modelOverrides: "Model Config"
-        case .cliProviders: "CLI Providers"
-        case .promptOrder: "Copy Prompt Order"
-        case .manageWorkspaces: "Manage Workspaces"
-        case .managePresets: "Manage Presets"
-        case .modelPresets: "Model Presets"
-        case .workflowPresets: "Workflow Presets"
-        case .copyPresets: "Copy Presets"
-        case .chatPresets: "Chat Presets"
-        case .contextBuilder: "Context Builder"
-        case .automaticWakes: "Automatic Wakes"
-        case .operatorPresence: "Operator Presence"
-        case .agentsMap: AgentsMapDirectSend.displayName
-        case .agentMode: "Overview"
-        case .agentModels: "Agent Models"
-        case .agentPermissions: "Agent Permissions"
-        case .agentWorkflows: "Agent Workflows"
-        }
-    }
-
-    var iconName: String {
-        switch self {
-        case .appearance: "paintbrush"
-        case .licenseUpdates: "arrow.down.circle"
-        case .mcp: "server.rack"
-        case .mcpTools: "wrench.and.screwdriver"
-        case .permissions: "shield.checkered"
-        case .keyboardShortcuts: "keyboard"
-        case .advanced: "gearshape.2"
-        case .experimental: "flask"
-        case .remote: "antenna.radiowaves.left.and.right"
-        case .notifications: "bell.badge"
-        case .apiGeneral: "key"
-        case .openRouter: "network"
-        case .customProvider: "server.rack"
-        case .modelOverrides: "slider.horizontal.3"
-        case .cliProviders: "terminal"
-        case .promptOrder: "list.bullet.indent"
-        case .manageWorkspaces: "rectangle.stack"
-        case .managePresets: "list.star"
-        case .modelPresets: "cpu.fill"
-        case .workflowPresets: "rectangle.stack.badge.person.crop"
-        case .copyPresets: "doc.on.clipboard"
-        case .chatPresets: "bubble.left.and.bubble.right"
-        case .contextBuilder: "sparkles"
-        case .automaticWakes: "alarm"
-        case .operatorPresence: "person.wave.2"
-        case .agentsMap: "map"
-        case .agentMode: "brain.head.profile"
-        case .agentModels: "brain"
-        case .agentPermissions: "lock.shield"
-        case .agentWorkflows: "bolt.fill"
-        }
-    }
-
-    var section: TabSection? {
-        switch self {
-        // Agent Mode — agent-first section
-        case .cliProviders,
-             .agentModels,
-             .agentPermissions,
-             .agentWorkflows,
-             .contextBuilder,
-             .automaticWakes,
-             .operatorPresence,
-             .agentsMap,
-             .agentMode:
-            .agentMode
-
-        // MCP Server
-        case .mcp, .mcpTools, .permissions, .modelPresets:
-            .mcp
-
-        // Models & Providers (Oracle + API key providers)
-        case .apiGeneral, .openRouter, .customProvider, .modelOverrides:
-            .api
-
-        // Workspaces
-        case .manageWorkspaces, .managePresets:
-            .workspaces
-
-        // General
-        case .appearance, .notifications, .licenseUpdates, .keyboardShortcuts, .advanced, .experimental, .remote:
-            .general
-
-        // Copy & Chat workflows
-        case .workflowPresets, .copyPresets, .chatPresets, .promptOrder:
-            .copyChat
-        }
-    }
-
-    var searchTags: [String] {
-        switch self {
-        case .appearance:
-            [
-                "appearance",
-                "theme",
-                "dark",
-                "light",
-                "font",
-                "text size",
-                "colors",
-                "look and feel",
-                "visual",
-                "display",
-                "window",
-                "interface",
-                "ui",
-                "design",
-                "style"
-            ]
-        case .licenseUpdates:
-            ["updates", "check for updates", "auto update", "sparkle"]
-        case .keyboardShortcuts:
-            [
-                "keyboard",
-                "shortcut",
-                "shortcuts",
-                "hotkey",
-                "hotkeys",
-                "keybinding",
-                "keybindings",
-                "key binding",
-                "global shortcut",
-                "remap",
-                "rebind",
-                "compose tab shortcut",
-                "preset shortcut",
-                "command option",
-                "workspace save shortcut",
-                "font size shortcut",
-                "agent shortcut"
-            ]
-        case .advanced:
-            [
-                "advanced",
-                "advanced settings",
-                "file paths",
-                "path display",
-                "relative paths",
-                "absolute paths",
-                "gitignore",
-                "ignore files",
-                "empty folders",
-                "show folders",
-                "file system",
-                "refresh",
-                "url scheme",
-                "url opener",
-                "deep link",
-                "deep links",
-                "\(AppDeepLinkURLScheme.canonical)://",
-                "open links",
-                "prompt",
-                "instructions",
-                "system prompt",
-                "default prompt",
-                "claude.md",
-                "ai behavior",
-                "ai instructions",
-                "custom instructions",
-                "model settings",
-                "diff models",
-                "rewrite files",
-                "allow rewrite",
-                "rewrite entire files",
-                "datetime",
-                "timestamp",
-                "include datetime",
-                "user instructions",
-                "saved prompts",
-                "export prompts",
-                "import prompts",
-                "reset prompts",
-                "manage prompts",
-                "prompt templates",
-                "backup prompts"
-            ]
-        case .experimental:
-            [
-                "toolbar buttons", "interview", "computer use",
-                "features", "turn off", "mobile remote", "context builder", "spotlight", "session history", "branch switcher"
-            ]
-        case .remote:
-            [
-                "remote",
-                "remote control",
-                "phone",
-                "mobile",
-                "pairing",
-                "devices",
-                "nickname",
-                "qr code",
-                "bonjour",
-                "local network",
-                "https",
-                "tls",
-                "gateway",
-                "read only",
-                "observe"
-            ]
-        case .notifications:
-            [
-                "notifications",
-                "alerts",
-                "banner",
-                "badge",
-                "dock",
-                "approve",
-                "approval",
-                "reply",
-                "question",
-                "turn complete",
-                "sound"
-            ]
-        case .apiGeneral:
-            [
-                "api",
-                "api key",
-                "api keys",
-                "providers",
-                "add provider",
-                "configure provider",
-                "openai",
-                "anthropic",
-                "claude",
-                "gpt",
-                "gpt-4",
-                "gpt-4o",
-                "gpt-3.5",
-                "claude-3",
-                "claude-3.5",
-                "sonnet",
-                "opus",
-                "haiku",
-                "gemini",
-                "google",
-                "azure",
-                "azure openai",
-                "other api provider support",
-                "other api providers",
-                "deepseek",
-                "groq",
-                "grok",
-                "fireworks",
-                "ollama",
-                "local",
-                "add api key",
-                "manage keys",
-                "oracle",
-                "planning model",
-                "glm",
-                "claude code glm",
-                "z.ai"
-            ]
-        case .openRouter:
-            [
-                "openrouter",
-                "open router",
-                "add openrouter",
-                "openrouter key",
-                "openrouter models",
-                "llama",
-                "mistral",
-                "mixtral",
-                "qwen",
-                "deepseek",
-                "custom models",
-                "model list",
-                "openrouter pricing",
-                "openrouter credits",
-                "model marketplace"
-            ]
-        case .customProvider:
-            [
-                "custom",
-                "custom provider",
-                "custom api",
-                "add custom provider",
-                "api endpoint",
-                "custom endpoint",
-                "self-hosted",
-                "local api",
-                "company api",
-                "private api",
-                "custom url",
-                "base url",
-                "custom headers"
-            ]
-        case .modelOverrides:
-            [
-                "model",
-                "model config",
-                "model configuration",
-                "temperature",
-                "creativity",
-                "response length",
-                "max tokens",
-                "context window",
-                "model parameters",
-                "model settings",
-                "override model",
-                "custom parameters"
-            ]
-        case .cliProviders:
-            [
-                "cli",
-                "cli providers",
-                "command line",
-                "terminal",
-                "claude code",
-                "codex",
-                "claude cli",
-                "codex cli",
-                "context window",
-                "claude max",
-                "sourcegraph",
-                "cli tools",
-                "local cli",
-                "cli authentication",
-                "claude login",
-                "codex login",
-                "test connection",
-                "cli connection",
-                "command line tools",
-                "agent mode",
-                "opencode",
-                "opencode cli",
-                "cursor",
-                "cursor cli",
-                "google antigravity",
-                "devin cli",
-                "grok build",
-                "compatible backend support",
-                "compatible backends",
-                "kimi",
-                "glm",
-                "z.ai",
-                "zai",
-                "claude code glm",
-                "anthropic glm"
-            ]
-        case .promptOrder:
-            [
-                "prompt order",
-                "copy prompt order",
-                "prompt priority",
-                "prompt sequence",
-                "reorder prompts",
-                "arrange prompts",
-                "prompt organization",
-                "prompt hierarchy",
-                "copy order"
-            ]
-        case .mcp:
-            [
-                "mcp",
-                "mcp server",
-                "model context protocol",
-                "enable mcp",
-                "disable mcp",
-                "mcp connection",
-                "mcp status",
-                "connect mcp",
-                "mcp settings",
-                "mcp configuration"
-            ]
-        case .mcpTools:
-            [
-                "mcp tools",
-                "tools",
-                "tool availability",
-                "tool toggles",
-                "enable tool",
-                "disable tool",
-                "tool access",
-                "tool list",
-                "tool permissions",
-                "mcp tool settings"
-            ]
-        case .permissions:
-            [
-                "permissions",
-                "workspace permissions",
-                "workspace approvals",
-                "auto approve",
-                "approval",
-                "trusted clients",
-                "allow operations",
-                "workspace operations",
-                "create workspace",
-                "delete workspace",
-                "add folder",
-                "remove folder",
-                "security",
-                "trust",
-                "authorization"
-            ]
-        case .modelPresets:
-            [
-                "model presets",
-                "presets",
-                "quick switch",
-                "model templates",
-                "save model",
-                "saved models",
-                "favorite models",
-                "model profiles",
-                "quick select",
-                "switch models",
-                "model shortcuts",
-                "preset configurations",
-                "oracle model presets"
-            ]
-        case .manageWorkspaces:
-            [
-                "workspace",
-                "workspaces",
-                "manage workspaces",
-                "add workspace",
-                "delete workspace",
-                "rename workspace",
-                "switch workspace",
-                "open workspace",
-                "recent workspaces",
-                "workspace settings",
-                "project",
-                "folder",
-                "directory"
-            ]
-        case .managePresets:
-            [
-                "presets",
-                "manage presets",
-                "workspace presets",
-                "project presets",
-                "preset settings",
-                "save preset",
-                "delete preset",
-                "export preset",
-                "import preset",
-                "preset templates",
-                "default presets"
-            ]
-        case .workflowPresets:
-            [
-                "workflow presets",
-                "presets",
-                "copy presets",
-                "chat presets",
-                "copy modes",
-                "chat modes",
-                "clipboard presets",
-                "conversation presets",
-                "manage presets",
-                "manual mode",
-                "xml mode",
-                "mcp modes",
-                "architect mode",
-                "code review mode",
-                "chat plan",
-                "manage copy presets",
-                "manage chat presets",
-                "create preset",
-                "edit preset",
-                "copy templates",
-                "chat templates",
-                "built-in presets",
-                "custom presets",
-                "workflow templates",
-                "copy workflow",
-                "chat workflow"
-            ]
-        case .copyPresets:
-            [
-                "copy presets",
-                "copy modes",
-                "export presets",
-                "clipboard presets",
-                "copy settings",
-                "copy configuration",
-                "copy templates",
-                "manual mode",
-                "xml mode",
-                "mcp modes",
-                "architect mode",
-                "code review mode",
-                "manage copy presets",
-                "create copy preset",
-                "edit copy preset",
-                "workflow presets"
-            ]
-        case .chatPresets:
-            [
-                "chat presets",
-                "chat modes",
-                "chat settings",
-                "chat configuration",
-                "chat templates",
-                "conversation presets",
-                "chat plan",
-                "manage chat presets",
-                "create chat preset",
-                "edit chat preset",
-                "auto start chat",
-                "chat warnings",
-                "chat context",
-                "workflow presets"
-            ]
-        case .contextBuilder:
-            [
-                "context builder",
-                "context builder agent",
-                "token budget",
-                "clarifying questions",
-                "ui clarifying questions",
-                "mcp clarifying questions",
-                "question timeout",
-                "ask_user timeout",
-                "timeout",
-                "prompt enhancement",
-                "rewrite",
-                "augment",
-                "preserve",
-                "follow-up analysis",
-                "plan review question",
-                "claude code",
-                "codex",
-                "analysis budget",
-                "selected context",
-                "custom prompts",
-                "custom instructions",
-                "ui runs",
-                "mcp runs"
-            ]
-        case .automaticWakes:
-            [
-                "automatic wakes",
-                "wake settings",
-                "auto-wake",
-                "auto wake",
-                "keep-alive",
-                "keep alive",
-                "pause all automatic wakes",
-                "automatic turns per linked pair",
-                "turn limit",
-                "linked pair",
-                "self wake",
-                "wake schedule",
-                "claude compaction",
-                "context compaction"
-            ]
-        case .operatorPresence:
-            [
-                "operator presence",
-                "share my presence with",
-                "all agents (excluding subagents)",
-                "only overseers and opted-in chats",
-                "automatic status",
-                "set away after inactivity",
-                "set here when i focus agent",
-                "announcements",
-                "wake idle agents when i go away automatically",
-                "here",
-                "away",
-                "inactivity",
-                "i'm here",
-                "i'm away"
-            ]
-        case .agentsMap:
-            ["agents map", "connection", "connect \(AgentsMapDirectSend.displayName.lowercased())", "replace connection", "disconnect"]
-        case .agentMode:
-            [
-                "agent mode",
-                "overview",
-                "behavior",
-                "display",
-                "runtime",
-                "agent settings",
-                "providers",
-                "connected",
-                "direct agents",
-                "sub-agents",
-                "deep links",
-                "built-in workflows",
-                "workflow prompts",
-                "built-in workflow prompts",
-                "session cleanup",
-                "session cleanup guidance",
-                "housekeeping",
-                "dismiss completed sessions",
-                "cleanup guidance",
-                "cleanup_sessions",
-                "investigate workflow",
-                "refactor workflow",
-                "orchestrate workflow",
-                "agent chats",
-                "compose tabs",
-                "show mcp-created chats",
-                "mcp-created chats",
-                "compose tabs without agent sessions",
-                "sessionless compose tabs",
-                "show compose tabs",
-                "agent session visibility"
-            ]
-        case .agentModels:
-            [
-                "agent models",
-                "oracle model",
-                "planning model",
-                "chat model",
-                "context builder agent",
-                "sub-agent role defaults",
-                "sub-agent roles",
-                "sub agent roles",
-                "subagent role defaults",
-                "subagent roles",
-                "agent role defaults",
-                "agent roles",
-                "task labels",
-                "explore",
-                "engineer",
-                "pair",
-                "design",
-                "oracle model presets",
-                "model selection",
-                "model destinations"
-            ]
-        case .agentPermissions:
-            [
-                "agent permissions",
-                "permissions",
-                "safe managed",
-                "sub-agent permissions",
-                "force safe",
-                "permission mode",
-                "bash",
-                "claude bash",
-                "codex sandbox",
-                "acp session mode",
-                "mcp strict mode",
-                "auto approve",
-                "tool search",
-                "permission profile",
-                "provider permissions"
-            ]
-        case .agentWorkflows:
-            [
-                "agent workflows",
-                "agent mode workflows",
-                "built-in workflows",
-                "featured workflows",
-                "custom workflow",
-                "workflow prompts",
-                "cleanup guidance",
-                "hide workflow",
-                "clone workflow",
-                "Workflows folder",
-                "session cleanup",
-                "built-in workflow prompts"
-            ]
-        }
+        content(manager.activeWorkspace)
     }
 }

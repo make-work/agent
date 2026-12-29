@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RepoPromptAgentRuntime
 
@@ -147,6 +148,7 @@ final class WindowRestoreCoordinator {
     /// Hands `entry` (and its snapshot order index) to the registered window; the window calls `completion` exactly once.
     typealias ApplyEntry = @MainActor (Int, WindowSessionEntry, Int, @escaping @MainActor () -> Void) -> Void
 
+    let snapshotDidLoad = PassthroughSubject<Void, Never>()
     private(set) var phase: Phase = .idle
     private(set) var slots: [Slot] = []
     private(set) var preferredSlotID: UUID?
@@ -1355,6 +1357,7 @@ final class WindowRestoreCoordinator {
 
     private func transition(to newPhase: Phase) {
         guard phase != newPhase else { return }
+        let finishedLoading = isLoadingSnapshot
         phase = newPhase
         if case .settled = phase {
             startupSettled = true
@@ -1363,5 +1366,6 @@ final class WindowRestoreCoordinator {
             logIdentity(3)
         }
         onPhaseChange?(newPhase)
+        if finishedLoading { snapshotDidLoad.send() }
     }
 }

@@ -606,6 +606,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         let values = values
         return AgentModelsSettingsProfile(
             planningModelRaw: values.scalars.modelSelection?.planningModel,
+            modelGuidance: values.scalars.modelSelection?.modelGuidance,
             additionalOracleModelRaws: values.scalars.modelSelection?.additionalOracleModels ?? [],
             oracleReconciliationGuidance: values.scalars.modelSelection?.oracleReconciliationGuidance,
             agentRepromptGuidance: values.scalars.modelSelection?.agentRepromptGuidance,
@@ -642,14 +643,18 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     ) -> Bool {
         guard acceptsDeferredProfileSaves else { return false }
         updateGlobalAgentModelsProfile(profile, contextBuilderWriteIntent: contextBuilderWriteIntent)
+        enqueueProfileSave(scope: .global)
+        return true
+    }
+
+    private func enqueueProfileSave(scope: AgentModelsEditingScope) {
         let id = UUID()
         pendingProfileSave = (id, isPendingPreservingMigrationRetry)
         persistence.enqueueSave(makeDocument()) { [weak self] blockReason in
             self?.completeProfileSave(id: id, blockReason: blockReason)
         }
         objectWillChange.send()
-        postAgentModelsSettingsDidChange(scope: .global)
-        return true
+        postAgentModelsSettingsDidChange(scope: scope)
     }
 
     private func updateGlobalAgentModelsProfile(
@@ -660,6 +665,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         let normalized = normalizedAgentModelsProfile(profile)
         var modelSelection = scalarPreferences.modelSelection ?? GlobalScalarPreferences.ModelSelectionSettings()
         modelSelection.planningModel = normalized.planningModelRaw
+        modelSelection.modelGuidance = normalized.modelGuidance
         modelSelection.additionalOracleModels = normalized.additionalOracleModelRaws.isEmpty
             ? nil
             : normalized.additionalOracleModelRaws
@@ -735,6 +741,19 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         workspaceID: UUID,
         profile: AgentModelsSettingsProfile
     ) {
+        updateWorkspaceAgentModelsProfile(workspaceID: workspaceID, profile: profile)
+        save()
+        postAgentModelsSettingsDidChange(scope: .workspace(workspaceID))
+    }
+
+    package func setWorkspaceAgentModelsProfileWithDeferredSave(workspaceID: UUID, profile: AgentModelsSettingsProfile) -> Bool {
+        guard acceptsDeferredProfileSaves else { return false }
+        updateWorkspaceAgentModelsProfile(workspaceID: workspaceID, profile: profile)
+        enqueueProfileSave(scope: .workspace(workspaceID))
+        return true
+    }
+
+    private func updateWorkspaceAgentModelsProfile(workspaceID: UUID, profile: AgentModelsSettingsProfile) {
         let existing = agentModelsSettingsByWorkspaceID[workspaceID]
         let oldProfile = existing?.profile
         let normalized = normalizedAgentModelsProfile(profile)
@@ -751,8 +770,6 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             newProfile: normalized,
             attemptedProfile: profile
         )
-        save()
-        postAgentModelsSettingsDidChange(scope: .workspace(workspaceID))
     }
 
     package func effectiveAgentModelsProfile(workspaceID: UUID?) -> AgentModelsSettingsProfile {
@@ -2360,6 +2377,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     private func normalizedAgentModelsProfile(_ profile: AgentModelsSettingsProfile) -> AgentModelsSettingsProfile {
         var normalized = AgentModelsSettingsProfile(
             planningModelRaw: profile.planningModelRaw,
+            modelGuidance: profile.modelGuidance,
             additionalOracleModelRaws: profile.additionalOracleModelRaws,
             oracleReconciliationGuidance: profile.oracleReconciliationGuidance,
             agentRepromptGuidance: profile.agentRepromptGuidance,

@@ -273,6 +273,9 @@ public enum AgentsMapDirectSend {
     public enum Request: Hashable, Sendable {
         case resolve(Lookup)
         case pending(PendingTarget)
+        case presence
+        case controls(Target)
+        case setControl(id: UUID, target: Target, expectedRevision: String, change: ControlChange)
         case submit(id: UUID, target: Target, text: String, when: SubmitWhen? = nil)
         case receipt(id: UUID, appEpoch: UUID)
         case respond(id: UUID, target: Target, interactionID: UUID, answer: RespondAnswer)
@@ -286,7 +289,7 @@ public enum AgentsMapDirectSend {
 
         package var requiresBearerToken: Bool {
             switch self {
-            case .respond, .stop, .create: true
+            case .respond, .stop, .create, .controls, .presence, .setControl: true
             case .resolve, .pending, .submit, .receipt: false
             }
         }
@@ -299,15 +302,23 @@ public enum AgentsMapDirectSend {
 
         package var replySeconds: Int {
             if case .connect = self { return 150 }
+            if case let .request(.setControl(_, _, _, change), _) = self, change != .computerUse(false) {
+                return 150
+            }
             return 35
         }
 
         private enum Operation: String, Codable {
-            case resolve, pending, submit, receipt, revoke, respond, stop, create, connect
+            case resolve, pending, submit, receipt, revoke, respond, stop, create, connect, controls
+            case setModel = "set_model"
+            case setComputerUse = "set_computer_use"
+            case presence
         }
 
         private enum Key: String, CodingKey, CaseIterable {
-            case version, op, target, text, when, answer
+            case version, op, target, text, when, answer, enabled
+            case expectedRevision = "expected_revision"
+            case modelID = "model_id"
             case requestID = "request_id"
             case appEpoch = "app_epoch"
             case bearerToken = "bearer_token"
@@ -340,7 +351,37 @@ public enum AgentsMapDirectSend {
             }
             let allKeys = Set(box.allKeys)
             let keys = allKeys.subtracting([.bearerToken])
-            switch try box.decode(Operation.self, forKey: .op) {
+            let operation = try box.decode(Operation.self, forKey: .op)
+            switch operation {
+            case .controls:
+                guard keys == [.version, .op, .target], let bearerToken else { throw ValidationError.invalidRequest }
+                self = try .request(.controls(box.decode(Target.self, forKey: .target)), bearerToken: bearerToken)
+            case .presence:
+                guard keys == [.version, .op], let bearerToken else { throw ValidationError.invalidRequest }
+                self = .request(.presence, bearerToken: bearerToken)
+            case .setModel, .setComputerUse:
+                let revision = try box.decode(String.self, forKey: .expectedRevision)
+                guard let bearerToken, !revision.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw ValidationError.invalidRequest
+                }
+                let fields = keys.subtracting([.version, .op, .target, .requestID, .expectedRevision])
+                let change: ControlChange
+                switch operation {
+                case .setModel where fields == [.modelID]:
+                    let model = try box.decode(String.self, forKey: .modelID)
+                    guard Controls.validModelID(model) else { throw ValidationError.invalidRequest }
+                    change = .model(model)
+                case .setComputerUse where fields == [.enabled]:
+                    change = try .computerUse(box.decode(Bool.self, forKey: .enabled))
+                default:
+                    throw ValidationError.invalidRequest
+                }
+                self = try .request(
+                    .setControl(
+                        id: box.decode(UUID.self, forKey: .requestID), target: box.decode(Target.self, forKey: .target),
+                        expectedRevision: revision, change: change
+                    ), bearerToken: bearerToken
+                )
             case .resolve:
                 guard keys == [.version, .op, .target] else { throw ValidationError.invalidRequest }
                 self = try .request(.resolve(box.decode(Lookup.self, forKey: .target)), bearerToken: bearerToken)
@@ -442,6 +483,23 @@ public enum AgentsMapDirectSend {
             switch self {
             case let .request(request, bearerToken):
                 switch request {
+                case .presence:
+                    try box.encode(Operation.presence, forKey: .op)
+                case let .controls(target):
+                    try box.encode(Operation.controls, forKey: .op)
+                    try box.encode(target, forKey: .target)
+                case let .setControl(id, target, revision, change):
+                    try box.encode(id, forKey: .requestID)
+                    try box.encode(target, forKey: .target)
+                    try box.encode(revision, forKey: .expectedRevision)
+                    switch change {
+                    case let .model(model):
+                        try box.encode(Operation.setModel, forKey: .op)
+                        try box.encode(model, forKey: .modelID)
+                    case let .computerUse(enabled):
+                        try box.encode(Operation.setComputerUse, forKey: .op)
+                        try box.encode(enabled, forKey: .enabled)
+                    }
                 case let .resolve(target):
                     try box.encode(Operation.resolve, forKey: .op)
                     try box.encode(target, forKey: .target)
@@ -628,7 +686,7 @@ extension Decoder {
 
 public extension AgentsMapDirectSend {
     enum Status: String, Codable, Hashable, Sendable {
-        case ready, revoked, waiting, none, sent, queued, stopped, busy, error
+        case ready, revoked, waiting, none, sent, queued, stopped, busy, error, controls, accepted
         case needsApproval = "needs_approval"
         case closedOrMissing = "closed_or_missing"
     }
@@ -738,6 +796,8 @@ public extension AgentsMapDirectSend {
         }
 
         case resolve(status: Status, target: Target?, reason: Reason?)
+        case presence(Presence?)
+        case controls(status: Status, target: Target?, controls: Controls?, reason: Reason?)
         case pending(status: Status, target: Target?, interaction: PendingInteraction?, reason: Reason?)
         case receipt(
             id: UUID?, status: Status, accepted: Bool, persisted: Bool, dispatched: Bool,
@@ -745,7 +805,7 @@ public extension AgentsMapDirectSend {
         )
 
         private enum Key: String, CodingKey, CaseIterable {
-            case version, status, target, reason, interaction, accepted, persisted, dispatched, connection
+            case version, status, target, reason, interaction, accepted, persisted, dispatched, connection, controls, presence
             case requestID = "request_id"
             case transcriptItemID = "transcript_item_id"
         }
@@ -759,8 +819,13 @@ public extension AgentsMapDirectSend {
             guard try box.decode(Int.self, forKey: .version) == 1 else {
                 throw ValidationError.unsupportedVersion
             }
-            let reason = try box.decode(Reason?.self, forKey: .reason)
             let keys = Set(box.allKeys)
+            if try box.decode(String.self, forKey: .status) == "presence" {
+                guard keys.subtracting([.presence]) == [.version, .status] else { throw ValidationError.invalidRequest }
+                self = try .presence(box.contains(.presence) ? box.decode(Presence.self, forKey: .presence) : nil)
+                return
+            }
+            let reason = try box.decode(Reason?.self, forKey: .reason)
             if box.contains(.connection) {
                 let id = try box.decode(UUID?.self, forKey: .requestID)
                 let payload = try box.decode(ConnectPayload?.self, forKey: .connection)
@@ -774,6 +839,19 @@ public extension AgentsMapDirectSend {
             }
             let status = try box.decode(Status.self, forKey: .status)
             let target = try box.decode(Target?.self, forKey: .target)
+            if box.contains(.controls) {
+                let controls = try box.decode(Controls?.self, forKey: .controls)
+                guard keys == [.version, .status, .target, .controls, .reason],
+                      [Status.controls, .error, .busy, .closedOrMissing, .needsApproval].contains(status),
+                      (status == .controls) == (controls != nil), (controls != nil) == (target != nil),
+                      (controls != nil) == (reason == nil)
+                else { throw ValidationError.invalidRequest }
+                self = .controls(status: status, target: target, controls: controls, reason: reason)
+                return
+            }
+            guard status != .controls, status != .accepted || box.contains(.requestID) else {
+                throw ValidationError.invalidRequest
+            }
             if box.contains(.requestID) {
                 guard keys == Self.receiptKeys,
                       status != .ready, status != .revoked, status != .waiting, status != .none
@@ -788,6 +866,11 @@ public extension AgentsMapDirectSend {
                     transcriptItemID: box.decode(String?.self, forKey: .transcriptItemID),
                     target: target, reason: reason
                 )
+                if status == .accepted {
+                    guard case .receipt(_?, .accepted, true, false, false, nil, _?, nil) = self else {
+                        throw ValidationError.invalidRequest
+                    }
+                }
             } else if box.contains(.interaction) {
                 let interaction = try box.decode(PendingInteraction?.self, forKey: .interaction)
                 guard keys == [.version, .status, .target, .interaction, .reason],
@@ -821,6 +904,14 @@ public extension AgentsMapDirectSend {
             case let .resolve(status, target, reason):
                 try box.encode(status, forKey: .status)
                 try box.encode(target, forKey: .target)
+                try box.encode(reason, forKey: .reason)
+            case let .presence(value):
+                try box.encode("presence", forKey: .status)
+                try box.encodeIfPresent(value, forKey: .presence)
+            case let .controls(status, target, controls, reason):
+                try box.encode(status, forKey: .status)
+                try box.encode(target, forKey: .target)
+                try box.encode(controls, forKey: .controls)
                 try box.encode(reason, forKey: .reason)
             case let .pending(status, target, interaction, reason):
                 try box.encode(status, forKey: .status)

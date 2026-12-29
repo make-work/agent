@@ -652,7 +652,6 @@ extension WorkspaceManagerViewModel {
         }
     }
 
-    @MainActor
     func resolveOrCreatePersistentWorkspace(
         fromFolderURL url: URL
     ) async throws -> PersistentFolderOpenResolution {
@@ -667,17 +666,21 @@ extension WorkspaceManagerViewModel {
         }
     }
 
-    @MainActor
     func resolveOrCreatePersistentWorkspaceWithProvenance(
-        fromFolderURL url: URL
+        fromFolderURL url: URL,
+        selectedFolder: DomainWorkspaceAuthorityClient.AgentFolder? = nil,
+        canDispatch: () -> Bool = { true }
     ) async throws -> PersistentFolderOpenResolutionDetails {
         let activationState = captureFolderOpenActivationState()
         let folderURL = url.standardizedFileURL
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: folderURL.path, isDirectory: &isDirectory),
-              isDirectory.boolValue
-        else {
-            throw PersistentFolderOpenError.invalidFolder
+        if let selectedFolder {
+            guard await selectedFolder.isCurrent(in: [folderURL.path]) else { throw PersistentFolderOpenError.invalidFolder }
+            guard canDispatch() else { throw CancellationError() }
+        } else {
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: folderURL.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+                throw PersistentFolderOpenError.invalidFolder
+            }
         }
 
         let operationID = UUID()
@@ -717,7 +720,7 @@ extension WorkspaceManagerViewModel {
                         await self.persistentFolderOpenDidSnapshotHandlerForTesting?()
                     #endif
                 },
-                operationID: operationID
+                operationID: operationID, selectedFolder: selectedFolder, canDispatch: canDispatch
             )
         } catch let failure as DomainWorkspaceAuthorityClient.FolderWorkspaceResolutionFailure {
             switch failure {
@@ -764,7 +767,6 @@ extension WorkspaceManagerViewModel {
         return candidates
     }
 
-    @MainActor
     func pickFolderAndOpenWorkspace(
         title: String,
         message: String,
@@ -774,7 +776,6 @@ extension WorkspaceManagerViewModel {
         try await openWorkspace(fromFolderURL: url, behavior: behavior)
     }
 
-    @MainActor
     func openWorkspace(
         fromFolderURL url: URL,
         behavior: WorkspaceOpenBehavior
@@ -808,11 +809,13 @@ extension WorkspaceManagerViewModel {
         }
     }
 
-    func captureFolderOpenActivationState() -> FolderOpenActivationState {
+    func captureFolderOpenActivationState(excludingGitData: Bool = false) -> FolderOpenActivationState {
         FolderOpenActivationState(
             workspaceID: activeWorkspaceID,
             declaredRoots: WorkspaceRootSetKey(paths: activeWorkspace?.repoPaths ?? []),
-            loadedRoots: WorkspaceRootSetKey(paths: fileManager.rootFolders.map(\.standardizedFullPath))
+            loadedRoots: WorkspaceRootSetKey(paths: fileManager.rootFolders.compactMap { root in
+                excludingGitData && root.kind == .workspaceGitData ? nil : root.standardizedFullPath
+            })
         )
     }
 
@@ -820,7 +823,9 @@ extension WorkspaceManagerViewModel {
         _ workspace: WorkspaceModel,
         expectedRoot: WorkspaceRootSetKey,
         activationState: FolderOpenActivationState,
-        policy: FolderOpenActivationPolicy
+        policy: FolderOpenActivationPolicy,
+        admit: @MainActor () async -> Bool = { true },
+        redirect: @MainActor (WindowState) -> Void = { $0.focusWindowIfPossible() }
     ) async -> WorkspaceSwitchResult {
         guard !Task.isCancelled else {
             return .cancelled("Folder workspace activation was cancelled.")
@@ -828,11 +833,12 @@ extension WorkspaceManagerViewModel {
         let windows = policy == .appCommand ? nil : windowOpenCoordinator
         guard await windows?.beginWorkspaceOpen(workspace.id) != false else { return .cancelled("Folder workspace activation was cancelled.") }
         defer { windows?.workspaceNavigation.end(workspace.id) }
+        guard await admit(), !Task.isCancelled else { return .cancelled("The folder or destination changed. Choose the folder again.") }
         if policy != .appCommand, let owner = otherWindow(showing: workspace) {
             guard owner.workspaceManager.captureFolderOpenActivationState().contains(expectedRoot) else {
                 return .blocked("The requested folder is not loaded in the window showing \"\(workspace.name)\".")
             }
-            owner.focusWindowIfPossible()
+            redirect(owner)
             return .switched
         }
         let currentState = captureFolderOpenActivationState()
@@ -861,16 +867,19 @@ extension WorkspaceManagerViewModel {
         }
     }
 
-    private func activatePersistentFolderOpenResolution(
+    func activatePersistentFolderOpenResolution(
         _ resolution: PersistentFolderOpenResolutionDetails,
-        folderPath: String
+        folderPath: String,
+        admit: @MainActor () async -> Bool = { true },
+        redirect: @MainActor (WindowState) -> Void = { $0.focusWindowIfPossible() }
     ) async throws {
         let workspace = resolution.workspace
         let switchResult = await activateFolderOpenWorkspace(
             workspace,
             expectedRoot: WorkspaceRootSetKey(paths: [folderPath]),
             activationState: resolution.activationState,
-            policy: resolution.provenance == .created ? .interactiveCreate : .interactiveReuse
+            policy: resolution.provenance == .created ? .interactiveCreate : .interactiveReuse,
+            admit: admit, redirect: redirect
         )
 
         switch switchResult {

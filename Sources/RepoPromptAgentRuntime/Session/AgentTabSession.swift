@@ -563,6 +563,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     package var runState: AgentSessionRunState = .idle {
         didSet {
             guard runState != oldValue else { return }
+            controlGeneration &+= 1
             occupancyChangedAt = oversight.snoozeClock.now()
             syncLiveProjectionMirror()
             if runState == .waitingForApproval || runState == .waitingForQuestion {
@@ -575,6 +576,9 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             onRunStateChanged?(self)
         }
     }
+
+    /// Reply evidence is local to the accepted prompt attempt, never inferred from retained rows.
+    package var antigravityReplyAttempt: UUID?
 
     package var runningStatusText: String? {
         didSet {
@@ -652,6 +656,10 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     /// Ephemeral cancellation generation and managed-stop gate; never persisted.
     package var stopState = AgentRunStopState() {
         didSet {
+            if oldValue.explicitStopGeneration != stopState.explicitStopGeneration, case .boundedWait = runningStatusSource {
+                codexWatchdogState.suppressUntil = nil
+                _ = updateRunningStatus(nil, source: nil)
+            }
             if oldValue.explicitStopGeneration != stopState.explicitStopGeneration || oldValue.cancellationGeneration != stopState.cancellationGeneration
                 || oldValue.activeManagedStopID != stopState.activeManagedStopID
             {
@@ -1860,9 +1868,13 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
 
     // Settings (per-tab)
 
+    /// Process-local fence for configuration reviews, including changes away and back.
+    package private(set) var controlGeneration: UInt64 = 0
+
     package var selectedAgent: AgentProviderKind = .claudeCode {
         didSet {
             if selectedAgent != oldValue {
+                controlGeneration &+= 1
                 syncLiveProjectionMirror()
                 if let owner = activeRunOwnership, quietLedger.provider(owner: owner) == .antigravity {
                     quietLedger.noteOccurrence(owner: owner, reason: .provider)
@@ -1884,6 +1896,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         didSet {
             // A different model can have a different window; wait for its own report.
             if selectedModelRaw != oldValue {
+                controlGeneration &+= 1
                 syncLiveProjectionMirror()
                 if selectedAgent.usesClaudeTooling,
                    let effort = ClaudeModelSpecifier(raw: selectedModelRaw).explicitEffortLevel
@@ -1903,11 +1916,23 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     private let reconcileContextWindowForIdentity: SessionCallback
 
     package var selectedReasoningEffortRaw: String? {
-        didSet { if oldValue != selectedReasoningEffortRaw { syncLiveProjectionMirror() } }
+        didSet {
+            if oldValue != selectedReasoningEffortRaw {
+                controlGeneration &+= 1
+                syncLiveProjectionMirror()
+            }
+        }
     }
 
     /// Session-owned Claude effort; shared preferences only seed a missing selection.
-    package var selectedClaudeEffortRaw: String?
+    package var selectedClaudeEffortRaw: String? {
+        didSet {
+            if oldValue != selectedClaudeEffortRaw {
+                controlGeneration &+= 1
+            }
+        }
+    }
+
     package var persistedReasoningEffortRaw: String? {
         selectedAgent.usesClaudeTooling ? selectedClaudeEffortRaw : selectedReasoningEffortRaw
     }
@@ -2288,6 +2313,9 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
 
     package var pendingCodexComputerUseActivation: CodexComputerUseActivation? {
         didSet {
+            if oldValue != pendingCodexComputerUseActivation {
+                controlGeneration &+= 1
+            }
             syncLiveProjectionMirror()
             if (oldValue == nil) != (pendingCodexComputerUseActivation == nil) {
                 AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID)

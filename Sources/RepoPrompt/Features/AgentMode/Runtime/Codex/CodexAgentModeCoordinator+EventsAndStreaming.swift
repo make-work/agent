@@ -947,7 +947,8 @@ extension CodexAgentModeCoordinator {
         _ event: CodexNativeSessionController.Event,
         session: AgentTabSession,
         sourceController: (any CodexSessionControlling)? = nil,
-        dispatchedOnEventTask: Bool
+        dispatchedOnEventTask: Bool,
+        observedAt: Date? = nil
     ) async {
         logCodex("[AgentModeVM][CodexUI] handleEvent \(debugCodexEventSummary(event)) tab=\(session.tabID)")
         if let sourceController {
@@ -969,6 +970,11 @@ extension CodexAgentModeCoordinator {
                 let metricKind = codexEventMetricKind(event)
                 perfRecorder.increment("provider.codex.event.staleScopeDropped.\(metricKind)", tabID: session.tabID)
             #endif
+            return
+        }
+        if case let .toolCall(name, invocation, args, _) = event,
+           repeatsBoundedWaitStart(toolName: name, invocationID: invocation, argsJSON: args, session: session)
+        {
             return
         }
         // A late chunk may enrich an existing failure, but cannot start a command or
@@ -1056,7 +1062,7 @@ extension CodexAgentModeCoordinator {
         if !shouldKeepTransportClosedFallback {
             cancelCodexTransportClosedFallback(for: session.tabID)
         }
-        let eventTimestamp = Date()
+        let eventTimestamp = observedAt ?? Date()
         session.codexLastEventAt = eventTimestamp
         recordCodexWatchdogProgress(for: session, at: eventTimestamp)
         defer {

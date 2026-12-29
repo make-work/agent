@@ -4,6 +4,7 @@ import base64
 from contextlib import contextmanager
 import datetime
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -580,6 +581,11 @@ class SigningTests(unittest.TestCase):
             (root / mw.DMG).write_bytes(b'changed')
             with self.assertRaisesRegex(SystemExit, 'image digest'):
                 mw.render_cask(root, 'v1')
+            (root / 'receipt.json').unlink()
+            with self.assertRaisesRegex(SystemExit, 'image digest'):
+                mw.render_cask(root, 'v1', sha)
+            (root / mw.DMG).write_bytes(b'image')
+            self.assertEqual(mw.render_cask(root, 'v1.0_test-1', sha), cask)
 
     def test_helper_architecture_and_identity_before_profile_checks(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(mw, 'distribution_modes'), \
@@ -675,7 +681,18 @@ esac''',
         self.assertIn('needs: build', sign)
         self.assertIn('timeout-minutes: 220\n', sign)
         self.assertIn('needs: [build, sign]', updates)
-        self.assertIn('success() && inputs.publish_release', updates)
+        self.assertIn("inputs.promote_alpha == '' && github.event_name", build)
+        for job in (updates, publish):
+            gate = job.split('runs-on:')[0]
+            self.assertIn('!cancelled()', gate)
+            self.assertIn("!inputs.publish_release && inputs.promote_alpha != '' && inputs.release_tag == '' && !inputs.clean_cache", gate)
+            self.assertIn("needs.build.result == 'skipped' && needs.sign.result == 'skipped'", gate)
+            self.assertIn("needs.build.result == 'success' && needs.sign.result == 'success'", gate)
+        self.assertIn("inputs.promote_alpha == '' && inputs.publish_release", updates)
+        self.assertIn("needs.qualify.result == 'success' && needs.qualify.outputs.artifact != ''", publish)
+        self.assertIn("needs.qualify.result == 'skipped'", publish)
+        self.assertIn("needs.sign_updates.result == 'success'", publish)
+        self.assertIn('PREDECESSOR: ${{ needs.sign_updates.outputs.predecessor }}', publish)
         self.assertIn('needs: [build, sign, sign_updates]', qualify)
         self.assertIn("!cancelled() && needs.build.result == 'success' && needs.sign.result == 'success'", qualify)
         self.assertIn("!inputs.publish_release && needs.sign_updates.result == 'skipped'", qualify)
@@ -722,8 +739,12 @@ esac''',
         self.assertIn('STAGE_SHA256: ${{ needs.build.outputs.digest }}', publish)
         self.assertIn('RECEIPT_SHA256: ${{ needs.sign.outputs.receipt }}', publish)
         self.assertEqual(re.findall(r'updates.py (\w+)', publish), ['inspect','reserve','release','advance'])
-        for step in publish.split('\n      - '):
-            self.assertFalse('github.token' in step and 'secrets.' in step)
+        for job in (updates, publish):
+            for step in job.split('\n      - '):
+                self.assertFalse('github.token' in step and 'secrets.' in step)
+        self.assertLess(updates.index('updates.py prepare'), updates.index('secrets.'))
+        self.assertIn("if: steps.prepare.outputs.digest == ''", updates)
+        self.assertIn('steps.sign.outputs.digest || steps.prepare.outputs.digest', updates)
         self.assertIn('contents: write', publish)
         self.assertIn('artifact.py render-cask', publish)
         self.assertLess(sign.index('ci.sh sign-dmg'), sign.index('ci.sh notarize-dmg'))
@@ -733,21 +754,46 @@ esac''',
             self.assertRegex(ref, r'^actions/[\w-]+(?:/(?:restore|save))?@[a-f0-9]{40}$')
 
 
-    def test_cache_is_confined_to_the_credential_free_build(self):
+    def workflow(self):
         path = mw.ROOT / '.github/workflows/makework-qa.yml'
         # macOS ships Ruby's YAML parser. YAML 1.1 reads the key 'on' as true.
-        workflow = json.loads(subprocess.check_output([
+        return json.loads(subprocess.check_output([
             '/usr/bin/ruby', '-ryaml', '-rjson', '-e', 'puts JSON.generate(YAML.safe_load(File.read(ARGV[0]), aliases: true))', path]))
+
+    def test_promotion_workflow_routes(self):
+        workflow = self.workflow()
         trigger = workflow.get('on', workflow.get('true'))
         self.assertEqual(set(trigger), {'workflow_dispatch'})
         inputs = trigger['workflow_dispatch']['inputs']
         self.assertIs(inputs['publish_release']['default'], False)
-        self.assertEqual(set(inputs), {'publish_release', 'clean_cache', 'release_tag'})
-        self.assertEqual(inputs['release_tag']['default'], '')
+        self.assertEqual(set(inputs), {'publish_release', 'clean_cache', 'release_tag', 'promote_alpha'})
+        for field in ('release_tag', 'promote_alpha'):
+            self.assertEqual((inputs[field]['type'], inputs[field]['default']), ('string', ''))
         clean = inputs['clean_cache']
         self.assertEqual(clean['type'], 'boolean')
         self.assertIs(clean['default'], False)
         jobs = workflow['jobs']
+        self.assertEqual(set(jobs), {'build', 'sign', 'sign_updates', 'qualify', 'publish'})
+        self.assertEqual(workflow['permissions'], {'contents': 'read'})
+        self.assertEqual({k: v['permissions'] for k, v in jobs.items() if 'permissions' in v}, {'publish': {'contents': 'write'}})
+        self.assertEqual(jobs['publish']['concurrency'], {'group': 'makework-updates-publish', 'cancel-in-progress': False})
+        # Resolve YAML aliases too: promotion downloads signed default XML, never QA or the Apple transfer.
+        def downloads(job):
+            return [(s['with']['artifact-ids'], s.get('if')) for s in jobs[job]['steps'] if s.get('uses', '').startswith('actions/download-artifact@')]
+        transfer = ('${{ needs.sign.outputs.artifact }}', "inputs.promote_alpha == ''")
+        xml = ('${{ needs.sign_updates.outputs.artifact }}', "inputs.publish_release || inputs.promote_alpha != ''")
+        self.assertEqual(downloads('sign_updates'), [transfer])
+        self.assertEqual(downloads('qualify'), [transfer, xml])
+        self.assertEqual(downloads('publish'), [('${{ needs.qualify.outputs.artifact }}', 'inputs.publish_release'), xml])
+        publish = jobs['publish']['steps']
+        casks = [s for s in publish if 'render-cask' in s.get('run', '') or 'MakeWork-Cask-' in s.get('with', {}).get('name', '')]
+        self.assertEqual([s.get('if') for s in casks], ["inputs.promote_alpha != ''"] * 2)
+        self.assertEqual(casks[0]['env'], {'REQUESTED_TAG': '${{ inputs.promote_alpha }}', 'DMG_SHA256': '${{ steps.advance.outputs.dmg_sha256 }}'})
+        self.assertLess(next(i for i, s in enumerate(publish) if s.get('id') == 'advance'), publish.index(casks[0]))
+
+    def test_cache_is_confined_to_the_credential_free_build(self):
+        path = mw.ROOT / '.github/workflows/makework-qa.yml'
+        jobs = self.workflow()['jobs']
         steps = jobs['build']['steps']
         self.assertTrue(steps[0].get('uses', '').startswith('actions/checkout@'))
         self.assertNotIn('Block releases until app activation', path.read_text())
@@ -844,8 +890,24 @@ class UpdateTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.record = dict(build=51, tag='v1', runId='1', qaId='2', xmlId='3', commit='a'*40, predecessor='c'*40,
+        self.record = dict(build=87, tag='v1', runId='1', qaId='2', xmlId='3', commit='a'*40, predecessor='c'*40,
             stageSha256='b'*64, receiptSha256='d'*64, assets={n:dict(size=1, sha256=hashlib.sha256(b'x').hexdigest()) for n in up.FILES})
+
+    def framed(self, prefix):
+        signature = base64.b64encode(b'f' * 64).decode()
+        return prefix + f'<!-- sparkle-signatures:\nedSignature: {signature}\nlength: {len(prefix)}\n-->\n'.encode()
+
+    def fixture_release(self, build, parent, *, alpha=True):
+        tag = f'v1.0-b{build}-aaaaaaaa'
+        bundle = dict(identifier=mw.BUNDLE, build_number=str(build), marketing_version='1.0',
+                      signing_mode='makework-developer-id', architecture_policy='host-native', architectures=['arm64'])
+        files = {mw.ZIP: f'archive {build}'.encode(), mw.DMG: f'image {build}'.encode(),
+                 mw.MANIFEST: json.dumps(dict(bundle=bundle)).encode()}
+        files['SHA256SUMS'] = mw.checksums(*(hashlib.sha256(files[k]).hexdigest() for k in (mw.ZIP, mw.MANIFEST, mw.DMG)))
+        files[up.XML] = self.framed(up.body(tag, build, len(files[mw.ZIP]), base64.b64encode(b'z' * 64).decode(),
+                                           '1.0', 'Thu, 01 Jan 1970 00:00:00 GMT', alpha=alpha))
+        assets = {k: dict(size=len(v), sha256=hashlib.sha256(v).hexdigest()) for k, v in files.items()}
+        return dict(self.record, tag=tag, build=build, predecessor=parent, assets=assets, runId=str(build)), files
 
     def test_dispatch_and_recheck(self):
         event = self.root/'event'
@@ -865,11 +927,29 @@ class UpdateTests(unittest.TestCase):
                 up.main('recheck')
             receipt.assert_called_once()
             for bad in [{}, dict(publish_release=False, prerelease=False), dict(publish_release=False, release_tag=1),
+                        dict(publish_release=False, promote_alpha=True),
                         *(dict(publish_release=v) for v in (0,1,None,'TRUE',''))]:
                 event.write_text(json.dumps(dict(inputs=bad)))
                 with self.assertRaisesRegex(SystemExit,'dispatch inputs'): up.main('preflight')
             event.write_text('{"inputs":{"publish_release":true,"publish_release":false}}')
             with self.assertRaisesRegex(SystemExit,'duplicate'): up.main('preflight')
+            for override in (dict(publish_release='true'), dict(clean_cache=True), dict(release_tag='v1')):
+                inputs = dict(publish_release=False, promote_alpha='v1')
+                inputs.update(override)
+                event.write_text(json.dumps(dict(inputs=inputs)))
+                with self.assertRaisesRegex(SystemExit, 'promotion is separate'):
+                    up.main('prepare')
+            event.write_text(json.dumps(dict(inputs=dict(publish_release=False, promote_alpha='../bad'))))
+            with self.assertRaisesRegex(SystemExit, 'invalid release tag'):
+                up.main('prepare')
+            event.write_text(json.dumps(dict(inputs=dict(publish_release='false', promote_alpha='v1'))))
+            with patch.object(up, 'promote') as promote:
+                for key, value in [('GITHUB_REF_PROTECTED', 'false'), ('GITHUB_EVENT_NAME', 'push'), ('GITHUB_REF', 'refs/tags/v1')]:
+                    with patch.dict(os.environ, {key: value}), self.assertRaisesRegex(SystemExit, 'workflow context'):
+                        up.main('prepare')
+                promote.assert_not_called()
+                up.main('prepare')
+                promote.assert_called_once_with('prepare', 'v1')
 
     @contextmanager
     def release_inputs(self):
@@ -881,7 +961,7 @@ class UpdateTests(unittest.TestCase):
             path.write_bytes(b'x')
         r = self.record
         with patch.dict(os.environ, GITHUB_ACTIONS='true', GITHUB_REPOSITORY=up.SOURCE, GITHUB_REF='refs/heads/main', GITHUB_REF_PROTECTED='true',
-                GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_RUN_NUMBER='7', GITHUB_SHA=r['commit'], GITHUB_EVENT_PATH=str(event), RUNNER_TEMP=str(self.root),
+                GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_RUN_NUMBER='43', GITHUB_SHA=r['commit'], GITHUB_EVENT_PATH=str(event), RUNNER_TEMP=str(self.root),
                 PREDECESSOR=r['predecessor'], STAGE_SHA256=r['stageSha256'], RECEIPT_SHA256=r['receiptSha256'], XML_SHA256=r['assets'][up.XML]['sha256'],
                 GITHUB_RUN_ID=r['runId'], QA_ID=r['qaId'], XML_ID=r['xmlId']), patch.object(mw, 'verify_return'), patch.object(up, 'verify'), \
                 patch.object(subprocess, 'check_output', return_value=b'1') as output, patch.object(up,'snapshot') as snapshot:
@@ -892,10 +972,34 @@ class UpdateTests(unittest.TestCase):
         channel = up.ElementTree.fromstring(feed).find('channel')
         self.assertEqual((channel.findtext('title'), channel.findtext('item/title')), ('minibrain Agent', 'minibrain Agent 1.0 (51)'))
 
+    def test_only_a_single_direct_lowercase_alpha_marker_is_valid(self):
+        record, files = self.fixture_release(87, 'a' * 40)
+        args = (record['tag'], 87, len(files[mw.ZIP]))
+        prefix = files[up.XML].split(b'<!--')[0]
+        marker = b'<sparkle:channel>alpha</sparkle:channel>'
+        item = up.ElementTree.fromstring(prefix).find('channel/item')
+        self.assertEqual(item.findtext('{' + up.SPARKLE + '}version'), '87')
+        self.assertEqual(item.find('enclosure').get('url'), f"https://github.com/make-work/agent/releases/download/{record['tag']}/MakeWork-signed.zip")
+        with patch.object(mw, 'run'):
+            up.verify(files[up.XML], *args, alpha=True)
+            with self.assertRaisesRegex(SystemExit, 'default channel'):
+                up.verify(files[up.XML], *args)
+            for bad in (b'', marker + marker, marker.replace(b'alpha', b'Alpha'), marker.replace(b'alpha', b' alpha '),
+                        b'<nested>' + marker + b'</nested>', marker + b'<nested>' + marker + b'</nested>',
+                        marker.replace(b'alpha', b'alpha<other/>'), marker.replace(b'channel>', b'channel a="1">', 1)):
+                with self.subTest(marker=bad), self.assertRaisesRegex(SystemExit, 'alpha channel'):
+                    up.verify(self.framed(prefix.replace(marker, bad)), *args, alpha=True)
+
     def test_publish_steps(self):
         with self.release_inputs() as (_, snapshot), patch.object(up, 'source') as source, patch.object(up, 'metadata') as metadata:
+            with patch.object(up, 'verify') as verify:
+                up.main('verify')
+                verify.assert_called_once()
+                self.assertIs(verify.call_args.kwargs['alpha'], True)
+                source.assert_not_called()
+                metadata.assert_not_called()
             def invoke(action, mode, head='head'):
-                snapshot.return_value = ('head', {}, mode)
+                snapshot.return_value = ('head', {'stable': {'tag': 'v86'}}, mode)
                 with patch.dict(os.environ, GH_TOKEN='source', MAKEWORK_UPDATES_TOKEN='metadata', EXPECTED_HEAD=head):
                     up.main(action)
             for action in ('inspect', 'reserve', 'release', 'advance'):
@@ -909,7 +1013,7 @@ class UpdateTests(unittest.TestCase):
                         with self.assertRaisesRegex(SystemExit, 'publication head'): invoke(action, 'new')
                     invoke(action, 'new' if action in ('inspect','reserve') else 'resume')
                     self.assertEqual((up.repo, up.token), (up.SOURCE,'source') if target is source else (up.META,'metadata'))
-                    snapshot.assert_called_with(51, self.record['predecessor'], self.record)
+                    snapshot.assert_called_with(87, self.record['predecessor'], self.record)
                     other.assert_not_called()
                     target.assert_called_once()
                     self.assertIs(target.call_args.args[-1], action in ('release','advance'))
@@ -933,6 +1037,7 @@ class UpdateTests(unittest.TestCase):
                 self.assertNotIn(name, call.kwargs['env'])
             self.assertNotIn(name, os.environ)
             self.assertEqual(signer.call_args.args[0], b'fixture')
+            self.assertIs(signer.call_args.kwargs['alpha'], True)
 
     def test_diagnostics(self):
         error = up.HTTPError('https://user:secret@example.org/repos/foo?token=secret',403,'secret',{'secret':'secret'},None)
@@ -957,13 +1062,21 @@ class UpdateTests(unittest.TestCase):
         key = subprocess.check_output(helper+['-'],input=seed).decode().strip()
         args = ('v1',51,archive.stat().st_size,archive,'1.0-rc_1','Thu, 01 Jan 1970 00:00:00 GMT')
         with patch.object(mw,'PUBLIC_KEY',key), patch.object(up,'emit'):
-            up.sign(seed,archive,xml,*args[:2],*args[4:])
+            alpha = self.root/'alpha'/up.XML
+            up.sign(seed, archive, alpha, *args[:2], *args[4:], alpha=True)
+            signature = up.verify(alpha.read_bytes(), *args, alpha=True)
+            with patch.object(subprocess, 'run', wraps=subprocess.run) as calls:
+                up.sign(seed, archive, xml, *args[:2], *args[4:], alpha=False, signature=signature)
+            vendor = [c.args[0] for c in calls.call_args_list if Path(c.args[0][0]).name == 'sign_update']
+            self.assertEqual([cmd[1:] for cmd in vendor], [('--ed-key-file', '-', '--disable-signing-warning', xml)])
             data = xml.read_bytes()
-            up.verify(data,*args)
+            self.assertEqual(up.verify(data, *args), signature)
+            pin = dict(signature=up.split_feed(data)[1], xmlSha256=mw.digest(xml))
+            self.assertEqual(up.promoted_feed(alpha.read_bytes(), pin), data)
             up.verify(data,*args[:3])
             historical = self.root/'older'/up.XML
             with patch.object(mw, 'MIN_OS', '13.0'):
-                up.sign(seed, archive, historical, *args[:2], *args[4:])
+                up.sign(seed, archive, historical, *args[:2], *args[4:], alpha=False, signature=signature)
             up.verify(historical.read_bytes(), *args[:3])
             with self.assertRaisesRegex(SystemExit, 'unexpected appcast'):
                 up.verify(historical.read_bytes(), *args)
@@ -985,7 +1098,7 @@ class UpdateTests(unittest.TestCase):
                 with self.assertRaises(subprocess.CalledProcessError): up.verify(data,*args)
 
     @contextmanager
-    def metadata_repo(self):
+    def metadata_repo(self, *, bridge=True):
         run, record = subprocess.check_output, self.record
         def git(*args):
             return run(['git','-c','core.hooksPath=/dev/null','-c','user.name=fixture','-c','user.email=test@example.invalid',*args],cwd=self.root).decode().strip()
@@ -1002,18 +1115,24 @@ class UpdateTests(unittest.TestCase):
         genesis = save()
         # The anchor is the last release `main` serves. Builds after it exist only on the new branch.
         feed = self.root / up.STABLE
-        historical_assets = {k: dict(size=1, sha256=hashlib.sha256(b'x').hexdigest()) for k in up.HISTORICAL_FILES}
-        last = dict(record, build=50, tag='v0', predecessor=genesis, assets=historical_assets)
-        state.update(highWater=50, pending=last)
-        save()
-        state.update(stable=last, pending=None)
+        def legacy(build, parent):
+            release, files = self.fixture_release(build, parent, alpha=False)
+            if build < 80:
+                release['assets']['MakeWork-Agent-arm64.dmg'] = release['assets'].pop(mw.DMG)
+            state.update(highWater=build, pending=release)
+            save()
+            state.update(stable=release, pending=None)
+            feed.write_bytes(files[up.XML])
+            return save()
         feed.parent.mkdir()
-        feed.write_bytes(b'x')
-        start = record['predecessor'] = save()
-        git('branch','main',start)
+        self.anchor = legacy(67, genesis)
+        anchor_hash = mw.digest(feed)
+        git('branch', 'main', self.anchor)
+        start = record['predecessor'] = legacy(86, self.anchor) if bridge else self.anchor
         self.git = git
-        with patch.object(subprocess,'check_output',local), patch.object(up,'verify'), \
-                patch.multiple(up, GENESIS=genesis, ANCHOR=start, ANCHOR_BUILD=50, ANCHOR_XML_SHA256=hashlib.sha256(b'x').hexdigest()):
+        # Replay real local git, framing, signed fields and history; only the external signature verifier is stubbed.
+        with patch.object(subprocess, 'check_output', local), patch.object(mw, 'run'), \
+                patch.multiple(up, GENESIS=genesis, ANCHOR=self.anchor, ANCHOR_XML_SHA256=anchor_hash):
             yield start, state, save
 
     def test_historical_dmg_replays_while_new_releases_require_current_dmg(self):
@@ -1023,126 +1142,355 @@ class UpdateTests(unittest.TestCase):
             up.validate(historical)
         up.validate(self.record)
         with self.metadata_repo():
-            up.snapshot(51)
+            _, state, mode = up.snapshot(87)
+            self.assertEqual((mode, state['stableHighWater'], state['alphaHighWater'], state['alpha']), ('new', 86, 86, None))
+            with self.assertRaisesRegex(SystemExit, 'stale build'):
+                up.snapshot(86)
+
+    def test_alpha_requires_the_completed_stable_bridge(self):
+        with self.metadata_repo(bridge=False) as (head, state, save):
+            with self.assertRaisesRegex(SystemExit, 'completed B86'):
+                up.snapshot(87)
+            state.update(highWater=86, pending=dict(self.record, build=86, predecessor=head))
+            save()
+            with self.assertRaisesRegex(SystemExit, 'completed B86'):
+                up.snapshot(87)
+            state.update(pending=None)
+            save()
+            with self.assertRaisesRegex(SystemExit, 'completed B86'):
+                up.snapshot(87)
 
     def test_lowered_floor_cannot_be_reused(self):
         with self.metadata_repo() as (_, state, save):
-            state.update(highWater=70, pending=dict(self.record, build=70))
+            state.update(highWater=90, pending=dict(self.record, build=90))
             save()
             state.update(highWater=45, pending=None)
             lowered = save()
             with self.assertRaisesRegex(SystemExit, 'highWater decreased'):
-                up.snapshot(51)
-            state.update(highWater=50, pending=dict(self.record, build=50, predecessor=lowered))
+                up.snapshot(91)
+            state.update(highWater=87, pending=dict(self.record, build=87, predecessor=lowered))
             save()
             state.update(pending=None)
             save()
             with self.assertRaisesRegex(SystemExit, 'highWater decreased'):
-                up.snapshot(51)
+                up.snapshot(91)
 
     def test_invalid_history(self):
         with self.metadata_repo() as (start, state, save):
-            state.update(highWater=51, pending=dict(self.record, predecessor='f'*40))
+            state.update(highWater=87, pending=dict(self.record, predecessor='f'*40))
             save()
             state.update(pending=None)
             save()
             with self.assertRaisesRegex(SystemExit, 'invalid reservation'):
-                up.snapshot(52)
+                up.snapshot(88)
             with patch.object(up, 'read_blob', return_value=b'{"schema":1,"schema":1}'):
-                with self.assertRaisesRegex(SystemExit, 'duplicate JSON keys'): up.snapshot(52)
+                with self.assertRaisesRegex(SystemExit, 'duplicate JSON keys'): up.snapshot(88)
             with patch.object(up, 'read_blob', return_value=json.dumps(state)):
-                with self.assertRaisesRegex(SystemExit, 'metadata genesis'): up.snapshot(52)
+                with self.assertRaisesRegex(SystemExit, 'metadata genesis'): up.snapshot(88)
             with patch.object(up, 'read_state', return_value=(dict(schema=1, highWater=44, stable=None, pending=None), None)):
                 with self.assertRaisesRegex(SystemExit, 'nonlinear'):
                     up.history(lambda *args: f'head {start} other'.encode(), 'head')
         for label, mutate, error in [
             ('abandonment raises highWater', lambda s, f: s.update(highWater=9999, pending=None), 'invalid abandonment'),
-            ('advancement raises highWater', lambda s, f: (f.write_bytes(b'x'), s.update(highWater=52, stable=s['pending'], pending=None)), 'invalid advancement'),
-            ('advancement xml hash mismatch', lambda s, f: (f.write_bytes(b'y'), s.update(stable=s['pending'], pending=None)), 'stable feed'),
+            ('advancement raises highWater', lambda s, f: (f.write_bytes(b'x'), s.update(highWater=88, stable=s['pending'], pending=None)), 'invalid advancement'),
+            ('advancement xml hash mismatch', lambda s, f: (f.write_bytes(b'y'), s.update(stable=s['pending'], pending=None)), 'release feed'),
+            ('schema 1 cannot serve alpha', lambda s, f: ((self.root/up.ALPHA).parent.mkdir(), (self.root/up.ALPHA).write_bytes(b'x')), 'state schema'),
         ]:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as sub_tmp:
                 saved_root = self.root
                 self.root = Path(sub_tmp)
                 try:
                     with self.metadata_repo() as (_, state, save):
-                        state.update(highWater=51, pending=dict(self.record, build=51))
+                        state.update(highWater=87, pending=self.record)
                         save()
                         mutate(state, self.root / up.STABLE)
                         save()
                         with self.assertRaisesRegex(SystemExit, error):
-                            up.snapshot(53)
+                            up.snapshot(89)
                 finally:
                     self.root = saved_root
 
     def test_reservation_history(self):
-        record, feed = self.record, self.root/up.STABLE
+        record, feed = self.record, self.root/up.ALPHA
         with self.metadata_repo() as (start, state, save):
-            self.assertEqual(up.snapshot(51)[0],start)
-            with patch.object(up,'GENESIS','0'*40), self.assertRaises(subprocess.CalledProcessError): up.snapshot(51)
-            with self.assertRaises(SystemExit): up.snapshot(51,'f'*40)
+            head, initial, _ = up.snapshot(87)
+            self.assertEqual(head, start)
+            state.clear()
+            state.update(initial)
+            with patch.object(up,'GENESIS','0'*40), self.assertRaises(subprocess.CalledProcessError): up.snapshot(87)
+            with self.assertRaises(SystemExit): up.snapshot(87,'f'*40)
             with patch.object(up,'api',return_value=dict(full_name=up.META,id=123)), self.assertRaises(SystemExit): up.metadata(start,state,'new',record,feed,False)
             with patch.multiple(up,token='expired',repo=up.META,create=True), patch.object(up.http,'open',side_effect=up.HTTPError('',403,'denied',{},None)), self.assertRaises(up.HTTPError):
                 up.metadata(start,state,'new',record,feed,False)
             replies = [dict(full_name=up.META,id=1504312782),dict(object=dict(sha=start)),dict(tree=dict(sha='base')),dict(sha='tree'),dict(sha='child'),OSError()]
             with patch.object(up,'api',side_effect=replies) as api, self.assertRaises(OSError): up.metadata(start,state,'new',record,feed,False)
             self.assertEqual(api.call_args.args,('/git/refs/heads/minibrain-agent','PATCH',dict(sha='child',force=False)))
+            # Lost response: apply exactly the state sent to the server and resume only that reservation.
+            tree = api.call_args_list[3].args[2]['tree']
+            self.assertEqual([item['path'] for item in tree], ['state.json'])
+            state.update(json.loads(tree[0]['content']))
+            self.assertEqual((state['alphaHighWater'], state['stableHighWater']), (87, 86))
             save()
-            self.assertEqual(up.snapshot(51,start,record)[2],'resume')
-            with self.assertRaises(SystemExit): up.snapshot(51,start,dict(record,qaId='4'))
+            self.assertEqual(up.snapshot(87,start,record)[2],'resume')
+            with self.assertRaises(SystemExit): up.snapshot(87,start,dict(record,qaId='4'))
+            with self.assertRaisesRegex(SystemExit, 'foreign reservation'): up.snapshot(88)
             state.update(pending=None)
             parent = save()
-            self.assertEqual(up.snapshot(52)[2],'new')
-            for n in (45,50,51):
+            self.assertEqual(up.snapshot(88)[2],'new')
+            for n in (45,67,86,87):
                 with self.assertRaises(SystemExit): up.snapshot(n)
-            record = dict(record, predecessor=parent, build=52, tag='v2')
-            state.update(highWater=52, pending=record)
+            record, files = self.fixture_release(88, parent)
+            state.update(alphaHighWater=88, pending=record)
             reservation = save()
-            feed.write_bytes(b'x')
-            done = dict(state, stable=record, pending=None)
-            state.update(done)
+            reserved = state.copy()
+            feed.parent.mkdir()
+            feed.write_bytes(files[up.XML])
+            state.update(alpha=record, pending=None)
+            done = state.copy()
             head = save()
             calls = [replies[0], dict(object=dict(sha=reservation)), replies[2], replies[3], dict(sha=head), {}, dict(object=dict(sha=head))]
             with patch.object(up,'api',side_effect=calls) as api, patch.object(up.http,'open',return_value=feed.open('rb')) as raw:
-                up.metadata(reservation, dict(done, stable=None, pending=record), 'resume', record, feed, True)
+                up.metadata(reservation, reserved, 'resume', record, feed, True)
                 tree, commit, ref = [c.args for c in api.call_args_list[3:6]]
                 self.assertEqual(tree[:2], ('/git/trees','POST'))
                 self.assertEqual(tree[2]['base_tree'], 'base')
-                self.assertEqual({f['path']:f['content'] for f in tree[2]['tree']}, {up.STABLE:'x', 'state.json':json.dumps(done, sort_keys=True)+'\n'})
-                self.assertEqual(commit, ('/git/commits','POST',dict(message='Release v2', tree='tree', parents=[reservation])))
+                self.assertEqual({f['path']:f['content'] for f in tree[2]['tree']}, {up.ALPHA:files[up.XML].decode(), 'state.json':json.dumps(done, sort_keys=True)+'\n'})
+                self.assertEqual(commit, ('/git/commits','POST',dict(message='Release ' + record['tag'], tree='tree', parents=[reservation])))
                 self.assertEqual(ref, ('/git/refs/heads/minibrain-agent','PATCH',dict(sha=head,force=False)))
-                raw.assert_called_once_with(mw.FEED, timeout=30)
-            head, done, mode = up.snapshot(52,parent,record)
+                raw.assert_called_once_with(up.ALPHA_FEED, timeout=30)
+            head, done, mode = up.snapshot(88,parent,record)
             self.assertEqual(mode,'completed')
             with patch.object(up,'api',side_effect=[replies[0],dict(object=dict(sha=head))]) as api, patch.object(up.http,'open',return_value=feed.open('rb')):
                 up.metadata(head,done,mode,record,feed,True)
                 self.assertEqual([call.args for call in api.call_args_list], [(),('/git/ref/heads/minibrain-agent',)])
             feed.unlink()
-            state.update(stable=None)
+            state.update(alpha=None)
             save()
-            with self.assertRaisesRegex(SystemExit,'invalid reservation'): up.snapshot(53)
+            with self.assertRaisesRegex(SystemExit,'invalid reservation'): up.snapshot(89)
+
+    def test_channel_replay_rejects_cross_feed_writes_and_forged_provenance(self):
+        stable, _ = self.fixture_release(86, 'a'*40, alpha=False)
+        alpha, files = self.fixture_release(87, 'b'*40)
+        state = dict(schema=2, stable=stable, alpha=alpha, pending=None, alphaHighWater=87, stableHighWater=86)
+        feeds = {up.STABLE: 'old', up.ALPHA: 'candidate'}
+        parent = 'c'*40
+        later, _ = self.fixture_release(88, parent)
+        pending = up.reservation(state, later, parent)
+        with patch.object(up, 'read_blob', return_value=files[up.XML]), self.assertRaisesRegex(SystemExit, 'changed stable'):
+            up.replay_channels(None, parent, pending, feeds, up.advancement(pending), {up.STABLE: 'changed', up.ALPHA: 'next'})
+        with self.assertRaisesRegex(SystemExit, 'invalid abandonment'):
+            up.replay_channels(None, parent, pending, feeds, state, feeds)  # cannot lower a burnt floor
+        pin = dict(predecessor=parent, xmlSha256='0'*64, signature=base64.b64encode(b'f'*64).decode())
+        promotion = dict(alpha, promotion=pin)
+        with self.assertRaisesRegex(SystemExit, 'invalid promotion'):
+            up.reservation(dict(pending, pending=None), promotion, parent)  # newer alpha reservation was abandoned
+        with self.assertRaisesRegex(SystemExit, 'invalid promotion'):
+            up.reservation(state, dict(promotion, qaId='999'), parent)
+        reserved = up.reservation(state, promotion, parent)
+        with patch.object(up, 'read_blob', return_value=files[up.XML]):
+            with self.assertRaisesRegex(SystemExit, 'promotion feed mismatch'):
+                up.replay_channels(None, parent, state, feeds, reserved, feeds)
+            with self.assertRaisesRegex(SystemExit, 'promotion feeds'):
+                up.replay_channels(None, parent, reserved, feeds, up.advancement(reserved), feeds)
+
+    def test_two_alphas_promote_exact_release_after_lost_patch_response_then_next_alpha(self):
+        with self.metadata_repo() as (head, state, save), tempfile.TemporaryDirectory() as work:
+            stable, alpha = self.root/up.STABLE, self.root/up.ALPHA
+            original = stable.read_bytes()
+            def add_alpha(build):
+                nonlocal head
+                record, files = self.fixture_release(build, head)
+                pending = up.reservation(up.channels(state), record, head)
+                state.clear()
+                state.update(pending)
+                save()
+                state.update(alpha=record, pending=None)
+                alpha.parent.mkdir(exist_ok=True)
+                alpha.write_bytes(files[up.XML])
+                head = save()
+                return record, files
+
+            first, _ = add_alpha(87)
+            record, files = add_alpha(88)
+            tag = record['tag']
+            with self.assertRaisesRegex(SystemExit, 'high-water alpha'):
+                up.snapshot(promote=first['tag'])
+            with self.assertRaisesRegex(SystemExit, 'high-water alpha'):
+                up.snapshot(promote=tag.upper())
+            self.assertEqual((stable.read_bytes(), alpha.read_bytes()), (original, files[up.XML]))
+            self.assertEqual((state['stableHighWater'], state['alphaHighWater']), (86, 88))
+            old_latest = dict(id=86, tag_name=state['stable']['tag'], prerelease=False, draft=False, immutable=True)
+            release = dict(id=88, tag_name=tag, name='minibrain Agent 88-alpha', body='Human-edited notes',
+                           prerelease=True, draft=False, immutable=True, assets=[
+                               dict(name=k, state='uploaded', size=v['size'], digest='sha256:' + v['sha256'])
+                               for k, v in record['assets'].items()])
+            main = dict(sha=record['commit'])
+            target = dict(type='commit', sha=record['commit'])
+            source = {'/git/ref/heads/main': dict(object=main), '/git/ref/heads/' + tag: None,
+                      '/git/ref/tags/' + tag: dict(object=target), '/releases/tags/' + tag: release, '/releases/latest': old_latest}
+            trees, patches = [], []
+            def api(path='', method='GET', data=None, **kwargs):
+                nonlocal head
+                if up.repo == up.SOURCE:
+                    self.assertEqual(up.token, 'source')
+                    if method == 'GET':
+                        return source[path]
+                    self.assertEqual((method, path), ('PATCH', '/releases/88'))
+                    self.assertEqual(data, dict(prerelease=False, make_latest='true', name='minibrain Agent 88'))
+                    patches.append(data)
+                    release.update(data)
+                    source['/releases/latest'] = release
+                    raise OSError('lost PATCH response')
+                self.assertEqual((up.repo, up.token), (up.META, 'metadata'))
+                if method == 'GET':
+                    return {'': dict(full_name=up.META, id=1504312782), '/git/ref/heads/minibrain-agent': dict(object=dict(sha=head)),
+                            '/git/commits/' + head: dict(tree=dict(sha='base'))}[path]
+                if (method, path) == ('POST', '/git/trees'):
+                    self.assertEqual(data['base_tree'], 'base')
+                    trees.append({f['path']: f['content'] for f in data['tree']})
+                    return dict(sha='tree')
+                if (method, path) == ('POST', '/git/commits'):
+                    self.assertEqual((data['parents'], data['tree']), ([head], 'tree'))
+                    state.clear()
+                    state.update(json.loads(trees[-1]['state.json']))
+                    for name in (up.ALPHA, up.STABLE):
+                        if name in trees[-1]:
+                            (self.root/name).write_bytes(trees[-1][name].encode())
+                    head = save()
+                    return dict(sha=head)
+                self.assertEqual((method, path, data), ('PATCH', '/git/refs/heads/minibrain-agent', dict(sha=head, force=False)))
+
+            def fetch(url, timeout):
+                if url in (mw.FEED, up.ALPHA_FEED):
+                    return io.BytesIO((stable if url == mw.FEED else alpha).read_bytes())
+                self.assertTrue(url.startswith(up.DOWNLOAD + tag + '/'))
+                return io.BytesIO(files[url.rsplit('/', 1)[1]])
+
+            # Run the real signer dispatch, substituting only its private subprocess calls.
+            sign = up.sign
+            def signer(*args, **kwargs):
+                def private(cmd, **opts):
+                    self.assertEqual(opts['input'], b'fixture')
+                    if cmd[0] == 'xcrun':
+                        return subprocess.CompletedProcess(cmd, 0, mw.PUBLIC_KEY.encode())
+                    self.assertEqual(cmd[1:-1], ('--ed-key-file', '-', '--disable-signing-warning'))
+                    self.assertEqual(cmd[-1].name, up.XML)
+                    cmd[-1].write_bytes(self.framed(cmd[-1].read_bytes()))
+                    return subprocess.CompletedProcess(cmd, 0, b'')
+                with patch.object(subprocess, 'run', private):
+                    sign(*args, **kwargs)
+
+            event = Path(work)/'event'
+            event.write_text(json.dumps(dict(inputs=dict(publish_release='false', promote_alpha=tag))))
+            def invoke(job, action, **extra):
+                runner = Path(work)/job
+                runner.mkdir(exist_ok=True)
+                env = dict(PATH=os.environ['PATH'], HOME=work, RUNNER_TEMP=str(runner), GITHUB_ACTIONS='true', GITHUB_REPOSITORY=up.SOURCE,
+                           GITHUB_REF='refs/heads/main', GITHUB_REF_PROTECTED='true', GITHUB_EVENT_NAME='workflow_dispatch',
+                           GITHUB_SHA=record['commit'], GITHUB_RUN_NUMBER='45', GITHUB_EVENT_PATH=str(event))
+                if action in ('prepare', 'inspect', 'release'):
+                    env['GH_TOKEN'] = 'source'
+                elif action == 'sign':
+                    env['MAKEWORK_SPARKLE_SEED'] = 'fixture'
+                else:
+                    env['MAKEWORK_UPDATES_TOKEN'] = 'metadata'
+                outputs = {}
+                with patch.dict(os.environ, {**env, **extra}, clear=True), patch.object(up, 'emit', side_effect=outputs.__setitem__):
+                    up.main(action)
+                return outputs
+
+            def publish(job, signed):
+                xml = Path(work)/job/'xml'/up.XML
+                xml.parent.mkdir(parents=True)
+                xml.write_bytes(signed)
+                env = dict(PREDECESSOR=parent, XML_SHA256=digest)
+                env['EXPECTED_HEAD'] = invoke(job, 'inspect', **env)['head']
+                env['EXPECTED_HEAD'] = invoke(job, 'reserve', **env)['head']
+                invoke(job, 'release', **env)
+                return invoke(job, 'advance', **env)
+
+            with patch.object(up, 'api', api), patch.object(up.http, 'open', fetch), patch.object(up, 'sign', side_effect=signer) as signed, \
+                    patch.object(mw, 'reviewed'), patch.object(mw, 'output', return_value=b'0'), patch.object(mw, 'marketing', return_value='1.0'), \
+                    patch.object(mw, 'build_number', side_effect=AssertionError('must reuse B88')), \
+                    patch.object(mw, 'verify_return', side_effect=AssertionError('must not require QA artifact')):
+                with self.assertRaisesRegex(SystemExit, 'approved candidate SHA'):
+                    invoke('bad', 'prepare', GITHUB_SHA='c'*40)
+                for obj, bad, reason in [(main, dict(sha='b'*40), 'main moved'), (target, dict(sha='b'*40), 'tag target'),
+                                         (release, dict(immutable=False), 'asset inventory'), (release['assets'][0], dict(digest=None), 'asset mismatch'),
+                                         (release, dict(prerelease=False), 'promotion status')]:
+                    with patch.dict(obj, bad), self.assertRaisesRegex(SystemExit, reason):
+                        invoke('bad', 'prepare')
+                with patch.dict(files, {mw.DMG: b'bad'}), self.assertRaisesRegex(SystemExit, 'public asset'):
+                    invoke('tampered', 'prepare')
+                parent = invoke('signer', 'prepare')['predecessor']
+                self.assertEqual(parent, head)
+                local = Path(work)/'signer'/'alpha'/mw.ZIP
+                local.write_bytes(b'changed')
+                with self.assertRaisesRegex(SystemExit, 'public file changed'):
+                    invoke('signer', 'sign', PREDECESSOR=parent)
+                signed.assert_not_called()
+                local.write_bytes(files[mw.ZIP])
+                digest = invoke('signer', 'sign', PREDECESSOR=parent)['digest']
+                xml = (Path(work)/'signer'/'xml'/up.XML).read_bytes()
+                self.assertEqual(up.split_feed(xml)[0], up.split_feed(files[up.XML])[0].replace(b'<sparkle:channel>alpha</sparkle:channel>\n', b''))
+                with self.assertRaisesRegex(SystemExit, 'XML transfer'):
+                    publish('wrong-xml', files[up.XML])
+                self.assertEqual((patches, trees), ([], []))
+                with self.assertRaisesRegex(OSError, 'lost PATCH'):
+                    publish('publisher', xml)
+                self.assertEqual((stable.read_bytes(), alpha.read_bytes()), (original, files[up.XML]))
+                self.assertEqual((state['stableHighWater'], state['alphaHighWater']), (88, 88))
+                self.assertEqual(state['pending']['assets'], record['assets'])
+                with self.assertRaisesRegex(SystemExit, 'foreign reservation'):
+                    up.snapshot(90)
+                main['sha'] = 'f' * 40
+                with patch.dict(source, {'/releases/latest': old_latest}), self.assertRaisesRegex(SystemExit, 'Latest release'):
+                    invoke('not-latest', 'prepare')
+                for retry in ('resume', 'completed'):
+                    self.assertEqual(invoke(retry, 'prepare'), dict(predecessor=parent, digest=digest))
+                    recovered = (Path(work)/retry/'xml'/up.XML).read_bytes()
+                    self.assertEqual(recovered, xml)
+                    self.assertEqual(publish(retry + '-publisher', recovered), dict(dmg_sha256=record['assets'][mw.DMG]['sha256']))
+                    self.assertEqual((len(patches), len(trees)), (1, 2))
+                signed.assert_called_once()
+                self.assertEqual(release['body'], 'Human-edited notes')
+                self.assertEqual([set(tree) for tree in trees], [{'state.json'}, {'state.json', up.STABLE, up.ALPHA}])
+                self.assertEqual((stable.read_bytes(), alpha.read_bytes()), (xml, xml))
+                self.assertIsNone(state['pending'])
+                self.assertEqual(state['stable'], dict(record, promotion=state['stable']['promotion']))
+                self.assertEqual(mw.digest(Path(work)/'resume'/'alpha'/up.XML), record['assets'][up.XML]['sha256'])
+                next_record, later = add_alpha(90)  # Run 45 promoted B88, so no B89 was built.
+                _, current, mode = up.snapshot(promote=next_record['tag'])
+                self.assertEqual((mode, current['alphaHighWater'], current['stableHighWater']), ('new', 90, 88))
+                self.assertEqual((stable.read_bytes(), alpha.read_bytes()), (xml, later[up.XML]))
+                with self.assertRaisesRegex(SystemExit, 'high-water alpha'):
+                    up.snapshot(promote=tag)
 
     def test_anchor_is_the_last_release_that_shared_an_identity(self):
         self.assertEqual((up.ANCHOR, up.ANCHOR_BUILD, up.ANCHOR_XML_SHA256), (
             '23751510c69178c946a8550e730da09e8ac0b6e6', 67, 'cdc6ed6c81283db6483011c647ab8d859f10aa04591bea4e2fb1e7d3700d3afe'))
         self.assertEqual((up.SOURCE_BRANCH, up.META_BRANCH, up.FROZEN_BRANCH), ('main', 'minibrain-agent', 'main'))
         self.assertEqual(mw.FEED, 'https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/stable/appcast.xml')
+        self.assertEqual(up.ALPHA_FEED, 'https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/alpha/appcast.xml')
         channel = (mw.ROOT / 'Sources/RepoPrompt/App/Sparkle/UpdateChannel.swift').read_text()
         self.assertIn(f'lastSharedIdentityBuild = {up.ANCHOR_BUILD}\n', channel)
-        # Each feed is spelled once in Swift and once here. A literal elsewhere could disagree.
-        for path in ('Sources/RepoPrompt/App/Sparkle/UpdateChannel.swift', 'Scripts/release.sh', 'AppBundle/Info.plist.template'):
+        alpha_literal = f'"{up.ALPHA_FEED}"'
+        self.assertEqual(channel.count(alpha_literal), 1)
+        self.assertNotIn('agent-updates/', channel.replace(alpha_literal, '', 1), 'UpdateChannel.swift')
+        for path in ('Scripts/release.sh', 'AppBundle/Info.plist.template'):
             self.assertNotIn('agent-updates/', (mw.ROOT / path).read_text(), path)
 
     def test_missing_metadata_branch_never_falls_back(self):
         with self.metadata_repo() as (start, state, save), patch.object(up, 'api') as api, patch.object(up.http, 'open') as network:
             self.git('checkout', '-q', 'main')
             self.git('branch', '-q', '-D', 'minibrain-agent')
-            for arguments in ((51,), (51, start), (51, start, self.record)):
+            for arguments in ((87,), (87, start), (87, start, self.record)):
                 with self.assertRaises(subprocess.CalledProcessError):
                     up.snapshot(*arguments)
             event = self.root / 'event'
             event.write_text(json.dumps(dict(inputs=dict(publish_release=True))))
             with patch.dict(os.environ, GITHUB_ACTIONS='true', GITHUB_REPOSITORY=up.SOURCE, GITHUB_REF='refs/heads/main', GITHUB_REF_PROTECTED='true',
-                            GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_RUN_NUMBER='30', GITHUB_SHA='a'*40, GITHUB_EVENT_PATH=str(event), GH_TOKEN='fixture'), \
+                            GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_RUN_NUMBER='43', GITHUB_SHA='a'*40, GITHUB_EVENT_PATH=str(event), GH_TOKEN='fixture'), \
                     patch.object(up, 'branch_head', return_value='a'*40), patch.object(up, 'emit') as emit, self.assertRaises(subprocess.CalledProcessError):
                 api.return_value = None
                 up.main('preflight')
@@ -1152,37 +1500,40 @@ class UpdateTests(unittest.TestCase):
 
     def test_metadata_must_descend_from_the_anchor_and_leave_main_alone(self):
         with self.metadata_repo() as (start, state, save):
-            self.assertEqual(up.snapshot(51)[0], start)
-            for build in (45, 50):
+            self.assertEqual(up.snapshot(87)[0], start)
+            for build in (45, 67, 86):
                 with self.assertRaisesRegex(SystemExit, 'stale build'):
                     up.snapshot(build)
             for wrong in (dict(ANCHOR_BUILD=49), dict(ANCHOR_XML_SHA256='0'*64)):
                 with self.subTest(wrong=wrong), patch.multiple(up, **wrong), self.assertRaisesRegex(SystemExit, 'anchor release'):
-                    up.snapshot(51)
-            parent = self.git('rev-parse', start + '^')
+                    up.snapshot(87)
+            parent = self.git('rev-parse', self.anchor + '^')
             self.git('update-ref', 'refs/heads/minibrain-agent', parent)
             with self.assertRaisesRegex(SystemExit, 'without the anchor'):
-                up.snapshot(51)
+                up.snapshot(87)
             self.git('update-ref', 'refs/heads/minibrain-agent', start)
             for moved in (parent, None):
                 if moved is None:
-                    state.update(highWater=51, pending=self.record)
+                    reserved = up.reservation(up.channels(state), self.record, start)
+                    state.clear()
+                    state.update(reserved)
                     moved = save()
                 self.git('update-ref', 'refs/heads/main', moved)
                 with self.subTest(main=moved), self.assertRaisesRegex(SystemExit, 'frozen metadata branch moved'):
-                    up.snapshot(51, start, self.record)
-            self.git('update-ref', 'refs/heads/main', start)
-            self.assertEqual(up.snapshot(51, start, self.record)[2], 'resume')
+                    up.snapshot(87, start, self.record)
+            self.git('update-ref', 'refs/heads/main', self.anchor)
+            self.assertEqual(up.snapshot(87, start, self.record)[2], 'resume')
 
     def test_source_and_metadata_heads_are_never_confused(self):
         record, paths = self.record, {name: self.root/name for name in up.FILES}
         def api(path='', *args, **kwargs):
+            if path == '/releases/latest': return dict(tag_name='v86', draft=False, prerelease=False, immutable=True)
             if path == '/git/ref/heads/main': return dict(object=dict(sha='f'*40))
             if path.startswith('/git/ref/'): return None
             return [] if '?per_page' in path else dict(full_name=up.META, id=1504312782)
         with patch.object(up, 'api', side_effect=api) as calls:
             with self.assertRaisesRegex(SystemExit, 'source main moved'):
-                up.source('head', 'new', record, paths, False)
+                up.source('head', 'new', record, paths, False, stable_tag='v86')
             self.assertNotIn('/git/ref/heads/minibrain-agent', [call.args[0] for call in calls.call_args_list])
             calls.reset_mock()
             with self.assertRaises(TypeError):  # The new branch is absent and `main` is not consulted for it.
@@ -1196,6 +1547,7 @@ class UpdateTests(unittest.TestCase):
         def api(path, method='GET', data=None, **kwargs):
             nonlocal tag
             if method != 'GET': writes.append(path)
+            if path == '/releases/latest': return dict(tag_name='v86', draft=False, prerelease=False, immutable=True)
             if path.startswith('/git/ref/heads/'): return None
             if path.startswith('/git/ref/tags/'): return tag
             if path == '/git/refs':
@@ -1203,30 +1555,37 @@ class UpdateTests(unittest.TestCase):
                 tag = dict(object=dict(type='commit',sha=data['sha']))
                 return tag
             if '?per_page' in path: return [dict(tag_name='old',body='')]*100 if path.endswith('=1') else drafts
-            if path == '/releases': drafts.append(dict(data,id=1,assets=[],immutable=False))
+            if path == '/releases':
+                self.assertIs(data['prerelease'], True)
+                self.assertEqual(data['make_latest'], 'false')
+                drafts.append(dict(data,id=1,assets=[],immutable=False))
             if '?name=' in path:
                 if len(drafts[0]['assets']) == 1 and interrupt: raise OSError()
                 drafts[0]['assets'].append(dict(name=data.name,size=1,digest='sha256:'+mw.digest(data),state='uploaded'))
-            if method == 'PATCH': drafts[0].update(data,immutable=True)
+            if method == 'PATCH':
+                self.assertEqual(data, dict(draft=False, prerelease=True, make_latest='false'))
+                drafts[0].update(data,immutable=True)
             return drafts[0]
-        publish = lambda mode: up.source('head',mode,record,paths,True)
+        publish = lambda mode: up.source('head',mode,record,paths,True,stable_tag='v86')
         with patch.object(up,'api',api), patch.object(up,'branch_head',return_value=record['commit']), patch.object(up,'snapshot',return_value=('head',)), patch.object(up,'download') as get:
             with patch.object(up,'branch_head',return_value='stale'), self.assertRaises(SystemExit): publish('resume')
             interrupt = True
             with self.assertRaises(OSError): publish('resume')
             interrupt, draft = False, drafts[0]
-            self.assertEqual(draft['name'], 'minibrain Agent v1')
+            self.assertEqual(draft['name'], 'minibrain Agent 87-alpha')
             drafts.append(draft)
             with self.assertRaises(SystemExit): publish('resume')
             drafts.pop()
-            with patch.dict(draft,body='foreign'), self.assertRaises(SystemExit): publish('resume')
+            for wrong in (dict(body='foreign'), dict(prerelease=False), dict(name='other'), dict(tag_name='foreign')):
+                with patch.dict(draft, wrong), self.assertRaises(SystemExit): publish('resume')
             for bad in [dict(state='starter'),dict(digest=None),dict(size=2),dict(name='receipt.json')]:
                 with patch.dict(draft['assets'][0],bad), self.assertRaises(SystemExit): publish('resume')
             publish('resume')
             self.assertEqual((len(writes), len(draft['assets'])), (8,5))
             writes.clear()
+            draft['body'] = 'Edited public notes'
             for mode in ('resume','completed'): publish(mode)
-            self.assertEqual((writes,get.call_count,draft['prerelease']),([],15,False))
+            self.assertEqual((writes,get.call_count,draft['prerelease']),([],15,True))
             for moved in (True, False):
                 tag = None
                 drafts.clear()

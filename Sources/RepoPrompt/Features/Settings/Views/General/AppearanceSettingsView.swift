@@ -143,6 +143,15 @@ struct AppearanceSettingsView: View {
                 Divider()
                     .padding(.vertical, fontPreset.scaledClamped(16, max: 24))
 
+                VStack(alignment: .leading, spacing: 16) {
+                    FeatureSwitch(feature: .branchSwitcher)
+                    ToolbarSettingsView()
+                }
+                .padding(.horizontal, fontPreset.scaledClamped(16, max: 24))
+
+                Divider()
+                    .padding(.vertical, fontPreset.scaledClamped(16, max: 24))
+
                 // Text Editing Options
                 SettingSection(
                     title: "Text Editing",

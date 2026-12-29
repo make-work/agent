@@ -44,36 +44,68 @@ enum MinibrainProfileBootstrap {
         }
     }
 
-    /// What must happen before the profile can be opened.
-    enum Step: Equatable {
-        case open
-        /// No profile exists yet. The user decides, once, how it starts.
+    enum Admission {
+        case opened(DebugProfileAccessLease)
         case offerSetup
-        /// An import was published but its preferences were not confirmed.
         case finishPreferences
-
-        init(_ receipt: MinibrainProfileReceipt?, flavor: MCPFilesystemIdentity.BuildFlavor, startsFresh: Bool) {
-            switch (receipt?.phase, flavor) {
-            case (.pendingPreferences, _): self = .finishPreferences
-            case (nil, .release) where !startsFresh: self = .offerSetup
-            case (.ready, _), (nil, _): self = .open
-            }
-        }
     }
 
+    /// Only an explicit Start Fresh survives a retry. A missing CE root is evidence for this attempt alone.
+    static func admit(
+        _ receipt: MinibrainProfileReceipt?, locations: AppProfileLocations, defaults: UserDefaults,
+        startsFresh: Bool = false, discardsOrphanedStorage: Bool = false,
+        sourceExists: (AppProfileLocations) throws -> Bool = MinibrainImportSource.stateExists(for:)
+    ) throws -> Admission {
+        if receipt?.phase == .pendingPreferences {
+            return .finishPreferences
+        }
+        let needsCheck = receipt == nil && locations.identity.buildFlavor == .release && !startsFresh
+        func absenceConfirmed() -> Bool {
+            // An unreadable or unsafe source needs the same explicit decision as a known one.
+            (try? sourceExists(locations)) == false
+        }
+        if needsCheck {
+            if !discardsOrphanedStorage {
+                try requireNoOrphanedStorage(locations: locations, defaults: defaults)
+            }
+            guard absenceConfirmed() else { return .offerSetup }
+        }
+
+        // Repeat under exclusive admission, before clearing preferences. Unwind the lease before showing a panel.
+        struct NeedsChoice: Error {}
+        do {
+            let lease = try open(locations: locations, defaults: defaults, discardsOrphanedStorage: discardsOrphanedStorage) {
+                // A returning profile disappearing is not consent to replace it.
+                guard receipt == nil else { throw MinibrainProfileReceipt.Failure.missing(locations.applicationSupportRoot.path) }
+                if needsCheck, !absenceConfirmed() {
+                    throw NeedsChoice()
+                }
+            }
+            return .opened(lease)
+        } catch is NeedsChoice {
+            return .offerSetup
+        }
+    }
+}
+
+/// Launch decisions and window presentation share the main actor. Receipt I/O remains independently callable.
+@MainActor
+extension MinibrainProfileBootstrap {
     /// Held until the process exits, because stores stay open that long.
-    @MainActor private static var profileLease: DebugProfileAccessLease?
+    private static var profileLease: DebugProfileAccessLease?
     /// Windows that macOS saved for an earlier app with this identity must not reopen in a new profile,
     /// nor in an imported one before its workspace chooser was shown.
-    @MainActor private(set) static var blocksNativeWindowRestoration = false
+    private(set) static var blocksNativeWindowRestoration = false
+    /// Retained through interruptions; the first-window host completes this only on skip or successful handoff.
+    private(set) static var pendingSetupTransaction: UUID?
     /// The import whose profile this launch opened, until its workspace chooser was shown.
-    @MainActor private static var chooserTransaction: UUID?
-    @MainActor static var isChooserDue: Bool {
+    private static var chooserTransaction: UUID?
+    static var isChooserDue: Bool {
         chooserTransaction != nil
     }
 
     /// Returns only when the profile is safe to open.
-    @MainActor static func admitOrExit() {
+    static func admitOrExit() {
         guard !AppLaunchConfiguration.isUnitTestProcess else { return }
         var discardsOrphanedStorage = false
         var abandonedFolder: String?
@@ -101,9 +133,11 @@ enum MinibrainProfileBootstrap {
                     hasOfferedCleanup = true
                     offerCleanup(locations)
                 }
-                switch Step(receipt, flavor: locations.identity.buildFlavor, startsFresh: startsFresh) {
+                switch try admit(
+                    receipt, locations: locations, defaults: .standard,
+                    startsFresh: startsFresh, discardsOrphanedStorage: discardsOrphanedStorage
+                ) {
                 case .offerSetup:
-                    if !discardsOrphanedStorage { try requireNoOrphanedStorage(locations: locations, defaults: .standard) }
                     let controller = MinibrainImportController(locations: locations) {
                         try clearOrphanedPreferences(locations: locations, defaults: .standard, discardsOrphanedStorage: true)
                     }
@@ -118,12 +152,11 @@ enum MinibrainProfileBootstrap {
                 case .finishPreferences:
                     try MinibrainImportPreferences.finish(locations, store: .live, keepsExisting: keepsExistingPreferences)
                     continue
-                case .open: break
+                case let .opened(lease): profileLease = lease
                 }
-                profileLease = try open(
-                    locations: locations, defaults: .standard, discardsOrphanedStorage: discardsOrphanedStorage
-                )
                 let admitted = try MinibrainProfileReceipt.requireReady(in: locations.applicationSupportRoot, domain: locations.preferencesDomain)
+                OverseerGlobalAutoApprove.admit(admitted)
+                pendingSetupTransaction = admitted.setupPending == true ? admitted.transactionID : nil
                 blocksNativeWindowRestoration = receipt == nil || admitted.chooserPending == true
                 if admitted.chooserPending == true {
                     chooserTransaction = admitted.transactionID
@@ -142,7 +175,9 @@ enum MinibrainProfileBootstrap {
             }
         }
     }
+}
 
+extension MinibrainProfileBootstrap {
     /// What to tell the user about an import. After a crash the profile itself has the answer.
     static func completionReport(
         _ report: MinibrainImportReport?, _ receipt: MinibrainProfileReceipt, locations: AppProfileLocations
@@ -184,11 +219,16 @@ enum MinibrainProfileBootstrap {
     static func open(
         locations: AppProfileLocations,
         defaults: UserDefaults,
-        discardsOrphanedStorage: Bool = false
+        discardsOrphanedStorage: Bool = false,
+        beforeCreate: () throws -> Void = {}
     ) throws -> DebugProfileAccessLease {
         let storageKey = locations.identity.customStoragePreferenceKey
         let lease = try MinibrainProfileAdmission.open(locations) {
+            try beforeCreate()
             try clearOrphanedPreferences(locations: locations, defaults: defaults, discardsOrphanedStorage: discardsOrphanedStorage)
+            // Flush the rollback-safe choice with orphan cleanup before publishing the fresh receipt.
+            OverseerGlobalAutoApprove.seedFreshProfile(in: defaults, identity: locations.identity)
+            guard defaults.synchronize() else { throw CocoaError(.fileWriteUnknown) }
         }
         if let path = defaults.string(forKey: storageKey) {
             do {
@@ -214,6 +254,28 @@ enum MinibrainProfileBootstrap {
         for key in domain.keys where key.hasPrefix(MCPFilesystemIdentity.authorityPreferencePrefix) {
             defaults.removeObject(forKey: key)
         }
+    }
+
+    @MainActor static func acknowledgeSetup(of transaction: UUID) async throws -> Bool {
+        guard pendingSetupTransaction == transaction else { return false }
+        let locations = AppProfileLocations.current
+        let saved = try await Task.detached(priority: .userInitiated) {
+            try acknowledgeSetup(of: transaction, locations: locations)
+        }.value
+        guard saved, pendingSetupTransaction == transaction else { return false }
+        pendingSetupTransaction = nil
+        return true
+    }
+
+    @discardableResult
+    static func acknowledgeSetup(of transaction: UUID, locations: AppProfileLocations) throws -> Bool {
+        let state = locations.applicationSupportRoot
+        let receipt = try MinibrainProfileReceipt.requireReady(in: state, domain: locations.preferencesDomain)
+        guard receipt.transactionID == transaction, receipt.kind == .fresh else { return false }
+        // A previous atomic replacement can succeed even if the final directory sync fails.
+        guard receipt.setupPending == true else { return true }
+        try receipt.acknowledgingSetup().replace(in: state)
+        return true
     }
 
     /// The chooser is on screen, so later launches may restore windows as usual. If this cannot be

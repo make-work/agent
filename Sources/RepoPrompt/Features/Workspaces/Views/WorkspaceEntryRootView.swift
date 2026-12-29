@@ -1,4 +1,7 @@
+import AppKit
+import Combine
 import RepoPromptFileSystem
+import RepoPromptShared
 
 //
 //  WorkspaceEntryRootView.swift
@@ -10,16 +13,20 @@ import SwiftUI
 /// Full-window entry view. Routes between full-screen onboarding and workspace chooser.
 struct WorkspaceEntryRootView: View {
     @ObservedObject var workspaceManager: WorkspaceManagerViewModel
-    let windowID: Int
-    @Binding var tab: WorkspaceEntryTab
+    @ObservedObject var host: ContentViewModel
+    @ObservedObject private var presentation = AgentOnboardingPresentationCoordinator.shared
+    private var windowID: Int {
+        host.state.windowID
+    }
 
-    var onboardingViewModel: AgentOnboardingWizardViewModel?
-    let onCreateOnboardingViewModelIfNeeded: () -> Void
-    let onContinueToMain: () -> Void
+    init(host: ContentViewModel) {
+        workspaceManager = host.workspaceManager
+        self.host = host
+    }
 
     var body: some View {
         Group {
-            switch tab {
+            switch host.workspaceEntryTab {
             case .setupGuide:
                 setupGuideContent
             case .workspaces:
@@ -31,24 +38,22 @@ struct WorkspaceEntryRootView: View {
 
     // MARK: - Full-Screen Onboarding
 
+    var setupSettings: SettingsWindowRootView? {
+        guard let setup = presentation.setup, setup.windowID == windowID else { return nil }
+        return SettingsWindowRootView(model: setup.model, windowState: host.state) { target in
+            try await host.finishAgentSetup(target, from: setup.model)
+        }
+    }
+
     @ViewBuilder
     private var setupGuideContent: some View {
-        if let vm = onboardingViewModel {
-            AgentOnboardingWizardView(
-                viewModel: vm,
-                windowID: windowID,
-                onDismiss: {
-                    // Skip All / Get Started → go to workspace chooser
-                    tab = .workspaces
-                },
-                onContinueToMain: {
-                    onContinueToMain()
-                }
-            )
-        } else {
-            Color.clear
-                .onAppear { onCreateOnboardingViewModelIfNeeded() }
-        }
+        #if MINIBRAIN_AGENT
+            setupSettings.disabled(presentation.isFinishing)
+        #else
+            if let vm = host.onboardingViewModel {
+                AgentOnboardingWizardView(viewModel: vm, windowID: windowID, onContinueToMain: host.continueFromOnboarding)
+            }
+        #endif
     }
 
     // MARK: - Workspace Chooser
@@ -76,19 +81,38 @@ struct WorkspaceEntryRootView: View {
             topPadding: 0,
             horizontalPadding: 32,
             layoutStyle: .expanded,
-            greetingText: "Welcome to RepoPrompt",
+            greetingText: "Welcome to \(MCPFilesystemIdentity.current.menuDisplayName)",
             onSetupGuide: {
-                onCreateOnboardingViewModelIfNeeded()
-                onboardingViewModel?.resetToStart()
-                tab = .setupGuide
+                if AgentOnboardingGate.usesAgentSetup {
+                    host.presentAgentSetup(manual: true)
+                    return
+                }
+                host.ensureOnboardingViewModel()
+                host.onboardingViewModel?.resetToStart()
+                host.workspaceEntryTab = .setupGuide
             }
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
         .background {
             if MinibrainProfileBootstrap.isChooserDue {
                 WindowPresentationObserver { MinibrainProfileBootstrap.acknowledgeChooser() }
+            } else if AgentOnboardingGate.usesAgentSetup, presentation.setupWindowID == nil, !presentation.isFinishing, AgentOnboardingGate.shouldShow() {
+                WindowPresentationObserver(onPresented: retrySetup)
+                    .onReceive(host.state.$isPresentationVisible.removeDuplicates()) { if $0 { retrySetup() } }
+                    .onReceive(host.state.commandQueueDidDrain) { retrySetup() }
+                    .onReceive(host.windowStatesManager.restoreCoordinator.snapshotDidLoad) { retrySetup() }
+                    .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndSheetNotification)) { note in
+                        guard let window = note.object as? NSWindow else { return }
+                        if window === host.state.nsWindow || window === SettingsWindowCoordinator.shared.standaloneWizard { retrySetup() }
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: .workspaceSwitchOverlayDidChange, object: workspaceManager)) { _ in retrySetup() }
             }
         }
+    }
+
+    private func retrySetup() {
+        // Leave AppKit attachment before changing the SwiftUI route. Recheck visibility and ownership then.
+        Task { @MainActor [weak host] in host?.presentAgentSetup(manual: false) }
     }
 
     @MainActor

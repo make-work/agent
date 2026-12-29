@@ -330,7 +330,8 @@ class PromptViewModel: ObservableObject {
 
     @Published private(set) var availableAgentKinds: [AgentProviderKind] = AgentModelCatalog.selectableAgents(availability: .none, surface: .contextBuilder)
 
-    /// Preferred context-builder agent from the effective Agent Models profile.
+    /// Displayed Context Builder choices can be temporary fallbacks. Refreshing either
+    /// field must never commit a profile or an intermediate provider/model pair.
     @Published var contextBuilderAgent: AgentProviderKind = .claudeCode {
         didSet {
             guard oldValue != contextBuilderAgent else { return }
@@ -340,7 +341,6 @@ class PromptViewModel: ObservableObject {
             if !isContextBuilderModelRawValidForAgent(contextBuilderAgentModelRaw, agent: contextBuilderAgent) {
                 contextBuilderAgentModelRaw = defaultModelRaw(for: contextBuilderAgent)
             }
-            persistContextBuilderSelectionToEffectiveProfile()
         }
     }
 
@@ -359,9 +359,7 @@ class PromptViewModel: ObservableObject {
             }
             if !isContextBuilderModelRawValidForAgent(effectiveRaw, agent: contextBuilderAgent) {
                 contextBuilderAgentModelRaw = defaultModelRaw(for: contextBuilderAgent)
-                return
             }
-            persistContextBuilderSelectionToEffectiveProfile(modelRaw: effectiveRaw)
         }
     }
 
@@ -416,7 +414,10 @@ class PromptViewModel: ObservableObject {
     /// Persist the visible Context Builder selection to the active Agent Models profile even
     /// when the user re-selects the same runtime fallback and observers do not fire.
     func commitContextBuilderSettings() {
-        persistContextBuilderSelectionToEffectiveProfile()
+        var profile = currentAgentModelsProfile()
+        profile.contextBuilderAgentRaw = contextBuilderAgent.rawValue
+        profile = profile.replacingContextBuilderModel(contextBuilderAgentModelRaw, for: contextBuilderAgent.rawValue)
+        persistCurrentAgentModelsProfile(profile, contextBuilderWriteIntent: .userInitiated)
     }
 
     /// Temporary storage for customizations during preset transitions
@@ -569,17 +570,6 @@ class PromptViewModel: ObservableObject {
         case let .workspace(workspaceID):
             settingsManager.setWorkspaceAgentModelsProfile(workspaceID: workspaceID, profile: profile)
         }
-    }
-
-    func persistContextBuilderSelectionToEffectiveProfile(modelRaw: String? = nil) {
-        var profile = currentAgentModelsProfile()
-        let rawModel = modelRaw ?? contextBuilderAgentModelRaw
-        profile.contextBuilderAgentRaw = contextBuilderAgent.rawValue
-        profile = profile.replacingContextBuilderModel(rawModel, for: contextBuilderAgent.rawValue)
-        persistCurrentAgentModelsProfile(
-            profile,
-            contextBuilderWriteIntent: .userInitiated
-        )
     }
 
     /// Set or clear the Context Builder agent's OpenCode effort pin, persisting the displayed

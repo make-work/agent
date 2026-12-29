@@ -25,7 +25,7 @@ struct OperatorPresenceSettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: fontPreset.scaledClamped(16, max: 24)) {
                 Toggle(isOn: Binding(get: { enabled }, set: { settings.setFeatures([.operatorPresence: $0]) })) {
-                    Text("Operator Presence")
+                    Text("My Presence")
                         .font(fontPreset.swiftUIFont(sizeAtNormal: 22, weight: .bold))
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }

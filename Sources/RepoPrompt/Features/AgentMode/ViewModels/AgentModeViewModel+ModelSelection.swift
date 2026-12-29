@@ -220,15 +220,17 @@ extension AgentModeViewModel {
 
     /// Persist the last-used model for a given agent to UserDefaults.
     private static func persistModelForAgent(agentRaw: String, modelRaw: String) {
-        var dict = UserDefaults.standard.dictionary(forKey: lastUsedModelsByAgentKey) as? [String: String] ?? [:]
+        var dict = lastUsedModels()
         dict[agentRaw] = modelRaw
         UserDefaults.standard.set(dict, forKey: lastUsedModelsByAgentKey)
     }
 
-    /// Read the last-used model for a given agent from UserDefaults.
+    nonisolated static func lastUsedModels(defaults: UserDefaults = .standard) -> [String: String] {
+        defaults.dictionary(forKey: lastUsedModelsByAgentKey) as? [String: String] ?? [:]
+    }
+
     private static func lastUsedModelRaw(forAgentRaw agentRaw: String) -> String? {
-        let dict = UserDefaults.standard.dictionary(forKey: lastUsedModelsByAgentKey) as? [String: String]
-        return dict?[agentRaw]
+        lastUsedModels()[agentRaw]
     }
 
     func remoteDefaultSelection(
@@ -258,12 +260,12 @@ extension AgentModeViewModel {
     nonisolated static func freshComposerSelection(
         defaults: UserDefaults = .standard,
         availability: AgentModelCatalog.AvailabilityContext = .current,
-        codexDynamicModels: [CodexAppServerClient.RemoteModel]? = nil
+        codexDynamicModels: [CodexAppServerClient.RemoteModel]? = nil,
+        preferredAgent: AgentProviderKind? = nil
     ) -> AgentModelCatalog.NormalizedAgentSelection {
-        let agent = defaults.string(forKey: lastUsedAgentKey) ?? AgentProviderKind.claudeCode.rawValue
-        let models = defaults.dictionary(forKey: lastUsedModelsByAgentKey) as? [String: String]
+        let agent = preferredAgent?.rawValue ?? defaults.string(forKey: lastUsedAgentKey) ?? AgentProviderKind.claudeCode.rawValue
         return AgentModelCatalog.normalizeSelection(
-            agentRaw: agent, modelRaw: models?[agent], availability: availability,
+            agentRaw: agent, modelRaw: lastUsedModels(defaults: defaults)[agent], availability: availability,
             codexDynamicModels: codexDynamicModels, preserveUnavailableAgent: true
         )
     }
@@ -834,9 +836,9 @@ extension AgentModeViewModel {
         for agent: AgentProviderKind,
         subscribe: @escaping @Sendable (String?) async -> AsyncStream<some Sendable>
     ) -> Task<Void, Never> {
-        let workspacePath = workspacePathProvider()
-        return Task { [weak self, workspacePath] in
-            let stream = await subscribe(workspacePath)
+        AgentOnboardingGate.discoveryTask { [weak self] in
+            guard let workspace = self?.workspacePathProvider else { return }
+            let stream = await subscribe(workspace())
             for await _ in stream {
                 guard !Task.isCancelled, let self else { return }
                 acpDynamicModelRevision &+= 1
@@ -848,9 +850,7 @@ extension AgentModeViewModel {
 
     private func startOpenCodeModelsSubscriptionIfNeeded() {
         guard openCodeModelsSubscriptionTask == nil else { return }
-        openCodeModelsSubscriptionTask = makeACPModelsSubscription(for: .openCode) { workspacePath in
-            await OpenCodeACPModelPollingService.shared.subscribe(workspacePath: workspacePath)
-        }
+        openCodeModelsSubscriptionTask = makeACPModelsSubscription(for: .openCode, subscribe: openCodeCatalogStream)
     }
 
     func stopOpenCodeModelsSubscription() {
@@ -924,7 +924,7 @@ extension AgentModeViewModel {
         let modelRaw = selectedModelRaw
         let workspacePath = key.workspacePath
         let streamProvider = openCodeModelParameterStreamProvider
-        openCodeModelParameterObservationTask = Task { [weak self, workspacePath, modelRaw] in
+        openCodeModelParameterObservationTask = AgentOnboardingGate.discoveryTask { [weak self, workspacePath, modelRaw] in
             let stream = await streamProvider(workspacePath, modelRaw)
             for await snapshot in stream {
                 guard !Task.isCancelled, let self else { return }

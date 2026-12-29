@@ -981,11 +981,26 @@ extension CodexAgentModeCoordinator {
         return .recovered
     }
 
+    static func permitsBoundedWait(_ snapshot: CodexNativeSessionController.ThreadSnapshot, thread: String?, turn: String) -> Bool {
+        guard snapshot.conversationID == thread, snapshot.latestTerminalTurnID != turn,
+              snapshot.newestTurnStatus == nil, snapshot.latestTurnFailure == nil,
+              snapshot.currentTurnID == nil || snapshot.currentTurnID == turn else { return false }
+        switch snapshot.runtimeStatus {
+        case .active:
+            return snapshot.activeTurnIDs == [turn] || (snapshot.activeTurnIDs.isEmpty && snapshot.currentTurnID == turn)
+        case .idle:
+            return snapshot.activeTurnIDs.isEmpty && snapshot.latestTurnStatus == nil && snapshot.latestTerminalTurnID == nil
+        case .notLoaded, .systemError, .unknown:
+            return false
+        }
+    }
+
     func attemptCodexRecovery(
         session: AgentTabSession,
         trigger: CodexRecoveryTrigger,
         sourceController: (any CodexSessionControlling)?,
-        expectedRunAttemptID: UUID
+        expectedRunAttemptID: UUID,
+        probeDate: Date? = nil
     ) async -> CodexRecoveryOutcome {
         guard session.selectedAgent == .codexExec,
               session.runState.isActive,
@@ -1077,34 +1092,15 @@ extension CodexAgentModeCoordinator {
                     return .skipped
                 }
 
-                let blockingNativeToolNames = await probeController.outstandingBlockingNativeToolCallNames()
-                guard codexWatchdogAttemptRemainsCurrent(
-                    session: session,
-                    controller: probeController,
-                    expectedRunID: expectedRunID,
-                    expectedRunAttemptID: expectedRunAttemptID,
-                    expectedProgressGeneration: expectedProgressGeneration,
-                    checkpoint: "after-blocking-native-tool-probe"
-                ) else {
-                    return .skipped
-                }
-                if !blockingNativeToolNames.isEmpty {
-                    recordCodexWatchdogProgress(for: session)
-                    recordCodexWatchdogTransition(
-                        "toolExempt",
-                        session: session,
-                        fields: [
-                            "reasonCount": String(blockingNativeToolNames.count),
-                            "source": "persisted-native-call"
-                        ]
-                    )
-                    logCodex(
-                        "[AgentModeVM][CodexWatchdog] suppressing watchdog for tab \(session.tabID) while blocking native tool calls remain active names=\(blockingNativeToolNames.joined(separator: ","))"
-                    )
-                    return .skipped
-                }
-
+                // Persisted tool names have no attempt, deadline or completion proof. Only
+                // current spans can defer recovery, after reconciling terminal evidence.
                 reconcileTerminalNativeToolItems(snapshot, session: session)
+                let matchesWait = recoveryTurnID.map {
+                    Self.permitsBoundedWait(snapshot, thread: session.codexConversationID, turn: $0)
+                } ?? false
+                if snapshot.hasActiveTurn, matchesWait, deferForBoundedWait(session, now: probeDate ?? Date()) {
+                    return .skipped
+                }
                 if probeCorroboratesOpenNativeTool(snapshot, session: session) {
                     recordCodexWatchdogProgress(for: session)
                     recordCodexWatchdogTransition(
@@ -1170,11 +1166,14 @@ extension CodexAgentModeCoordinator {
                         )
                         return .skipped
                     }
+                    if matchesWait, deferForBoundedWait(session, now: probeDate ?? Date()) {
+                        return .skipped
+                    }
                     if ambiguousCodexProbeShouldDefer(
                         fingerprint: fingerprint,
                         kind: "no-active-turn",
                         session: session,
-                        referenceDate: referenceDate
+                        referenceDate: referenceDate, now: probeDate ?? Date()
                     ) {
                         return .skipped
                     }
@@ -1194,7 +1193,7 @@ extension CodexAgentModeCoordinator {
                     guard activeCodexProbeShouldReattach(
                         fingerprint: fingerprint,
                         session: session,
-                        referenceDate: referenceDate
+                        referenceDate: referenceDate, now: probeDate ?? Date()
                     ) else {
                         return .skipped
                     }
@@ -1223,7 +1222,7 @@ extension CodexAgentModeCoordinator {
                     fingerprint: "probe-failed",
                     kind: "probe-failed",
                     session: session,
-                    referenceDate: referenceDate
+                    referenceDate: referenceDate, now: probeDate ?? Date()
                 ) {
                     return .skipped
                 }

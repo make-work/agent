@@ -23,6 +23,11 @@ struct MinibrainImportSource {
         AppProfileLocations(identity: .repoPromptCE(.release), homeDirectory: destination.homeDirectory)
     }
 
+    /// Probe only the CE state root. Use a new tree each time: a tree caches even a missing entry.
+    static func stateExists(for destination: AppProfileLocations) throws -> Bool {
+        try MinibrainSourceTree(root: locations(for: destination).applicationSupportRoot).exists("")
+    }
+
     /// A hint about where to look. It is never followed before the user confirms the folder.
     func customFolder() throws -> URL? {
         guard let path = preferences[locations.identity.customStoragePreferenceKey] as? String, !path.isEmpty else { return nil }

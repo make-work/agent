@@ -38,7 +38,7 @@ export SIGN_IDENTITY='Developer ID Application: Make Work Ltd (USTGZADT6L)'
 python3 -I Scripts/makework_artifact.py sign "$OUT/stage.zip" "$REVIEWED_SHA" "$STAGE_SHA256" "$OUT/Minibrain Agent.app"
 ```
 
-This stops before notarization and keeps the local stage build number. Never distribute a local stage. In CI only, after validating the candidate and before signing, both QA and Release use `CFBundleVersion = 44 + GITHUB_RUN_NUMBER`. Retries retain B, gaps are fine. Stop on a counter reset or before exceeding 9999; review a forward-only offset before replacing this workflow. Neither marketing versions nor attempts order updates.
+This stops before notarization and keeps the local stage build number. Never distribute a local stage. In CI only, after validating the candidate and before signing, QA and alpha builds use `CFBundleVersion = 44 + GITHUB_RUN_NUMBER`. A promotion consumes a workflow number but reuses the alpha's build B. For example, if run 44 builds B88 and run 45 promotes it, run 46 builds B90. Retries retain B; gaps are fine. Stop on a counter reset or before exceeding 9999; review a forward-only offset before replacing this workflow. Neither marketing versions nor attempts order updates.
 
 ## Public test builds
 
@@ -49,7 +49,8 @@ This stops before notarization and keeps the local stage build number. Never dis
 | `unsigned-<run>-<attempt>` | 1 day | Ad-hoc stage for signing only |
 | `MakeWork-UNVERIFIED-<run>-<attempt>` | 1 day | Signed transfer awaiting isolated qualification |
 | `MakeWork-QA-<run>-<attempt>` | 7 days | Test build uploaded only after successful qualification |
-| `MakeWork-XML-<run>-<attempt>` | 7 days | Release only; signed `appcast.xml` alone, not evidence of qualification |
+| `MakeWork-XML-<run>-<attempt>` | 7 days | Signed alpha or promotion `appcast.xml` alone, not evidence of qualification |
+| `MakeWork-Cask-<run>-<attempt>` | 7 days | Promotion only; cask for separate review, not a tap update |
 
 Use only the QA artifact for testing. Both signed artifacts contain the same five files, `MakeWork-signed.zip`, `Minibrain-Agent-arm64.dmg`, `RepoPrompt-artifact-manifest.json`, `SHA256SUMS` and `receipt.json`. Check the outer artifact name and successful run before installing. The inner ZIP name alone cannot establish qualification.
 
@@ -59,7 +60,7 @@ Use `python3 -I Scripts/setup_makework_signing.py --check "$REVIEWED_SHA"` with 
 
 A nonzero exit identifies the evidence category without printing responses, secret names or input values. An empty repository cannot pass the protected `main` and SHA check. Missing API access also blocks the check. Investigate the named category before relying on the result.
 
-For Release, run `python3 -I Scripts/setup_makework_signing.py --check-updates "$REVIEWED_SHA"` on the approved merged SHA after setup and again before every release. It checks three distinct environment IDs, exact names, policy and complete, unique inventories (6 / 1 / 1). No empty sets. This does not check secret contents, PAT permissions or expiry.
+For publication, run `python3 -I Scripts/setup_makework_signing.py --check-updates "$REVIEWED_SHA"` on the approved merged SHA after setup and again before each new alpha or promotion. It checks three distinct environment IDs, exact names, policy and complete, unique inventories (6 / 1 / 1). No empty sets. This does not check secret contents, PAT permissions or expiry.
 
 ## First-time Apple setup only
 
@@ -126,17 +127,45 @@ Creating the branch enables publication, so leave it absent until a release is a
 
 If a build above 67 ever reaches `main`, stop. The pin needs a reviewed change; do not guess a new one.
 
-## Release-only publication
+## Alpha publication and stable promotion
 
-Default `publish_release=false` uses Apple only. Test cached and `clean_cache=true` runs, then use `install-makework-agent.sh --download-only <run-id>` on a green run. No tags, releases, feed or tap writes. For a Release, obtain explicit tag and publication approval immediately before a **fresh** `publish_release=true` dispatch on the vetted SHA. Omit the retired prerelease input. Default tag: `v<marketing>-b<B>-<sha8>`. Custom tags match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; avoid `..`, terminal dots or `.lock`, case-insensitive `tip-`, ambiguous refs, branch names and hex IDs.
+**Ship B86 stable first.** The first alpha reservation requires completed schema-1 B86 with no pending work. The publisher replays history from genesis through the B67 anchor, then transitions to schema 2 on `minibrain-agent`. The `alphaHighWater` and `stableHighWater` floors start at 86. Both operations share one `pending` reservation and one serialized publisher. Reserving advances only the relevant floor and changes neither feed.
 
-The isolated update signer signs the opaque final ZIP and single-item default-channel feed. Qualification verifies both signatures and the exact enclosure against independent evidence before extraction, then rechecks the five root files and separate XML after smoke. Only the serialized macOS publisher has source contents write. It consumes the qualified and XML artifact IDs, not another run's files. Record the SHA, B, tag, run and artifact IDs, stage/receipt/XML hashes and metadata commits.
+Manually dispatch `makework-qa.yml` on reviewed, protected source `main`. A push never publishes or promotes. Use exactly one mode:
 
-1. Reserve B in `state.json` (`highWater` and `pending`) on `minibrain-agent` with the metadata PAT, retaining the old feed. The approved source main and pinned predecessor must still match.
-2. With the source workflow token, create the tag and regular draft, upload ZIP, DMG, manifest, `SHA256SUMS` and signed `appcast.xml`, **not** `receipt.json`. Verify all digests, publish with prerelease false, check the immutable release and anonymous downloads.
-3. With the PAT, move the identical reservation to `stable`, clear `pending` and advance XML together. Verify commit and propagation at `https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/stable/appcast.xml`. CDN lag warrants read retries, not another write. Review the resulting `auto_updates true` cask in the summary or seven-day `MakeWork-Cask-<run>-<attempt>` artifact. No tap credentials in CI.
+| Mode | `publish_release` | `release_tag` | `promote_alpha` | `clean_cache` |
+| --- | --- | --- | --- | --- |
+| QA only (default) | `false` | empty | empty | `false` or `true` |
+| Build and publish alpha | `true` | empty or new neutral tag | empty | `false` or `true` |
+| Promote after dogfooding | `false` | empty | exact existing alpha tag | `false` |
 
-On interruption inspect first. Rerun **only publish** within seven days with identical artifacts. A matching reservation can resume an orphan tag, missing draft uploads or a public release awaiting feed advancement. A completed match repeats reads and cask rendering only. Stop on conflicting work, unknown drafts, partial `starter` uploads, changed bytes or superseding heads. Never overwrite, re-sign, delete, force or lower the floor. After expiry an operator may complete an already public release only with matching immutable assets, verified signatures, approved SHA and successful QA evidence. Otherwise abandon by reviewed forward commit preserving high water and the old feed, burn the tag and use a higher build.
+QA only uses Apple signing and qualification, without release, feed or cask writes. Test both cached and clean runs. **Installer:** use `install-makework-agent.sh --download-only <original-build-run-id>` while that green run's QA artifact is active. Without a run ID the installer selects the latest green run, which may be a promotion with no QA artifact.
+
+### Build and dogfood an alpha
+
+After tests and independent review, dispatch with `publish_release=true`. The neutral tag defaults to `v<marketing>-b<B>-<sha8>`. Custom tags match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; avoid `..`, terminal dots or `.lock`, case-insensitive `tip-`, ambiguous refs, branch names and hex IDs. Do not supply the retired prerelease input.
+
+1. The isolated Sparkle signer signs the opaque final ZIP and a one-item RSS feed with numeric `sparkle:version` B and a direct `<sparkle:channel>alpha</sparkle:channel>` child of the item. Qualification verifies both signatures and the exact enclosure before extraction, runs MCP smoke without keys and rechecks the five root files and separate XML afterward.
+2. Publication follows successful qualification automatically. Only the publisher has source contents write. It takes the exact QA and XML artifact IDs, reserves B with the metadata PAT and uses the source workflow token to publish `minibrain Agent <B>-alpha` as an immutable prerelease, never Latest. Its five assets are the ZIP, DMG, manifest, `SHA256SUMS` and signed `appcast.xml`, **not** `receipt.json`.
+3. After verifying the tag, digests, anonymous downloads and unchanged Latest, the publisher commits the completed `alpha` record and [alpha feed](https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/alpha/appcast.xml) together. The stable feed stays byte-for-byte unchanged. Normal Latest downloads and Homebrew stay on stable; no cask is rendered.
+
+Record the SHA, B, tag, run and artifact IDs, stage/receipt/XML hashes and metadata commits. Dogfood that exact build. **A human decides whether to promote it.** If it fails, leave stable alone and qualify a higher alpha. Publishing another alpha supersedes the earlier candidate.
+
+### Promote the same release
+
+Set only `promote_alpha` to the exact, case-sensitive tag you tested. It must identify the completed alpha at the alpha floor, above the stable floor. Its commit must still be the reviewed source `main` head. If main moved before promotion, qualify and dogfood a new alpha instead. Never select by title or by searching for the latest prerelease.
+
+Promotion skips build, Apple signing and qualification. It uses the completed qualification record, not an expiring QA artifact. It rechecks the immutable tag target, asset inventory, sizes, SHA-256 digests, public downloads, manifest, checksums and signed alpha feed and ZIP. The isolated signer reuses the ZIP's enclosure signature and signs only the new default-channel XML, with the same numeric build and no channel element.
+
+After reserving that exact promotion, the publisher patches only the existing release's prerelease flag, Latest designation and title (`minibrain Agent <B>`). Edited notes survive. **The tag, commit and all five release assets stay unchanged, including the alpha `appcast.xml` asset.** After verifying Latest and the downloads, one metadata commit clears `pending`, advances `stable` and writes identical signed default XML to both the [stable feed](https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/stable/appcast.xml) and its alpha sibling. The next alpha replaces only the latter. After both URLs propagate, review the `auto_updates true` cask in the summary or seven-day artifact. CI has no tap credentials.
+
+### Recovery
+
+Inspect the reservation, immutable release, Latest and feed commits first. Rerun **only `publish`** on the original approved run while its seven-day artifacts remain. A matching alpha reservation can resume an orphan tag, missing draft uploads or a public alpha awaiting feed advancement. Never overwrite, re-sign or delete release assets.
+
+A pending promotion retains the signed default feed's signature and digest. If the PATCH succeeded but its response was lost, retry on the original approved SHA: after verifying the exact promoted release and Latest, the publisher finishes metadata without a second PATCH, even if main has since advanced. A fresh promotion or any source mutation still requires matching live main. If main still matches, a new dispatch with the same `promote_alpha` can recover the signed XML from the reservation or completed record without re-signing. Completed matches repeat verification and, for promotion, cask rendering only. CDN lag calls for read retries, not another write.
+
+Stop on foreign reservations, unknown drafts, `starter` uploads, mismatched bytes or superseding heads. If artifacts expired and automatic recovery is unavailable, require operator review of the approved SHA, qualification evidence, immutable assets and signatures before rolling forward a public change. Only abandon unexecuted work by a reviewed forward commit preserving both floors and feeds. Never force a ref, reuse a burned build or lower either floor.
 
 Bootstrap manually from the DMG (`Minibrain Agent.app` in Applications). Prove a second higher release updates in-app before a separate `make-work/homebrew-tap` PR adds `Casks/minibrain-agent.rb`. The cask conflicts with `make-work-agent`, installs only `Minibrain Agent.app` and has no `zap` stanza, so uninstalling never deletes data. Disable the old cask in its own approved PR. Homebrew does not migrate anyone from one to the other.
 
@@ -148,4 +177,4 @@ Minibrain Agent has its own workspaces, sessions, saved prompts, socket, `minibr
 
 Preferences are the exception. Builds up to 67 already used the `dev.minibrain.agent` domain, so harmless choices such as appearance carry over. Approvals, remote access, launch at login and the custom storage location do not.
 
-Two apps can open the same Git clone, but their locks do not see each other. Use separate clones for parallel work. On first launch, check that `~/.minibrain/bin/minibrain-agent` points into the installed app. If another file occupies that path, Minibrain leaves it alone and turns off the integrations that need it until you move the file. If you opened the app from another folder and then moved it, choose **Update** under CLI Tools in Settings > MCP to repair the link. Stop on an existing socket owner. Verify only Release updates are offered on signed Make Work builds (no Tip channel, history browser or recovery links), and that updates stay disabled on Debug, test or non-Make-Work builds. Replacing or launching a production app requires separate approval.
+Two apps can open the same Git clone, but their locks do not see each other. Use separate clones for parallel work. On first launch, check that `~/.minibrain/bin/minibrain-agent` points into the installed app. If another file occupies that path, Minibrain leaves it alone and turns off the integrations that need it until you move the file. If you opened the app from another folder and then moved it, choose **Update** under CLI Tools in Settings > MCP to repair the link. Stop on an existing socket owner. Verify that signed Make Work builds see only stable releases by default and that alpha-capable builds offer alphas only after opt-in. Check that promotion does not offer the same numeric build again, and that updates stay disabled on Debug, test or non-Make-Work builds. Replacing or launching a production app requires separate approval.

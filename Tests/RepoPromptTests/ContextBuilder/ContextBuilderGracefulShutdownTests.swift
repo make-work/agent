@@ -403,7 +403,7 @@ final class ContextBuilderGracefulShutdownTests: XCTestCase {
             try? FileManager.default.removeItem(at: file)
         }
         let settings = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: file))
-        let refusal = "Context Builder is turned off. Turn it on in Settings → Experimental."
+        let refusal = "Context Builder is turned off. Turn it on in Settings → Context Builder."
         var calls = 0
         var ended = 0
         let entered = ContextBuilderTestGate()

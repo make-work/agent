@@ -8,7 +8,6 @@ struct CustomProviderSettingsView: View {
     @State private var showAlert = false
     @State private var alertMessage = ""
     @State private var searchText = ""
-    /// Shows a spinner while "Validate & Save" is running
     @State private var isValidating = false
 
     private var filteredModels: [String] {
@@ -40,37 +39,36 @@ struct CustomProviderSettingsView: View {
 
     var body: some View {
         ScrollView {
-            APIProviderSetup(settings: viewModel.featureSettings, feature: .customEndpoint) {
+            APIProviderSetup(settings: viewModel.featureSettings, feature: .customEndpoint, configured: viewModel.isCustomProviderValid) {
                 settingsContent
             }
             .padding(.horizontal)
         }
         .alert(isPresented: $showAlert) {
-            Alert(title: Text("Custom Provider"), message: Text(alertMessage), dismissButton: .default(Text("OK")))
+            Alert(title: Text("Custom API"), message: Text(alertMessage), dismissButton: .default(Text("OK")))
+        }
+    }
+
+    private func validateProvider(model: String) {
+        isValidating = true
+        Task {
+            defer { isValidating = false }
+            // A catalog fetch must never become a model test after a field change.
+            guard viewModel.customProviderUserModel.trimmingCharacters(in: .whitespacesAndNewlines) == model else { return }
+            do {
+                guard try await viewModel.validateCustomProvider() else { return }
+                alertMessage = "Custom provider saved."
+            } catch {
+                alertMessage = "Error validating custom provider: \(error.localizedDescription)"
+            }
+            showAlert = true
         }
     }
 
     private var settingsContent: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center) {
-                Text("OpenAI-Compatible Provider Configuration")
-                    .font(.headline)
-                Spacer()
-                Group {
-                    if isValidating {
-                        ProgressView()
-                            .progressViewStyle(CircularProgressViewStyle())
-                    } else if viewModel.isCustomProviderValid {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundColor(.green)
-                    }
-                }
-                .frame(width: 24, height: 24, alignment: .center) // Fixed width for status icon
-            }
-
-            Text("Configure a custom provider with an OpenAI-compatible API. Enter the **Provider URL** (e.g., `https://api.yourprovider.com/v1`).\n\nIf model listing is supported, models will appear after validation. Otherwise, specify a **Preferred Model ID**.").font(.caption)
-
-            TextField("Provider URL", text: $viewModel.customProviderURL)
+            Text("Use a trusted OpenAI-compatible endpoint. It receives your key and prompts.")
+            TextField("https://api.example.com/v1", text: $viewModel.customProviderURL)
                 .textFieldStyle(RoundedBorderTextFieldStyle())
 
             ProviderHTTPConsentView(endpoint: viewModel.customProviderConsentURL, consentEndpoint: Binding(
@@ -92,9 +90,9 @@ struct CustomProviderSettingsView: View {
             SecureField("API Key", text: $viewModel.customProviderApiKey)
                 .textFieldStyle(RoundedBorderTextFieldStyle())
 
-            TextField("Optional: Preferred Model ID (leave blank to auto-detect)", text: $viewModel.customProviderUserModel)
+            TextField("Preferred model ID (optional)", text: $viewModel.customProviderUserModel)
                 .textFieldStyle(RoundedBorderTextFieldStyle())
-            Text("Enter a model ID to use directly, or leave blank to auto-detect from the provider.").font(.caption).foregroundColor(.secondary)
+            Text("Leave blank to fetch models. If the provider can’t list models, enter an ID to test it directly.").font(.caption).foregroundColor(.secondary)
 
             HStack {
                 Text("Default Output Max Tokens:")
@@ -120,23 +118,23 @@ struct CustomProviderSettingsView: View {
             }
             Text("Set to 0 for model default. Increase if outputs are cut off.").font(.caption).foregroundColor(.secondary)
 
+            Toggle("Content-Type header", isOn: $viewModel.customProviderIncludeContentType)
             HStack {
-                Button("Validate & Save") {
-                    isValidating = true
-                    Task {
-                        defer { isValidating = false }
-                        do {
-                            let ok = try await viewModel.validateCustomProvider()
-                            guard ok else { return }
-                            alertMessage = "Custom provider configured successfully"
-                        } catch {
-                            alertMessage = "Error validating custom provider: \(error.localizedDescription)"
+                Group {
+                    let model = viewModel.customProviderUserModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if model.isEmpty {
+                        Button("Fetch Models & Save") { validateProvider(model: "") }
+                    } else {
+                        ProviderTestButton(provider: "custom model \(model)", savesSettings: true) {
+                            validateProvider(model: model)
                         }
-                        showAlert = true
                     }
                 }
                 .disabled(isValidating)
-                .buttonStyle(CustomButtonStyle())
+                .buttonStyle(.bordered)
+                if isValidating {
+                    ProgressView().controlSize(.small)
+                }
 
                 Button("Delete Provider") {
                     Task {
@@ -150,18 +148,7 @@ struct CustomProviderSettingsView: View {
                     }
                 }
                 .disabled(!viewModel.isCustomProviderValid || isValidating)
-                .buttonStyle(CustomButtonStyle())
-
-                Spacer()
-
-                HStack(spacing: 4) {
-                    Text("Content-Type header")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    Toggle("", isOn: $viewModel.customProviderIncludeContentType)
-                        .toggleStyle(SwitchToggleStyle())
-                        .scaleEffect(0.8)
-                }
+                .buttonStyle(.bordered)
             }
 
             if viewModel.isCustomProviderValid {
@@ -175,7 +162,6 @@ struct CustomProviderSettingsView: View {
     private var modelListSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Available Models").font(.headline)
-            Text("Models reported by your provider. Enable the models you want to use.").font(.caption)
 
             TextField("Search models...", text: $searchText)
                 .textFieldStyle(RoundedBorderTextFieldStyle())
@@ -191,9 +177,7 @@ struct CustomProviderSettingsView: View {
                         modelRow(model)
                     }
 
-                    if !searchText.isEmpty, viewModel.availableCustomModels.count > 20 {
-                        Text("Showing first 20").font(.caption).foregroundColor(.secondary).padding(.vertical, 8)
-                    } else if searchText.isEmpty, viewModel.availableCustomModels.count > 20 {
+                    if viewModel.availableCustomModels.count > 20 {
                         Text("Showing first 20").font(.caption).foregroundColor(.secondary).padding(.vertical, 8)
                     }
                 }

@@ -6323,6 +6323,88 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         return Fixture(scope: scope, session: session, runtime: runtime, endpoint: endpoint)
     }
 
+    func testMapPresenceSamplesOnlySharedGlobalLeaseAndHonorsUnpublishedOptOut() async throws {
+        let f = try fixture()
+        let suite = "MapPresence-\(UUID().uuidString)"
+        let (index, presence) = try await displayOperatorPresence(f.session, f.endpoint, f.runtime, in: self, suite: suite)
+        let endpoint = f.endpoint
+        XCTAssertEqual(index.mapPresence(), .away)
+        XCTAssertEqual(index.mapPresence(endpoint: endpoint), .away)
+        try await MainActor.run {
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defaults.set([endpoint.sessionID.uuidString: "off"], forKey: OperatorPresencePreferences.sessionModesKey)
+            XCTAssertNil(index.mapPresence())
+            XCTAssertNil(index.mapPresence(endpoint: endpoint))
+            defaults.set([endpoint.sessionID.uuidString: "on"], forKey: OperatorPresencePreferences.sessionModesKey)
+            presence.setHere(true)
+            XCTAssertEqual(index.mapPresence(endpoint: endpoint), .here)
+            XCTAssertNil(index.mapPresence(), "The only writer now has a private lease")
+            XCTAssertNil(index.records[endpoint.sessionID]?.pending)
+        }
+    }
+
+    func testMapArmingRejectsReplacedPresentationOrDisabledFeature() async throws {
+        let f = try fixture()
+        f.session.selectedAgent = .codexExec
+        let presentation = f.scope.presentation
+        let sink = AgentSessionPresentationRuntime.Sink(
+            activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in }
+        )
+        let original = presentation.attach(f.session, sink: sink)
+        let request = UUID()
+        f.session.codexComputerUseArmingRequestID = request
+        func permitted(_ enabled: Bool) -> Bool {
+            AgentsMapDirectSendRouting.armingOriginIsCurrent(
+                f.session, presentation: presentation, expected: original, requestID: request, enabled: enabled
+            )
+        }
+        XCTAssertTrue(permitted(true))
+        XCTAssertFalse(permitted(false))
+        presentation.detach(original)
+        let replacement = presentation.attach(f.session, sink: sink)
+        defer { presentation.detach(replacement) }
+        XCTAssertFalse(permitted(true))
+    }
+
+    func testMapAdvertisedChoicesAndEffectiveEffortUseTheMemoryCatalog() async throws {
+        let f = try fixture()
+        let catalog = AgentModelCatalogRuntime(registerBackendChanges: { _ in })
+        let available = AgentModelCatalog.AvailabilityContext()
+        XCTAssertTrue(catalog.advertisedSelections(for: .codexExec, availability: available).isEmpty)
+        let raw = (0 ..< 10).map { "test-\($0)" } + ["example-low", "example-high"]
+        let entries = raw.map {
+            AgentModelOption(rawValue: $0, displayName: $0, description: nil, isPlaceholderDefault: false, isProviderDefault: false)
+        }
+        catalog.record(entries, for: .codexExec, generation: catalog.productionGeneration(for: .codexExec))
+        let choices = catalog.advertisedSelections(for: .codexExec, availability: available)
+        XCTAssertEqual(choices.map(\.id.rawValue), raw.sorted().map { "codexExec:\($0)" })
+        XCTAssertTrue(catalog.advertisedSelections(for: .codexExec, availability: .none).isEmpty)
+        f.session.selectedAgent = .codexExec
+        f.session.selectedModelRaw = "example-low"
+        f.session.selectedReasoningEffortRaw = "high"
+        XCTAssertEqual(AgentsMapDirectSendRouting.currentModelID(f.session, choices: choices), "codexExec:example-high")
+        catalog.invalidate(.codexExec)
+        XCTAssertTrue(catalog.advertisedSelections(for: .codexExec, availability: available).isEmpty)
+    }
+
+    func testMapComputerUseOffRefusesBusyWriterAndConcurrentArming() async throws {
+        let session = try fixture().session
+        session.selectedAgent = .codexExec
+        session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
+        XCTAssertTrue(AgentsMapDirectSendRouting.canDisarm(session))
+        let before = session.controlGeneration
+        session.runState = .running
+        XCTAssertFalse(AgentsMapDirectSendRouting.canDisarm(session))
+        session.runState = .idle
+        XCTAssertNotEqual(session.controlGeneration, before)
+        session.codexComputerUseArmingRequestID = UUID()
+        XCTAssertFalse(AgentsMapDirectSendRouting.canDisarm(session))
+        XCTAssertTrue(session.isCodexComputerUseArmed)
+        session.codexComputerUseArmingRequestID = nil
+        session.pendingCodexComputerUseActivation = nil
+        XCTAssertFalse(AgentsMapDirectSendRouting.canDisarm(session))
+    }
+
     func testOperatorPresenceIsSampledAtHandoffOnlyForAParticipatingWriter() async throws {
         let f = try fixture()
         let (_, presence) = try await displayOperatorPresence(f.session, f.endpoint, f.runtime, in: self)
@@ -14850,6 +14932,54 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         }
     }
 
+    func testRestoredPauseSkipsRepeatedKeepAliveWorkAcross300Chats() async throws {
+        let settings = await MainActor.run { GlobalSettingsStore.shared }
+        let previous = await MainActor.run { settings.scalarPreferences.agentMode?.automaticWakesPaused }
+        addTeardownBlock { @MainActor in settings.updateAgentModeScalar(commit: false) { $0.automaticWakesPaused = previous } }
+        await MainActor.run { settings.setAutomaticWakesPaused(true, commit: false) }
+        let fixture = try await makeFixture()
+        let runtime = fixture.viewModel.test_linkExecution
+        let scope = try XCTUnwrap(runtime.scope)
+        let original = scope.sessions
+        let workspaceID = try XCTUnwrap(runtime.agentSessionLinkObserverEndpoint(tabID: fixture.tabID)).workspaceID
+        var chats = original
+        for _ in 1 ..< 300 {
+            let chat = AgentTabSession(tabID: UUID())
+            chat.installPersistentSessionBinding(.init(tabID: chat.tabID, sessionID: UUID(), workspaceID: workspaceID))
+            chats[chat.tabID] = chat
+        }
+        scope.replaceSessions(chats)
+        defer {
+            for chat in chats.values {
+                chat.oversight.retirePeriodicScheduling()
+            }
+            scope.replaceSessions(original)
+        }
+        let endpoints = try chats.values.map { chat in
+            chat.oversight.periodicIdleWakeEnabled = true
+            chat.oversight.periodicIdleWakeAllowsStandalone = true
+            return try XCTUnwrap(runtime.agentSessionLinkObserverEndpoint(tabID: chat.tabID))
+        }
+        XCTAssertEqual(endpoints.count, 300)
+        #if DEBUG
+            var reads = 0
+            runtime.test_endpointRead = { reads += 1 }
+            defer { runtime.test_endpointRead = nil }
+        #endif
+        for _ in 0 ..< 4 {
+            for endpoint in endpoints {
+                runtime.agentSessionLinkReconcilePeriodicWake(for: endpoint)
+            }
+        }
+        #if DEBUG
+            XCTAssertEqual(reads, 0, "Paused, unarmed chats need no repeated writer resolution")
+        #endif
+        XCTAssertTrue(chats.values.allSatisfy {
+            $0.oversight.periodicIdleWakeEnabled && $0.oversight.periodicObservation == nil
+                && $0.oversight.periodicDeadlineTask == nil && $0.oversight.pendingAutoWake == nil
+        })
+    }
+
     func testGlobalPauseRejectsStaleKeepAliveDeadlineAndResumesWithFreshInterval() async throws {
         let settings = await MainActor.run { GlobalSettingsStore.shared }
         let previous = await MainActor.run { settings.scalarPreferences.agentMode?.automaticWakesPaused }
@@ -14862,6 +14992,9 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let oldToken = try XCTUnwrap(fixture.session.oversight.periodicDeadlineToken)
         await MainActor.run { settings.setAutomaticWakesPaused(true, commit: false) }
         XCTAssertNil(fixture.session.oversight.periodicDeadline)
+        XCTAssertNil(fixture.session.oversight.periodicObservation)
+        XCTAssertTrue(fixture.session.oversight.periodicIdleWakeEnabled)
+        XCTAssertEqual(fixture.session.oversight.periodicIdleWakeIntervalSeconds, 600)
         clock.advanceWithoutFiring(seconds: 1800)
         runtime.agentSessionLinkPeriodicWakeDeadline(endpoint: endpoint, token: oldToken, deadline: oldDeadline)
         runtime.agentSessionLinkReconcilePeriodicWake(for: endpoint)
@@ -14871,6 +15004,13 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let expectedDeadline_1 = await clock.instant.advanced(by: .seconds(600))
         XCTAssertEqual(fixture.session.oversight.periodicDeadline, expectedDeadline_1)
         XCTAssertNotEqual(fixture.session.oversight.periodicDeadlineToken, oldToken)
+        XCTAssertNotNil(fixture.session.oversight.periodicObservation)
+        let freshToken = try XCTUnwrap(fixture.session.oversight.periodicDeadlineToken)
+        for _ in 0 ..< 10 {
+            runtime.agentSessionLinkPeriodicWakeDeadline(endpoint: endpoint, token: oldToken, deadline: oldDeadline)
+            runtime.agentSessionLinkReconcilePeriodicWake(for: endpoint)
+        }
+        XCTAssertEqual(fixture.session.oversight.periodicDeadlineToken, freshToken)
         XCTAssertNil(fixture.session.oversight.pendingAutoWake)
     }
 

@@ -13,9 +13,9 @@ struct ProviderEnvironmentFilteringSettingsView: View {
     @State private var message: String?
 
     var body: some View {
-        GroupBox("Provider environment filtering (opt-in)") {
+        GroupBox("Environment variables") {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Empty lists preserve existing authentication and toolchain behavior. Enter variable names only, separated by commas or spaces. Names are exact and case-sensitive; wildcards and values are not accepted.")
+                Text("Enter exact, case-sensitive names separated by commas or spaces. Leave blank to withhold nothing. Never enter values.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 TextField("Withhold ambient names for all providers", text: $withheldDraft)
@@ -30,10 +30,10 @@ struct ProviderEnvironmentFilteringSettingsView: View {
                 TextField("Allow these withheld names for this provider", text: $passthroughDraft)
                     .textFieldStyle(.roundedBorder)
                     .accessibilityLabel("Provider environment variable pass-through names")
-                Text("Applies to new provider processes, including probes and headless launches, not running sessions or interactive user terminals. Intentional app/runtime launch overrides remain available. Withholding a required ambient name can break authentication or tools; add a pass-through exception when needed.")
+                Text("Filtering affects new provider processes, including probes and headless launches. Withholding a required name can break sign-in or tools.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Text("Partial mitigation only: this does not cover installation/provisioning identity checks or restrict credential files, shell profiles, or other same-user capabilities.")
+                Text("Launch overrides, installation checks, existing sessions and terminals are unaffected. Providers can still access credential files and shell profiles.")
                     .font(.caption)
                 HStack {
                     Button("Apply") { apply() }

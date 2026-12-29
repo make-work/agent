@@ -170,11 +170,16 @@ final class DelegationScopeRuntime {
         activeScopeIDsLock.withLock { $0.contains(scopeID) }
     }
 
-    /// Global user setting (Settings › Agent Permissions), on by default only in Minibrain Agent.
+    /// Global user setting (Settings › Agent Permissions), with a profile-specific fallback.
     /// When on, delegation requests are approved without a card. An agent cannot enable it via `app_settings`.
-    static let autoApproveAllRequestsKey = OverseerGlobalAutoApprove.defaultsKey
-    static var autoApproveAllRequestsDefault: Bool {
+    nonisolated static let autoApproveAllRequestsKey = OverseerGlobalAutoApprove.defaultsKey
+    nonisolated static var autoApproveAllRequestsDefault: Bool {
         OverseerGlobalAutoApprove.userChoice
+    }
+
+    /// Settings must distinguish unset from an explicit choice with the same effective value for Undo.
+    nonisolated static var overseerSettingsChoice: OverseerGlobalAutoApprove.Choice {
+        OverseerGlobalAutoApprove.currentChoice
     }
 
     /// Raw setting input, injectable per runtime for tests. Only `authorization` (the engine) reads it.

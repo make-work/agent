@@ -308,9 +308,13 @@ extension AgentSessionRuntimeHost {
         let restrictedDiscovery = await W25AppHostMainActorBridge.restrictMCPAgentDiscoveryToRoleLabels(
             store: modelRouterSettingsStore, workspaceID: workspaceID
         )
+        let session = command.writer.session
+        let choosing = rolesOnly && route.discoveryRun(invocation.metadata) == nil && session.parentSessionID == nil
+            && session.mcpControlContext?.taskLabelKind != .explore && session.operationAdmissionFailureMessage == nil
+            && effectiveWorkflowRouteToolSupport.supports(toolName: MCPWindowToolName.agentRun, operation: "start")
         let reply = try await AgentManageMCPToolService.listAgents(
             availability: availability, workspaceID: workspaceID, openCodeWorkspacePath: root,
-            rolesOnly: rolesOnly, restrictedDiscovery: restrictedDiscovery
+            rolesOnly: rolesOnly, restrictedDiscovery: restrictedDiscovery, chooserSettings: choosing ? modelRouterSettingsStore : nil
         )
         guard await captured.validate(), await hostInteractionCommand(invocation.metadata)?.identity == command.identity else {
             throw MCPFileToolAuthorityFailure.superseded

@@ -6,19 +6,53 @@ import RepoPromptShared
 ///
 /// Storage only: the stored value is the production input of `DelegationScopeRuntime`'s
 /// `isGlobalAutoApproveEnabled`. What "on" permits is decided solely by `OverseerAuthorizationEngine`;
-/// no admission or authorization code reads this setting directly. Defaults to on in Minibrain Agent
-/// and off in RepoPrompt CE. Only the Settings toggle writes it; MCP `app_settings` cannot turn it on.
+/// no admission or authorization code reads this setting directly. Only human settings controls
+/// can turn it on; MCP `app_settings` cannot.
 enum OverseerGlobalAutoApprove {
     private static let key = "agentMode.delegation.autoApproveAllRequests"
     static let defaultsKey = MCPFilesystemIdentity.current.authorityPreferenceKey(key)
 
-    /// The user's stored choice, or the product default.
+    /// Build 86 ignores the receipt opt-in flag and treats an absent Minibrain choice as full access.
+    static func seedFreshProfile(in defaults: UserDefaults, identity: MCPFilesystemIdentity) {
+        guard identity.product == .minibrainAgent else { return }
+        defaults.set(false, forKey: identity.authorityPreferenceKey(key))
+    }
+
+    /// Set once before stores open. No receipt I/O per window, session or authorization check.
+    private static let profileDefault = OSAllocatedUnfairLock(initialState: false)
+
+    static func fallback(for receipt: MinibrainProfileReceipt, identity: MCPFilesystemIdentity) -> Bool {
+        identity.grantsOverseerFullAccessByDefault && !(receipt.kind == .fresh && receipt.requiresOverseerOptIn == true)
+    }
+
+    static func admit(_ receipt: MinibrainProfileReceipt) {
+        profileDefault.withLock { $0 = fallback(for: receipt, identity: .current) }
+    }
+
+    struct Choice: Equatable {
+        let stored: Bool?
+        let enabled: Bool
+    }
+
+    static func choice(in defaults: UserDefaults, identity: MCPFilesystemIdentity, fallback: Bool) -> Choice {
+        let storedKey = identity.authorityPreferenceKey(key)
+        return Choice(
+            stored: defaults.object(forKey: storedKey) == nil ? nil : defaults.bool(forKey: storedKey),
+            enabled: identity.authorityChoice(key, in: defaults, default: fallback)
+        )
+    }
+
+    static var currentChoice: Choice {
+        guard !isUnitTestProcess else { return Choice(stored: nil, enabled: false) }
+        return choice(in: .standard, identity: .current, fallback: profileDefault.withLock { $0 })
+    }
+
+    /// The user's stored choice, or the admitted profile's default.
     static var userChoice: Bool {
         // Debug and Release tests must not inherit saved full access or the product default.
         // Tests that exercise full access set isEnabled explicitly.
         guard !isUnitTestProcess else { return false }
-        let identity = MCPFilesystemIdentity.current
-        return identity.authorityChoice(key, in: .standard, default: identity.grantsOverseerFullAccessByDefault)
+        return MCPFilesystemIdentity.current.authorityChoice(key, in: .standard, default: profileDefault.withLock { $0 })
     }
 
     private struct EnabledProviderBox {

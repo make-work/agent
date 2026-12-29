@@ -238,26 +238,6 @@ extension ContextBuilderAgentViewModel {
             .contextBuilderModelParameterSelections(for: selectedAgent, modelRaw: selectedModelRaw)
     }
 
-    /// Update the effective Agent Models profile's Context Builder selection.
-    func persistAgentModelToEffectiveProfile() {
-        guard !isRestoringState else { return }
-
-        var profile = settingsManager.effectiveAgentModelsProfile(workspaceID: currentWorkspaceID)
-        profile.contextBuilderAgentRaw = selectedAgent.rawValue
-        profile = profile.replacingContextBuilderModel(selectedModelRaw, for: selectedAgent.rawValue)
-
-        if let workspaceID = currentWorkspaceID,
-           settingsManager.workspaceAgentModelsSettings(for: workspaceID).inheritanceMode == .useWorkspaceOverrides
-        {
-            settingsManager.setWorkspaceAgentModelsProfile(workspaceID: workspaceID, profile: profile)
-        } else {
-            settingsManager.setGlobalAgentModelsProfile(
-                profile,
-                contextBuilderWriteIntent: .userInitiated
-            )
-        }
-    }
-
     @MainActor
     func resolveMCPRunAuthority(
         identity: WorkspaceSelectionIdentity,

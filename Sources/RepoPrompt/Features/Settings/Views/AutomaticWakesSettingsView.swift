@@ -36,14 +36,22 @@ struct AutomaticWakesSettingsView: View {
     }
 
     private var masterSwitchSection: some View {
-        toggleRow(
-            title: "Pause all automatic wakes",
-            description: "Pauses Keep-alive and Auto-wake across all chats. Your own messages still work.",
-            isOn: Binding(
-                get: { globalSettings.automaticWakesPaused() },
-                set: { globalSettings.setAutomaticWakesPaused($0) }
-            )
-        )
+        let paused = globalSettings.automaticWakesPaused()
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label(paused ? "Automatic wakes paused" : "Automatic wakes active", systemImage: paused ? "pause.circle" : "clock")
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 13, weight: .medium))
+                Spacer()
+                Button(paused ? "Resume" : "Pause all") {
+                    globalSettings.setAutomaticWakesPaused(!paused)
+                }
+                .accessibilityIdentifier("automatic-wakes-pause-all")
+            }
+            Text("Pause stops Auto-wake, Keep-alive and automatic Away announcements across all chats, even after restart. Active work and messages continue. Resume checks pending updates once, keeps pair holds and schedules, and starts a fresh Keep-alive interval.")
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private var limitsAndAgentControlSection: some View {

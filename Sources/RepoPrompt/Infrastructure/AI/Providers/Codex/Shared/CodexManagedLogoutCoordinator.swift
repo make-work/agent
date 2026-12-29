@@ -108,6 +108,11 @@ final class CodexManagedLogoutCoordinator {
     private let logoutOperation: LogoutOperation
     private var inFlightLogout: InFlightLogout?
 
+    /// The connection setter invalidates the epoch synchronously. Read defaults only on Check.
+    private(set) lazy var allowanceStore = CodexAllowanceStore(service: .shared, fence: fence, checkConnection: {
+        UserDefaults.standard.bool(forKey: "CodexCLIConnected")
+    }, connected: { [fence] in !fence.isFenced })
+
     init(
         fence: CodexManagedSessionFence,
         logoutOperation: @escaping LogoutOperation

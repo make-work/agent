@@ -63,6 +63,282 @@ import XCTest
             } catch is CancellationError {}
         }
 
+        private final class SetupHost: ContentViewModel {
+            var pick: () -> URL? = { nil }
+            var reveal: (WindowState, UUID) -> Bool = { _, _ in
+                XCTFail("Unexpected focus")
+                return false
+            }
+
+            override var isCurrentSetupWindow: Bool {
+                true
+            }
+
+            override func pickSetupFolder() async -> URL? {
+                pick()
+            }
+
+            override func revealSetupComposer(in destination: WindowState, tabID: UUID) -> Bool {
+                reveal(destination, tabID)
+            }
+        }
+
+        private func setupTarget(_ window: WindowState) throws -> AgentSetupTarget {
+            let settings = window.apiSettingsViewModel
+            settings.isCodexConnected = true
+            settings.setCodexConnectionPhase(.connected(resolvedExecutable: nil))
+            settings.setManagedCodexAccount(.init(accountID: "fixture"))
+            settings.setContextBuilderProviderVerified(.codexExec, verified: true)
+            settings.refreshAgentAvailability()
+            return try XCTUnwrap(settings.setupTarget(for: .init(agent: .codexExec, modelRaw: AgentModel.defaultModel.rawValue)))
+        }
+
+        func testSetupCancelUnavailableAndAccountChangeDoNotActivateOrCreate() async throws {
+            try await Fixture.run { f in
+                let source = f.makeWindow()
+                await source.workspaceManager.awaitInitialized()
+                try await f.awaitCaughtUpWithCatalogBaseline(source)
+                let host = SetupHost(state: source)
+                let target = try setupTarget(source)
+                let cancelled = try await host.openSetupFolder(target)
+                XCTAssertNil(cancelled)
+                host.pick = { f.base.appendingPathComponent("missing") }
+                do {
+                    _ = try await host.openSetupFolder(target)
+                    XCTFail("A missing directory is not picker cancellation")
+                } catch ContentViewModel.SetupHandoffFailure.folder {}
+                let folder = f.base.appendingPathComponent("chosen", isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+                host.pick = { folder }
+                source.workspaceManager.setPersistentFolderOpenDidSnapshotHandlerForTesting {
+                    do {
+                        try FileManager.default.moveItem(at: folder, to: f.base.appendingPathComponent("moved"))
+                        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+                    } catch { XCTFail("\(error)") }
+                }
+                do {
+                    _ = try await host.openSetupFolder(target)
+                    XCTFail("Same spelling, different directory")
+                } catch PersistentFolderOpenError.invalidFolder {}
+                source.workspaceManager.setPersistentFolderOpenDidSnapshotHandlerForTesting(nil)
+                host.pick = {
+                    source.apiSettingsViewModel.setManagedCodexAccount(.init(accountID: "changed"))
+                    return f.base
+                }
+                do {
+                    _ = try await host.openSetupFolder(target)
+                    XCTFail("An old account cannot open a draft")
+                } catch ContentViewModel.SetupHandoffFailure.changed {}
+                XCTAssertNil(source.workspaceManager.activeWorkspaceID)
+                let after = await f.runtime.workspaceStore.catalogSummarySnapshot()
+                XCTAssertEqual(after.entries.count, Fixture.standardSeeds.count)
+            }
+        }
+
+        func testSetupActivationIgnoresOnlyTheDeferredGitDataRoot() async throws {
+            try await Fixture.run { f in
+                let manager = f.makeManager(withAuthority: false)
+                let primary = WorkspaceRootRecord(name: "_git_data", fullPath: f.base.appendingPathComponent("project/_git_data").path)
+                let secondary = WorkspaceRootRecord(name: "other", fullPath: f.base.appendingPathComponent("other").path)
+                let workspace = WorkspaceModel(name: "Project", repoPaths: [primary.fullPath, secondary.fullPath])
+                manager.workspaces = [workspace]
+                manager.setActiveWorkspaceID(workspace.id)
+                let expected = WorkspaceRootSetKey(paths: [primary.fullPath])
+                let capture = { manager.captureFolderOpenActivationState(excludingGitData: true) }
+                XCTAssertFalse(capture().contains(expected))
+                try manager.fileManager.attachRootShell(for: primary, workspaceID: workspace.id)
+                try manager.fileManager.attachRootShell(for: secondary, workspaceID: workspace.id)
+                let before = capture()
+                XCTAssertTrue(before.contains(expected), "A project named _git_data is still a project")
+
+                let git = WorkspaceRootRecord(name: "_git_data", fullPath: manager.gitDataDirectory(for: workspace).path, kind: .workspaceGitData)
+                try manager.fileManager.attachRootShell(for: git, workspaceID: workspace.id)
+                XCTAssertNotEqual(manager.captureFolderOpenActivationState(), before)
+                XCTAssertEqual(capture(), before)
+                manager.fileManager.detachRootShell(id: secondary.id, dropSelections: false)
+                XCTAssertNotEqual(capture(), before, "Losing a secondary project root must invalidate the handoff")
+                try manager.fileManager.attachRootShell(for: secondary, workspaceID: workspace.id)
+                manager.workspaces[0].repoPaths = [secondary.fullPath]
+                XCTAssertFalse(capture().contains(expected), "Loaded alone is not enough")
+            }
+        }
+
+        func testClaimedSettingsReturnsFromProvidersCancelsAndHandsOffOnlyOnce() async throws {
+            try await Fixture.run { f in
+                let presentation = AgentOnboardingPresentationCoordinator.shared
+                guard presentation.setup == nil, MinibrainProfileBootstrap.pendingSetupTransaction == nil else {
+                    return XCTFail("Requires an isolated presentation and no real receipt")
+                }
+                let windows = WindowStatesManager.makeForTesting(windowSessionFileURL: f.base.appendingPathComponent("windows.json"))
+                let owner = f.makeWindow(intent: .empty, registry: windows)
+                windows.registerWindowState(owner)
+                defer {
+                    presentation.releaseSetup(windowID: owner.windowID)
+                    windows.setTerminatingForTesting(true)
+                    windows.unregisterWindowState(owner)
+                }
+                await owner.workspaceManager.awaitInitialized()
+                try await f.awaitCaughtUpWithCatalogBaseline(owner)
+                let host = SetupHost(state: owner)
+                host.rootRoute = .workspaceEntry
+                host.workspaceEntryTab = .setupGuide
+                XCTAssertTrue(presentation.claimSetup(windowID: owner.windowID, pending: true, visible: true, empty: true, intent: .empty, busy: false, chooserDue: false))
+                let entry = WorkspaceEntryRootView(host: host)
+                let root = try XCTUnwrap(entry.setupSettings)
+                let finish = try XCTUnwrap(root.firstLaunch)
+                let target = try setupTarget(owner)
+                var picks = 0
+                host.pick = { picks += 1
+                    return nil
+                }
+                root.model.select(.cliProviders)
+                try await finish(target) // A callback from the previous pane is stale.
+                XCTAssertEqual(picks, 0)
+                let settings = SettingsWindowCoordinator(presentation: presentation)
+                XCTAssertNil(settings.route(windowState: owner, selectedTab: .setupWizard))
+                XCTAssertEqual(root.model.selectedTab, .setupWizard)
+                try await finish(target)
+                XCTAssertEqual(picks, 1)
+                XCTAssertTrue(entry.setupSettings?.model === root.model)
+                XCTAssertNil(owner.workspaceManager.activeWorkspaceID)
+
+                let folder = f.base.appendingPathComponent("chosen", isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+                host.pick = { picks += 1
+                    return folder
+                }
+                var reveals: [UUID] = []
+                host.reveal = { destination, id in
+                    XCTAssertTrue(destination === owner)
+                    reveals.append(id)
+                    return true
+                }
+                try await finish(target)
+                f.ownAgentHostForCleanup(owner.agentModeViewModel.runtimeHost)
+                try await finish(target)
+                XCTAssertEqual(picks, 2)
+                XCTAssertEqual(reveals.count, 1)
+                XCTAssertTrue(try owner.agentModeViewModel.isUnsentForegroundDraft(tabID: XCTUnwrap(reveals.first)))
+                XCTAssertEqual(host.rootRoute, .main)
+                XCTAssertNil(entry.setupSettings)
+            }
+        }
+
+        func testOrdinarySettingsPickerCancelsThenOpensAndReusesOnlyTheChosenProjectWindow() async throws {
+            let current = Fixture.model(id: Fixture.requestedID, name: "Current")
+            try await Fixture.run(seeds: [current]) { f in
+                var open: ((MainWindowOpenIntent) -> Void)?
+                let windows = WindowStatesManager.makeForTesting(
+                    windowSessionFileURL: f.base.appendingPathComponent("windows.json"), openMainWindow: { open?($0) }
+                )
+                open = { intent in windows.registerWindowState(f.makeWindow(intent: intent, registry: windows)) }
+                defer {
+                    open = nil
+                    windows.setTerminatingForTesting(true)
+                    for window in windows.allWindows {
+                        windows.unregisterWindowState(window)
+                    }
+                }
+                let routing = WindowRoutingService(windowStates: windows, networkMgr: .shared)
+                let source = try await routing.openWorkspaceWindow(current)
+                let tab = try XCTUnwrap(source.promptManager.activeComposeTabID)
+                _ = try setupTarget(source)
+                let presentation = AgentOnboardingPresentationCoordinator.shared
+                XCTAssertNil(presentation.setup)
+                XCTAssertNil(MinibrainProfileBootstrap.pendingSetupTransaction)
+                let settings = SettingsWindowCoordinator(presentation: presentation)
+                let page = try XCTUnwrap(settings.route(windowState: source, selectedTab: .setupWizard))
+                XCTAssertNil(page.firstLaunch)
+                let notPresented = await settings.pickProject(for: source)
+                XCTAssertNil(notPresented, "A stale caller must not use an arbitrary key window")
+                try await source.openSettingsProject(routing: routing) { nil }
+                XCTAssertEqual(windows.allWindows.count, 1)
+                let folder = f.base.appendingPathComponent("chosen", isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+                try await source.openSettingsProject(routing: routing) { folder }
+                let destination = try XCTUnwrap(windows.allWindows.first { $0 !== source })
+                let workspace = try XCTUnwrap(destination.workspaceManager.activeWorkspace)
+                XCTAssertEqual(workspace.repoPaths, [folder.resolvingSymlinksInPath().path])
+                try await source.openSettingsProject(routing: routing) { folder }
+                XCTAssertEqual(windows.allWindows.count, 2)
+                XCTAssertEqual(destination.workspaceManager.activeWorkspaceID, workspace.id)
+                XCTAssertEqual(destination.workspaceManager.activeWorkspace?.composeTabs.map(\.id), workspace.composeTabs.map(\.id))
+                XCTAssertEqual(source.workspaceManager.activeWorkspaceID, current.id)
+                XCTAssertEqual(source.promptManager.activeComposeTabID, tab)
+                XCTAssertNil(presentation.setup)
+                XCTAssertNil(MinibrainProfileBootstrap.pendingSetupTransaction)
+            }
+        }
+
+        func testSetupEmptyFolderCreatesOneUnsentComposerAndRedirectsOnceOnReopen() async throws {
+            try await Fixture.run { f in
+                let root = f.base.appendingPathComponent("empty", isDirectory: true)
+                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                let windows = WindowStatesManager.makeForTesting(windowSessionFileURL: f.base.appendingPathComponent("windows.json"))
+                let owner = f.makeWindow(intent: .empty, registry: windows)
+                let other = f.makeWindow(intent: .empty, registry: windows)
+                defer {
+                    windows.setTerminatingForTesting(true)
+                    windows.unregisterWindowState(other)
+                    windows.unregisterWindowState(owner)
+                }
+                var reveals: [UUID] = []
+                @MainActor func open(_ source: WindowState, focusSucceeds: Bool = true) async throws -> UUID {
+                    let host = SetupHost(state: source)
+                    host.pick = { root }
+                    host.reveal = { window, id in
+                        XCTAssertTrue(window === owner)
+                        XCTAssertEqual(window.promptManager.activeComposeTabID, id)
+                        reveals.append(id)
+                        return focusSucceeds
+                    }
+                    let opened = try await host.openSetupFolder(setupTarget(source))
+                    return try XCTUnwrap(opened)
+                }
+                for window in [owner, other] {
+                    windows.registerWindowState(window)
+                    await window.workspaceManager.awaitInitialized()
+                    try await f.awaitCaughtUpWithCatalogBaseline(window)
+                }
+                let first = try await open(owner)
+                let workspace = try XCTUnwrap(owner.workspaceManager.activeWorkspace)
+                let agent = owner.agentModeViewModel
+                f.ownAgentHostForCleanup(agent.runtimeHost)
+                XCTAssertEqual(workspace.repoPaths, [root.resolvingSymlinksInPath().path])
+                XCTAssertTrue(agent.isUnsentForegroundDraft(tabID: first))
+                let draft = try XCTUnwrap(agent.sessions[first])
+                let image = AgentFileAttachment(source: .url("https://example.invalid/draft.png"))
+                await AgentSessionActor.run {
+                    draft.draftText = "Keep my draft"
+                    draft.pendingFileAttachments = [image]
+                }
+                do {
+                    _ = try await open(other, focusSucceeds: false)
+                    XCTFail("A failed reveal must not finish Setup")
+                } catch ContentViewModel.SetupHandoffFailure.composer {}
+                let retryTab = try XCTUnwrap(agent.currentTabID)
+                XCTAssertNotEqual(first, retryTab, "Do not reuse the edited draft")
+                let count = owner.workspaceManager.activeWorkspace?.composeTabs.count
+                let second = try await open(other)
+                XCTAssertEqual(second, retryTab, "Retry focuses the same untouched draft")
+                XCTAssertEqual(owner.workspaceManager.activeWorkspace?.composeTabs.count, count)
+                XCTAssertEqual(reveals, [first, retryTab, retryTab])
+                XCTAssertNil(other.workspaceManager.activeWorkspaceID)
+                XCTAssertEqual(owner.workspaceManager.activeWorkspaceID, workspace.id)
+                let retained = await AgentSessionActor.run { (draft.draftText, draft.pendingFileAttachments) }
+                XCTAssertEqual(retained.0, "Keep my draft")
+                XCTAssertEqual(retained.1, [image])
+                let snapshot = try XCTUnwrap(agent.composerSessionSnapshot(for: second))
+                XCTAssertEqual(snapshot.selectedAgent, .codexExec)
+                XCTAssertTrue(snapshot.pendingFileAttachments.isEmpty)
+                XCTAssertTrue(snapshot.draftText?.isEmpty ?? true)
+                XCTAssertEqual(snapshot.runState, .idle)
+                XCTAssertNil(owner.workspaceManager.activeAgentSessionID(forTabID: second))
+                let after = await f.runtime.workspaceStore.catalogSummarySnapshot()
+                XCTAssertEqual(after.entries.count, Fixture.standardSeeds.count + 1)
+            }
+        }
+
         func testAgentFolderCreatesOneSavedWorkspaceAndReusesItThroughSymlink() async throws {
             try await Fixture.run { f in
                 let root = f.base.appendingPathComponent("project", isDirectory: true)
@@ -9801,6 +10077,40 @@ import XCTest
             return {
                 await gate.release()
                 await clicked?.value
+            }
+        }
+
+        func testSetupDraftAt300ChatsKeepsDefaultsAndSavesAnUnboundTabForRestart() async throws {
+            let tabs = (0 ..< 300).map { ComposeTabState(name: "Chat \($0)", activeAgentSessionID: UUID()) }
+            try await Fixture.run(seeds: aardvarkSeeds(tabs: tabs)) { fixture in
+                let window = fixture.makeWindow()
+                let workspace = try await openAardvark(in: window, fixture: fixture, savingSessionsFor: [tabs[0]])
+                let agent = window.agentModeViewModel
+                let target = try setupTarget(window)
+                let provider = UserDefaults.standard.string(forKey: AgentModeViewModel.lastUsedAgentKey)
+                let models = UserDefaults.standard.dictionary(forKey: AgentModeViewModel.lastUsedModelsByAgentKey) as NSDictionary?
+                let refused = await agent.openNewAgentComposer(initialSelection: target.model, admit: { false })
+                XCTAssertNil(refused)
+                XCTAssertEqual(agent.currentTabID, tabs[0].id)
+                let result = await agent.openNewAgentComposer(initialSelection: target.model, admit: { true })
+                let draft = try XCTUnwrap(result)
+                XCTAssertEqual(agent.currentTabID, draft)
+                XCTAssertEqual(agent.selectedAgent, target.model.agent)
+                XCTAssertEqual(UserDefaults.standard.string(forKey: AgentModeViewModel.lastUsedAgentKey), provider)
+                XCTAssertEqual(UserDefaults.standard.dictionary(forKey: AgentModeViewModel.lastUsedModelsByAgentKey) as NSDictionary?, models)
+                agent.storeDraftText(for: draft, "Not sent")
+                await AgentUnsentTextStore.shared.flushAll()
+                await window.workspaceManager.debugDrainScheduledSaves()
+                let document = try XCTUnwrap(workspace.registeredDocumentURL)
+                let saved = try JSONDecoder().decode(WorkspaceModel.self, from: Data(contentsOf: document))
+                XCTAssertEqual(saved.composeTabs.compactMap(\.activeAgentSessionID), tabs.compactMap(\.activeAgentSessionID))
+                XCTAssertEqual(saved.composeTabs.count, 301)
+                let restored = try XCTUnwrap(saved.composeTabs.first { $0.id == draft })
+                XCTAssertTrue(restored.isForegroundAgentDraft)
+                XCTAssertNil(restored.activeAgentSessionID)
+                let file = document.deletingLastPathComponent().appendingPathComponent(AgentUnsentTextStore.filename)
+                let texts = try JSONDecoder().decode([String: [AgentQueuedDraft]].self, from: Data(contentsOf: file))
+                XCTAssertEqual(texts[draft.uuidString]?.map(\.text), ["Not sent"])
             }
         }
 

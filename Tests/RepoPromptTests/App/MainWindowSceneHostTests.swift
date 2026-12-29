@@ -1,11 +1,13 @@
 import AppKit
 import Combine
 import Darwin
+import Foundation
 import ObjectiveC
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
+import RepoPromptCodexProvider
 import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 @testable import RepoPromptSecureStorage
@@ -821,12 +823,12 @@ final class MainWindowSceneHostTests: XCTestCase {
         let sessionID = UUID()
         let tab = ComposeTabState(name: "Hidden", activeAgentSessionID: sessionID)
         let model = WorkspaceModel(name: "Hidden", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
+        @MainActor final class Progress {
+            var steps: [String] = []
+        }
         try await CanonicalSavedWorkspaceFixture.run(model) { workspace in
             try await saveChat(sessionID, in: tab, of: workspace, wakesPeriodically: true)
             let claude = MonitorFakeNativeController()
-            @MainActor final class Progress {
-                var steps: [String] = []
-            }
             let progress = Progress()
             await claude.installOwnedRouteConnector { receipt in
                 progress.steps.append("route requested")
@@ -845,6 +847,29 @@ final class MainWindowSceneHostTests: XCTestCase {
                     return claude
                 }
             }
+            let transport = state.mcpServer.service
+            let result: Result<Void, Error>
+            do {
+                try await exercise(workspace, host, state, window, claude, progress)
+                result = .success(())
+            } catch {
+                result = .failure(error)
+            }
+
+            window.contentView = nil
+            let runtime = state.agentModeViewModel.runtimeHost
+            await tearDown(owner, windows: [window])
+            await releaseWriters(of: [runtime])
+            // The scope requires a stopped listener on entry. Join the provider's
+            // transport before the fixture restores the previous runtime.
+            if await ServerNetworkManager.shared.isRunning() { await transport.fullShutdown() }
+            try result.get()
+        }
+
+        @MainActor func exercise(
+            _ workspace: WorkspaceModel, _ host: MainWindowSceneHost, _ state: WindowState,
+            _ window: AgentDetailTestWindow, _ claude: MonitorFakeNativeController, _ progress: Progress
+        ) async throws {
             let view = NSHostingView(rootView: HostedAgent(host: host))
             window.contentView = view
             let vm = state.agentModeViewModel
@@ -967,11 +992,6 @@ final class MainWindowSceneHostTests: XCTestCase {
             try await wait(for: "The wake finished") {
                 await AgentSessionActor.run { !session.runState.isActive }
             }
-
-            window.contentView = nil
-            let runtime = vm.runtimeHost
-            await tearDown(owner, windows: [window])
-            await releaseWriters(of: [runtime])
         }
     }
 
@@ -1028,13 +1048,151 @@ final class MainWindowSceneHostTests: XCTestCase {
         XCTAssertEqual(workspaces.activeWorkspaceID, current.id)
     }
 
+    #if DEBUG
+        func testNormalSettingsReopensWizardWithoutClaimingOrRedirectingWorkspace() async throws {
+            let windows = manager()
+            let target = try agentDetailScene(in: windows) { host, _ in host.automaticProviderModelDiscoveryEnabledForTesting = false }
+            let other = try agentDetailScene(in: windows) { host, _ in host.automaticProviderModelDiscoveryEnabledForTesting = false }
+            let tab = ComposeTabState(name: "Current")
+            let workspace = WorkspaceModel(name: "Current", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
+            await seedAgentDetailWorkspace(workspace, in: target.state)
+            let presentation = AgentOnboardingPresentationCoordinator()
+            let settings = SettingsWindowCoordinator(presentation: presentation)
+            let pending = MinibrainProfileBootstrap.pendingSetupTransaction
+            let first = try XCTUnwrap(settings.route(windowState: other.state, selectedTab: .agentModels))
+            let wizard = try XCTUnwrap(settings.route(windowState: target.state, selectedTab: .setupWizard))
+            XCTAssertTrue(first.model === wizard.model)
+            XCTAssertTrue(wizard.windowState === target.state)
+            XCTAssertNil(wizard.firstLaunch)
+            XCTAssertEqual(wizard.model.selectedTab, .setupWizard)
+            XCTAssertNil(presentation.setupWindowID)
+            XCTAssertEqual(target.state.workspaceManager.activeWorkspaceID, workspace.id)
+            XCTAssertEqual(target.state.promptManager.activeComposeTabID, tab.id)
+            XCTAssertEqual(MinibrainProfileBootstrap.pendingSetupTransaction, pending)
+        }
+
+        func testClaimedWizardKeepsNamedSettingsTargetsAcross35Windows() async throws {
+            let windows = manager()
+            let states = try (0 ..< 35).map { _ in
+                try agentDetailScene(in: windows) { host, _ in host.automaticProviderModelDiscoveryEnabledForTesting = false }.state
+            }
+            let presentation = AgentOnboardingPresentationCoordinator()
+            let settings = SettingsWindowCoordinator(presentation: presentation)
+            let owner = states[17]
+            let editor = try XCTUnwrap(settings.route(windowState: states[0], selectedTab: .agentPermissions))
+            var focuses = 0
+            XCTAssertTrue(presentation.claimSetup(
+                windowID: owner.windowID, pending: true, visible: true, empty: true, intent: .empty,
+                busy: false, chooserDue: false, focus: { focuses += 1 }
+            ))
+            settings.closeStandaloneWizard()
+            let model = try XCTUnwrap(presentation.setup?.model)
+            XCTAssertEqual(model.selectedTab, .setupWizard)
+            let pages = SettingsView.sidebarSectionOrder.flatMap { SettingsView.tabs(in: $0) }
+            XCTAssertEqual(pages.count, 19)
+            for page in pages {
+                XCTAssertNil(settings.route(windowState: owner, selectedTab: page))
+                XCTAssertEqual(model.selectedTab, page)
+            }
+            editor.model.select(.setupWizard)
+            XCTAssertEqual(editor.model.selectedTab, .agentPermissions)
+            XCTAssertEqual(model.selectedTab, .setupWizard)
+            XCTAssertEqual(focuses, pages.count + 1)
+            XCTAssertNil(settings.route(windowState: states[1], selectedTab: .manageWorkspaces, hasAttachedSheet: true))
+            XCTAssertEqual(editor.model.selectedTab, .agentPermissions, "Do not replace the editor under its sheet")
+            let beforeRequests = focuses
+            for state in states {
+                let note = Notification(name: .showAgentPermissionsSettingsTab, userInfo: ["windowID": state.windowID])
+                let request = try XCTUnwrap(SettingsWindowCoordinator.pageRequest(from: note, windows: windows))
+                let root = settings.route(windowState: request.windowState, selectedTab: request.page)
+                if state === owner {
+                    XCTAssertNil(root)
+                    XCTAssertEqual(model.selectedTab, .agentPermissions)
+                } else {
+                    XCTAssertTrue(root?.windowState === state)
+                    XCTAssertTrue(root?.model === editor.model)
+                    XCTAssertNil(root?.firstLaunch)
+                    XCTAssertEqual(model.selectedTab, .setupWizard)
+                }
+                XCTAssertNil(settings.route(windowState: state, selectedTab: .setupWizard))
+                XCTAssertEqual(presentation.setupWindowID, owner.windowID)
+            }
+            XCTAssertEqual(focuses - beforeRequests, states.count + 1, "Every wizard request and only the owner's permissions request")
+            for name in [Notification.Name.showCLIProvidersTab, .showAPISettingsTab, .showAgentsMapSettingsTab, .showAgentModeSettingsTab] {
+                let request = try XCTUnwrap(SettingsWindowCoordinator.pageRequest(from: Notification(name: name, object: owner), windows: windows))
+                XCTAssertNil(settings.route(windowState: request.windowState, selectedTab: request.page))
+                XCTAssertEqual(model.selectedTab, request.page)
+            }
+            XCTAssertEqual(model.selectedTab, .setupWizard)
+            model.selectedTab = .agentPermissions
+            XCTAssertNil(settings.route(windowState: states[1])) // Settings menu and shortcut
+            XCTAssertEqual(model.selectedTab, .setupWizard)
+            let before = focuses
+            let finished = try await presentation.finish(windowID: owner.windowID) {
+                XCTAssertNil(settings.route(windowState: owner, selectedTab: .cliProviders))
+                XCTAssertEqual(model.selectedTab, .setupWizard)
+                XCTAssertEqual(focuses, before)
+                return false
+            }
+            XCTAssertFalse(finished)
+            XCTAssertTrue(presentation.setup?.model === model)
+            presentation.releaseSetup(windowID: owner.windowID)
+            let normal = try XCTUnwrap(settings.route(windowState: states[3]))
+            XCTAssertTrue(normal.windowState === states[3])
+            XCTAssertFalse(normal.model === model)
+            XCTAssertNil(normal.firstLaunch)
+            normal.model.select(.setupWizard)
+            XCTAssertEqual(normal.model.selectedTab, .setupWizard)
+            XCTAssertTrue(presentation.claimSetup(windowID: owner.windowID, pending: true, visible: true, empty: true, intent: .empty, busy: false, chooserDue: false))
+            settings.closeStandaloneWizard()
+            XCTAssertNil(settings.route(windowState: states[3], selectedTab: .agentMode))
+            presentation.releaseSetup(windowID: owner.windowID)
+            let reopened = try XCTUnwrap(settings.route(windowState: owner))
+            XCTAssertFalse(reopened.model === normal.model, "An existing standalone wizard must be retired at claim")
+        }
+    #endif
+
+    func testEmbeddedSetupHasNoLaunchActionsAndProviderNavigationKeepsCurrentWorkspace() async throws {
+        let windows = manager()
+        let target = try agentDetailScene(in: windows)
+        let tab = ComposeTabState(name: "Current")
+        let workspace = WorkspaceModel(name: "Current", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
+        await seedAgentDetailWorkspace(workspace, in: target.state)
+        let state = target.state
+        let pending = MinibrainProfileBootstrap.pendingSetupTransaction
+        let owner = AgentOnboardingPresentationCoordinator.shared.setupWindowID
+        var visited: [SettingsTab] = []
+        let page = AgentSetupView(apiSettingsVM: state.apiSettingsViewModel, openProject: { XCTFail("Unexpected picker") }) {
+            visited.append($0)
+        }
+        XCTAssertNil(page.firstLaunch)
+        page.onNavigate(.cliProviders)
+        page.onNavigate(.agentsMap)
+        XCTAssertEqual(visited, [.cliProviders, .agentsMap])
+        XCTAssertEqual(state.workspaceManager.activeWorkspaceID, workspace.id)
+        XCTAssertEqual(MinibrainProfileBootstrap.pendingSetupTransaction, pending)
+        XCTAssertEqual(AgentOnboardingPresentationCoordinator.shared.setupWindowID, owner)
+        XCTAssertFalse(state.wantsSetupGuide)
+    }
+
     func testTheSetupGuideOpensInAWindowThatWasNeverDrawnAndStaysOpen() async throws {
         let target = try agentDetailScene(in: .shared)
         let tab = ComposeTabState(name: "Current")
         await seedAgentDetailWorkspace(
             WorkspaceModel(name: "Current", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id), in: target.state
         )
-        MCPBackgroundModeCoordinator.shared.showSetupGuide()
+        var settings: [SettingsTab] = []
+        MCPBackgroundModeCoordinator.shared.showSetupGuide { state, page in
+            XCTAssertTrue(state === target.state)
+            settings.append(page)
+        }
+        if MCPFilesystemIdentity.current.product == .minibrainAgent {
+            XCTAssertEqual(settings, [.setupWizard])
+            XCTAssertFalse(target.state.wantsSetupGuide)
+            XCTAssertEqual(target.state.promptManager.activeComposeTabID, tab.id)
+            return
+        }
+        XCTAssertTrue(settings.isEmpty)
         XCTAssertTrue(target.host.presented === target.state)
         XCTAssertTrue(target.state.wantsSetupGuide, "Kept for the contents, which are only now being drawn")
 
@@ -1950,3 +2108,127 @@ final class MainWindowSceneHostTests: XCTestCase {
         }
     }
 #endif
+
+@MainActor
+final class AgentSetupTests: XCTestCase {
+    func testOnlyOneOf35VisibleWindowsClaimsAndClosureReleasesIt() {
+        let coordinator = AgentOnboardingPresentationCoordinator()
+        func claim(_ id: Int, visible: Bool = true, busy: Bool = false) -> Bool {
+            coordinator.claimSetup(windowID: id, pending: true, visible: visible, empty: true, intent: nil, busy: busy, chooserDue: false)
+        }
+        XCTAssertFalse(claim(1, visible: false))
+        XCTAssertFalse(claim(1, busy: true))
+        XCTAssertEqual((1 ... 35).filter { claim($0) }, [1])
+        coordinator.releaseSetup(windowID: 35)
+        XCTAssertFalse(claim(2))
+        coordinator.releaseSetup(windowID: 1)
+        XCTAssertTrue(claim(2))
+        XCTAssertFalse(claim(1))
+    }
+
+    func testVisibleWindowBlockedOnlyByRestoreGetsAnotherClaimAfterLoading() {
+        let restore = WindowRestoreCoordinator()
+        let coordinator = AgentOnboardingPresentationCoordinator()
+        func attempt() {
+            _ = coordinator.claimSetup(
+                windowID: 7,
+                pending: true,
+                visible: true,
+                empty: true,
+                intent: nil,
+                busy: restore.isLoadingSnapshot,
+                chooserDue: false
+            )
+        }
+        restore.beginLoading()
+        let retry = restore.snapshotDidLoad.sink { attempt() }
+        attempt()
+        XCTAssertNil(coordinator.setupWindowID)
+        restore.finishLoading(entries: [])
+        withExtendedLifetime(retry) { XCTAssertEqual(coordinator.setupWindowID, 7) }
+    }
+
+    func testExplicitDestinationsAndImportsWinAndManualReturnNeverRequiresPending() {
+        let coordinator = AgentOnboardingPresentationCoordinator()
+        func claim(_ intent: MainWindowOpenIntent? = nil, pending: Bool = true, empty: Bool = true, chooser: Bool = false, manual: Bool = false) -> Bool {
+            coordinator.claimSetup(windowID: 1, pending: pending, visible: true, empty: empty, intent: intent, busy: false, chooserDue: chooser, manual: manual)
+        }
+        XCTAssertFalse(claim(.mcp(requestID: UUID())))
+        XCTAssertFalse(claim(.restore(slotID: UUID())))
+        XCTAssertFalse(claim(.nativeRestored))
+        XCTAssertFalse(claim(chooser: true))
+        XCTAssertFalse(claim(empty: false))
+        XCTAssertFalse(claim(pending: false))
+        coordinator.noteExplicitDestination()
+        XCTAssertFalse(claim(.empty))
+        XCTAssertFalse(claim(empty: false, manual: true))
+        XCTAssertTrue(claim(pending: false, manual: true))
+    }
+
+    func testClosingDuringSkipCannotRedirectAnotherHostAndFailureCanRetry() async throws {
+        let coordinator = AgentOnboardingPresentationCoordinator()
+        func claim(_ id: Int) -> Bool {
+            coordinator.claimSetup(windowID: id, pending: true, visible: true, empty: true, intent: .empty, busy: false, chooserDue: false)
+        }
+        XCTAssertTrue(claim(1))
+        do {
+            _ = try await coordinator.finish(windowID: 1) { throw CocoaError(.fileWriteNoPermission) }
+            XCTFail("The save failure must reach the page")
+        } catch let error as CocoaError {
+            XCTAssertEqual(error.code, .fileWriteNoPermission)
+        }
+        XCTAssertEqual(coordinator.setupWindowID, 1)
+        let shouldRoute = try await coordinator.finish(windowID: 1) {
+            coordinator.releaseSetup(windowID: 1)
+            XCTAssertFalse(claim(2))
+            return true
+        }
+        XCTAssertFalse(shouldRoute)
+        XCTAssertTrue(claim(2))
+        let stale = try await coordinator.finish(windowID: 1) {
+            XCTFail("An old host cannot acknowledge Setup")
+            return true
+        }
+        XCTAssertFalse(stale)
+    }
+
+    private final class ModelDefaults: UserDefaults, @unchecked Sendable {
+        var models: [String: String] = [:]
+        override func dictionary(forKey key: String) -> [String: Any]? {
+            key == AgentModeViewModel.lastUsedModelsByAgentKey ? models : nil
+        }
+    }
+
+    func testReturningFromProvidersRequiresLiveVerificationAndInvalidatesAnOldAccount() throws {
+        let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+        let settings = APISettingsViewModel(
+            aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false,
+            codexSessionFence: CodexManagedSessionFence(), antigravityRuntimeInstalledProvider: { false },
+            antigravityCLIInstalledProvider: { false }, devinRuntimeInstalledProvider: { false }
+        )
+        defer { settings.prepareForWindowClose() }
+        settings.openAIApiKey = "fixture"
+        settings.isOpenAIKeyValid = true
+        settings.isCodexConnected = true
+        settings.setCodexConnectionPhase(.connected(resolvedExecutable: nil))
+        settings.refreshAgentAvailability()
+        XCTAssertTrue(settings.setupProviders.isEmpty, "A key and cached CLI hint do not verify an agent")
+        settings.setManagedCodexAccount(.init(accountID: "A"))
+        settings.setContextBuilderProviderVerified(.codexExec, verified: true)
+        XCTAssertEqual(settings.setupProviders, [.codexExec])
+        let defaults = try XCTUnwrap(ModelDefaults(suiteName: "setup-models-\(UUID())"))
+        let model = AgentModeViewModel.freshComposerSelection(defaults: defaults, availability: settings.agentAvailability, preferredAgent: .codexExec)
+        let target = try XCTUnwrap(settings.setupTarget(for: model, defaults: defaults))
+        defaults.models[AgentProviderKind.claudeCode.rawValue] = "other"
+        XCTAssertTrue(settings.isCurrentSetupTarget(target, defaults: defaults))
+        defaults.models[AgentProviderKind.codexExec.rawValue] = "new-choice"
+        XCTAssertFalse(settings.isCurrentSetupTarget(target, defaults: defaults), "Changing the selected model invalidates an open picker")
+        defaults.models.removeAll()
+        XCTAssertTrue(settings.isCurrentSetupTarget(target, defaults: defaults))
+        settings.setManagedCodexAccount(.init(accountID: "B"))
+        settings.setManagedCodexAccount(.init(accountID: "A"))
+        XCTAssertFalse(settings.isCurrentSetupTarget(target, defaults: defaults))
+        settings.setCodexConnectionPhase(.authRequired(message: "expired"))
+        XCTAssertTrue(settings.setupProviders.isEmpty)
+    }
+}

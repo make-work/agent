@@ -32,6 +32,10 @@ final class TaskLocalPayloadLayoutGuardTests: XCTestCase {
         "Sources/RepoPrompt/Features/Diagnostics/App/WorkspaceProjectionDecodeDiagnostics.swift#attempt": "final class",
         "Sources/RepoPromptWorkspaceContext/WorkspaceFileContextStore+InternalTypes.swift#activePublicationInvalidationRecorder":
             "final class",
+        "Sources/RepoPrompt/Features/AgentMode/ViewModels/Onboarding/AgentOnboardingGate.swift#testSetupPending":
+            "closure (optional @Sendable function; DEBUG-only Setup pending check)",
+        "Sources/RepoPrompt/Features/AgentMode/ViewModels/Onboarding/AgentOnboardingGate.swift#testSetupWait":
+            "closure (optional @Sendable async function; DEBUG-only Setup wait hook)",
         "Sources/RepoPrompt/Features/Prompt/ViewModels/PromptViewModel.swift#exactRemovalPreflightProof":
             "closure (optional @MainActor @Sendable preflight proof)",
         "Sources/RepoPrompt/Features/Prompt/ViewModels/PromptViewModel.swift#stashedTabCleanupProof":

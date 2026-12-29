@@ -721,6 +721,67 @@ final class AgentComposerQueueTests: XCTestCase {
         }
     }
 
+    func testAntigravityOpenReplyToolsMoreTextAndStopAreAttemptScoped() async throws {
+        let fixture = try await makeBusyFixture()
+        defer { fixture.cleanUp() }
+        let session = fixture.session
+        session.selectedAgent = .antigravity
+        session.runState = .running
+        let first = session.beginRunAttempt(source: "fake prompt")
+        let text = AIStreamResult(type: "content", text: "Answer")
+        XCTAssertTrue(session.updateAntigravityActivity(text, owner: first, tools: .empty))
+        XCTAssertEqual(session.runningStatusText, "Antigravity · reply received · turn open")
+        XCTAssertTrue(session.updateAntigravityActivity(.init(type: "tool_call", text: nil), owner: first, tools: .open))
+        XCTAssertEqual(session.runningStatusText, "Antigravity · tools pending")
+        XCTAssertFalse(session.updateAntigravityActivity(text, owner: first, tools: .open))
+        XCTAssertTrue(session.updateAntigravityActivity(.init(type: "tool_result", text: nil), owner: first, tools: .empty))
+        XCTAssertEqual(session.runningStatusText, "Antigravity · reply received · turn open")
+        XCTAssertTrue(session.updateAntigravityActivity(text, owner: first, tools: .empty))
+        XCTAssertEqual(session.runningStatusText, "Antigravity · more text received · turn open")
+        XCTAssertNotNil(fixture.viewModel.test_runtimeHost.w25ComposerRunCancelTarget(tabID: session.tabID))
+        XCTAssertTrue(session.endRunAttempt(ifCurrent: first, source: "terminal"))
+        session.runState = .completed
+        XCTAssertNil(fixture.viewModel.test_runtimeHost.w25ComposerRunCancelTarget(tabID: session.tabID))
+        session.runState = .running
+        let second = session.beginRunAttempt(source: "successor")
+        XCTAssertFalse(session.updateAntigravityActivity(text, owner: first, tools: .open))
+        XCTAssertNil(session.runningStatusText)
+        XCTAssertTrue(session.updateAntigravityActivity(text, owner: second, tools: .empty))
+        XCTAssertEqual(session.runningStatusText, "Antigravity · reply received · turn open")
+    }
+
+    func testQueueProjectionBudgetFor300ChatsAnd35WindowSelections() throws {
+        let chats = (0 ..< 300).map { index in
+            let session = AgentTabSession(tabID: UUID())
+            let turn = AgentQueuedComposerTurn(displayText: "chat \(index)", tags: [], workflow: nil, workflowGeneration: 0)
+            let instruction = AgentRunPendingInstruction(providerText: "expanded", localDraftText: turn.displayText, stopFence: .init(session: session), queuedTurn: turn)
+            session.composerState.dispatching = [instruction]
+            session.pendingClaudeSteeringInstructions = [.init(
+                id: UUID(), targetRunID: nil, targetRunAttemptID: nil, providerText: "expanded", attachments: [],
+                taggedFileAttachments: [], draftText: turn.displayText, optimisticUserItemID: turn.id, createdAt: Date()
+            )]
+            return session
+        }
+        var admissions = 0
+        for window in 0 ..< 35 {
+            let session = chats[window * 8]
+            let rows = session.userQueuedComposerMessages { _ in
+                admissions += 1
+                return true
+            }
+            XCTAssertEqual(rows.map(\.displayText), ["chat \(window * 8)"])
+            XCTAssertTrue(rows.allSatisfy { $0.isSending && $0.isReserved && !$0.canPromoteNow })
+        }
+        XCTAssertEqual(admissions, 0, "No promotion work across 35 visible sending rows")
+        for session in chats {
+            let id = try XCTUnwrap(session.pendingClaudeSteeringInstructions.first?.optimisticUserItemID)
+            session.composerState.endDispatch(id)
+            XCTAssertEqual(session.userQueuedComposerMessages { _ in false }.map(\.id), [id])
+            session.pendingClaudeSteeringInstructions.removeAll()
+            XCTAssertTrue(session.userQueuedComposerMessages { _ in false }.isEmpty)
+        }
+    }
+
     func testAcceptedClaudeTaskRestoresUnwrittenQueuedTagsOnlyOnce() async throws {
         let fixture = try await AgentComposerTestFixture()
         defer { fixture.cleanUp() }

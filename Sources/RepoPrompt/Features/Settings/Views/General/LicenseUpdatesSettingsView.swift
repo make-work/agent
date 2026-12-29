@@ -70,6 +70,16 @@ struct LicenseUpdatesSettingsView: View {
                             )
                         )
                         .disabled(!sparkleManager.sparkleConfigurationValid)
+
+                        Toggle(isOn: $sparkleManager.includeAlphaReleases) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Include alpha releases")
+                                Text("Alpha builds may be less stable. Turning this off won’t downgrade the app.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .disabled(!sparkleManager.canChangeUpdateChannel)
                     }
                 }
 
