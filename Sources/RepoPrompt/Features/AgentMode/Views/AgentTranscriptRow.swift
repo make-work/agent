@@ -321,7 +321,7 @@ struct AgentTranscriptRow: View, @MainActor Equatable {
         #if DEBUG
         .environment(\.agentTranscriptProbeRowID, inputs.item.id)
         #endif
-        .environment(\.markdownFileLinkOpener, MarkdownFileLinkOpener { target in
+        .environment(\.markdownFileLinkOpener, MarkdownFileLinkOpener(handleHTTP: AgentsMapNavigation(connection: .shared).handleClick) { target in
             await promptManager.fileManager.openFileForMarkdownLink(target)
         })
         .environment(\.agentToolCardAutoExpandEnabled, inputs.autoExpandEnabled)
@@ -552,7 +552,7 @@ struct AgentAssistantChunkRow: View, @MainActor Equatable {
         #if DEBUG
         .environment(\.agentTranscriptProbeRowID, inputs.itemID)
         #endif
-        .environment(\.markdownFileLinkOpener, MarkdownFileLinkOpener { target in
+        .environment(\.markdownFileLinkOpener, MarkdownFileLinkOpener(handleHTTP: AgentsMapNavigation(connection: .shared).handleClick) { target in
             await promptManager.fileManager.openFileForMarkdownLink(target)
         })
         .contextMenu {

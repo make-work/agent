@@ -42,6 +42,13 @@ struct AgentsMapConnectionSection: View {
     @State private var errorMessage: String?
     @State private var isWorking = false
     @State private var showReplaceConfirmation = false
+    @State private var pairing: AgentsMapNavigation.Pairing?
+    @State private var promptCopied = false
+
+    static let installPrompt = """
+    Install minibrain Map on this Mac following https://github.com/make-work/minibrain/blob/main/plugins/app/SETUP.md
+    Reuse an existing installation. Ask before enabling startup at login. Verify Map is running and let me confirm the connection in Agent. Keep connection codes out of chat.
+    """
 
     init(
         connection: AgentsMapConnection = .shared, initialSnapshot: AgentsMapConnection.Snapshot? = nil,
@@ -59,14 +66,38 @@ struct AgentsMapConnectionSection: View {
                     if snapshot.state == .unreadable {
                         Text("The saved connection can’t be read. Disconnect first, then connect again.")
                     } else {
-                        Label("Connected", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                        Text("Connection saved in Agent. Check Map to confirm it works.")
                     }
                     Spacer()
                     Button("Disconnect") { performDisconnect(snapshot) }
-                } else {
+                } else if let snapshot {
                     Text("Not connected")
                     Spacer()
-                    Button("Connect \(AgentsMapDirectSend.displayName)", action: openMap).buttonStyle(.borderedProminent)
+                    Button(pairing == nil ? "Connect Map" : "Retry") { openMap(snapshot) }
+                        .buttonStyle(.borderedProminent)
+                } else {
+                    Text("Checking saved connection…")
+                }
+            }
+            if snapshot?.state == .notConnected {
+                Text("Click Connect in Map, then approve in Agent only if you just requested it. Agent can’t verify which app asked.")
+                    .font(fontPreset.captionFont)
+                if pairing == .unavailable {
+                    Text("Map didn’t respond. Open it and retry, or use the setup prompt below.")
+                    DisclosureGroup("Install with an agent") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Paste into a chat with an agent on this Mac.")
+                            Text(verbatim: Self.installPrompt).textSelection(.enabled)
+                            Button(promptCopied ? "Copied" : "Copy prompt") {
+                                let board = NSPasteboard.general
+                                board.clearContents()
+                                promptCopied = board.setString(Self.installPrompt, forType: .string)
+                                errorMessage = promptCopied ? nil : "Couldn’t copy the prompt. Select the text to copy it."
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }.font(fontPreset.captionFont)
+                } else if pairing == .openFailed {
+                    Text("Map responded, but Agent couldn’t open its connection page.")
                 }
             }
             DisclosureGroup("Connect an older \(AgentsMapDirectSend.shortName)") {
@@ -115,28 +146,18 @@ struct AgentsMapConnectionSection: View {
         }
     }
 
-    private static let mapRoot = "http://127.0.0.1:47613/"
-
-    static func connectionPage(for response: URLResponse) -> URL? {
-        guard let http = response as? HTTPURLResponse, http.url?.absoluteString == mapRoot,
-              http.statusCode == 200, http.value(forHTTPHeaderField: "X-Agents-Map") != nil else { return nil }
-        return URL(string: mapRoot + "#connect-minibrain-agent")
-    }
-
-    private func openMap() {
-        guard let url = URL(string: Self.mapRoot) else { return }
+    private func openMap(_ expected: AgentsMapConnection.Snapshot) {
         isWorking = true
         errorMessage = nil
+        promptCopied = false
         Task {
             defer { isWorking = false }
-            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)
-            request.httpMethod = "HEAD"
-            do {
-                let (_, response) = try await URLSession.shared.data(for: request)
-                guard let page = Self.connectionPage(for: response) else { throw URLError(.badServerResponse) }
-                NSWorkspace.shared.open(page)
-            } catch {
-                errorMessage = "\(AgentsMapDirectSend.shortName) isn't running on this Mac. Open it, then try again."
+            let result = await AgentsMapNavigation(connection: connection).startPairing(expected)
+            guard snapshot == expected else { return }
+            if result == .changed {
+                refreshState()
+            } else {
+                pairing = result
             }
         }
     }
@@ -145,6 +166,7 @@ struct AgentsMapConnectionSection: View {
         Task {
             let next = await connection.snapshot()
             if snapshot != next {
+                pairing = nil
                 justCopied = false
                 errorMessage = nil
             }
@@ -155,6 +177,7 @@ struct AgentsMapConnectionSection: View {
     private func performConnect(_ expected: AgentsMapConnection.Snapshot) {
         isWorking = true
         justCopied = false
+        pairing = nil
         errorMessage = nil
         Task {
             do {
@@ -180,6 +203,7 @@ struct AgentsMapConnectionSection: View {
     private func performDisconnect(_ expected: AgentsMapConnection.Snapshot) {
         isWorking = true
         justCopied = false
+        pairing = nil
         errorMessage = nil
         Task {
             do {
@@ -192,5 +216,101 @@ struct AgentsMapConnectionSection: View {
                 isWorking = false
             }
         }
+    }
+}
+
+/// Map's connection record has no port. Only use the same fixed endpoint as pairing,
+/// never a port supplied by a message.
+struct AgentsMapNavigation {
+    static let port = 47613
+    static let root = "http://127.0.0.1:\(port)/"
+    let connection: AgentsMapConnection
+    var reachable: @Sendable () async -> Bool = { await AgentsMapNavigation.probe() }
+    var hasHandler: @MainActor (URL) -> Bool = { NSWorkspace.shared.urlForApplication(toOpen: $0) != nil }
+    var open: @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) }
+
+    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+        func urlSession(
+            _: URLSession, task _: URLSessionTask, willPerformHTTPRedirection _: HTTPURLResponse,
+            newRequest _: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
+    static func isMap(_ response: URLResponse) -> Bool {
+        guard let http = response as? HTTPURLResponse, http.url?.absoluteString == root,
+              http.statusCode == 200, let version = http.value(forHTTPHeaderField: "X-Agents-Map") else { return false }
+        return !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private static func probe() async -> Bool {
+        guard let url = URL(string: root) else { return false }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)
+        request.httpMethod = "HEAD"
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        do {
+            let (_, response) = try await session.data(for: request, delegate: NoRedirect())
+            return isMap(response)
+        } catch {
+            return false
+        }
+    }
+
+    private static func destination(_ url: URL) -> URL? {
+        let raw = url.absoluteString
+        guard raw.utf8.count <= 2048,
+              let prefix = [root, "http://localhost:\(port)/"].first(where: { raw.hasPrefix($0 + "?") }) else { return nil }
+        let query = raw.dropFirst(prefix.count + 1)
+        // Decode once. Reject Map page tokens (48 hex digits) and Agent codes (64),
+        // including when embedded in an otherwise valid identifier.
+        guard let separator = query.firstIndex(of: "="),
+              let key = String(query[query.index(after: separator)...]).removingPercentEncoding,
+              key.firstMatch(of: /[a-fA-F0-9]{48}/) == nil else { return nil }
+        switch query[..<separator] {
+        case "card":
+            let parts = key.split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count == 2, parts.allSatisfy({
+                $0.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9._-]{0,63}/) != nil
+            }) else { return nil }
+            return URL(string: "web+minibrain://card/" + key)
+        case "agent":
+            guard key.wholeMatch(of: /(?:minibrain-agent:|t3code:)?[A-Za-z0-9][A-Za-z0-9-]{0,79}/) != nil else { return nil }
+            return URL(string: "web+minibrain://agent/" + key.replacingOccurrences(of: ":", with: "%3A"))
+        default:
+            return nil
+        }
+    }
+
+    @MainActor
+    func handleClick(_ original: URL) -> Bool {
+        guard let target = Self.destination(original), hasHandler(target) else { return false }
+        // Once AppKit's synchronous delegate returns true we own the original HTTP fallback.
+        Task {
+            let expected = await connection.snapshot()
+            guard case .connected = expected.state, await reachable(),
+                  await connection.snapshot() == expected, open(target)
+            else {
+                _ = open(original)
+                return
+            }
+        }
+        return true
+    }
+
+    enum Pairing: Equatable { case unavailable, openFailed, awaitingApproval, changed }
+
+    @MainActor
+    func startPairing(_ expected: AgentsMapConnection.Snapshot) async -> Pairing {
+        guard expected.state == .notConnected, await connection.snapshot() == expected else { return .changed }
+        let available = await reachable()
+        guard await connection.snapshot() == expected else { return .changed }
+        guard available else { return .unavailable }
+        guard let page = URL(string: Self.root + "#connect-minibrain-agent"), open(page) else { return .openFailed }
+        return .awaitingApproval
     }
 }
