@@ -110,6 +110,8 @@ struct ACPModelParameterProbeView: View {
                         guard case .resolved = probeContext,
                               !modelRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         else { return }
+                        await AgentOnboardingGate.waitForSetupIfNeeded()
+                        guard !Task.isCancelled else { return }
                         let stream = await CursorACPModelPollingService.shared.subscribe(workspacePath: nil)
                         for await _ in stream {
                             guard !Task.isCancelled else { return }
@@ -120,6 +122,8 @@ struct ACPModelParameterProbeView: View {
                 .task(id: probeKey) {
                     snapshot = nil
                     guard let probeKey, let probedModelRaw else { return }
+                    await AgentOnboardingGate.waitForSetupIfNeeded()
+                    guard !Task.isCancelled else { return }
                     let stream = await OpenCodeACPModelPollingService.shared.subscribeModelParameters(
                         workspacePath: probeKey.workspacePath,
                         modelRaw: probedModelRaw

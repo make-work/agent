@@ -804,6 +804,160 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         XCTAssertNil(model.azureModelsTask)
     }
 
+    #if DEBUG
+        func testPendingSetupLoadsCustomAndAzureCredentialsWithoutSchedulingDiscovery() async throws {
+            let azure = try AzureOpenAIConfiguration(baseURL: XCTUnwrap(URL(string: "https://azure.invalid")), apiKey: "azure-key", apiVersion: "2025-04-01-preview")
+            let client = HeldResponse { _ in XCTFail("Setup must not dispatch endpoint discovery") }
+            client.answer.finish()
+            let model = try makeSettings(
+                on: [.customEndpoint, .azure],
+                values: [.customProviderAPI: "saved", .azureAPI: String(decoding: JSONEncoder().encode(azure), as: UTF8.self)],
+                endpointModelClient: client
+            ).model
+            try CustomProviderConfiguration.save(.init(url: "https://saved.invalid", defaultModel: "default", headers: [:], name: "Custom"))
+            await AgentOnboardingGate.$testSetupWait.withValue({ XCTFail("HTTP must not wait for Setup") }) {
+                await model.loadStoredData { XCTAssertEqual(model.customProviderApiKey, "saved") }
+                XCTAssertEqual(model.azureApiKey, "azure-key")
+                XCTAssertTrue(model.hasLoadedStoredData)
+                XCTAssertNil(model.customModelsTask)
+                XCTAssertNil(model.azureModelsTask)
+            }
+            await model.loadStoredDataIfNeeded()
+            XCTAssertNil(model.customModelsTask)
+            XCTAssertNil(model.azureModelsTask)
+        }
+
+        func testPendingSetupSkipsBulkHTTPUntilFreshReloadWithReplacementKey() async throws {
+            preserveDefaults(["customBaseURLOpenAI"])
+            UserDefaults.standard.set("https://saved.invalid", forKey: "customBaseURLOpenAI")
+            let calls = Counter()
+            let client = HeldResponse { request in
+                calls.add()
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer replacement")
+            }
+            let reader = try makeSettings(values: [.openAIAPI: "saved"], endpointModelClient: client).model
+            let writer = try makeSettings(keyManager: reader.keyManager).model
+            let setup = HeldResponse()
+            try await AgentOnboardingGate.$testSetupWait.withValue({ await setup.wait() }) {
+                await reader.loadStoredDataIfNeeded()
+                XCTAssertEqual(reader.openAIApiKey, "saved")
+                XCTAssertNil(reader.openAIModelsTask)
+                try await writer.keyManager.saveAPIKey("replacement", for: .openAI)
+            }
+            setup.answer.finish()
+            await reader.loadStoredDataIfNeeded()
+            XCTAssertEqual(reader.openAIApiKey, "saved", "The other window must not overwrite a custom-address form")
+            XCTAssertNil(reader.openAIModelsTask)
+            XCTAssertEqual(calls.value, 0)
+
+            await reader.loadStoredData { XCTAssertEqual(reader.openAIApiKey, "replacement") }
+            let lookup = try XCTUnwrap(reader.openAIModelsTask)
+            await fulfillment(of: [client.started], timeout: 2)
+            client.answer.finish()
+            await lookup.value
+            XCTAssertEqual(calls.value, 1)
+            XCTAssertEqual(reader.availableOpenAIModels, ["late"])
+        }
+
+        func testBulkLoadStartedDuringSetupSkipsHTTPWhenSetupFinishesDuringLaterKeyRead() async throws {
+            preserveDefaults(["customBaseURLOpenAI"])
+            UserDefaults.standard.set("https://saved.invalid", forKey: "customBaseURLOpenAI")
+            let azure = try AzureOpenAIConfiguration(baseURL: XCTUnwrap(URL(string: "https://azure.invalid")), apiKey: "azure-key", apiVersion: "2025-04-01-preview")
+            let client = HeldResponse { _ in XCTFail("A load started during Setup must not dispatch HTTP") }
+            client.answer.finish()
+            let reader = try makeSettings(
+                on: [.customEndpoint, .azure],
+                values: [.openAIAPI: "old", .customProviderAPI: "custom", .azureAPI: String(decoding: JSONEncoder().encode(azure), as: UTF8.self)],
+                endpointModelClient: client
+            )
+            let model = reader.model
+            let writer = try makeSettings(keyManager: model.keyManager).model
+            try CustomProviderConfiguration.save(.init(url: "https://custom.invalid", defaultModel: "default", headers: [:], name: "Custom"))
+
+            let readingAzure = expectation(description: "Azure read held after OpenAI and custom keys")
+            let release = DispatchSemaphore(value: 0)
+            reader.storage.afterGet = { [weak storage = reader.storage] in
+                guard storage?.calls.last?.account == .azureAPI else { return }
+                readingAzure.fulfill()
+                XCTAssertEqual(release.wait(timeout: .now() + 5), .success)
+            }
+            let pending = OSAllocatedUnfairLock(initialState: true)
+            let load = AgentOnboardingGate.$testSetupPending.withValue({ pending.withLock { $0 } }) {
+                Task {
+                    XCTAssertTrue(AgentOnboardingGate.isSetupPending)
+                    await model.loadStoredDataIfNeeded()
+                    XCTAssertFalse(AgentOnboardingGate.isSetupPending)
+                }
+            }
+            await fulfillment(of: [readingAzure], timeout: 2)
+            XCTAssertTrue(reader.reads().contains(.openAIAPI))
+            try await writer.keyManager.saveAPIKey("replacement", for: .openAI)
+            pending.withLock { $0 = false }
+            release.signal()
+            await load.value
+
+            XCTAssertEqual(reader.storage.value(for: .openAIAPI), "replacement")
+            XCTAssertEqual(model.openAIApiKey, "old")
+            XCTAssertEqual(model.customProviderApiKey, "custom")
+            XCTAssertEqual(model.azureApiKey, "azure-key")
+            XCTAssertNil(model.openAIModelsTask)
+            XCTAssertNil(model.customModelsTask)
+            XCTAssertNil(model.azureModelsTask)
+        }
+
+        func testPendingSetupDefersRestoredOpenCodeCatalogSubscription() async throws {
+            let key = AgentModeViewModel.lastUsedAgentKey
+            preserveDefaults([key])
+            UserDefaults.standard.set(AgentProviderKind.openCode.rawValue, forKey: key)
+            let setup = HeldResponse()
+            let calls = Counter()
+            let agent = AgentOnboardingGate.$testSetupWait.withValue({ await setup.wait() }) {
+                AgentModeViewModel(
+                    testWorkspacePath: "/saved",
+                    codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("No session should start") },
+                    testUsesProductionAgentDefaultsAndModelPolling: true,
+                    testOpenCodeCatalogStream: { workspace in
+                        XCTAssertEqual(workspace, "/saved")
+                        calls.add()
+                        return AsyncStream { $0.finish() }
+                    },
+                    testOpenCodeModelParameterStreamProvider: { _, _ in AsyncStream { $0.finish() } }
+                )
+            }
+            defer { agent.stopOpenCodeModelsSubscription() }
+            XCTAssertEqual(agent.selectedAgent, .openCode)
+            let subscription = try XCTUnwrap(agent.openCodeModelsSubscriptionTask)
+            await fulfillment(of: [setup.started], timeout: 2)
+            XCTAssertEqual(calls.value, 0)
+            setup.answer.finish()
+            await subscription.value
+            XCTAssertEqual(calls.value, 1)
+        }
+    #endif
+
+    func testCancelledOrSupersededOpenAIDiscoveryPreservesCurrentModels() async throws {
+        preserveDefaults(["customBaseURLOpenAI"])
+        UserDefaults.standard.set("https://saved.invalid", forKey: "customBaseURLOpenAI")
+        for cancel in [false, true] {
+            let client = HeldResponse()
+            let reader = try makeSettings(values: [.openAIAPI: "saved"], endpointModelClient: client).model
+            let writer = try makeSettings(keyManager: reader.keyManager).model
+            await reader.loadAllKeys()
+            let lookup = try XCTUnwrap(reader.openAIModelsTask)
+            await fulfillment(of: [client.started], timeout: 2)
+            reader.availableOpenAIModels = ["current"]
+            if cancel {
+                lookup.cancel()
+            } else {
+                try await writer.keyManager.saveAPIKey("replacement", for: .openAI)
+            }
+            client.answer.finish()
+            await lookup.value
+            XCTAssertEqual(reader.openAIApiKey, "saved")
+            XCTAssertEqual(reader.availableOpenAIModels, ["current"])
+        }
+    }
+
     func testReplacingCustomKeyDiscardsInFlightDiscoveryInAnotherWindow() async throws {
         let client = HeldResponse()
         let settings = try makeSettings(on: [.customEndpoint], values: [.customProviderAPI: "old"], endpointModelClient: client)

@@ -1092,7 +1092,7 @@ extension APISettingsViewModel {
     func startOpenCodeModelsSubscriptionIfNeeded(workspacePath: String?) {
         guard !hasPreparedForWindowClose, isOn(.openCode) else { return }
         guard openCodeModelsTask == nil else { return }
-        openCodeModelsTask = Task { [weak self, workspacePath] in
+        openCodeModelsTask = AgentOnboardingGate.discoveryTask { [weak self, workspacePath] in
             let stream = await OpenCodeACPModelPollingService.shared.subscribe(workspacePath: workspacePath)
             for await snapshot in stream {
                 guard !Task.isCancelled else { return }
@@ -1276,7 +1276,7 @@ extension APISettingsViewModel {
     func startCursorModelsSubscriptionIfNeeded(workspacePath: String?) {
         guard !hasPreparedForWindowClose, isOn(.cursor) else { return }
         guard cursorModelsTask == nil else { return }
-        cursorModelsTask = Task { [weak self, workspacePath] in
+        cursorModelsTask = AgentOnboardingGate.discoveryTask { [weak self, workspacePath, cursorModelPollingService] in
             let stream = await cursorModelPollingService.subscribe(workspacePath: workspacePath)
             for await snapshot in stream {
                 guard !Task.isCancelled else { return }
@@ -1439,7 +1439,7 @@ extension APISettingsViewModel {
     func startGrokBuildModelsSubscriptionIfNeeded(workspacePath: String?) {
         guard !hasPreparedForWindowClose, isOn(.grokBuild) else { return }
         guard grokBuildModelsTask == nil else { return }
-        grokBuildModelsTask = Task { [weak self, workspacePath] in
+        grokBuildModelsTask = AgentOnboardingGate.discoveryTask { [weak self, workspacePath] in
             let stream = await GrokBuildACPModelPollingService.shared.subscribe(workspacePath: workspacePath)
             for await snapshot in stream {
                 guard !Task.isCancelled else { return }

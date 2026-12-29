@@ -879,6 +879,13 @@ extension APISettingsViewModel {
 
     func updateOpenAIModels() async {
         guard isOpenAIKeyValid else { return }
+        let current = validationCheck(nil, for: .openAI) { [self] in
+            [openAIApiKey, openAIBaseURL, openAIHTTPConsentEndpoint, UserDefaults.standard.string(forKey: "customOpenAIVersionOverride")]
+        }
+        guard current() else { return }
+        // A replacement in another window leaves the local custom-address form untouched.
+        let revision = SecureKeysService.changes(in: .openAIAPI)
+        let models: [String]
         do {
             // Compute base + version from current field (fallback to stored version if not present in field)
             let (baseFromField, versionFromField) = normalizedOpenAIBaseURLAndVersion(openAIBaseURL)
@@ -891,13 +898,17 @@ extension APISettingsViewModel {
                 defaultModel: "gpt-3.5-turbo",
                 defaultTemperature: 0.7,
                 apiVersion: version,
-                httpCredentialConsentEndpoint: openAIHTTPConsentEndpoint
+                httpCredentialConsentEndpoint: openAIHTTPConsentEndpoint,
+                httpClient: endpointModelClient ?? DefaultHTTPClient.aiClient
             )
-            let models = try await provider.getAvailableModels()
-            await MainActor.run { availableOpenAIModels = models }
+            models = try await provider.getAvailableModels()
+        } catch is CancellationError {
+            return
         } catch {
-            await MainActor.run { availableOpenAIModels = [] }
+            models = []
         }
+        guard current(), isOpenAIKeyValid, SecureKeysService.changes(in: .openAIAPI) == revision else { return }
+        availableOpenAIModels = models
         await updateAvailableModels()
     }
 

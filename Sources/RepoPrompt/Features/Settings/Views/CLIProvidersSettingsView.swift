@@ -209,7 +209,8 @@ struct CLIProvidersSettingsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task {
-            guard await viewModel.refreshDirectCLIProviderConnectionState() else { return }
+            // The initial settings load already resumes discovery after Setup.
+            guard await viewModel.refreshDirectCLIProviderConnectionState(), !AgentOnboardingGate.isSetupPending else { return }
             viewModel.refreshDevinModels()
             viewModel.refreshSettingsCLIStatus()
         }

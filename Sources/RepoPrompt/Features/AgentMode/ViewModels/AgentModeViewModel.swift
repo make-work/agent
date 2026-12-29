@@ -1061,6 +1061,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// The most recently scheduled sweep; its value is `nil` when the view model went away first.
     var sessionAttachmentSweepTask: Task<AgentSessionAttachmentStore.SweepResult?, Never>?
     let workspacePathProvider: () -> String?
+    typealias OpenCodeCatalogStream = @Sendable (String?) async -> AsyncStream<OpenCodeACPModelPollingService.Snapshot>
+    private(set) var openCodeCatalogStream: OpenCodeCatalogStream = { await OpenCodeACPModelPollingService.shared.subscribe(workspacePath: $0) }
     /// Source of demand-scoped OpenCode model-parameter observations for the composer. Defaults
     /// to the shared polling service; the DEBUG test init can inject a scripted provider so
     /// picker tests never touch a live ACP process.
@@ -1665,6 +1667,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             testCodexStallWatchdogInactivityThreshold: TimeInterval? = nil,
             testCodexTransportClosedRecoveryGraceInterval: TimeInterval? = nil,
             testUsesProductionAgentDefaultsAndModelPolling: Bool = false,
+            testOpenCodeCatalogStream: OpenCodeCatalogStream? = nil,
             testOpenCodeModelParameterStreamProvider: ((String?, String) async -> AsyncStream<OpenCodeACPModelParameterSnapshot>)? = nil,
             testCatalogDiagnosticsSink: any AgentSessionLinkCatalogEventSink = NoopAgentSessionLinkCatalogEventSink(),
             testRestorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder(),
@@ -1694,6 +1697,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             let (sessionWorkspacePathProvider, codexRuntimeWorkspacePathsProvider) =
                 AgentSessionRuntimeHost.makeSessionWorkspaceProviders(fallbackWorkspacePath: codexWorkspacePathProvider)
             workspacePathProvider = codexWorkspacePathProvider
+            if let testOpenCodeCatalogStream { openCodeCatalogStream = testOpenCodeCatalogStream }
             openCodeModelParameterStreamProvider = testOpenCodeModelParameterStreamProvider ?? { workspacePath, modelRaw in
                 await OpenCodeACPModelPollingService.shared.subscribeModelParameters(
                     workspacePath: workspacePath,

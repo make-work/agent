@@ -751,10 +751,9 @@ public class APISettingsViewModel: ObservableObject {
         if loadStoredDataOnInit {
             initialLoadTask = Task { [weak self] in
                 _ = await self?.refreshCLIAvailability()
+                await self?.loadStoredDataIfNeeded()
                 await AgentOnboardingGate.waitForSetupIfNeeded()
                 guard let self, !Task.isCancelled, !hasPreparedForWindowClose else { return }
-                await loadStoredDataIfNeeded()
-                guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
                 refreshDevinModels()
                 if let devinModelsTask {
                     await devinModelsTask.value

@@ -330,6 +330,9 @@ extension APISettingsViewModel {
     ) async {
         guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
 
+        // Setup may finish while a later credential is being read. Only a fresh load may discover HTTP models.
+        let setupPending = AgentOnboardingGate.isSetupPending
+
         // ── 0. Cancel previous background fetches ───────────────────────────────
         openAIModelsTask?.cancel()
         openAIModelsTask = nil
@@ -373,13 +376,13 @@ extension APISettingsViewModel {
         // ----------------------------------------------------------------
         // 2. Settle which providers are on, then push the keys into @Published state
         // ----------------------------------------------------------------
-        applyStoredCredentials(credentials)
+        applyStoredCredentials(credentials, setupPending: setupPending)
 
         // ----------------------------------------------------------------
-        // 3. Fire-and-forget model-catalogue fetches (always refresh)
+        // 3. Fire-and-forget model-catalogue fetches
         // ----------------------------------------------------------------
         for provider in Self.storedKeyProviders {
-            startModelFetchIfNeeded(for: provider)
+            startModelFetchIfNeeded(for: provider, setupPending: setupPending)
         }
         if isCodexConnected, isVerifiedContextBuilderProvider(.codexExec) {
             startCodexModelsSubscriptionIfNeeded()
@@ -596,7 +599,7 @@ extension APISettingsViewModel {
               AntigravityRuntimeManager.installedRuntimeSync() == nil,
               antigravityModelsTask == nil
         else { return }
-        antigravityModelsTask = Task { [weak self] in
+        antigravityModelsTask = AgentOnboardingGate.discoveryTask { [weak self] in
             let snapshots = await AntigravityACPModelPollingService.shared.subscribe(workspacePath: nil)
             for await snapshot in snapshots {
                 guard let self, !Task.isCancelled, !hasPreparedForWindowClose else { return }

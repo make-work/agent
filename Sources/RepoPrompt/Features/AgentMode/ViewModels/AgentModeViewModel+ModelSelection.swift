@@ -836,9 +836,9 @@ extension AgentModeViewModel {
         for agent: AgentProviderKind,
         subscribe: @escaping @Sendable (String?) async -> AsyncStream<some Sendable>
     ) -> Task<Void, Never> {
-        let workspacePath = workspacePathProvider()
-        return Task { [weak self, workspacePath] in
-            let stream = await subscribe(workspacePath)
+        AgentOnboardingGate.discoveryTask { [weak self] in
+            guard let workspace = self?.workspacePathProvider else { return }
+            let stream = await subscribe(workspace())
             for await _ in stream {
                 guard !Task.isCancelled, let self else { return }
                 acpDynamicModelRevision &+= 1
@@ -850,9 +850,7 @@ extension AgentModeViewModel {
 
     private func startOpenCodeModelsSubscriptionIfNeeded() {
         guard openCodeModelsSubscriptionTask == nil else { return }
-        openCodeModelsSubscriptionTask = makeACPModelsSubscription(for: .openCode) { workspacePath in
-            await OpenCodeACPModelPollingService.shared.subscribe(workspacePath: workspacePath)
-        }
+        openCodeModelsSubscriptionTask = makeACPModelsSubscription(for: .openCode, subscribe: openCodeCatalogStream)
     }
 
     func stopOpenCodeModelsSubscription() {
@@ -926,7 +924,7 @@ extension AgentModeViewModel {
         let modelRaw = selectedModelRaw
         let workspacePath = key.workspacePath
         let streamProvider = openCodeModelParameterStreamProvider
-        openCodeModelParameterObservationTask = Task { [weak self, workspacePath, modelRaw] in
+        openCodeModelParameterObservationTask = AgentOnboardingGate.discoveryTask { [weak self, workspacePath, modelRaw] in
             let stream = await streamProvider(workspacePath, modelRaw)
             for await snapshot in stream {
                 guard !Task.isCancelled, let self else { return }
