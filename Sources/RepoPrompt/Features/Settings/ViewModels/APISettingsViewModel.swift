@@ -606,7 +606,7 @@ public class APISettingsViewModel: ObservableObject {
         ])
         .receive(on: DispatchQueue.main)
         .sink { [weak self] provider in
-            guard let self, isOn(provider.optionalFeature) else { return }
+            guard let self else { return }
             // Another window may have connected a different account without changing the saved flag.
             cliConnectionRevisions[provider, default: 0] &+= 1
             reloadCLIConnectionFlagsFromDefaults()
@@ -614,7 +614,7 @@ public class APISettingsViewModel: ObservableObject {
                 provider,
                 verified: contextBuilderProviderIsConnected(provider)
             )
-            guard provider == .codexExec else { return }
+            guard isOn(provider.optionalFeature), provider == .codexExec else { return }
             if isCodexConnected {
                 Task { [weak self] in
                     await self?.refreshManagedCodexAccountSnapshotIfConnected()
@@ -667,14 +667,14 @@ public class APISettingsViewModel: ObservableObject {
         isCursorConnected = UserDefaults.standard.bool(forKey: "CursorCLIConnected")
         isGrokBuildConnected = UserDefaults.standard.bool(forKey: "GrokBuildCLIConnected")
         if wasGrokBuildConnected != isGrokBuildConnected {
-            if isGrokBuildConnected {
+            if isOn(.grokBuild), isGrokBuildConnected {
                 startGrokBuildModelsSubscriptionIfNeeded(workspacePath: nil)
             } else {
                 stopGrokBuildModelsSubscription(clearModels: true)
             }
         }
         if wasCursorConnected != isCursorConnected {
-            if isCursorConnected {
+            if isOn(.cursor), isCursorConnected {
                 startCursorModelsSubscriptionIfNeeded(workspacePath: nil)
             } else {
                 stopCursorModelsSubscription(clearModels: true)

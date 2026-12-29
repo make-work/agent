@@ -343,6 +343,7 @@ final class CodexCLIProvider: AIProvider {
         let contextWindowSelection = CodexContextWindowPreferences.selection()
 
         while true {
+            try Task.checkCancellation()
             do {
                 let text = try await withActiveRequestAppServer(id: requestID) { requestServer in
                     try await runTurnCollectingText(
@@ -358,6 +359,7 @@ final class CodexCLIProvider: AIProvider {
                 }
                 return text.lowercased().contains("ok")
             } catch {
+                try Task.checkCancellation()
                 let detail = appServerErrorDetail(from: error)
                 if !didRetryManagedAuthRecovery,
                    CodexManagedAuthRecoveryClassifier.isRecoverable(message: detail)
@@ -796,6 +798,7 @@ final class CodexCLIProvider: AIProvider {
                     appServerClient: appServerClient,
                     requestTimeout: requestTimeout
                 )
+                try Task.checkCancellation()
                 let sessionRef = try await controller.startOrResume(
                     existing: nil,
                     baseInstructions: baseInstructions,
@@ -804,6 +807,7 @@ final class CodexCLIProvider: AIProvider {
                     serviceTier: selection.serviceTier
                 )
                 try await requestServer?.associateTemporaryConversation(sessionRef.conversationID)
+                try Task.checkCancellation()
                 _ = try await controller.startUserTurn(
                     text: prompt,
                     attachments: [],

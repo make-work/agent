@@ -23,31 +23,36 @@ extension APISettingsViewModel {
     /// the published dictionaries. Safe to call from any context; publishes on the main actor.
     @MainActor
     func loadCompatibleBackendState(
-        accessMode: KeychainAccessMode = .nonInteractive(reason: .backgroundAvailabilityCheck)
+        accessMode: KeychainAccessMode = .nonInteractive(reason: .backgroundAvailabilityCheck),
+        readSecret: ((ClaudeCodeCompatibleBackendID) async -> Bool)? = nil
     ) async {
         guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
-        let previousAvailability = isClaudeFamilyModelProviderAvailable
         let store = compatibleBackendStore
-        let revision = featureSettings.optionalFeatures().revision
-        var presence: [ClaudeCodeCompatibleBackendID: Bool] = [:]
         for id in ClaudeCodeCompatibleBackendID.allCases {
+            guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
             // Custom consent can also be revoked while Off. Only GLM has a config migration.
             if id == .custom || isOn(id.connectorFeature) {
                 compatibleBackendConfigs[id] = store.config(for: id)
             }
             guard isOn(id.connectorFeature) else { continue }
             if id == .glmZAI {
-                presence[id] = hasStoredZAIKey
-            } else {
-                presence[id] = await store.hasSecret(for: id, accessMode: accessMode)
-                guard isOn(id.connectorFeature), !Task.isCancelled else { return }
+                compatibleBackendSecretPresence[id] = hasStoredZAIKey
+                continue
             }
+            var revoked = false
+            let observation = featureSettings.optionalFeatureChanges.first { !$0.isOn(id.connectorFeature) }.sink { _ in revoked = true }
+            let present = if let readSecret {
+                await readSecret(id)
+            } else {
+                await store.hasSecret(for: id, accessMode: accessMode)
+            }
+            observation.cancel()
+            guard !revoked, !Task.isCancelled, !hasPreparedForWindowClose else { continue }
+            compatibleBackendSecretPresence[id] = present
         }
         guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
-        guard featureSettings.optionalFeatures().revision == revision else { return }
-        compatibleBackendSecretPresence = presence
         refreshAgentAvailability()
-        await refreshClaudeFamilyModelAvailabilityIfNeeded(previousAvailability: previousAvailability)
+        rebuildAvailableModels()
     }
 
     /// Returns the cached config if loaded, otherwise falls back to the store snapshot. Never nil.
@@ -458,7 +463,7 @@ extension APISettingsViewModel {
         if updateModels {
             await updateAvailableModels()
         }
-        guard publicationToken.map({ codexSessionFence.allowsAuthenticationPublication($0) }) ?? true else { return }
+        guard !Task.isCancelled, publicationToken.map({ codexSessionFence.allowsAuthenticationPublication($0) }) ?? true else { return }
         NotificationCenter.default.post(
             name: .codexConnectionChanged,
             object: nil,
@@ -722,19 +727,31 @@ extension APISettingsViewModel {
             throw AIProviderError.invalidConfiguration(detail: "Wait for Codex sign out to finish before testing the connection.")
         }
         guard !codexAccountBusy, !windowCloseRequested, !Task.isCancelled else { return false }
-        // Publish before the first suspension so a newly mounted pane cannot start a login mid-test.
+        let previous = (codexConnectionPhase, codexError)
         applyCodexConnectionPhase(.resolvingExecutable)
+        let check = Task { try await performCodexCheck(authenticationGeneration) }
+        let observation = featureSettings.optionalFeatureChanges.first { !$0.isOn(.codex) }.sink { _ in check.cancel() }
+        defer {
+            observation.cancel()
+            if check.isCancelled, codexAccountBusy, codexSessionFence.isCurrent(authenticationGeneration) {
+                applyCodexConnectionPhase(previous.0, error: previous.1)
+            }
+        }
+        return try await withTaskCancellationHandler { try await check.value } onCancel: { check.cancel() }
+    }
+
+    private func performCodexCheck(_ authenticationGeneration: CodexManagedSessionFence.Token) async throws -> Bool {
+        func current() -> Bool {
+            !Task.isCancelled && !windowCloseRequested && isOn(.codex) && codexSessionFence.allowsAuthenticationPublication(authenticationGeneration)
+        }
+        guard current() else { return false }
         let collector = CLIProcessLogCollector()
-        collector.append("Codex CLI connection test started")
         codexLogCollector = collector
-
-        collector.append("Refreshing login-shell environment cache")
         await CLIEnvironmentCache.shared.invalidate()
-        guard codexSessionFence.allowsAuthenticationPublication(authenticationGeneration) else { return false }
+        guard current() else { return false }
 
-        collector.append("Resolving Codex CLI executable before authentication checks")
         let resolution = await codexExecutablePreflight(collector)
-        guard codexSessionFence.allowsAuthenticationPublication(authenticationGeneration) else { return false }
+        guard current() else { return false }
         guard resolution.status == .available else {
             collector.append("Codex executable unavailable before managed authentication refresh")
             applyCodexConnectionPhase(.executableUnavailable(message: resolution.userMessage), error: resolution.userMessage)
@@ -744,14 +761,11 @@ extension APISettingsViewModel {
         collector.append("Codex executable resolved: \(resolution.displayDescription ?? resolution.debugMessage)")
 
         applyCodexConnectionPhase(.refreshingAuth)
-        collector.append("Checking Codex managed authentication state before health check")
         let refreshResult = await codexManagedAuthRecovery.refreshManagedAccount()
-        guard codexSessionFence.allowsAuthenticationPublication(authenticationGeneration) else { return false }
+        guard current() else { return false }
         switch refreshResult {
-        case let .recovered(account):
+        case .recovered:
             guard codexSessionFence.finishAuthentication(token: authenticationGeneration) else { return false }
-            setManagedCodexAccount(account)
-            collector.append("Codex managed authentication preflight succeeded")
         case let .requiresUserLogin(message):
             setManagedCodexAccount(nil)
             collector.append("Codex managed authentication preflight requires user login")
@@ -762,15 +776,13 @@ extension APISettingsViewModel {
                 updateModels: true,
                 publicationToken: authenticationGeneration
             )
-            collector.append("User guidance: \(message)")
+            guard current() else { return false }
             throw AIProviderError.invalidConfiguration(detail: message)
         case let .executableUnavailable(message):
             applyCodexConnectionPhase(.executableUnavailable(message: message), error: message)
-            collector.append("User guidance: \(message)")
             throw AIProviderError.invalidConfiguration(detail: message)
         case let .temporarilyUnavailable(message):
             applyCodexConnectionPhase(.failed(message: message), error: message)
-            collector.append("User guidance: \(message)")
             throw AIProviderError.invalidConfiguration(detail: message)
         }
 
@@ -778,15 +790,11 @@ extension APISettingsViewModel {
 
         // Use an owned non-agent Codex client so health-check failures cannot poison chat or polling.
         let provider = CodexCLIProvider(logCollector: collector, perfRecorder: AIProviderFactory.perfRecorder)
-        collector.append("Created Codex CLI provider for health check")
-
         do {
             let ok = try await provider.testConnection(timeout: 30)
             collector.append("Health check completed with status: \(ok ? "success" : "empty response")")
-            collector.append("Disposing Codex CLI provider resources")
             await provider.dispose()
-            guard codexSessionFence.allowsAuthenticationPublication(authenticationGeneration) else { return false }
-            collector.append("Codex CLI provider disposed")
+            guard current() else { return false }
             guard ok else {
                 let message = "Codex CLI health check returned an empty response."
                 applyCodexConnectionPhase(.failed(message: message), error: message)
@@ -797,20 +805,20 @@ extension APISettingsViewModel {
                 error: nil,
                 phase: .connected(resolvedExecutable: resolution.displayDescription),
                 updateModels: true,
-                publicationToken: authenticationGeneration
+                publicationToken: authenticationGeneration,
+                commitLogin: {
+                    guard current(), case let .recovered(account) = refreshResult else { return false }
+                    self.setManagedCodexAccount(account)
+                    return true
+                }
             )
-            guard codexSessionFence.allowsAuthenticationPublication(authenticationGeneration) else { return false }
-            if ok {
-                collector.append("Codex CLI marked as connected")
-                codexLogCollector = nil
-            }
-            return ok
+            guard current() else { return false }
+            codexLogCollector = nil
+            return true
         } catch {
             collector.append("Connection test threw error: \(error.localizedDescription)")
-            collector.append("Disposing Codex CLI provider resources after failure")
             await provider.dispose()
-            guard codexSessionFence.allowsAuthenticationPublication(authenticationGeneration) else { return false }
-            collector.append("Codex CLI provider disposed")
+            guard current() else { return false }
             let finalMessage = friendlyCodexMessage(for: error)
             applyCodexConnectionPhase(codexFailurePhase(for: finalMessage), error: finalMessage)
             collector.append("User guidance: \(finalMessage)")

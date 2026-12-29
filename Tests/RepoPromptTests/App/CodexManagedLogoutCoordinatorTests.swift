@@ -3,6 +3,7 @@ import os
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptCodexProvider
+import RepoPromptDomainRuntime
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import XCTest
@@ -326,6 +327,39 @@ extension CodexManagedAccountRefreshTests {
         XCTAssertTrue(windows[0].isContextBuilderProviderValidationComplete)
         XCTAssertNil(windows[1].managedCodexAccount)
         await poller.shutdown()
+    }
+
+    func testOffThenOnDuringExecutableLookupRevokesCodexTest() async throws {
+        let store = GlobalSettingsStore.shared
+        let client = ScriptedAccountClient(accountReads: [nil, nil])
+        let recovery = CodexManagedAuthRecoveryService(clientFactory: { client }, refreshRequestTimeout: 1)
+        let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+        let entered = expectation(description: "Executable lookup")
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let settings = APISettingsViewModel(
+            aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false,
+            codexManagedAuthRecovery: recovery, codexSessionFence: CodexManagedSessionFence(),
+            codexExecutablePreflight: { _ in
+                entered.fulfill()
+                for await _ in gate {}
+                return .init(commandName: "codex", resolvedCommand: "codex", status: .available, runtime: nil, userMessage: "", debugMessage: "")
+            },
+            antigravityRuntimeInstalledProvider: { false }, antigravityCLIInstalledProvider: { false }, devinRuntimeInstalledProvider: { false }
+        )
+        defer { settings.prepareForWindowClose() }
+        settings.isCodexConnected = false
+        let before = settings.codexConnectionPhase
+        let check = Task { try await settings.testCodexConnection() }
+        await fulfillment(of: [entered], timeout: 2)
+        store.setFeatures([.codex: false])
+        store.setFeatures([.codex: true])
+        release.finish()
+        let result = try await check.value
+        XCTAssertFalse(result)
+        XCTAssertEqual(client.remainingReads, 2)
+        XCTAssertEqual(settings.codexConnectionPhase, before)
+        XCTAssertFalse(settings.isCodexConnected)
+        XCTAssertNil(settings.codexError)
     }
 
     func testColdConnectionCheckKeepsThePersistedCodexConnectionWhenRefreshTimesOut() async {

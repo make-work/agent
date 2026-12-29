@@ -10,7 +10,7 @@ import SwiftUI
 extension CLIProvidersSettingsView {
     var claudeCompatibleBackendsSection: some View {
         VStack(alignment: .leading) {
-            Text("These connectors use the Claude Code CLI with each provider’s key, not your Claude login. Charges may apply.")
+            Text("Uses the Claude Code CLI with each provider’s own API key. Charges may apply.")
                 .font(.callout).fixedSize(horizontal: false, vertical: true)
             claudeCompatibleBackendCard(for: .glmZAI, name: "Z.ai")
             Divider()

@@ -151,9 +151,17 @@ final class OptionalFeatureSettingsTests: XCTestCase {
             let saved = try XCTUnwrap(savedFeatures())
             XCTAssertEqual(saved["compatibleBackends"], false)
             XCTAssertEqual(saved["future"], true)
-            var root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [String: Any])
-            root["updatedAt"] = "2001-01-01T00:00:00Z"
-            try JSONSerialization.data(withJSONObject: root).write(to: fileURL)
+            let original = try Data(contentsOf: fileURL)
+            try legacySave(shared: true, timestamp: 123_456)
+            try legacySave(shared: false, timestamp: 123_456)
+            // An old On→Off cycle can leave exactly the same document as an ordinary restart.
+            XCTAssertEqual(try Data(contentsOf: fileURL), original)
+            let unchanged = makeStore().optionalFeatures()
+            XCTAssertEqual(unchanged.isOn(.glmZAI), legacy)
+            XCTAssertEqual(unchanged.isOn(.kimiCode), !legacy)
+            XCTAssertEqual(unchanged.isOn(.customClaudeCompatible), legacy)
+            try legacySave(shared: true, timestamp: 123_457)
+            try legacySave(shared: false, timestamp: 123_458)
             let returned = makeStore()
             XCTAssertFalse(returned.optionalFeatures().isOn(.glmZAI) || returned.optionalFeatures().isOn(.kimiCode) || returned.optionalFeatures().isOn(.customClaudeCompatible))
             returned.setFeatures([.customClaudeCompatible: true])
@@ -161,6 +169,47 @@ final class OptionalFeatureSettingsTests: XCTestCase {
             XCTAssertTrue(explicit.isOn(.customClaudeCompatible))
             XCTAssertFalse(explicit.isOn(.glmZAI) || explicit.isOn(.kimiCode))
         }
+    }
+
+    /// Use the older writer's typed projection and the real unknown-field merge.
+    /// It keeps all feature keys, drops the new scalar from its projection, and
+    /// always replaces the header, even for an unrelated edit in the same second.
+    private func legacySave(shared: Bool?, timestamp: TimeInterval) throws {
+        let raw = try Data(contentsOf: fileURL)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        var document = try decoder.decode(GlobalSettingsDocument.self, from: raw)
+        document.scalarPreferences?.compatibleSplitSavedAt = nil
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let baseline = try encoder.encode(document)
+        document.updatedAt = Date(timeIntervalSince1970: timestamp)
+        if let shared {
+            document.scalarPreferences?.features?["compatibleBackends"] = shared
+        } else {
+            document.scalarPreferences?.features?["spotlight"] = false
+        }
+        let saved = try GlobalSettingsJSONPreservation.applyingChanges(from: baseline, to: encoder.encode(document), preserving: raw)
+        try saved.write(to: fileURL, options: .atomic)
+    }
+
+    func testLegacyOffOverridesAllEnabledChildrenEvenWithinSameSecond() throws {
+        let store = makeStore(GlobalSettingsFileStore(fileURL: fileURL, now: { Date(timeIntervalSince1970: 123_456) }))
+        store.setFeatures([.glmZAI: true, .kimiCode: true, .customClaudeCompatible: true])
+        XCTAssertEqual(try savedFeatures()?["compatibleBackends"], true)
+        try legacySave(shared: false, timestamp: 123_456)
+        let returned = makeStore().optionalFeatures()
+        XCTAssertFalse(returned.isOn(.glmZAI) || returned.isOn(.kimiCode) || returned.isOn(.customClaudeCompatible))
+    }
+
+    func testLegacyUnrelatedWriteCannotReviveMixedChoicesOnLaterSave() throws {
+        let store = makeStore(GlobalSettingsFileStore(fileURL: fileURL, now: { Date(timeIntervalSince1970: 123_456) }))
+        store.setFeatures([.kimiCode: true])
+        try legacySave(shared: nil, timestamp: 123_457)
+        let returned = makeStore()
+        XCTAssertFalse(returned.optionalFeatures().isOn(.kimiCode))
+        returned.setMCPAutoStart(true)
+        XCTAssertFalse(makeStore().optionalFeatures().isOn(.kimiCode))
     }
 
     func testFailedConnectorWriteDoesNotPublishOrChangeLegacyState() throws {

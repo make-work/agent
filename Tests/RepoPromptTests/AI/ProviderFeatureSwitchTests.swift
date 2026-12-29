@@ -1362,6 +1362,73 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         XCTAssertFalse(second.launchKeyIsCurrent)
     }
 
+    func testUnrelatedSwitchDoesNotDiscardKimiSecretRead() async throws {
+        let settings = try makeSettings(on: [.kimiCode])
+        let held = HeldResponse()
+        let read = Task {
+            await settings.model.loadCompatibleBackendState { id in
+                XCTAssertEqual(id, .kimi)
+                await held.wait()
+                return true
+            }
+        }
+        await fulfillment(of: [held.started], timeout: 2)
+        settings.store.setFeatures([.spotlight: false])
+        held.answer.finish()
+        await read.value
+        XCTAssertTrue(settings.model.compatibleBackendHasSecret(.kimi))
+    }
+
+    func testDisconnectReachesSecondWindowWhileOff() async throws {
+        let keys = ["OpenCodeCLIConnected", "CursorCLIConnected", "GrokBuildCLIConnected"]
+        preserveDefaults(keys)
+        for key in keys {
+            UserDefaults.standard.set(true, forKey: key)
+        }
+        let a = try makeSettings(on: [.openCode, .cursor, .grokBuild])
+        let b = APISettingsViewModel(
+            aiQueriesService: a.model.aiQueriesService, keyManager: a.model.keyManager, loadStoredDataOnInit: false,
+            antigravityRuntimeInstalledProvider: { false }, antigravityCLIInstalledProvider: { false },
+            devinRuntimeInstalledProvider: { false }, featureSettings: a.store
+        )
+        defer { b.prepareForWindowClose() }
+        XCTAssertTrue(b.isOpenCodeConnected && b.isCursorConnected && b.isGrokBuildConnected)
+        await expect(b.$isOpenCodeConnected, toBecome: false) { a.model.disconnectOpenCode() }
+        await expect(b.$isCursorConnected, toBecome: false) { a.model.disconnectCursor() }
+        await expect(b.$isGrokBuildConnected, toBecome: false) { a.model.disconnectGrokBuild() }
+        a.store.setFeatures([.openCode: true, .cursor: true, .grokBuild: true])
+        b.applyProviderSwitches()
+        XCTAssertFalse(b.isOpenCodeConnected || b.isCursorConnected || b.isGrokBuildConnected)
+        XCTAssertTrue(b.directConnectedCLIProviders.isDisjoint(with: [.openCode, .cursor, .grokBuild]))
+    }
+
+    func testDirectClaudeAndKimiUseIndependentPickerAndFactoryGates() async throws {
+        let store = ClaudeCodeCompatibleBackendStore.shared
+        preserveDefaults([ClaudeCodeCompatibleBackendStore.configsDefaultsKey, store.configuredDefaultsKey(for: .kimi)])
+        store.saveConfig(ClaudeCodeCompatibleBackendID.kimi.defaultPreset)
+        store.setConfigured(true, for: .kimi)
+        let kimi = try XCTUnwrap(ClaudeCodeAIModelCatalog.compatibleBackendModelsForPicker(.kimi).first)
+        let settings = try makeSettings(on: [.kimiCode])
+        let model = settings.model
+        model.isClaudeCodeConnected = true
+        model.compatibleBackendConfigs[.kimi] = ClaudeCodeCompatibleBackendID.kimi.defaultPreset
+        model.compatibleBackendSecretPresence[.kimi] = true
+        for direct in [false, true] {
+            let choices: [OptionalFeature: Bool] = [.claudeCode: direct, .kimiCode: !direct]
+            settings.store.setFeatures(choices)
+            GlobalSettingsStore.shared.setFeatures(choices)
+            let enabled: AIModel = direct ? .claudeCode : kimi
+            let disabled: AIModel = direct ? kimi : .claudeCode
+            XCTAssertTrue(model.oracleModelIsAvailable(enabled))
+            XCTAssertFalse(model.oracleModelIsAvailable(disabled))
+            let provider = try await AIProviderFactory.createProvider(for: .claudeCode, key: "", model: enabled.rawValue)
+            XCTAssertTrue(provider is ClaudeCodeProvider)
+            await assertDisabled(direct ? .kimiCode : .claudeCode) {
+                _ = try await AIProviderFactory.createProvider(for: .claudeCode, key: "", model: disabled.rawValue)
+            }
+        }
+    }
+
     func testChangedKeyReachesTheOtherWindows() async throws {
         preserveDefaults(["customBaseURLOpenAI"])
         let saving = try makeSettings(on: [.openRouter])
@@ -1540,6 +1607,29 @@ final class ProviderRowTests: XCTestCase {
         XCTAssertEqual(APISettingsView.KeySection.otherProvider("Groq"), .groq)
         XCTAssertEqual(APISettingsView.KeySection.otherProvider("xAI"), .grok)
         XCTAssertNil(APISettingsView.KeySection.otherProvider("Other API providers"))
+    }
+
+    func testAllConnectorsOffOffersProvidersInsteadOfSignIn() throws {
+        let store = GlobalSettingsStore.shared
+        let connectors = OptionalFeature.allCases.filter(\.isAgentConnector)
+        let saved = store.optionalFeatures()
+        defer { store.setFeatures(Dictionary(uniqueKeysWithValues: connectors.map { ($0, saved.isOn($0)) })) }
+        store.setFeatures(Dictionary(uniqueKeysWithValues: connectors.map { ($0, false) }))
+        let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+        let settings = APISettingsViewModel(
+            aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false,
+            antigravityRuntimeInstalledProvider: { false }, antigravityCLIInstalledProvider: { false }, devinRuntimeInstalledProvider: { false }
+        )
+        defer { settings.prepareForWindowClose() }
+        var destination: SettingsTab?
+        let setup = AgentSetupView(apiSettingsVM: settings, openProject: { XCTFail("Unexpected project") }) { destination = $0 }
+        _ = try capture(setup.frame(height: 650), name: "setup-all-off", width: 744) { elements in
+            let names = elements.map(self.accessibleName)
+            XCTAssertFalse(names.contains("Sign In with ChatGPT"))
+            let button = try XCTUnwrap(elements.first { self.accessibleName($0) == "Open Providers…" })
+            XCTAssertTrue(button.accessibilityPerformPress())
+        }
+        XCTAssertEqual(destination, .cliProviders)
     }
 
     func testExpandedOffRowDoesNotConstructSetupOrExposeStaleConnection() throws {
