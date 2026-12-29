@@ -875,6 +875,37 @@ final class AgentFullAccessReviewTests: XCTestCase {
         return try XCTUnwrap(result)
     }
 
+    func testMissingPermissionsUndoMatchesColdRestartWithoutInitializingRecords() async throws {
+        func levels(_ store: AgentPermissionSecureStore) -> [AgentProviderPermissionLevelID] {
+            [
+                .codex(store.codexPermissions().permissionLevel()), .claude(store.claudePermissions().permissionLevel()),
+                .openCode(store.openCodePermissions().permissionLevel()), .cursor(store.cursorPermissions().permissionLevel()),
+                .grokBuild(store.grokBuildPermissions().permissionLevel()), .antigravity(store.antigravityPermissions().permissionLevel()),
+                .devin(store.devinPermissions().permissionLevel())
+            ]
+        }
+
+        let plan = try await preview(all)
+        let devin = try XCTUnwrap(plan.rows.first { $0.name == "Devin CLI" })
+        XCTAssertEqual(devin.previous, "Provider Default (default)")
+        XCTAssertTrue(storage.plainValues.isEmpty)
+        XCTAssertTrue(storage.plainSaveAccessModes.isEmpty)
+        XCTAssertTrue(storage.plainDeleteAccessModes.isEmpty)
+        XCTAssertNil(choice.withLock { $0.stored })
+
+        await review.apply(plan, excluding: [], availability: { [all] in all })
+        XCTAssertEqual(store.devinPermissions().permissionLevel(), .fullApproval)
+        await review.undo()
+        let warm = levels(store)
+        let policy = store.subagentPolicy()
+        XCTAssertEqual(store.devinPermissions().permissionLevel(), .providerDefault)
+        XCTAssertTrue(storage.plainValues.isEmpty, "Undo and warm reads must leave absent records absent")
+
+        let restarted = AgentPermissionSecureStore(secureStrings: storage, notificationCenter: NotificationCenter())
+        XCTAssertEqual(levels(restarted), warm)
+        XCTAssertEqual(restarted.subagentPolicy(), policy)
+    }
+
     func testPreviewHasNoWritesAndRoundTripsPreviousChoicesIncludingUnrelatedFields() async throws {
         store.updateCodexPermissions {
             $0.setLevel(.readOnly)
