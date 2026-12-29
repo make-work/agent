@@ -575,7 +575,8 @@ extension APISettingsViewModel {
         let previous = (codexConnectionPhase, codexError)
         defer {
             if Task.isCancelled, codexManagedLoginOperationID == operationID, codexSessionFence.isCurrent(authenticationGeneration),
-               codexConnectionPhase == .loggingIn || codexConnectionPhase == .resolvingExecutable {
+               codexConnectionPhase == .loggingIn || codexConnectionPhase == .resolvingExecutable
+            {
                 applyCodexConnectionPhase(previous.0, error: previous.1)
             }
             finishCodexManagedLogin(operationID: operationID)

@@ -300,6 +300,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     @Published private(set) var codexDynamicModels: [CodexAppServerClient.RemoteModel] = []
     @Published private(set) var acpDynamicModelRevision: Int = 0
     @Published private(set) var availableAgents: [AgentProviderKind] = AgentModelCatalog.selectableAgents(availability: .none, surface: .contextBuilder)
+    /// These bindings follow the current tab and provider discovery. They are not edits to
+    /// Default Models; only explicit settings actions may change the shared profile.
     @Published var selectedAgent: AgentProviderKind = .claudeCode {
         didSet {
             guard selectedAgent != oldValue else { return }
@@ -311,10 +313,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 isRestoringState = false
             }
             updateDynamicModelPolling()
-            persistAgentModelToEffectiveProfile()
-            if let session = activeSession {
-                persistSessionConfig(session)
-            }
         }
     }
 
@@ -335,10 +333,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 selectedModel = resolvedKnownModel
                 isRestoringState = false
             }
-            persistAgentModelToEffectiveProfile()
-            if let session = activeSession {
-                persistSessionConfig(session)
-            }
         }
     }
 
@@ -358,11 +352,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 isRestoringState = true
                 selectedModelRaw = raw
                 isRestoringState = false
-            } else {
-                persistAgentModelToEffectiveProfile()
-                if let session = activeSession {
-                    persistSessionConfig(session)
-                }
             }
         }
     }
@@ -1047,10 +1036,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         selectedModelRaw = preferredModelRaw
         selectedModel = AgentModel.resolvedModel(forRaw: preferredModelRaw, agentKind: agent) ?? .defaultModel
         isRestoringState = false
-        persistAgentModelToEffectiveProfile()
-        if let session = activeSession {
-            persistSessionConfig(session)
-        }
     }
 
     nonisolated static func shouldAdoptDiscoveredPreferredModel(

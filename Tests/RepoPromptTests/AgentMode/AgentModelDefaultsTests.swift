@@ -1,7 +1,10 @@
+import AppKit
 import enum MCP.Value
 import RepoPromptACPProviders
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
+import RepoPromptDesignSystem
+import RepoPromptDomainRuntime
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import XCTest
@@ -486,8 +489,10 @@ final class AgentModelDefaultsTests: XCTestCase {
         store.setGlobalAgentModelsProfile(.init(modelGuidance: "Shared"), contextBuilderWriteIntent: .preserveExistingOwnership)
         store.copyAgentModelsProfile(from: .global, to: .workspace(id))
         let editor = AgentModelsSettingsViewModel(apiSettingsVM: fixture.apiSettings, workspaceID: id, settingsStore: store, notificationCenter: NotificationCenter())
-        XCTAssertTrue(editor.saveModelGuidance("Local", scope: .workspace(id), baseline: "Shared"))
-        XCTAssertFalse(editor.saveModelGuidance("Stale", scope: .workspace(id), baseline: "Shared"))
+        XCTAssertEqual(editor.modelGuidanceDraft, "Shared")
+        editor.modelGuidanceDraft = "Local"
+        XCTAssertTrue(editor.saveModelGuidanceDraft())
+        XCTAssertFalse(editor.saveModelGuidanceDraft())
         XCTAssertEqual(store.globalAgentModelsProfile().modelGuidance, "Shared")
         await store.settleDeferredProfileSavesForTermination()
         let fresh = GlobalSettingsStore(defaults: fixture.defaults, fileStore: GlobalSettingsFileStore(fileURL: fixture.fileURL))
@@ -514,32 +519,363 @@ final class AgentModelDefaultsTests: XCTestCase {
         XCTAssertEqual(available["codex_allowance"], .string("62% left"))
         XCTAssertNil(available["agents"])
         XCTAssertEqual(reads, 2)
+
+        let reopened = AgentModelsSettingsViewModel(apiSettingsVM: fixture.apiSettings, workspaceID: id, settingsStore: fresh)
+        XCTAssertEqual(reopened.modelGuidanceDraft, "Local")
+        XCTAssertTrue(reopened.restoreDefaultModelGuidance())
+        XCTAssertEqual(reopened.modelGuidanceDraft, "Use the most appropriate model for the task.")
+        let restored = try await roles(fresh, codex: false)
+        XCTAssertEqual(restored["model_guidance"], .string("Use the most appropriate model for the task."))
+        XCTAssertEqual(reads, 2)
+        await fresh.settleDeferredProfileSavesForTermination()
+        let afterRestore = GlobalSettingsStore(defaults: fixture.defaults, fileStore: GlobalSettingsFileStore(fileURL: fixture.fileURL))
+        XCTAssertNil(afterRestore.workspaceAgentModelsProfile(for: id)?.modelGuidance)
+        XCTAssertEqual(afterRestore.globalAgentModelsProfile().modelGuidance, "Shared")
+        let afterRestart = try await roles(afterRestore, codex: false)
+        XCTAssertEqual(afterRestart["model_guidance"], restored["model_guidance"])
     }
 
-    func testExploreCopyIsExplicitCompatibleAndNotALink() async throws {
+    func testModelGuidanceEditorSavesMeaningfulChangesAndRestoresGlobalDefaultImmediately() async throws {
         let fixture = try makeFixture()
-        let api = fixture.apiSettings
+        defer { fixture.apiSettings.prepareForWindowClose() }
+        let editor = AgentModelsSettingsViewModel(apiSettingsVM: fixture.apiSettings, settingsStore: fixture.store)
+        let original = fixture.store.globalAgentModelsProfile()
+        XCTAssertEqual(editor.modelGuidanceDraft, "Use the most appropriate model for the task.")
+        XCTAssertFalse(editor.isModelGuidanceDraftDirty)
+        XCTAssertFalse(editor.canRestoreDefaultModelGuidance)
+        editor.modelGuidanceDraft += " \n"
+        XCTAssertFalse(editor.saveModelGuidanceDraft())
+        editor.modelGuidanceDraft = "  Keep names short.\nExplain tradeoffs.  "
+        XCTAssertTrue(editor.isModelGuidanceDraftDirty)
+        XCTAssertEqual(fixture.store.globalAgentModelsProfile(), original)
+        XCTAssertTrue(editor.saveModelGuidanceDraft())
+        XCTAssertEqual(editor.modelGuidanceDraft, "Keep names short.\nExplain tradeoffs.")
+        XCTAssertFalse(editor.isModelGuidanceDraftDirty)
+        XCTAssertTrue(editor.canRestoreDefaultModelGuidance)
+        await fixture.store.settleDeferredProfileSavesForTermination()
+        let saved = GlobalSettingsStore(defaults: fixture.defaults, fileStore: GlobalSettingsFileStore(fileURL: fixture.fileURL))
+        let reopened = AgentModelsSettingsViewModel(apiSettingsVM: fixture.apiSettings, settingsStore: saved)
+        XCTAssertEqual(reopened.modelGuidanceDraft, editor.modelGuidanceDraft)
+        reopened.modelGuidanceDraft = "Discard this unsaved edit"
+        XCTAssertTrue(reopened.restoreDefaultModelGuidance())
+        XCTAssertEqual(saved.globalAgentModelsProfile(), original)
+        XCTAssertEqual(reopened.modelGuidanceDraft, AgentModelsSettingsProfile.starterGuidance)
+        XCTAssertFalse(reopened.canRestoreDefaultModelGuidance)
+        XCTAssertFalse(reopened.saveModelGuidanceDraft())
+        await saved.settleDeferredProfileSavesForTermination()
+        XCTAssertTrue(saved.reloadFromDisk())
+        XCTAssertNil(saved.globalAgentModelsProfile().modelGuidance)
+    }
+
+    func testModelGuidanceRefusesStaleSaveAndRestoreUntilExplicitReload() throws {
+        let fixture = try makeFixture()
+        defer { fixture.apiSettings.prepareForWindowClose() }
+        let store = fixture.store, id = UUID()
+        store.setGlobalAgentModelsProfile(.init(modelGuidance: "Original"), contextBuilderWriteIntent: .preserveExistingOwnership)
+        let editor = AgentModelsSettingsViewModel(apiSettingsVM: fixture.apiSettings, workspaceID: id, settingsStore: store, notificationCenter: NotificationCenter())
+        editor.modelGuidanceDraft = "My draft"
+        store.setGlobalAgentModelsProfile(.init(modelGuidance: "Other window"), contextBuilderWriteIntent: .preserveExistingOwnership)
+        XCTAssertFalse(editor.saveModelGuidanceDraft(), "The other window changed the store before notification delivery")
+        XCTAssertTrue(editor.modelGuidanceHasConflict)
+        XCTAssertEqual(editor.modelGuidanceDraft, "My draft")
+        XCTAssertFalse(editor.restoreDefaultModelGuidance())
+        XCTAssertEqual(store.globalAgentModelsProfile().modelGuidance, "Other window")
+        editor.reloadModelGuidanceDraft()
+        XCTAssertEqual(editor.modelGuidanceDraft, "Other window")
+        XCTAssertFalse(editor.modelGuidanceHasConflict)
+
+        editor.modelGuidanceDraft = "Not for the workspace"
+        editor.setInheritanceMode(.useWorkspaceOverrides, target: editor.editTarget)
+        XCTAssertTrue(editor.modelGuidanceHasConflict, "Even identical text has a different write target")
+        XCTAssertFalse(editor.restoreDefaultModelGuidance())
+        XCTAssertFalse(editor.saveModelGuidanceDraft())
+        XCTAssertEqual(store.workspaceAgentModelsProfile(for: id)?.modelGuidance, "Other window")
+        editor.reloadModelGuidanceDraft()
+        store.setWorkspaceAgentModelsProfile(workspaceID: id, profile: .init(modelGuidance: "Newer local"))
+        XCTAssertFalse(editor.restoreDefaultModelGuidance(), "A clean editor can also have a stale Restore action")
+        XCTAssertEqual(editor.modelGuidanceDraft, "Newer local")
+        XCTAssertEqual(store.globalAgentModelsProfile().modelGuidance, "Other window")
+    }
+
+    func testSharedPickerChecksBothOperationsWithoutSavingRecommendationsOrFallbacks() throws {
+        let fixture = try makeFixture()
+        let api = fixture.apiSettings, store = fixture.store
         defer { api.prepareForWindowClose() }
+        let initial = AgentModelsSettingsProfile(contextBuilderAgentRaw: "claudeCode", contextBuilderModelsByAgent: ["claudeCode": "sonnet"])
+        store.setGlobalAgentModelsProfile(initial, contextBuilderWriteIntent: .preserveExistingOwnership)
+        let before = store.globalDefaults.didUserSetDiscoverAgentDefaults
+        let editor = AgentModelsSettingsViewModel(apiSettingsVM: api, settingsStore: store)
+        XCTAssertEqual(editor.rolePickers.map(\.role), [.pair, .engineer, .design, .explore])
+        XCTAssertEqual(try sharedRow(editor).state, .checking)
+        api.test_completeContextBuilderProviderValidation(verifiedProviders: [])
+        XCTAssertEqual(try sharedRow(editor).state, .unavailable)
+        api.applyCLIAvailability(standalone: true, runtime: true, devin: false)
+        XCTAssertEqual(try sharedRow(editor).state, .noCommonModel, "Standalone Antigravity can build context but cannot run Explorer")
         api.isCodexConnected = true
         api.isClaudeCodeConnected = true
         api.test_completeContextBuilderProviderValidation(verifiedProviders: [.claudeCode])
-        let initial = AgentModelsSettingsProfile(contextBuilderAgentRaw: "claudeCode", contextBuilderModelsByAgent: ["claudeCode": "sonnet"])
-        fixture.store.setGlobalAgentModelsProfile(initial, contextBuilderWriteIntent: .userInitiated)
-        let editor = AgentModelsSettingsViewModel(apiSettingsVM: api, settingsStore: fixture.store)
-        XCTAssertNil(editor.transferableExplore, "Codex is not verified for Context Builder yet")
-        api.test_completeContextBuilderProviderValidation(verifiedProviders: [.claudeCode, .codexExec])
-        let role = try XCTUnwrap(editor.transferableExplore)
-        XCTAssertEqual(fixture.store.globalAgentModelsProfile(), initial)
-        editor.useExploreForBoth(role, scope: .global)
-        editor.setRoleDefaultSelection(.init(agent: .claudeCode, modelRaw: "sonnet"), for: .explore)
-        let profile = fixture.store.globalAgentModelsProfile()
-        XCTAssertEqual(profile.contextBuilderAgentRaw, "codexExec")
-        XCTAssertEqual(profile.contextBuilderModelsByAgent?["codexExec"], role.effective.modelRaw)
-        XCTAssertEqual(profile.mcpAgentRoleOverrides?["explore"], "claudeCode:sonnet")
-        await fixture.store.settleDeferredProfileSavesForTermination()
+        let row = try sharedRow(editor)
+        XCTAssertEqual(row.state, .ready)
+        XCTAssertNil(row.warning, "An automatic Explorer choice isn't a second saved preference")
+        let menu = editor.roleModelMenuItems(for: row, windowID: -1)
+        XCTAssertEqual(menu.filter { $0.submenuItems != nil }.map(\.title), [AgentProviderKind.claudeCode.displayName])
+        api.isClaudeCodeConnected = false
+        api.test_completeContextBuilderProviderValidation(verifiedProviders: [.codexExec])
+        for _ in 0 ..< 3 {
+            let fallback = try sharedRow(editor)
+            XCTAssertNil(fallback.selection, "The temporary fallback isn't a shared saved choice")
+            XCTAssertNil(fallback.effortProvider)
+            XCTAssertNotNil(fallback.warning)
+            _ = editor.roleModelMenuItems(for: fallback, windowID: -1)
+        }
+        XCTAssertEqual(store.globalAgentModelsProfile(), initial)
+        XCTAssertEqual(store.globalDefaults.didUserSetDiscoverAgentDefaults, before)
     }
 
-    private func makeFixture(globalDefaults: GlobalDefaults? = nil) throws -> (
+    func testSharedMenuReplacesDivergentSavedChoicesOnEveryPickAndReopensGlobalResults() async throws {
+        let fixture = try makeFixture(features: [.contextBuilder: false])
+        let api = fixture.apiSettings, store = fixture.store, id = UUID()
+        defer { api.prepareForWindowClose() }
+        api.isCodexConnected = true
+        api.isClaudeCodeConnected = true
+        api.test_completeContextBuilderProviderValidation(verifiedProviders: [.codexExec, .claudeCode])
+        let initial = AgentModelsSettingsProfile(
+            modelGuidance: "Keep this", contextBuilderAgentRaw: "claudeCode", contextBuilderModelsByAgent: ["claudeCode": "sonnet"],
+            mcpAgentRoleOverrides: ["explore": "codexExec:\(AgentModel.gpt56SolLow.rawValue)", "pair": "claudeCode:sonnet"],
+            restrictMCPAgentDiscoveryToRoleLabels: true
+        )
+        store.setGlobalAgentModelsProfile(initial, contextBuilderWriteIntent: .preserveExistingOwnership)
+        let editor = AgentModelsSettingsViewModel(apiSettingsVM: api, workspaceID: id, settingsStore: store)
+        let conflict = try sharedRow(editor)
+        XCTAssertNotNil(conflict.warning)
+        XCTAssertTrue(try XCTUnwrap(conflict.detail).contains(AgentModel.gpt56SolLow.rawValue))
+        XCTAssertTrue(try XCTUnwrap(conflict.detail).contains("sonnet"))
+        XCTAssertNil(conflict.selection)
+        XCTAssertEqual(store.globalAgentModelsProfile(), initial)
+        var expected = initial
+        for model in [AgentModel.gpt56SolHigh, .gpt56SolMedium] {
+            let choose = try codexAction(model, in: editor)
+            choose()
+            expected.mcpAgentRoleOverrides?["explore"] = "codexExec:\(model.rawValue)"
+            expected.contextBuilderAgentRaw = "codexExec"
+            expected.contextBuilderModelsByAgent?["codexExec"] = model.rawValue
+            XCTAssertEqual(store.globalAgentModelsProfile(), expected)
+            XCTAssertNil(try sharedRow(editor).warning)
+            XCTAssertEqual(try sharedRow(editor).selection?.modelRaw, model.rawValue)
+            XCTAssertNil(store.workspaceAgentModelsProfile(for: id))
+            XCTAssertEqual(store.globalDefaults.didUserSetDiscoverAgentDefaults, true)
+        }
+        await store.settleDeferredProfileSavesForTermination()
+        let fresh = GlobalSettingsStore(defaults: fixture.defaults, fileStore: GlobalSettingsFileStore(fileURL: fixture.fileURL))
+        XCTAssertEqual(fresh.globalAgentModelsProfile(), expected)
+        XCTAssertFalse(fresh.optionalFeatures().isOn(.contextBuilder), "Changing defaults cannot turn on a feature")
+        XCTAssertEqual(ContextBuilderExecutionService.discoverySelection(
+            availability: api.contextBuilderRestorationAvailabilityContext, workspaceID: id, settingsManager: fresh
+        )?.modelRaw, AgentModel.gpt56SolMedium.rawValue)
+    }
+
+    func testSharedMenuRejectsStaleScopeWindowProfileAndProvider() async throws {
+        let fixture = try makeFixture()
+        let api = fixture.apiSettings, store = fixture.store, id = UUID()
+        defer { api.prepareForWindowClose() }
+        api.isCodexConnected = true
+        api.test_completeContextBuilderProviderValidation(verifiedProviders: [.codexExec])
+        let editor = AgentModelsSettingsViewModel(apiSettingsVM: api, workspaceID: id, settingsStore: store, notificationCenter: NotificationCenter())
+        let global = store.globalAgentModelsProfile()
+        let staleWindow = try codexAction(.gpt56SolHigh, in: editor)
+        editor.updateWorkspaceContext(workspaceID: UUID(), workspaceName: "Other")
+        staleWindow()
+        XCTAssertEqual(store.globalAgentModelsProfile(), global, "Both workspaces inherit global settings")
+        editor.updateWorkspaceContext(workspaceID: id, workspaceName: "Original")
+        let staleScope = try codexAction(.gpt56SolHigh, in: editor)
+        store.setWorkspaceAgentModelsInheritanceMode(workspaceID: id, mode: .useWorkspaceOverrides)
+        staleScope()
+        XCTAssertEqual(editor.editingScope, .workspace(id))
+        XCTAssertEqual(store.workspaceAgentModelsProfile(for: id), global)
+        let staleProfile = try codexAction(.gpt56SolHigh, in: editor)
+        let external = AgentModelsSettingsProfile(
+            contextBuilderAgentRaw: "claudeCode", contextBuilderModelsByAgent: ["claudeCode": "sonnet"],
+            mcpAgentRoleOverrides: ["explore": "codexExec:\(AgentModel.gpt56SolLow.rawValue)"]
+        )
+        store.setWorkspaceAgentModelsProfile(workspaceID: id, profile: external)
+        editor.reloadModelGuidanceDraft() // The cache has caught up while the menu is still tracking.
+        staleProfile()
+        let unverified = try codexAction(.gpt56SolHigh, in: editor)
+        api.setContextBuilderProviderVerified(.codexExec, verified: false)
+        unverified()
+        XCTAssertEqual(store.workspaceAgentModelsProfile(for: id), external)
+        XCTAssertEqual(store.globalAgentModelsProfile(), global)
+        await store.settleDeferredProfileSavesForTermination()
+    }
+
+    func testPerRowResetKeepsTheSharedPairAndResetBothPreservesUnrelatedSettings() async throws {
+        let fixture = try makeFixture()
+        let api = fixture.apiSettings, store = fixture.store, id = UUID()
+        defer { api.prepareForWindowClose() }
+        api.isClaudeCodeConnected = true
+        api.test_completeContextBuilderProviderValidation(verifiedProviders: [.claudeCode])
+        let effort = ACPModelParameterSelection(providerID: .openCode, baseModelRaw: "fixture/a", kind: .thinking, configID: "level", valueRaw: "high")
+        var expected = AgentModelsSettingsProfile(
+            modelGuidance: "Local guidance", contextBuilderAgentRaw: "openCode",
+            contextBuilderModelsByAgent: ["openCode": "fixture/a", "claudeCode": "sonnet"],
+            mcpAgentRoleOverrides: ["pair": "claudeCode:sonnet", "engineer": "claudeCode:opus", "explore": "openCode:fixture/a"],
+            restrictMCPAgentDiscoveryToRoleLabels: true, mcpAgentRoleModelParameters: ["explore": [effort]],
+            contextBuilderModelParametersByAgent: ["openCode": [effort]]
+        )
+        store.setWorkspaceAgentModelsProfile(workspaceID: id, profile: expected)
+        let editor = AgentModelsSettingsViewModel(apiSettingsVM: api, workspaceID: id, settingsStore: store)
+        let stale = try sharedRow(editor)
+        try editor.clearRolePin(XCTUnwrap(editor.rolePickers.first { $0.role == .engineer }))
+        expected.mcpAgentRoleOverrides?["engineer"] = nil
+        XCTAssertEqual(store.workspaceAgentModelsProfile(for: id), expected)
+        editor.clearRolePin(stale)
+        XCTAssertEqual(store.workspaceAgentModelsProfile(for: id), expected, "A stale reset cannot clear either default")
+
+        try editor.clearRolePin(sharedRow(editor))
+        expected.mcpAgentRoleOverrides?["explore"] = nil
+        expected.contextBuilderAgentRaw = nil
+        expected.contextBuilderModelsByAgent?["openCode"] = nil
+        expected.mcpAgentRoleModelParameters = nil
+        expected.contextBuilderModelParametersByAgent = nil
+        XCTAssertEqual(store.workspaceAgentModelsProfile(for: id), expected)
+        await store.settleDeferredProfileSavesForTermination()
+        let reopened = GlobalSettingsStore(defaults: fixture.defaults, fileStore: GlobalSettingsFileStore(fileURL: fixture.fileURL))
+        XCTAssertEqual(reopened.workspaceAgentModelsProfile(for: id), expected)
+    }
+
+    func testCursorMenuPairsExactEffortAndClearWithoutErasingOtherModelMemory() async throws {
+        GlobalSettingsStore.installApplicationModelIdentityPolicy()
+        let registry = AgentModelCatalogRuntime.shared.acpRegistry
+        registry.test_reset(providerID: .cursor)
+        defer { registry.test_reset(providerID: .cursor) }
+        let model = AgentModel.cursorComposer2.rawValue
+        let definition = ACPModelParameterDefinition(
+            kind: .thinking, configID: "vendor-selector", displayName: "Effort",
+            choices: [.init(rawValue: "deep", displayName: "Think deeply")], currentValueRaw: "deep"
+        )
+        let options = [model, "other-model"].map { AgentModelOption(rawValue: $0, displayName: $0, description: nil, isDefault: false) }
+        _ = registry.updateDiscoveredModels(.init(
+            options: options, currentModelRaw: model, modelParameterSets: [.init(baseModelRaw: model, parameters: [definition])]
+        ), for: .cursor)
+        let fixture = try makeFixture(features: [.cursor: true])
+        let api = fixture.apiSettings, store = fixture.store
+        defer { api.prepareForWindowClose() }
+        api.isCursorConnected = true
+        api.test_completeContextBuilderProviderValidation(verifiedProviders: [.cursor])
+        let memory = ACPModelParameterSelection(providerID: .cursor, baseModelRaw: "other-model", kind: .thinking, configID: "other", valueRaw: "low")
+        let speed = ACPModelParameterSelection(providerID: .cursor, baseModelRaw: model, kind: .speed, configID: "fast", valueRaw: "true")
+        let pin = ACPModelParameterSelection(providerID: .cursor, baseModelRaw: model, kind: .thinking, configID: "vendor-selector", valueRaw: "deep")
+        let initial = AgentModelsSettingsProfile(
+            contextBuilderAgentRaw: "cursor", contextBuilderModelsByAgent: ["cursor": model],
+            mcpAgentRoleOverrides: ["explore": "cursor:\(model)"], mcpAgentRoleModelParameters: ["explore": [memory]],
+            contextBuilderModelParametersByAgent: ["cursor": [speed]]
+        )
+        store.setGlobalAgentModelsProfile(initial, contextBuilderWriteIntent: .userInitiated)
+        let editor = AgentModelsSettingsViewModel(apiSettingsVM: api, settingsStore: store)
+        XCTAssertNil(try sharedRow(editor).warning, "Neither a different model's effort nor speed is a conflict")
+        let choose = try menuAction(in: editor, agent: .cursor, title: "Think deeply")
+        choose()
+        var expected = initial
+        expected.mcpAgentRoleModelParameters?["explore"] = [memory, pin]
+        expected.contextBuilderModelParametersByAgent?["cursor"] = [speed, pin]
+        XCTAssertEqual(store.globalAgentModelsProfile(), expected)
+        let clear = try menuAction(in: editor, agent: .cursor, title: "Use Runtime Default")
+        clear()
+        XCTAssertEqual(store.globalAgentModelsProfile(), initial)
+
+        let automatic = try XCTUnwrap(editor.rolePickers.first { $0.role == .engineer })
+        XCTAssertFalse(automatic.hasPin)
+        editor.setRoleEffort(for: automatic, configID: definition.configID, value: "deep", workspacePath: nil, observation: nil)
+        XCTAssertEqual(store.globalAgentModelsProfile().mcpAgentRoleOverrides?["engineer"], "cursor:\(model)")
+        XCTAssertEqual(store.globalAgentModelsProfile().mcpAgentRoleModelParameters?["engineer"], [pin])
+        XCTAssertEqual(store.globalAgentModelsProfile().contextBuilderModelParametersByAgent, initial.contextBuilderModelParametersByAgent)
+
+        let stale = try menuAction(in: editor, agent: .cursor, title: "Think deeply")
+        let before = store.globalAgentModelsProfile()
+        _ = registry.updateDiscoveredModels(.init(options: options, currentModelRaw: model, modelParameterSets: [], hasModelParameterMetadata: true), for: .cursor)
+        stale()
+        XCTAssertEqual(store.globalAgentModelsProfile(), before, "An effort no longer advertised must not be written")
+        await store.settleDeferredProfileSavesForTermination()
+    }
+
+    func testOpenCodeEffortRequiresCurrentWorkspaceModelAndExactAdvertisedValue() async throws {
+        let registry = AgentModelCatalogRuntime.shared.acpRegistry
+        registry.test_reset(providerID: .openCode)
+        defer { registry.test_reset(providerID: .openCode) }
+        let raw = "fixture/explicit"
+        _ = registry.updateDiscoveredModels(.init(
+            options: [.init(rawValue: raw, displayName: raw, description: nil, isDefault: true)], currentModelRaw: raw
+        ), for: .openCode)
+        let fixture = try makeFixture(features: [.openCode: true])
+        let api = fixture.apiSettings, store = fixture.store, id = UUID()
+        defer { api.prepareForWindowClose() }
+        api.isOpenCodeConnected = true
+        api.test_completeContextBuilderProviderValidation(verifiedProviders: [.openCode])
+        let initial = AgentModelsSettingsProfile(
+            contextBuilderAgentRaw: "openCode", contextBuilderModelsByAgent: ["openCode": raw],
+            mcpAgentRoleOverrides: ["explore": "openCode:\(raw)"]
+        )
+        store.setWorkspaceAgentModelsProfile(workspaceID: id, profile: initial)
+        let editor = AgentModelsSettingsViewModel(apiSettingsVM: api, workspaceID: id, settingsStore: store, notificationCenter: NotificationCenter())
+        let row = try sharedRow(editor)
+        let path = "/fixture/workspace"
+        let definition = ACPModelParameterDefinition(
+            kind: .thinking, configID: "reasoning", displayName: "Thinking",
+            choices: [.init(rawValue: "high", displayName: "High")], currentValueRaw: "high"
+        )
+        let observation = OpenCodeACPModelParameterSnapshot(
+            key: .init(workspacePath: path, modelRaw: raw),
+            state: .available(.init(baseModelRaw: raw, parameters: [definition])), updatedAt: Date()
+        )
+        for (root, key, value) in [("/other", "reasoning", "high"), (path, "wrong", "high"), (path, "reasoning", "max")] {
+            editor.setRoleEffort(for: row, configID: key, value: value, workspacePath: root, observation: observation)
+            XCTAssertEqual(store.workspaceAgentModelsProfile(for: id), initial)
+        }
+        editor.setRoleEffort(for: row, configID: "reasoning", value: "high", workspacePath: path, observation: observation)
+        let pin = ACPModelParameterSelection(providerID: .openCode, baseModelRaw: raw, kind: .thinking, configID: "reasoning", valueRaw: "high")
+        var expected = initial
+        expected.mcpAgentRoleModelParameters = ["explore": [pin]]
+        expected.contextBuilderModelParametersByAgent = ["openCode": [pin]]
+        XCTAssertEqual(store.workspaceAgentModelsProfile(for: id), expected)
+        let stale = try sharedRow(editor)
+        store.setWorkspaceAgentModelsInheritanceMode(workspaceID: id, mode: .useGlobalSettings)
+        editor.setRoleEffort(for: stale, configID: "reasoning", value: nil, workspacePath: path, observation: observation)
+        XCTAssertEqual(store.workspaceAgentModelsSettings(for: id).inheritanceMode, .useGlobalSettings)
+        XCTAssertEqual(store.workspaceAgentModelsProfile(for: id), expected)
+        XCTAssertNil(store.globalAgentModelsProfile().mcpAgentRoleOverrides)
+        await store.settleDeferredProfileSavesForTermination()
+    }
+
+    private func sharedRow(_ editor: AgentModelsSettingsViewModel) throws -> AgentModelsSettingsViewModel.RolePicker {
+        try XCTUnwrap(editor.rolePickers.first { $0.role == .explore })
+    }
+
+    private func codexAction(_ model: AgentModel, in editor: AgentModelsSettingsViewModel) throws -> () -> Void {
+        let option = try XCTUnwrap(
+            AgentModelCatalog.options(for: .codexExec, availability: editor.availability, surface: .headless)
+                .first { $0.rawValue == model.rawValue }
+        )
+        return try menuAction(in: editor, agent: .codexExec, title: option.displayName)
+    }
+
+    private func menuAction(in editor: AgentModelsSettingsViewModel, agent: AgentProviderKind, title: String) throws -> () -> Void {
+        func find(in menu: NSMenu) -> NSMenuItem? {
+            for item in menu.items {
+                if item.title == title, item.action != nil { return item }
+                if let submenu = item.submenu, let result = find(in: submenu) { return result }
+            }
+            return nil
+        }
+        let menu = try NSMenu.stableMenu(from: editor.roleModelMenuItems(for: sharedRow(editor), windowID: -1))
+        let provider = try XCTUnwrap(menu.items.first { $0.title == agent.displayName }?.submenu)
+        let item = try XCTUnwrap(find(in: provider), title)
+        let target = try XCTUnwrap(item.target as? NSObject)
+        let action = try XCTUnwrap(item.action)
+        XCTAssertTrue(item.isEnabled)
+        return { _ = target.perform(action, with: item) }
+    }
+
+    private func makeFixture(globalDefaults: GlobalDefaults? = nil, features: [OptionalFeature: Bool] = [:]) throws -> (
         store: GlobalSettingsStore,
         apiSettings: APISettingsViewModel,
         defaults: UserDefaults,
@@ -567,12 +903,19 @@ final class AgentModelDefaultsTests: XCTestCase {
             defaults: defaults,
             fileStore: GlobalSettingsFileStore(fileURL: fileURL)
         )
+        if !features.isEmpty { store.setFeatures(features) }
         let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
         let apiSettings = APISettingsViewModel(
             aiQueriesService: AIQueriesService(keyManager: keyManager),
-            keyManager: keyManager,
-            loadStoredDataOnInit: false
+            keyManager: keyManager, loadStoredDataOnInit: false,
+            antigravityRuntimeInstalledProvider: { false }, antigravityCLIInstalledProvider: { false },
+            devinRuntimeInstalledProvider: { false }, featureSettings: store
         )
+        apiSettings.isClaudeCodeConnected = false
+        apiSettings.isCodexConnected = false
+        apiSettings.isCursorConnected = false
+        apiSettings.isOpenCodeConnected = false
+        apiSettings.isGrokBuildConnected = false
         return (store, apiSettings, defaults, fileURL)
     }
 }

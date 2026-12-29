@@ -5,7 +5,7 @@ import SwiftUI
 struct SettingsWindowRootView: View {
     @ObservedObject var model: SettingsWindowModel
     let windowState: WindowState
-    var firstLaunch: AgentSetupView.FirstLaunch? = nil
+    var firstLaunch: AgentSetupView.FirstLaunch?
     @ObservedObject private var fontScale = FontScaleManager.shared
 
     var body: some View {

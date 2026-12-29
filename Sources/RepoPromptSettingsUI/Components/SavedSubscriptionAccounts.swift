@@ -22,11 +22,13 @@ package struct SavedSubscriptionAccounts: View {
             } else {
                 VStack(alignment: .leading) {
                     Text("Saved accounts").font(.headline)
-                    Text(snapshot.gate == .codexIdentityAndIsolationUnverified
-                        ? "Read-only. Codex account identity and isolation are unverified."
-                        : "Read-only. Claude Code account identity is unverified.")
-                        .foregroundStyle(.secondary)
-                        .font(.caption)
+                    Text(
+                        snapshot.gate == .codexIdentityAndIsolationUnverified
+                            ? "Read-only. Codex account identity and isolation are unverified."
+                            : "Read-only. Claude Code account identity is unverified."
+                    )
+                    .foregroundStyle(.secondary)
+                    .font(.caption)
                     if case .legacy? = snapshot.defaultSelection {
                         LabeledContent("Existing CLI account", value: "Saved default")
                     }

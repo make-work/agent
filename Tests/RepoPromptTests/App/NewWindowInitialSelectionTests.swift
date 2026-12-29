@@ -188,7 +188,9 @@ import XCTest
                 let finish = try XCTUnwrap(root.firstLaunch)
                 let target = try setupTarget(owner)
                 var picks = 0
-                host.pick = { picks += 1; return nil }
+                host.pick = { picks += 1
+                    return nil
+                }
                 root.model.select(.cliProviders)
                 try await finish(target) // A callback from the previous pane is stale.
                 XCTAssertEqual(picks, 0)
@@ -202,7 +204,9 @@ import XCTest
 
                 let folder = f.base.appendingPathComponent("chosen", isDirectory: true)
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-                host.pick = { picks += 1; return folder }
+                host.pick = { picks += 1
+                    return folder
+                }
                 var reveals: [UUID] = []
                 host.reveal = { destination, id in
                     XCTAssertTrue(destination === owner)
@@ -214,7 +218,7 @@ import XCTest
                 try await finish(target)
                 XCTAssertEqual(picks, 2)
                 XCTAssertEqual(reveals.count, 1)
-                XCTAssertTrue(owner.agentModeViewModel.isUnsentForegroundDraft(tabID: try XCTUnwrap(reveals.first)))
+                XCTAssertTrue(try owner.agentModeViewModel.isUnsentForegroundDraft(tabID: XCTUnwrap(reveals.first)))
                 XCTAssertEqual(host.rootRoute, .main)
                 XCTAssertNil(entry.setupSettings)
             }
@@ -231,7 +235,9 @@ import XCTest
                 defer {
                     open = nil
                     windows.setTerminatingForTesting(true)
-                    for window in windows.allWindows { windows.unregisterWindowState(window) }
+                    for window in windows.allWindows {
+                        windows.unregisterWindowState(window)
+                    }
                 }
                 let routing = WindowRoutingService(windowStates: windows, networkMgr: .shared)
                 let source = try await routing.openWorkspaceWindow(current)

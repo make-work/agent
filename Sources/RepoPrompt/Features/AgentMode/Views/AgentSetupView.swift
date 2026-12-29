@@ -88,7 +88,8 @@ struct AgentSetupView: View {
                 AgentModeViewModel.freshComposerSelection(availability: availability, codexDynamicModels: models, preferredAgent: agent)
             }.value
             guard model.agent == agent, apiSettingsVM.cliConnectionRevisions[agent, default: 0] == revision,
-                  let target = apiSettingsVM.setupTarget(for: model), target.savedModel == saved else {
+                  let target = apiSettingsVM.setupTarget(for: model), target.savedModel == saved
+            else {
                 throw ContentViewModel.SetupHandoffFailure.changed
             }
             try await firstLaunch(target)

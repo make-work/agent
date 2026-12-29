@@ -407,10 +407,7 @@ enum AgentModelStableMenuItems {
             imageSystemName: AgentModelSelectionWarningVisuals.stableMenuImageSystemName(agent: agentKind, rawModel: option.rawValue),
             style: AgentModelSelectionWarningVisuals.stableMenuStyle(agent: agentKind, rawModel: option.rawValue)
         ) {
-            AgentModelCatalog.updateLastUsedEffortIfEncoded(
-                agentKind: agentKind,
-                rawModel: option.rawValue
-            )
+            // Only the owner knows whether the original menu target is still current.
             onSelect(agentKind, option)
         }
     }

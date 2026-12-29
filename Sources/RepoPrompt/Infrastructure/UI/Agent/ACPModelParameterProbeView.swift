@@ -29,8 +29,8 @@ struct ACPModelParameterProbeView: View {
     let pinnedValueRaw: String?
     let isEnabled: Bool
     /// Re-checks live host state and performs the atomic write. Receives the advertised
-    /// `configID` (never assumed to be `"effort"`) and the chosen value, or nil to clear.
-    let onSelect: (_ configID: String, _ valueRaw: String?) -> Void
+    /// `configID`, value (nil to clear) and current workspace-scoped OpenCode observation.
+    let onSelect: (_ configID: String, _ valueRaw: String?, _ observation: OpenCodeACPModelParameterSnapshot?) -> Void
 
     @State private var snapshot: OpenCodeACPModelParameterSnapshot?
     @State private var cursorRegistryRevision = 0
@@ -51,7 +51,7 @@ struct ACPModelParameterProbeView: View {
         probeContext: ACPModelParameterProbeContext,
         pinnedValueRaw: String?,
         isEnabled: Bool = true,
-        onSelect: @escaping (_ configID: String, _ valueRaw: String?) -> Void
+        onSelect: @escaping (_ configID: String, _ valueRaw: String?, _ observation: OpenCodeACPModelParameterSnapshot?) -> Void
     ) {
         self.modelRaw = modelRaw
         self.providerID = providerID
@@ -88,10 +88,11 @@ struct ACPModelParameterProbeView: View {
                 providerID: .cursor, selectedModelRaw: modelRaw
             )?.definition(kind: .thinking)
         }
-        guard let snapshot, snapshot.key == probeKey,
-              case let .available(parameterSet) = snapshot.state
-        else { return nil }
-        return parameterSet.definition(kind: .thinking)
+        guard let probeKey else { return nil }
+        return ACPModelParameterResolver.parameterSet(
+            providerID: providerID, selectedModelRaw: modelRaw,
+            workspacePath: probeKey.workspacePath, openCodeParameters: snapshot
+        )?.definition(kind: .thinking)
     }
 
     var body: some View {
@@ -145,9 +146,10 @@ struct ACPModelParameterProbeView: View {
                 ACPModelParameterPinChip(
                     definition: definition,
                     pinnedValueRaw: pinnedValueRaw,
-                    isEnabled: isEnabled,
-                    onSelect: onSelect
-                )
+                    isEnabled: isEnabled
+                ) { configID, value in
+                    onSelect(configID, value, snapshot)
+                }
             }
         }
     }

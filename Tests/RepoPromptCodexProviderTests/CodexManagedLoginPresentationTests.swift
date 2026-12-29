@@ -13,7 +13,9 @@ final class CodexManagedLoginPresentationTests: XCTestCase {
         let first = Task {
             await service.startManagedChatgptLogin { _ in
                 opened.fulfill()
-                for await _ in gate.stream { break }
+                for await _ in gate.stream {
+                    break
+                }
             }
         }
         await fulfillment(of: [opened], timeout: 5)
