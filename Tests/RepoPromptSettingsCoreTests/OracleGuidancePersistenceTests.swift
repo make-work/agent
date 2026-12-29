@@ -77,6 +77,108 @@ final class OracleGuidancePersistenceTests: XCTestCase {
         }
     }
 
+    func testBuild86EditsAndCopiesKeepModelGuidanceAtItsDestinationUntilRecordDeletion() throws {
+        try withStore { alpha, fileURL, defaults in
+            let local = UUID()
+            let dormant = UUID()
+            let newWorkspace = UUID()
+            alpha.updateScalarPreferences(commit: false) {
+                $0.features = nil
+                $0.subscriptionProfileCatalog = .init() // An independent v15 requirement.
+            }
+            XCTAssertTrue(alpha.optionalFeatures().isOn(.cursor))
+            alpha.setFeatures([.cursor: false])
+            alpha.setAutomaticWakesPaused(true, commit: false)
+            alpha.setGlobalAgentModelsProfile(
+                .init(planningModelRaw: "global-plan", modelGuidance: "global rule"),
+                contextBuilderWriteIntent: .preserveExistingOwnership
+            )
+            alpha.setWorkspaceAgentModelsProfile(
+                workspaceID: local, profile: .init(planningModelRaw: "local-plan", modelGuidance: "local rule")
+            )
+            alpha.setWorkspaceAgentModelsProfile(
+                workspaceID: dormant, profile: .init(planningModelRaw: "dormant-plan", modelGuidance: "dormant rule")
+            )
+            alpha.setWorkspaceAgentModelsInheritanceMode(workspaceID: dormant, mode: .useGlobalSettings)
+
+            // fa64deb61 lacks these two fields. Re-project from the merged bytes on reopen,
+            // not from the scratch file used to exercise the shared store operations.
+            let projectedURL = fileURL.deletingLastPathComponent().appendingPathComponent("build86.json")
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            for deleting in [false, true] {
+                var projected = try GlobalSettingsFileStore(fileURL: fileURL).load()
+                XCTAssertEqual(projected.schemaVersion, 15)
+                XCTAssertNil(GlobalSettingsFileStore.preservationBlockReason(
+                    schemaVersion: projected.schemaVersion, schemaLineage: projected.schemaLineage, supportedVersion: 15
+                ))
+                projected.scalarPreferences?.modelSelection?.modelGuidance = nil
+                for id in projected.agentModelsSettings.keys {
+                    projected.agentModelsSettingsByWorkspaceID?[id.uuidString]?.profile?.modelGuidance = nil
+                }
+                try encoder.encode(projected).write(to: projectedURL)
+                var failWrite = false
+                let file = GlobalSettingsFileStore(fileURL: projectedURL, atomicWriter: { after, destination in
+                    let before = try Data(contentsOf: destination)
+                    for data in [before, after] {
+                        XCTAssertNil(data.range(of: Data(#""modelGuidance""#.utf8)))
+                    }
+                    let merged = try GlobalSettingsJSONPreservation.applyingChanges(
+                        from: before, to: after, preserving: Data(contentsOf: fileURL)
+                    )
+                    if failWrite { throw CocoaError(.fileWriteUnknown) }
+                    try merged.write(to: fileURL, options: .atomic)
+                    try after.write(to: destination, options: .atomic)
+                })
+                let old = GlobalSettingsStore(defaults: defaults, fileStore: file)
+                XCTAssertNil(old.persistenceBlockReason)
+                XCTAssertTrue(old.automaticWakesPaused())
+                XCTAssertFalse(old.optionalFeatures().isOn(.cursor))
+                if deleting {
+                    XCTAssertEqual(old.workspaceAgentModelsProfile(for: local)?.planningModelRaw, "edited-plan")
+                    var document = try file.load()
+                    document.agentModelsSettingsByWorkspaceID?[local.uuidString] = nil
+                    try file.save(document)
+                } else {
+                    old.setPlanningModelRaw("edited-plan")
+                    old.copyAgentModelsProfile(from: .workspace(local), to: .workspace(newWorkspace))
+                    old.copyAgentModelsProfile(from: .global, to: .workspace(local))
+                    old.copyAgentModelsProfile(from: .workspace(dormant), to: .global)
+
+                    let original = try Data(contentsOf: fileURL)
+                    failWrite = true
+                    XCTAssertTrue(old.setAutomaticLinkTurnLimit(4))
+                    XCTAssertEqual(old.persistenceBlockReason, .saveFailed)
+                    XCTAssertEqual(try Data(contentsOf: fileURL), original)
+                    failWrite = false
+                    XCTAssertTrue(old.retryBlockedPersistenceSave())
+                }
+
+                XCTAssertTrue(alpha.reloadFromDisk())
+                for store in [old, alpha] {
+                    let effective = store.sessionSettings()
+                    XCTAssertTrue(effective.automaticWakesPaused)
+                    XCTAssertEqual(store.storedFeatureChoice(.cursor), false)
+                    XCTAssertFalse(effective.optionalFeatures.isOn(.cursor))
+                    XCTAssertEqual(store.automaticLinkTurnLimit(), 4)
+                }
+                XCTAssertEqual(alpha.globalAgentModelsProfile().planningModelRaw, "dormant-plan")
+                XCTAssertEqual(alpha.globalAgentModelsProfile().modelGuidance, "global rule")
+                XCTAssertEqual(alpha.effectiveAgentModelsProfile(workspaceID: dormant).modelGuidance, "global rule")
+                XCTAssertEqual(alpha.workspaceAgentModelsProfile(for: dormant)?.modelGuidance, "dormant rule")
+                let copied = alpha.effectiveAgentModelsProfile(workspaceID: newWorkspace)
+                XCTAssertEqual(copied.planningModelRaw, "local-plan")
+                XCTAssertNil(copied.modelGuidance)
+                if deleting {
+                    XCTAssertNil(alpha.agentModelsSettingsByWorkspaceID[local])
+                } else {
+                    XCTAssertEqual(alpha.effectiveAgentModelsProfile(workspaceID: local).planningModelRaw, "edited-plan")
+                    XCTAssertEqual(alpha.effectiveAgentModelsProfile(workspaceID: local).modelGuidance, "local rule")
+                }
+            }
+        }
+    }
+
     func testResetDeletesBothKnownFieldsWithoutResurrectingThemOrLosingUnknownFields() throws {
         try withStore { store, fileURL, defaults in
             let workspaceID = UUID()
@@ -129,7 +231,10 @@ final class OracleGuidancePersistenceTests: XCTestCase {
                 try data.write(to: url, options: .atomic)
             })
             let pending = GlobalSettingsStore(defaults: defaults, fileStore: fileStore)
-            setGuidance("  pending\n", in: pending)
+            var profile = pending.globalAgentModelsProfile()
+            profile.oracleReconciliationGuidance = "  pending\n"
+            profile.modelGuidance = "pending model rule"
+            pending.setGlobalAgentModelsProfile(profile, contextBuilderWriteIntent: .preserveExistingOwnership)
             XCTAssertEqual(pending.persistenceBlockReason, .saveFailed)
             XCTAssertEqual(pending.globalAgentModelsProfile().oracleReconciliationGuidance, "  pending\n")
             XCTAssertEqual(try Data(contentsOf: fileURL), original)
@@ -137,7 +242,10 @@ final class OracleGuidancePersistenceTests: XCTestCase {
             XCTAssertTrue(pending.retryBlockedPersistenceSave())
             let fresh = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: fileURL))
             XCTAssertEqual(fresh.globalAgentModelsProfile().oracleReconciliationGuidance, "  pending\n")
-            XCTAssertEqual(try json(fileURL)["futureRoot"] as? String, "keep")
+            XCTAssertEqual(fresh.globalAgentModelsProfile().modelGuidance, "pending model rule")
+            let saved = try json(fileURL)
+            XCTAssertEqual(saved["schemaVersion"] as? Int, GlobalSettingsDocument.oracleReconciliationGuidanceSchemaVersion)
+            XCTAssertEqual(saved["futureRoot"] as? String, "keep")
         }
     }
 

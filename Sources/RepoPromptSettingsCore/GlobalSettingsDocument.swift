@@ -88,7 +88,8 @@ package struct GlobalSettingsDocument: Codable {
     package static let workspaceRepromptActivationSchemaVersion = 14
     /// Older typed writers must not open documents containing a subscription catalog.
     package static let subscriptionProfileCatalogSchemaVersion = 15
-    package static let modelGuidanceSchemaVersion = 16
+    /// Keep reading Debug v16 documents. Build 86 preserves unknown modelGuidance fields
+    /// on ordinary saves, so guidance alone does not raise the write minimum.
     package static let currentSchemaVersion = 16
     /// Lineage marker for settings files written by this open-source CE schema family.
     ///
@@ -150,9 +151,6 @@ package struct GlobalSettingsDocument: Codable {
     /// minimum version of content that existing features already know how to represent.
     package var requiredSchemaVersion: Int {
         var requiredVersion = Self.baselineSchemaVersion
-        if scalarPreferences?.modelSelection?.modelGuidance != nil || agentModelsSettingsByWorkspaceID?.values.contains(where: { $0.profile?.modelGuidance != nil }) == true {
-            requiredVersion = max(requiredVersion, Self.modelGuidanceSchemaVersion)
-        }
         if scalarPreferences?.subscriptionProfileCatalog != nil {
             requiredVersion = max(requiredVersion, Self.subscriptionProfileCatalogSchemaVersion)
         }

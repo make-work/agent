@@ -68,8 +68,82 @@ final class GlobalSettingsSchemaRecoveryTests: XCTestCase {
         }
     }
 
+    func testDebugV16ModelGuidanceLoadsWithoutRewriteAndUsesExistingWriteMinimums() throws {
+        try withSettings { url in
+            var object = try root(fixture(version: 16))
+            object["scalarPreferences"] = ["modelSelection": ["modelGuidance": "global"]]
+            let original = try JSONSerialization.data(withJSONObject: object)
+            try original.write(to: url)
+            let file = GlobalSettingsFileStore(fileURL: url)
+            var document = try file.load()
+            XCTAssertEqual(document.scalarPreferences?.modelSelection?.modelGuidance, "global")
+            XCTAssertEqual(try Data(contentsOf: url), original)
+            XCTAssertEqual(GlobalSettingsFileStore.preservationBlockReason(
+                schemaVersion: document.schemaVersion, schemaLineage: document.schemaLineage, supportedVersion: 15
+            ), .unsupportedFutureSchema(onDiskVersion: 16, supportedVersion: 15))
+
+            try file.save(document)
+            let global = try file.load()
+            XCTAssertEqual(global.schemaVersion, 2)
+            XCTAssertEqual(global.scalarPreferences?.modelSelection?.modelGuidance, "global")
+            document.scalarPreferences?.modelSelection?.modelGuidance = nil
+            try file.save(document)
+            XCTAssertEqual(try file.load().schemaVersion, 2)
+            XCTAssertNil(try Data(contentsOf: url).range(of: Data(#""modelGuidance""#.utf8)))
+
+            let id = UUID()
+            document.agentModelsSettingsByWorkspaceID = [id.uuidString: .init(
+                inheritanceMode: .useGlobalSettings, profile: .init(modelGuidance: "dormant")
+            )]
+            try file.save(document)
+            let local = try file.load()
+            XCTAssertEqual(local.schemaVersion, 4)
+            XCTAssertEqual(local.agentModelsSettings[id]?.profile?.modelGuidance, "dormant")
+            XCTAssertEqual(try root(Data(contentsOf: url))["unknownRoot"] as? NSDictionary, object["unknownRoot"] as? NSDictionary)
+        }
+    }
+
+    func testBuild86StartupRetryOverlaysEditsWithoutDroppingUnknownModelGuidance() throws {
+        try withSettings { url in
+            let id = UUID()
+            var alpha = GlobalSettingsDocument(
+                agentModelsSettings: [id: .init(profile: .init(planningModelRaw: "local", modelGuidance: "local rule"))],
+                scalarPreferences: .init(modelSelection: .init(planningModel: "global"), fileSystem: .init(globalIgnoreDefaults: ""))
+            )
+            alpha.scalarPreferences?.modelSelection?.modelGuidance = "global rule"
+            var fail = true
+            let file = GlobalSettingsFileStore(fileURL: url, startupMigrationAtomicWriter: { data, destination in
+                if fail { throw CocoaError(.fileWriteUnknown) }
+                try data.write(to: destination, options: .atomic)
+            })
+            try file.save(alpha)
+            let original = try Data(contentsOf: url)
+            var projected = try file.load()
+            XCTAssertNil(GlobalSettingsFileStore.preservationBlockReason(
+                schemaVersion: projected.schemaVersion, schemaLineage: projected.schemaLineage, supportedVersion: 15
+            ))
+            projected.scalarPreferences?.modelSelection?.modelGuidance = nil
+            projected.agentModelsSettingsByWorkspaceID?[id.uuidString]?.profile?.modelGuidance = nil
+            projected.scalarPreferences?.contextBuilder = .init(contextTokenBudget: 4321)
+            XCTAssertThrowsError(try file.saveStartupMigrationPreservingUnknownFields(projected, includeModelSelectionRepair: false))
+            XCTAssertTrue(file.hasPendingStartupMigration)
+            XCTAssertEqual(try Data(contentsOf: url), original)
+            projected.scalarPreferences?.modelSelection?.planningModel = "global edit"
+            projected.agentModelsSettingsByWorkspaceID?[id.uuidString]?.profile?.planningModelRaw = "local edit"
+            fail = false
+            try file.retryStartupMigrationPreservingUnknownFields(projected)
+            let saved = try GlobalSettingsFileStore(fileURL: url).load()
+            XCTAssertEqual(saved.schemaVersion, 5)
+            XCTAssertEqual(saved.scalarPreferences?.contextBuilder?.contextTokenBudget, 4321)
+            XCTAssertEqual(saved.scalarPreferences?.modelSelection?.planningModel, "global edit")
+            XCTAssertEqual(saved.scalarPreferences?.modelSelection?.modelGuidance, "global rule")
+            XCTAssertEqual(saved.agentModelsSettings[id]?.profile?.planningModelRaw, "local edit")
+            XCTAssertEqual(saved.agentModelsSettings[id]?.profile?.modelGuidance, "local rule")
+        }
+    }
+
     func testGenuineFutureForeignAndMalformedDocumentsAreNeverDowngraded() throws {
-        for variant in ["secondary", "nullSecondary", "roster", "foreign", "future", "malformed", "invalidProfiles"] {
+        for variant in ["secondary", "nullSecondary", "roster", "foreign", "foreign16", "next", "future", "malformed", "invalidProfiles"] {
             try withSettings { url in
                 var object = try root(fixture())
                 if ["secondary", "nullSecondary", "roster"].contains(variant) { object["schemaVersion"] = 6 }
@@ -78,6 +152,10 @@ final class GlobalSettingsSchemaRecoveryTests: XCTestCase {
                 case "nullSecondary": object["scalarPreferences"] = ["modelSelection": ["secondaryOracleModel": NSNull()]]
                 case "roster": object["scalarPreferences"] = ["modelSelection": ["additionalOracleModels": ["saved-model"]]]
                 case "foreign": object.removeValue(forKey: "schemaLineage")
+                case "foreign16":
+                    object["schemaVersion"] = 16
+                    object["schemaLineage"] = "foreign"
+                case "next": object["schemaVersion"] = 17
                 case "future": object["schemaVersion"] = 999
                 case "malformed": object["copySettingsByWorkspaceID"] = "invalid"
                 default: object["agentModelsSettingsByWorkspaceID"] = NSNull()
