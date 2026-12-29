@@ -44,6 +44,8 @@ final class MinibrainProfileTests: XCTestCase {
             let receipt = try MinibrainProfileReceipt.requireReady(in: profile.applicationSupportRoot, domain: profile.preferencesDomain)
             XCTAssertEqual(receipt.version, 1)
             XCTAssertEqual(receipt.kind, .fresh)
+            XCTAssertEqual(receipt.setupPending, true)
+            XCTAssertNil(receipt.chooserPending)
             XCTAssertEqual(receipt.domain, profile.preferencesDomain)
             XCTAssertEqual(try contents(profile.applicationSupportRoot), ["profile.json"])
             XCTAssertEqual(try mode(profile.applicationSupportRoot), 0o700)
@@ -223,6 +225,32 @@ final class MinibrainProfileTests: XCTestCase {
         try JSONSerialization.data(withJSONObject: record).write(to: url)
         chmod(url.path, 0o600)
         XCTAssertThrowsError(try stored()) { XCTAssertEqual($0 as? MinibrainProfileReceipt.Failure, .unreadable(url.path)) }
+    }
+
+    func testSetupAcknowledgmentCannotDropFutureReceiptFields() throws {
+        let state = release.applicationSupportRoot
+        _ = try MinibrainProfileAdmission.open(release)
+        let file = state.appendingPathComponent(MinibrainProfileReceipt.fileName)
+        var record = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        record["futureSetup"] = ["pending": true]
+        let bytes = try JSONSerialization.data(withJSONObject: record)
+        try bytes.write(to: file)
+        chmod(file.path, 0o600)
+        let receipt = try MinibrainProfileReceipt.requireReady(in: state, domain: release.preferencesDomain)
+        XCTAssertThrowsError(try receipt.acknowledgingSetup().replace(in: state)) {
+            XCTAssertEqual($0 as? MinibrainProfileReceipt.Failure, .unknownFields)
+        }
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+    }
+
+    func testImportedReceiptCannotClaimFreshSetup() throws {
+        let state = release.applicationSupportRoot
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let both = MinibrainProfileReceipt(kind: .imported, domain: release.preferencesDomain, phase: .ready, chooserPending: true, setupPending: true)
+        try both.create(in: state)
+        XCTAssertThrowsError(try MinibrainProfileReceipt.load(from: state, domain: release.preferencesDomain)) {
+            XCTAssertEqual($0 as? MinibrainProfileReceipt.Failure, .unreadable(state.appendingPathComponent(MinibrainProfileReceipt.fileName).path))
+        }
     }
 
     func testReceiptMustBeOnePrivateRegularFile() throws {

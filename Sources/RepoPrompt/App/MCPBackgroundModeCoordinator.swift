@@ -70,7 +70,15 @@ final class MCPBackgroundModeCoordinator: NSObject {
     }
 
     func showSetupGuide() {
+        showSetupGuide { SettingsWindowCoordinator.shared.open(windowState: $0, selectedTab: $1) }
+    }
+
+    func showSetupGuide(openSettings: (WindowState, SettingsTab) -> Void) {
         guard let target = preferredWindow, canShow(target) else { return }
+        if AgentOnboardingGate.usesAgentSetup {
+            openSettings(target, .setupWizard)
+            return
+        }
         target.wantsSetupGuide = true
         show(target)
         NotificationCenter.default.post(name: .showAgentOnboardingWizard, object: nil, userInfo: ["windowID": target.windowID])

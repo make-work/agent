@@ -1,4 +1,6 @@
+import AppKit
 import Combine
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
 import SwiftUI
 
@@ -26,6 +28,7 @@ class ContentViewModel: ObservableObject {
     @Published var rootRoute: AppRootRoute = .main
     @Published var workspaceEntryTab: WorkspaceEntryTab = .workspaces
     @Published var onboardingViewModel: AgentOnboardingWizardViewModel?
+    private var setupActivationID: UUID?
 
     /// Using Combine for notification handling
     private var cancellables = Set<AnyCancellable>()
@@ -130,7 +133,8 @@ class ContentViewModel: ObservableObject {
         if isInSystemFallback {
             rootRoute = .workspaceEntry
 
-            // Check if onboarding should auto-show
+            // Agent claims only after the chooser host is actually visible. Reappearing must not reset it.
+            if AgentOnboardingGate.usesAgentSetup { return }
             let shouldShow = AgentOnboardingGate.shouldShow()
             if shouldShow, AgentOnboardingPresentationCoordinator.shared.claimPresentationSlot() {
                 ensureOnboardingViewModel()
@@ -159,9 +163,92 @@ class ContentViewModel: ObservableObject {
         } else {
             if rootRoute == .workspaceEntry {
                 rootRoute = .main
+                if AgentOnboardingGate.usesAgentSetup {
+                    workspaceEntryTab = .workspaces
+                }
             }
         }
+        // Let the real composer mount, but retain the setup claim until its handoff settles.
+        if !selection.isEmptyWindow, selection.activeID != setupActivationID {
+            AgentOnboardingPresentationCoordinator.shared.releaseSetup(windowID: state.windowID)
+        }
         return selection.activeID
+    }
+
+    /// A chooser may be composed before its window is visible or while a restore/link is taking ownership.
+    func presentAgentSetup(manual: Bool) {
+        guard AgentOnboardingGate.usesAgentSetup, rootRoute == .workspaceEntry, workspaceEntryTab == .workspaces,
+              let window = state.nsWindow, state.kind == .standard, !state.isClosing, !windowStatesManager.isTerminating else { return }
+        let coordinator = AgentOnboardingPresentationCoordinator.shared
+        if manual, let owner = coordinator.setupWindowID {
+            windowStatesManager.window(withID: owner)?.focusWindowIfPossible()
+            return
+        }
+        let routing = state.hasUnfinishedRestoreExecution || workspaceManager.isSwitchingWorkspace || state.isProcessingCommandQueue
+            || !windowStatesManager.pendingURLs.isEmpty || windowStatesManager.isLoadingWindowRestoreSnapshot
+            || (!manual && (state.restoreLifetime.hasAcceptedRestore || state.supersededStartupRestore))
+        guard coordinator.claimSetup(
+            windowID: state.windowID, pending: AgentOnboardingGate.shouldShow(),
+            visible: WindowPresentationVisibility.sample(window), empty: workspaceManager.activeWorkspaceID == nil,
+            intent: state.openIntent, busy: routing || state.wantsMCPStatusSheet || window.attachedSheet != nil,
+            chooserDue: MinibrainProfileBootstrap.isChooserDue, manual: manual
+        ) else { return }
+        workspaceEntryTab = .setupGuide
+    }
+
+    var isCurrentSetupWindow: Bool {
+        guard let window = state.nsWindow, !state.isClosing, state.windowStatesManager?.isTerminating == false else { return false }
+        return AgentOnboardingPresentationCoordinator.shared.setupWindowID == state.windowID
+            && (window.isKeyWindow || NSApp.keyWindow?.sheetParent === window)
+    }
+
+    func pickSetupFolder() async -> URL? {
+        guard let window = state.nsWindow else { return nil }
+        return await OpenPanelService.shared.pickFolder(
+            title: "Open Folder", message: "Choose a project or an empty folder. A matching workspace will reopen.", attachedTo: window
+        )
+    }
+
+    func revealSetupComposer(in destination: WindowState, tabID: UUID) -> Bool {
+        guard let window = destination.nsWindow, window.attachedSheet == nil else { return false }
+        if !window.isKeyWindow { destination.focusWindowIfPossible() }
+        guard window.isKeyWindow, !destination.isClosing, destination.promptManager.activeComposeTabID == tabID else { return false }
+        destination.promptManager.requestUserComposerActivation(tabID: tabID)
+        return true
+    }
+
+    /// Only an explicit Set up later bypasses handoff. A cancelled picker never reaches acknowledgment.
+    func finishAgentSetup(_ target: AgentSetupTarget?) async throws {
+        let coordinator = AgentOnboardingPresentationCoordinator.shared
+        guard !state.isClosing, rootRoute == .workspaceEntry, workspaceEntryTab == .setupGuide, !coordinator.isFinishing else { return }
+        defer {
+            setupActivationID = nil
+            if workspaceManager.activeWorkspaceID != nil {
+                coordinator.releaseSetup(windowID: state.windowID)
+            } else if coordinator.setupWindowID == state.windowID, !state.isClosing {
+                workspaceEntryTab = .setupGuide
+            }
+        }
+        do {
+            let completed = try await coordinator.finish(windowID: state.windowID) {
+                if let target {
+                    guard try await openSetupFolder(target, willActivate: { setupActivationID = $0 }) != nil,
+                          coordinator.setupWindowID == state.windowID, !state.isClosing else { return false }
+                }
+                return try await AgentOnboardingGate.finishSetup()
+            }
+            guard completed, !state.isClosing else { return }
+            coordinator.releaseSetup(windowID: state.windowID)
+            continueFromOnboarding()
+        } catch {
+            // Never roll back a real workspace activation or hide it behind Setup. If the page
+            // has gone, deliver the recoverable failure to that workspace instead.
+            if let setupActivationID, workspaceManager.activeWorkspaceID == setupActivationID, !state.isClosing {
+                workspaceManager.setPendingWorkspaceSwitchBlockedNotice(.init(title: "Setup didn’t finish", message: error.localizedDescription))
+            } else {
+                throw error
+            }
+        }
     }
 
     /// Waits its turn behind this model's first route update, which would otherwise close the guide again.
@@ -178,6 +265,10 @@ class ContentViewModel: ObservableObject {
 
     /// Shows the workspace entry flow with the setup guide tab.
     private func presentSetupGuide() {
+        if AgentOnboardingGate.usesAgentSetup {
+            SettingsWindowCoordinator.shared.open(windowState: state, selectedTab: .setupWizard)
+            return
+        }
         ensureOnboardingViewModel()
         onboardingViewModel?.resetToStart()
         workspaceEntryTab = .setupGuide

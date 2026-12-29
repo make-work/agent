@@ -194,14 +194,20 @@ struct DomainWorkspaceAuthorityClient {
         folderURL: URL,
         fileURL: (WorkspaceModel) -> URL,
         afterSnapshot: () async -> Void = {},
-        operationID: UUID = UUID()
+        operationID: UUID = UUID(),
+        selectedFolder: AgentFolder? = nil,
+        canDispatch: () -> Bool = { true }
     ) async throws -> FolderWorkspaceResolution {
-        var directory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: folderURL.path, isDirectory: &directory), directory.boolValue else {
-            throw PersistentFolderOpenError.invalidFolder
+        if selectedFolder == nil {
+            var directory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: folderURL.path, isDirectory: &directory), directory.boolValue else {
+                throw PersistentFolderOpenError.invalidFolder
+            }
         }
         let summary = await store.catalogSummarySnapshot()
         await afterSnapshot()
+        if let selectedFolder, !(await selectedFolder.isCurrent(in: [folderURL.path])) { throw PersistentFolderOpenError.invalidFolder }
+        guard canDispatch() else { throw CancellationError() }
         try Task.checkCancellation()
         let workspace = WorkspaceModel(
             name: Self.uniqueFolderWorkspaceName(baseName: folderURL.lastPathComponent, existingNames: summary.entries.map(\.name)),

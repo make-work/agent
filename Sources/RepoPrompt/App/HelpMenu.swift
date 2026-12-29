@@ -8,7 +8,7 @@ struct HelpMenu: View {
                 destination: URL(string: "https://repoprompt.com/docs#s=changelog")!
             )
 
-            Button("Setup Guide…") {
+            Button(AgentOnboardingGate.usesAgentSetup ? "Setup Wizard…" : "Setup Guide…") {
                 MCPBackgroundModeCoordinator.shared.showSetupGuide()
             }
 

@@ -334,9 +334,9 @@ extension AgentModeViewModel {
         return .init(store: store, lookupSource: source)
     }
 
-    func makeSession(for tabID: UUID) async -> TabSession {
-        // A refresh can show the old picker values while the click is still queued.
-        let source = modelSelectionTask == nil ? nil : modelSelectionOwner(for: currentTabID)
+    func makeSession(for tabID: UUID, initialSelection: AgentModelCatalog.NormalizedAgentSelection? = nil) async -> TabSession {
+        // A setup draft has its own selection; never borrow another tab's pending model or effort.
+        let source = modelSelectionTask == nil || initialSelection != nil ? nil : modelSelectionOwner(for: currentTabID)
         if source != nil { await modelSelectionTask?.value }
         let explicitSessionID = explicitActiveSessionID(for: tabID)
         let indexEntry = explicitSessionID.flatMap { ownerValidatedSessionIndex[$0] }
@@ -352,9 +352,9 @@ extension AgentModeViewModel {
         let newSession = await runtimeHost.w25_makeSession(
             tabID: tabID,
             inheritSelectionFrom: source,
-            selectedAgent: selectedAgent,
-            selectedModelRaw: selectedModelRaw,
-            selectedReasoningEffortRaw: selectedReasoningEffortRaw,
+            selectedAgent: initialSelection?.agent ?? selectedAgent,
+            selectedModelRaw: initialSelection?.modelRaw ?? selectedModelRaw,
+            selectedReasoningEffortRaw: initialSelection == nil ? selectedReasoningEffortRaw : nil,
             explicitSessionID: explicitSessionID,
             indexEntry: indexEntry,
             draft: draft.map { ($0.text, $0.attachments, $0.tags) },

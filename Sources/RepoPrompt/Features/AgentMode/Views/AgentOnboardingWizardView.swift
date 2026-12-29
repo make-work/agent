@@ -12,28 +12,13 @@ import RepoPromptShared
 
 import SwiftUI
 
-// MARK: - Agent Onboarding Wizard View
+// MARK: - RepoPrompt CE tour
 
-enum AgentOnboardingWizardExitPolicy {
-    static func perform(
-        markOnboardingSeen: () -> Void,
-        onContinueToMain: (() -> Void)?,
-        onDismiss: (() -> Void)?
-    ) {
-        markOnboardingSeen()
-        if let onContinueToMain {
-            onContinueToMain()
-        } else {
-            onDismiss?()
-        }
-    }
-}
-
+#if !MINIBRAIN_AGENT
 struct AgentOnboardingWizardView: View {
     @ObservedObject var viewModel: AgentOnboardingWizardViewModel
-    var windowID: Int?
-    var onDismiss: (() -> Void)?
-    var onContinueToMain: (() -> Void)?
+    let windowID: Int
+    let onContinueToMain: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -141,12 +126,7 @@ struct AgentOnboardingWizardView: View {
                 case .providers:
                     ProvidersStepView(viewModel: viewModel)
                 case .completion:
-                    CompletionStepView(
-                        viewModel: viewModel,
-                        windowID: windowID,
-                        canContinueToMain: onContinueToMain != nil,
-                        onExit: exitWizard
-                    )
+                    CompletionStepView(viewModel: viewModel, onExit: exitWizard)
                 case .none:
                     EmptyView()
                 }
@@ -226,11 +206,8 @@ struct AgentOnboardingWizardView: View {
     }
 
     private func exitWizard() {
-        AgentOnboardingWizardExitPolicy.perform(
-            markOnboardingSeen: { viewModel.markOnboardingSeen() },
-            onContinueToMain: onContinueToMain,
-            onDismiss: onDismiss
-        )
+        viewModel.markOnboardingSeen()
+        onContinueToMain()
     }
 
     /// "Skip All" mid-wizard continues into the main app when available, otherwise dismisses.
@@ -1024,8 +1001,6 @@ private struct ProvidersStepView: View {
 
 private struct CompletionStepView: View {
     @ObservedObject var viewModel: AgentOnboardingWizardViewModel
-    let windowID: Int?
-    let canContinueToMain: Bool
     let onExit: () -> Void
 
     @State private var showCheckmark = false
@@ -1064,15 +1039,12 @@ private struct CompletionStepView: View {
                 .opacity(showActions ? 1 : 0)
 
             VStack(spacing: 14) {
-                // Continue into the main app
-                if canContinueToMain {
-                    QuickActionRow(
-                        icon: "terminal",
-                        title: "Start using Agent sessions",
-                        description: "Open the main Agent workspace"
-                    ) {
-                        onExit()
-                    }
+                QuickActionRow(
+                    icon: "terminal",
+                    title: "Start using Agent sessions",
+                    description: "Open the main Agent workspace"
+                ) {
+                    onExit()
                 }
 
                 QuickActionRow(
@@ -1318,13 +1290,4 @@ private struct QuickActionRow: View {
     }
 }
 
-// MARK: - Preview
-
-#if DEBUG
-    struct AgentOnboardingWizardView_Previews: PreviewProvider {
-        static var previews: some View {
-            Text("AgentOnboardingWizardView - requires app context")
-                .frame(width: 560, height: 520)
-        }
-    }
 #endif

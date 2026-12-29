@@ -99,9 +99,12 @@ public class APISettingsViewModel: ObservableObject {
     @Published var zaiApiKey: String = ""
     @Published var isZaiKeyValid: Bool = false
 
+    /// Invalidate outstanding folder choices even after disconnecting and reconnecting the same account.
+    private(set) var cliConnectionRevisions: [AgentProviderKind: UInt64] = [:]
+
     /// Claude Code
     @Published var isClaudeCodeConnected: Bool = UserDefaults.standard.bool(forKey: "ClaudeCodeConnected") {
-        didSet { if oldValue != isClaudeCodeConnected { connectionFlagChanged() } }
+        didSet { if oldValue != isClaudeCodeConnected { connectionFlagChanged(.claudeCode) } }
     }
 
     @Published private(set) var claudeCodeCLIStatus: ClaudeCodeCLIStatus = UserDefaults.standard.bool(forKey: "ClaudeCodeConnected") ? .binaryPresent : .unknown
@@ -133,19 +136,21 @@ public class APISettingsViewModel: ObservableObject {
 
     /// Codex CLI
     @Published var isCodexConnected: Bool = UserDefaults.standard.bool(forKey: "CodexCLIConnected") {
-        didSet { if oldValue != isCodexConnected { connectionFlagChanged() } }
+        didSet { if oldValue != isCodexConnected { connectionFlagChanged(.codexExec) } }
     }
 
     @Published var codexError: String? = nil
     @Published private(set) var codexConnectionPhase: CodexConnectionPhase = UserDefaults.standard.bool(forKey: "CodexCLIConnected") ? .connected(resolvedExecutable: nil) : .idle
     @Published private(set) var codexManagedLoginFlow: CodexManagedLoginFlow?
-    @Published private(set) var managedCodexAccount: CodexManagedAccount?
+    @Published private(set) var managedCodexAccount: CodexManagedAccount? {
+        didSet { if oldValue != managedCodexAccount { cliConnectionRevisions[.codexExec, default: 0] &+= 1 } }
+    }
     @Published private(set) var availableCodexModels: [CodexAppServerClient.RemoteModel] = []
     var codexLogCollector: CLIProcessLogCollector?
     var codexManagedLoginOperationID: UUID?
     /// OpenCode CLI / ACP
     @Published var isOpenCodeConnected: Bool = UserDefaults.standard.bool(forKey: "OpenCodeCLIConnected") {
-        didSet { if oldValue != isOpenCodeConnected { connectionFlagChanged() } }
+        didSet { if oldValue != isOpenCodeConnected { connectionFlagChanged(.openCode) } }
     }
 
     @Published var openCodeError: String? = nil
@@ -153,7 +158,7 @@ public class APISettingsViewModel: ObservableObject {
     var openCodeLogCollector: CLIProcessLogCollector?
     /// Cursor Agent CLI / ACP
     @Published var isCursorConnected: Bool = UserDefaults.standard.bool(forKey: "CursorCLIConnected") {
-        didSet { if oldValue != isCursorConnected { connectionFlagChanged() } }
+        didSet { if oldValue != isCursorConnected { connectionFlagChanged(.cursor) } }
     }
 
     @Published var cursorError: String? = nil
@@ -161,7 +166,7 @@ public class APISettingsViewModel: ObservableObject {
     var cursorLogCollector: CLIProcessLogCollector?
     /// Grok Build CLI / ACP
     @Published var isGrokBuildConnected: Bool = UserDefaults.standard.bool(forKey: "GrokBuildCLIConnected") {
-        didSet { if oldValue != isGrokBuildConnected { connectionFlagChanged() } }
+        didSet { if oldValue != isGrokBuildConnected { connectionFlagChanged(.grokBuild) } }
     }
 
     @Published var grokBuildError: String? = nil
@@ -438,7 +443,8 @@ public class APISettingsViewModel: ObservableObject {
     }
 
     /// A start can read the snapshot before the next main queue turn.
-    private func connectionFlagChanged() {
+    private func connectionFlagChanged(_ provider: AgentProviderKind) {
+        cliConnectionRevisions[provider, default: 0] &+= 1
         let next = agentModeAvailabilityContext
         agentAvailabilityLock.withLock { $0 = next }
     }
@@ -590,6 +596,8 @@ public class APISettingsViewModel: ObservableObject {
         .receive(on: DispatchQueue.main)
         .sink { [weak self] provider in
             guard let self else { return }
+            // Another window may have connected a different account without changing the saved flag.
+            cliConnectionRevisions[provider, default: 0] &+= 1
             reloadCLIConnectionFlagsFromDefaults()
             setContextBuilderProviderVerified(
                 provider,
