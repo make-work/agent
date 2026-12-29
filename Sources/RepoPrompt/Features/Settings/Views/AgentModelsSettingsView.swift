@@ -34,7 +34,8 @@ struct AgentModelsSettingsView: View {
     var onNavigate: ((SettingsTab) -> Void)?
 
     @StateObject private var viewModel: AgentModelsSettingsViewModel
-    @State private var showAdvanced: Bool = false
+    @State private var guidanceDraft: (text: String, baseline: String?)?
+    @State private var guidanceConflict = false
     @State private var showSettingsPopover: Bool = false
     @State private var showCopyWorkspaceToGlobalConfirmation: Bool = false
 
@@ -67,11 +68,20 @@ struct AgentModelsSettingsView: View {
             VStack(alignment: .leading, spacing: 18) {
                 header
                 scopeRoutingSection
-                oracleSection
-                contextBuilderSection
+                guidanceSection
                 roleDefaultsSection
-                advancedSection
+                contextBuilderSection
+                oracleSection
+                settingsCard {
+                    syncToggleRow
+                    if !viewModel.syncChatWithOracle {
+                        builtinChatRow
+                    }
+                }
                 relatedSettingsSection
+                if viewModel.hasWorkspace {
+                    scopeCopySettingsFooter
+                }
                 Spacer(minLength: 0)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -79,6 +89,10 @@ struct AgentModelsSettingsView: View {
         }
         .onAppear {
             viewModel.updateWorkspaceContext(workspaceID: workspaceID, workspaceName: workspaceName)
+        }
+        .onChange(of: viewModel.editingScope) { _, _ in
+            guidanceDraft = nil
+            guidanceConflict = false
         }
         .onChange(of: workspaceID) { _, newWorkspaceID in
             viewModel.updateWorkspaceContext(workspaceID: newWorkspaceID, workspaceName: workspaceName)
@@ -96,7 +110,7 @@ struct AgentModelsSettingsView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This overwrites the global Agent Models profile used by all workspaces that inherit global settings.")
+            Text("This replaces the shared models and guidance for every workspace using global settings.")
         }
     }
 
@@ -108,10 +122,10 @@ struct AgentModelsSettingsView: View {
                 Image(systemName: "brain")
                     .font(.title2)
                     .foregroundColor(.accentColor)
-                Text("Agent Models")
+                Text("Default Models")
                     .font(.title2).bold()
             }
-            Text("Pick the models and CLI agents used by Oracle, Context Builder, and MCP-launched agent roles.")
+            Text("For new tasks. Existing conversations keep their models.")
                 .font(.subheadline)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -154,7 +168,7 @@ struct AgentModelsSettingsView: View {
                 }
 
                 if viewModel.hasWorkspace {
-                    Picker("Agent Models scope", selection: Binding(
+                    Picker("Default Models scope", selection: Binding(
                         get: { viewModel.inheritanceMode },
                         set: { viewModel.setInheritanceMode($0) }
                     )) {
@@ -163,14 +177,12 @@ struct AgentModelsSettingsView: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
-                    .accessibilityLabel("Agent Models inheritance mode")
+                    .accessibilityLabel("Default Models scope")
 
                     Text(scopeRoutingExplanation)
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-
-                    scopeCopySettingsFooter
                 } else {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "info.circle")
@@ -191,9 +203,9 @@ struct AgentModelsSettingsView: View {
     private var scopeRoutingExplanation: String {
         switch viewModel.inheritanceMode {
         case .useGlobalSettings:
-            "This workspace will use global Agent Models settings. Changes below edit global settings."
+            "Edits below change the shared models and guidance."
         case .useWorkspaceOverrides:
-            "This workspace will use workspace-specific Agent Models overrides. Changes below edit this workspace only."
+            "This workspace uses its own complete profile, including guidance."
         }
     }
 
@@ -235,12 +247,47 @@ struct AgentModelsSettingsView: View {
 
     private var scopeCopySettingsDescription: String {
         viewModel.isEditingWorkspaceSettings
-            ? "Overwrite global Agent Models settings with this workspace’s current overrides."
-            : "Create workspace overrides from the current global Agent Models settings and switch this workspace to Use workspace overrides."
+            ? "Replace shared models and guidance with this workspace’s profile."
+            : "Replace this workspace’s models and guidance with the shared profile and enable overrides."
     }
 
     private var scopeCopySettingsButtonTitle: String {
         viewModel.isEditingWorkspaceSettings ? "Copy to Global" : "Copy to Workspace"
+    }
+
+    private var guidanceSection: some View {
+        let saved = viewModel.profileSnapshot.modelGuidance
+        let scope = viewModel.editingScope
+        return settingsCard {
+            sectionHeader(title: "Model guidance", subtitle: "For agents choosing helpers. Your explicit choice wins. Don’t include secrets.")
+            TextField("Model guidance", text: Binding(
+                get: { guidanceDraft?.text ?? saved ?? AgentModelsSettingsProfile.starterGuidance },
+                set: { guidanceDraft = ($0, guidanceDraft == nil ? saved : guidanceDraft?.baseline) }
+            ), axis: .vertical)
+                .lineLimit(2 ... 5)
+            HStack {
+                if guidanceConflict {
+                    Text("Settings changed. Discard and try again.").foregroundStyle(.orange)
+                }
+                Spacer()
+                if guidanceDraft != nil {
+                    Button("Discard") {
+                        guidanceDraft = nil
+                        guidanceConflict = false
+                    }
+                }
+                Button("Use starter") { guidanceDraft = (AgentModelsSettingsProfile.starterGuidance, saved) }
+                Button("Save") {
+                    guard let draft = guidanceDraft else { return }
+                    guidanceConflict = !viewModel.saveModelGuidance(draft.text, scope: scope, baseline: draft.baseline)
+                    if !guidanceConflict {
+                        guidanceDraft = nil
+                    }
+                }
+                .disabled(guidanceDraft == nil || guidanceConflict)
+            }
+            .controlSize(.small)
+        }
     }
 
     // MARK: - Oracle Row
@@ -389,7 +436,13 @@ struct AgentModelsSettingsView: View {
 
     private var contextBuilderSection: some View {
         settingsCard {
-            sectionHeader(title: "Context Builder Agent", subtitle: "Used to discover files and build optimized context for Oracle, plans, and reviews.")
+            sectionHeader(title: "Context Builder", subtitle: "Copy Explore’s choice once. Future edits, tools and budgets stay separate.")
+            if let explore = viewModel.transferableExplore {
+                let scope = viewModel.editingScope
+                Button("Set both to Explore’s \(explore.effectiveDisplayName)") {
+                    viewModel.useExploreForBoth(explore, scope: scope)
+                }.controlSize(.small)
+            }
 
             if let warning = viewModel.contextBuilderSavedSelectionWarning {
                 Text(warning)
@@ -484,7 +537,7 @@ struct AgentModelsSettingsView: View {
 
     private var roleDefaultsSection: some View {
         settingsCard {
-            sectionHeader(title: "Sub-Agent Role Defaults", subtitle: "Used when MCP clients launch sub-agents with task labels (explore, engineer, pair, design).")
+            sectionHeader(title: "Role defaults", subtitle: "Choose a model and its supported effort for each role.")
 
             roleLabelDiscoveryRestrictionToggle
 
@@ -508,8 +561,11 @@ struct AgentModelsSettingsView: View {
                 .background(Color.primary.opacity(0.03))
                 .cornerRadius(6)
             } else {
-                ForEach(viewModel.roleDefaultsResolutions, id: \.role) { resolution in
-                    roleDefaultRow(resolution)
+                let roles = viewModel.roleDefaultsResolutions
+                ForEach([AgentTaskLabelKind.explore, .engineer, .design, .pair], id: \.self) { role in
+                    if let resolution = roles.first(where: { $0.role == role }) {
+                        roleDefaultRow(resolution)
+                    }
                 }
                 if viewModel.roleDefaultsHasOverrides {
                     HStack {
@@ -542,7 +598,7 @@ struct AgentModelsSettingsView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Hide non-role models from MCP agents")
                     .font(.callout)
-                Text("When on, agent_manage list_agents still shows explore, engineer, pair, and design with their model mappings, but hides the extra per-agent model catalog so agents don’t browse unrelated model IDs. Manually supplied compound IDs are still accepted, so this is a discovery filter — not an access-control boundary.")
+                Text("Other models can still be requested by ID.")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -635,7 +691,7 @@ struct AgentModelsSettingsView: View {
                     Text(message)
                         .font(.caption2)
                         .foregroundColor(pinState.usesWarningStyle ? .orange : .secondary)
-                    Button("Clear Pin") {
+                    Button("Use default") {
                         viewModel.clearRolePin(resolution.role)
                     }
                     .font(.caption2)
@@ -665,61 +721,15 @@ struct AgentModelsSettingsView: View {
         }
     }
 
-    // MARK: - Advanced
+    // MARK: - Model options
 
-    private var advancedSection: some View {
-        // Custom expandable section (not SwiftUI's DisclosureGroup) so the entire
-        // "Advanced" label is tappable — DisclosureGroup on macOS only reliably
-        // toggles from the small chevron, which users routinely miss.
-        VStack(alignment: .leading, spacing: 8) {
-            Button(action: {
-                withAnimation(.easeInOut(duration: 0.15)) {
-                    showAdvanced.toggle()
-                }
-            }) {
-                HStack(spacing: 8) {
-                    Image(systemName: "chevron.right")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .rotationEffect(.degrees(showAdvanced ? 90 : 0))
-                        .animation(.easeInOut(duration: 0.15), value: showAdvanced)
-                    Text("Advanced")
-                        .font(.headline)
-                    Spacer(minLength: 0)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if showAdvanced {
-                VStack(alignment: .leading, spacing: 14) {
-                    syncToggleRow
-                    if !viewModel.syncChatWithOracle {
-                        builtinChatRow
-                    }
-                }
-                .padding(.top, 8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .transition(.opacity)
-            }
-        }
-    }
-
-    // MARK: - Related Settings
-
-    /// Visible by default. Previously these link rows were hidden inside the
-    /// "Advanced" disclosure. "Advanced" now owns only real tunables
-    /// (Sync toggle, Built-in Chat override) so related-settings navigation
-    /// no longer requires a click to uncover.
-    ///
-    /// SEARCH-HELPER: Agent Models related settings, Oracle Model Presets link,
-    /// related-settings footer
     private var relatedSettingsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Related Settings")
+            Text("Model options")
                 .font(.headline)
                 .foregroundColor(.secondary)
 
+            linkRow(icon: "slider.horizontal.3", title: "Per-model options", detail: "Streaming, diff editing, API and temperature.", tab: .modelOverrides)
             linkRow(
                 icon: "cpu",
                 title: "Oracle Model Presets",

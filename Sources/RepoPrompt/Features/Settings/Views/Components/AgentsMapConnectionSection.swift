@@ -84,21 +84,21 @@ struct AgentsMapConnectionSection: View {
                     .font(fontPreset.captionFont)
                 if pairing == .unavailable {
                     Text("Map didn’t respond. Open it and retry, or use the setup prompt below.")
-                    DisclosureGroup("Install with an agent") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Paste into a chat with an agent on this Mac.")
-                            Text(verbatim: Self.installPrompt).textSelection(.enabled)
-                            Button(promptCopied ? "Copied" : "Copy prompt") {
-                                let board = NSPasteboard.general
-                                board.clearContents()
-                                promptCopied = board.setString(Self.installPrompt, forType: .string)
-                                errorMessage = promptCopied ? nil : "Couldn’t copy the prompt. Select the text to copy it."
-                            }
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                    }.font(fontPreset.captionFont)
                 } else if pairing == .openFailed {
                     Text("Map responded, but Agent couldn’t open its connection page.")
                 }
+                DisclosureGroup("Install with an agent") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Paste into a chat with an agent on this Mac.")
+                        Text(verbatim: Self.installPrompt).textSelection(.enabled)
+                        Button(promptCopied ? "Copied" : "Copy prompt") {
+                            let board = NSPasteboard.general
+                            board.clearContents()
+                            promptCopied = board.setString(Self.installPrompt, forType: .string)
+                            errorMessage = promptCopied ? nil : "Couldn’t copy the prompt. Select the text to copy it."
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.font(fontPreset.captionFont)
             }
             DisclosureGroup("Connect an older \(AgentsMapDirectSend.shortName)") {
                 VStack(alignment: .leading, spacing: 8) {

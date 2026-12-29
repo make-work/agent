@@ -479,6 +479,66 @@ final class AgentModelDefaultsTests: XCTestCase {
         }
     }
 
+    func testChooserGuidanceFollowsWholeProfileAndSkipsUnrelatedAllowanceReads() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.apiSettings.prepareForWindowClose() }
+        let store = fixture.store, id = UUID()
+        store.setGlobalAgentModelsProfile(.init(modelGuidance: "Shared"), contextBuilderWriteIntent: .preserveExistingOwnership)
+        store.copyAgentModelsProfile(from: .global, to: .workspace(id))
+        let editor = AgentModelsSettingsViewModel(apiSettingsVM: fixture.apiSettings, workspaceID: id, settingsStore: store, notificationCenter: NotificationCenter())
+        XCTAssertTrue(editor.saveModelGuidance("Local", scope: .workspace(id), baseline: "Shared"))
+        XCTAssertFalse(editor.saveModelGuidance("Stale", scope: .workspace(id), baseline: "Shared"))
+        XCTAssertEqual(store.globalAgentModelsProfile().modelGuidance, "Shared")
+        await store.settleDeferredProfileSavesForTermination()
+        let fresh = GlobalSettingsStore(defaults: fixture.defaults, fileStore: GlobalSettingsFileStore(fileURL: fixture.fileURL))
+        var reads = 0
+        func roles(_ chooser: GlobalSettingsStore?, codex: Bool, reading: String? = nil) async throws -> [String: Value] {
+            let result = try await AgentManageMCPToolService.listAgents(
+                availability: .init(claudeCodeAvailable: true, codexAvailable: codex, openCodeAvailable: false),
+                workspaceID: id, openCodeWorkspacePath: nil, rolesOnly: true, restrictedDiscovery: true,
+                chooserSettings: chooser, codexAllowance: {
+                    reads += 1
+                    return reading
+                }
+            )
+            return try XCTUnwrap(result.objectValue)
+        }
+        let external = try await roles(nil, codex: true)
+        XCTAssertEqual(Set(external.keys), ["task_labels"])
+        let claude = try await roles(fresh, codex: false)
+        XCTAssertEqual(claude["model_guidance"], .string("Local"))
+        XCTAssertEqual(reads, 0)
+        let unknown = try await roles(fresh, codex: true)
+        XCTAssertNil(unknown["codex_allowance"])
+        let available = try await roles(fresh, codex: true, reading: "62% left")
+        XCTAssertEqual(available["codex_allowance"], .string("62% left"))
+        XCTAssertNil(available["agents"])
+        XCTAssertEqual(reads, 2)
+    }
+
+    func testExploreCopyIsExplicitCompatibleAndNotALink() async throws {
+        let fixture = try makeFixture()
+        let api = fixture.apiSettings
+        defer { api.prepareForWindowClose() }
+        api.isCodexConnected = true
+        api.isClaudeCodeConnected = true
+        api.test_completeContextBuilderProviderValidation(verifiedProviders: [.claudeCode])
+        let initial = AgentModelsSettingsProfile(contextBuilderAgentRaw: "claudeCode", contextBuilderModelsByAgent: ["claudeCode": "sonnet"])
+        fixture.store.setGlobalAgentModelsProfile(initial, contextBuilderWriteIntent: .userInitiated)
+        let editor = AgentModelsSettingsViewModel(apiSettingsVM: api, settingsStore: fixture.store)
+        XCTAssertNil(editor.transferableExplore, "Codex is not verified for Context Builder yet")
+        api.test_completeContextBuilderProviderValidation(verifiedProviders: [.claudeCode, .codexExec])
+        let role = try XCTUnwrap(editor.transferableExplore)
+        XCTAssertEqual(fixture.store.globalAgentModelsProfile(), initial)
+        editor.useExploreForBoth(role, scope: .global)
+        editor.setRoleDefaultSelection(.init(agent: .claudeCode, modelRaw: "sonnet"), for: .explore)
+        let profile = fixture.store.globalAgentModelsProfile()
+        XCTAssertEqual(profile.contextBuilderAgentRaw, "codexExec")
+        XCTAssertEqual(profile.contextBuilderModelsByAgent?["codexExec"], role.effective.modelRaw)
+        XCTAssertEqual(profile.mcpAgentRoleOverrides?["explore"], "claudeCode:sonnet")
+        await fixture.store.settleDeferredProfileSavesForTermination()
+    }
+
     private func makeFixture(globalDefaults: GlobalDefaults? = nil) throws -> (
         store: GlobalSettingsStore,
         apiSettings: APISettingsViewModel,

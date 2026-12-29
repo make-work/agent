@@ -566,16 +566,28 @@ struct AgentManageMCPToolService {
         let workspaceID = targetWindow.workspaceManager.activeWorkspace?.id
         let openCodeWorkspacePath = targetWindow.workspaceManager.activeWorkspace?.repoPaths.first
         let rolesOnly = try Self.parseBool(args["roles_only"], name: "roles_only", defaultValue: false)
+        var chooser: GlobalSettingsStore?
+        if rolesOnly, let workspaceID {
+            let metadata = await captureRequestMetadata()
+            if metadata.runPurpose == .agentModeRun, let source = await resolveSpawnSourceTabID(metadata),
+               let session = await targetWindow.agentModeViewModel.session(for: source, createIfNeeded: false),
+               await session.parentSessionID == nil, await session.mcpControlContext?.taskLabelKind != .explore,
+               targetWindow.workspaceManager.activeWorkspace?.id == workspaceID
+            {
+                chooser = targetWindow.apiSettingsViewModel.featureSettings
+            }
+        }
         return try await Self.listAgents(
             availability: availability, workspaceID: workspaceID, openCodeWorkspacePath: openCodeWorkspacePath,
-            rolesOnly: rolesOnly, restrictedDiscovery: restrictDiscoveryToRoleLabels(workspaceID),
+            rolesOnly: rolesOnly, restrictedDiscovery: restrictDiscoveryToRoleLabels(workspaceID), chooserSettings: chooser,
             openCodeOneShotObservationProvider: openCodeOneShotObservationProvider
         )
     }
 
     static func listAgents(
         availability: AgentModelCatalog.AvailabilityContext, workspaceID: UUID?, openCodeWorkspacePath: String?,
-        rolesOnly: Bool, restrictedDiscovery: Bool,
+        rolesOnly: Bool, restrictedDiscovery: Bool, chooserSettings: GlobalSettingsStore? = nil,
+        codexAllowance: (() -> String?)? = nil,
         openCodeOneShotObservationProvider: @escaping AgentMCPModelParameterSupport.OneShotObservationProvider = AgentMCPModelParameterSupport.liveOneShotObservationProvider
     ) async throws -> Value {
         let omitAgentCatalog = rolesOnly || restrictedDiscovery
@@ -584,11 +596,10 @@ struct AgentManageMCPToolService {
         // advertised current/default model and dedupe canonical models so one enumeration
         // performs at most one probe. Cursor is synchronous and cheap.
         var probedOpenCodeCanonicals = Set<String>()
-        let openCodeCurrentModelRaw: String? = await OpenCodeACPModelPollingService.shared
-            .latestSnapshot()?.models.currentModelRaw
+        let openCodeCurrentModelRaw = omitAgentCatalog ? nil : await OpenCodeACPModelPollingService.shared.latestSnapshot()?.models.currentModelRaw
+        let catalog = omitAgentCatalog ? [] : AgentModelCatalog.discoveryAgents(availability: availability)
         let openCodeEnrichmentTargetRaw = openCodeCurrentModelRaw
-            ?? AgentModelCatalog.discoveryAgents(availability: availability)
-            .first(where: { $0.agent.acpProviderID == .openCode })?.defaults.modelRaw
+            ?? catalog.first(where: { $0.agent.acpProviderID == .openCode })?.defaults.modelRaw
         /// Returns whether an OpenCode enumeration for `agent`/`modelRaw` should acquire
         /// metadata now: deduped per canonical model, and targeted at the advertised
         /// current/default model only so list_agents never starts N serialized controllers.
@@ -603,7 +614,7 @@ struct AgentManageMCPToolService {
             return true
         }
         var agents: [Value] = []
-        for entry in omitAgentCatalog ? [] : AgentModelCatalog.discoveryAgents(availability: availability) {
+        for entry in catalog {
             // Flatten all models — each start target becomes its own entry.
             //
             // Role-label mappings (explore/engineer/pair/design) are the sole
@@ -679,7 +690,8 @@ struct AgentManageMCPToolService {
         // visible even when restricted discovery hides the extra per-agent
         // catalog, because callers need to understand which concrete model each
         // role label resolves to.
-        let taskLabelEntries = MCPAgentRoleDefaultsService.resolutions(availability: availability, workspaceID: workspaceID).map { res -> Value in
+        let roles = MCPAgentRoleDefaultsService.resolutions(availability: availability, workspaceID: workspaceID, settingsStore: chooserSettings)
+        let taskLabelEntries = roles.map { res -> Value in
             let recommendedID = AgentModelSelectionID(
                 agentRaw: res.recommended.agent.rawValue,
                 modelRaw: res.recommended.modelRaw
@@ -702,6 +714,19 @@ struct AgentManageMCPToolService {
         ]
         if !omitAgentCatalog {
             result["agents"] = .array(agents)
+        }
+        // Only the existing in-app delegation role lookup gets preferences, never external catalog calls.
+        if rolesOnly, let chooserSettings, let workspaceID, !roles.isEmpty,
+           !ToolAvailability.disabledToolsSnapshot().contains(MCPWindowToolName.agentRun)
+        {
+            let profile = chooserSettings.effectiveAgentModelsProfile(workspaceID: workspaceID)
+            result["model_guidance"] = .string(profile.modelGuidance ?? AgentModelsSettingsProfile.starterGuidance)
+            let readAllowance = codexAllowance ?? { CodexManagedLogoutCoordinator.shared.allowanceStore.chooserAllowance() }
+            if roles.contains(where: { !$0.overrideUnavailable && $0.effective.agent == .codexExec && $0.switchedOffMessage == nil }),
+               let reading = readAllowance(), !reading.isEmpty
+            {
+                result["codex_allowance"] = .string(reading)
+            }
         }
         return .object(result)
     }

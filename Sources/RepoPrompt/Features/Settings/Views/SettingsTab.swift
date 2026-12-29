@@ -706,6 +706,9 @@ enum SettingsTab: String, CaseIterable {
             [
                 "model selection policy", "effort",
                 "agent models",
+                "default models",
+                "model guidance",
+                "model options",
                 "oracle model",
                 "planning model",
                 "chat model",

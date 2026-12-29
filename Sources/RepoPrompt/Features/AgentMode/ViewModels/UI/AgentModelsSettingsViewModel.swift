@@ -155,13 +155,13 @@ final class AgentModelsSettingsViewModel: ObservableObject {
 
     var workspaceAgentModelsTitle: String {
         if let workspaceDisplayName {
-            return "Agent Models for Workspace: \(workspaceDisplayName)"
+            return "Workspace: \(workspaceDisplayName)"
         }
-        return "Agent Models"
+        return "Default Models"
     }
 
     var noWorkspaceExplanation: String {
-        "No workspace is active, so Agent Models edits apply to global settings. Open a workspace to create workspace-specific overrides."
+        "Open a workspace to set its own defaults."
     }
 
     var availability: AgentModelCatalog.AvailabilityContext {
@@ -252,6 +252,43 @@ final class AgentModelsSettingsViewModel: ObservableObject {
                 overrides: profileSnapshot.mcpAgentRoleOverrides
             )
         )
+    }
+
+    func saveModelGuidance(_ text: String, scope: AgentModelsEditingScope, baseline: String?) -> Bool {
+        guard editingScope == scope, profileSnapshot.modelGuidance == baseline else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return updateSelectedProfile(reason: "agent_models.guidance") {
+            $0.modelGuidance = trimmed.isEmpty || trimmed == AgentModelsSettingsProfile.starterGuidance ? nil : trimmed
+        }
+    }
+
+    /// A one-time copy of a usable choice, never of a temporary fallback or of the role's tools.
+    var transferableExplore: MCPAgentRoleDefaultsService.RoleDefaultResolution? {
+        guard apiSettingsVM.isContextBuilderProviderValidationComplete,
+              let role = roleDefaultsResolutions.first(where: { $0.role == .explore }),
+              !role.overrideUnavailable, role.switchedOffMessage == nil else { return nil }
+        let choice = role.effective
+        let builder = apiSettingsVM.contextBuilderRestorationAvailabilityContext
+        guard AgentModelCatalog.AgentSelectionSurface.headless.eligibility(for: choice.agent, availability: availability).isEligible,
+              AgentModelCatalog.options(for: choice.agent, availability: builder, surface: .contextBuilder).contains(where: {
+                  !$0.isPlaceholderDefault && $0.rawValue == choice.modelRaw
+              }) else { return nil }
+        return role
+    }
+
+    func useExploreForBoth(_ role: MCPAgentRoleDefaultsService.RoleDefaultResolution, scope: AgentModelsEditingScope) {
+        guard editingScope == scope, transferableExplore == role else { return }
+        let id = role.selectionID
+        updateSelectedProfile(reason: "agent_models.copy_explore", contextBuilderWriteIntent: .userInitiated) { profile in
+            var overrides = profile.mcpAgentRoleOverrides ?? [:]
+            overrides[role.role.rawValue] = id.rawValue
+            profile.mcpAgentRoleOverrides = overrides
+            profile.contextBuilderAgentRaw = id.agentRaw
+            profile = profile.replacingContextBuilderModel(id.modelRaw, for: id.agentRaw)
+            profile = profile.replacingContextBuilderModelParameter(
+                role.modelParameters.filter { $0.kind == .thinking }, for: id.agentRaw, modelRaw: id.modelRaw
+            )
+        }
     }
 
     // MARK: - Oracle reconciliation draft
@@ -608,7 +645,8 @@ final class AgentModelsSettingsViewModel: ObservableObject {
                     reloadScopedState()
                 }
             ) { [weak self] selectedAgent, selectedOption in
-                self?.setContextBuilderSelection(agent: selectedAgent, modelRaw: selectedOption.rawValue)
+                guard let self, editingScope == expectedScope, selectedContextBuilderSelection == selection else { return }
+                setContextBuilderSelection(agent: selectedAgent, modelRaw: selectedOption.rawValue)
             }
         }
         AgentProviderSettingsMenuAction.appendStableMenuItem(
@@ -645,7 +683,8 @@ final class AgentModelsSettingsViewModel: ObservableObject {
                     }
                 }
             ) { [weak self] selectedAgent, selectedOption in
-                guard let self else { return }
+                guard let self, editingScope == expectedScope,
+                      roleDefaultsResolutions.first(where: { $0.role == resolution.role }) == resolution else { return }
                 let selection = AgentModelCatalog.NormalizedAgentSelection(
                     agent: selectedAgent,
                     modelRaw: selectedOption.rawValue
@@ -837,7 +876,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
                 contextBuilderWriteIntent: contextBuilderWriteIntent
             ) else { return false }
         case let .workspace(workspaceID):
-            settingsManager.setWorkspaceAgentModelsProfile(workspaceID: workspaceID, profile: profile)
+            guard settingsManager.globalSettingsStore.setWorkspaceAgentModelsProfileWithDeferredSave(workspaceID: workspaceID, profile: profile) else { return false }
         }
         reloadScopedState()
         return true
