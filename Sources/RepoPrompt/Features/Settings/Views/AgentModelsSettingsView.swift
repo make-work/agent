@@ -432,10 +432,10 @@ struct AgentModelsSettingsView: View {
 
     private var contextBuilderSection: some View {
         settingsCard {
-            sectionHeader(title: "Context Builder", subtitle: "Copy Explore’s choice once. Future edits, tools and budgets stay separate.")
+            sectionHeader(title: "Context Builder", subtitle: "Copy Explorer’s choice once. Future edits, tools and budgets stay separate.")
             if let explore = viewModel.transferableExplore {
                 let scope = viewModel.editingScope
-                Button("Set both to Explore’s \(explore.effectiveDisplayName)") {
+                Button("Set both to Explorer’s \(explore.effectiveDisplayName)") {
                     viewModel.useExploreForBoth(explore, scope: scope)
                 }.controlSize(.small)
             }
@@ -558,7 +558,7 @@ struct AgentModelsSettingsView: View {
                 .cornerRadius(6)
             } else {
                 let roles = viewModel.roleDefaultsResolutions
-                ForEach([AgentTaskLabelKind.explore, .engineer, .design, .pair], id: \.self) { role in
+                ForEach([AgentTaskLabelKind.pair, .engineer, .design, .explore], id: \.self) { role in
                     if let resolution = roles.first(where: { $0.role == role }) { roleDefaultRow(resolution) }
                 }
                 if viewModel.roleDefaultsHasOverrides {
@@ -605,7 +605,14 @@ struct AgentModelsSettingsView: View {
     }
 
     private func roleDefaultRow(_ resolution: MCPAgentRoleDefaultsService.RoleDefaultResolution) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let copy: (name: String, subtitle: String) = switch resolution.role {
+        case .pair: ("Default assistant", "Used for new helpers when no role or model is chosen.")
+        case .engineer: ("Developer", "Writes, fixes and tests code.")
+        case .design: ("Planner & Designer", "Plans architecture and designs how features work.")
+        case .explore: ("Explorer", "Reads and maps the codebase.")
+        }
+
+        return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 10) {
                 Image(systemName: iconForRole(resolution.role))
                     .font(.callout)
@@ -613,9 +620,9 @@ struct AgentModelsSettingsView: View {
                     .frame(width: 20)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(resolution.roleLabel.uppercased())
+                    Text(copy.name)
                         .font(.caption.bold())
-                    Text(resolution.roleDescription)
+                    Text(copy.subtitle)
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .lineLimit(2)
@@ -650,6 +657,8 @@ struct AgentModelsSettingsView: View {
                     .cornerRadius(4)
                 }
                 .fixedSize()
+                .accessibilityLabel("\(copy.name) model")
+                .accessibilityValue(resolution.effectiveDisplayName)
 
                 if let providerID = resolution.effective.agent.acpProviderID {
                     // Capture the write target at render time; the view model re-checks it against
@@ -688,6 +697,7 @@ struct AgentModelsSettingsView: View {
                     Button("Use default") {
                         viewModel.clearRolePin(resolution.role)
                     }
+                    .accessibilityLabel("Use default for \(copy.name)")
                     .font(.caption2)
                     .buttonStyle(.plain)
                     .foregroundColor(.accentColor)
