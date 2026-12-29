@@ -130,6 +130,14 @@ extension AgentSessionHandoffRuntime {
 
     static let switchBlockedCode = "provider_switch_blocked"
 
+    /// Offer only automatic switches that pass the same transition and permission gates.
+    /// The actual handoff still rechecks both, including after provider retirement.
+    func automaticSwitchDestinations(for session: AgentTabSession, among agents: [AgentProviderKind]) -> [AgentProviderKind] {
+        guard !agents.isEmpty, providerSwitchMutation == nil, let host = scope?.executableHost,
+              case .clear = providerSwitchTransitionAdmission(session) else { return [] }
+        return agents.filter { accessRefusal(session, to: $0, host: host) == nil }
+    }
+
     private func switchRefusal(
         _ session: AgentTabSession, to agent: AgentProviderKind, ownsClaim: Bool
     ) -> AgentSessionLinkModelOutcome? {

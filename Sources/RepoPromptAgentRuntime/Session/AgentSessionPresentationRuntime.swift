@@ -594,7 +594,7 @@ package final class AgentSessionPresentationRuntime {
 
     package struct Attachment: Equatable {
         fileprivate let sessionIdentity: ObjectIdentifier
-        fileprivate let generation: UUID
+        package let generation: UUID
     }
 
     private struct Entry {

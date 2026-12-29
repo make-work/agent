@@ -17,6 +17,7 @@ import JSONSchema
 import Logging
 import MCP
 import Ontology
+import os
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
 import RepoPromptInstrumentation
@@ -557,7 +558,11 @@ final class MCPServerViewModel: ObservableObject {
     /// True only when MCP window tools were explicitly disabled for this window (user toggle or
     /// restored from a previously focused window with tools off). Minimized/never-focused windows
     /// and transient registration delays stay false so direct sends are not falsely refused.
-    private(set) var windowToolsExplicitlyDisabled = false
+    private nonisolated let explicitToolsDisable = OSAllocatedUnfairLock(initialState: false)
+    private(set) nonisolated var windowToolsExplicitlyDisabled: Bool {
+        get { explicitToolsDisable.withLock { $0 } }
+        set { explicitToolsDisable.withLock { $0 = newValue } }
+    }
 
     var windowToolsAreRequested: Bool {
         windowToolsRequested

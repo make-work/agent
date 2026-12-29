@@ -6323,6 +6323,88 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         return Fixture(scope: scope, session: session, runtime: runtime, endpoint: endpoint)
     }
 
+    func testMapPresenceSamplesOnlySharedGlobalLeaseAndHonorsUnpublishedOptOut() async throws {
+        let f = try fixture()
+        let suite = "MapPresence-\(UUID().uuidString)"
+        let (index, presence) = try await displayOperatorPresence(f.session, f.endpoint, f.runtime, in: self, suite: suite)
+        let endpoint = f.endpoint
+        XCTAssertEqual(index.mapPresence(), .away)
+        XCTAssertEqual(index.mapPresence(endpoint: endpoint), .away)
+        try await MainActor.run {
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defaults.set([endpoint.sessionID.uuidString: "off"], forKey: OperatorPresencePreferences.sessionModesKey)
+            XCTAssertNil(index.mapPresence())
+            XCTAssertNil(index.mapPresence(endpoint: endpoint))
+            defaults.set([endpoint.sessionID.uuidString: "on"], forKey: OperatorPresencePreferences.sessionModesKey)
+            presence.setHere(true)
+            XCTAssertEqual(index.mapPresence(endpoint: endpoint), .here)
+            XCTAssertNil(index.mapPresence(), "The only writer now has a private lease")
+            XCTAssertNil(index.records[endpoint.sessionID]?.pending)
+        }
+    }
+
+    func testMapArmingRejectsReplacedPresentationOrDisabledFeature() async throws {
+        let f = try fixture()
+        f.session.selectedAgent = .codexExec
+        let presentation = f.scope.presentation
+        let sink = AgentSessionPresentationRuntime.Sink(
+            activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in }
+        )
+        let original = presentation.attach(f.session, sink: sink)
+        let request = UUID()
+        f.session.codexComputerUseArmingRequestID = request
+        func permitted(_ enabled: Bool) -> Bool {
+            AgentsMapDirectSendRouting.armingOriginIsCurrent(
+                f.session, presentation: presentation, expected: original, requestID: request, enabled: enabled
+            )
+        }
+        XCTAssertTrue(permitted(true))
+        XCTAssertFalse(permitted(false))
+        presentation.detach(original)
+        let replacement = presentation.attach(f.session, sink: sink)
+        defer { presentation.detach(replacement) }
+        XCTAssertFalse(permitted(true))
+    }
+
+    func testMapAdvertisedChoicesAndEffectiveEffortUseTheMemoryCatalog() async throws {
+        let f = try fixture()
+        let catalog = AgentModelCatalogRuntime(registerBackendChanges: { _ in })
+        let available = AgentModelCatalog.AvailabilityContext()
+        XCTAssertTrue(catalog.advertisedSelections(for: .codexExec, availability: available).isEmpty)
+        let raw = (0 ..< 10).map { "test-\($0)" } + ["example-low", "example-high"]
+        let entries = raw.map {
+            AgentModelOption(rawValue: $0, displayName: $0, description: nil, isPlaceholderDefault: false, isProviderDefault: false)
+        }
+        catalog.record(entries, for: .codexExec, generation: catalog.productionGeneration(for: .codexExec))
+        let choices = catalog.advertisedSelections(for: .codexExec, availability: available)
+        XCTAssertEqual(choices.map(\.id.rawValue), raw.sorted().map { "codexExec:\($0)" })
+        XCTAssertTrue(catalog.advertisedSelections(for: .codexExec, availability: .none).isEmpty)
+        f.session.selectedAgent = .codexExec
+        f.session.selectedModelRaw = "example-low"
+        f.session.selectedReasoningEffortRaw = "high"
+        XCTAssertEqual(AgentsMapDirectSendRouting.currentModelID(f.session, choices: choices), "codexExec:example-high")
+        catalog.invalidate(.codexExec)
+        XCTAssertTrue(catalog.advertisedSelections(for: .codexExec, availability: available).isEmpty)
+    }
+
+    func testMapComputerUseOffRefusesBusyWriterAndConcurrentArming() async throws {
+        let session = try fixture().session
+        session.selectedAgent = .codexExec
+        session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
+        XCTAssertTrue(AgentsMapDirectSendRouting.canDisarm(session))
+        let before = session.controlGeneration
+        session.runState = .running
+        XCTAssertFalse(AgentsMapDirectSendRouting.canDisarm(session))
+        session.runState = .idle
+        XCTAssertNotEqual(session.controlGeneration, before)
+        session.codexComputerUseArmingRequestID = UUID()
+        XCTAssertFalse(AgentsMapDirectSendRouting.canDisarm(session))
+        XCTAssertTrue(session.isCodexComputerUseArmed)
+        session.codexComputerUseArmingRequestID = nil
+        session.pendingCodexComputerUseActivation = nil
+        XCTAssertFalse(AgentsMapDirectSendRouting.canDisarm(session))
+    }
+
     func testOperatorPresenceIsSampledAtHandoffOnlyForAParticipatingWriter() async throws {
         let f = try fixture()
         let (_, presence) = try await displayOperatorPresence(f.session, f.endpoint, f.runtime, in: self)

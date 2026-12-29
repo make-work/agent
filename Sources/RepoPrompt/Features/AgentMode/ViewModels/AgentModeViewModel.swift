@@ -110,12 +110,17 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    private(set) var sessionActivationGeneration: Int = 0
+    private nonisolated let activationGeneration = OSAllocatedUnfairLock(initialState: 0)
+    nonisolated var sessionActivationGeneration: Int {
+        activationGeneration.withLock { $0 }
+    }
     var workspaceSwitchInFlight = false
 
     func advanceSessionActivationGeneration() -> Int {
-        sessionActivationGeneration &+= 1
-        return sessionActivationGeneration
+        activationGeneration.withLock {
+            $0 &+= 1
+            return $0
+        }
     }
 
     /// Working-thread rows for the active tab. This is the bounded equilibrium view.

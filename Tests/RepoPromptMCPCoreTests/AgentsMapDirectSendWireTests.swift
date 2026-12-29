@@ -7,6 +7,182 @@ import XCTest
 final class AgentsMapDirectSendWireTests: XCTestCase {
     private let id = "01234567-89ab-cdef-0123-456789abcdef"
 
+    func testMapControlV1LiteralFixtures() async throws {
+        typealias Wire = AgentsMapDirectSend
+        let target = #"{"window_id":3,"workspace_id":"00000000-0000-0000-0000-000000000001","tab_id":"00000000-0000-0000-0000-000000000002","session_id":"00000000-0000-0000-0000-000000000003","app_epoch":"00000000-0000-0000-0000-000000000004","persistent_binding_generation":"00000000-0000-0000-0000-000000000005","binding_transition_generation":"12"}"#
+        let mutation = #""request_id":"00000000-0000-0000-0000-000000000006","expected_revision":"r:1""#
+        let accepted = #"{"version":1,"status":"accepted","request_id":"00000000-0000-0000-0000-000000000006","accepted":true,"dispatched":false,"persisted":false,"target":\#(target),"transcript_item_id":null,"reason":null}"#
+        let fixtures = [
+            (#"{"version":1,"op":"presence","bearer_token":"fake"}"#, #"{"version":1,"status":"presence"}"#),
+            (#"{"version":1,"op":"presence","bearer_token":"fake"}"#, #"{"version":1,"status":"presence","presence":"away"}"#),
+            (
+                #"{"version":1,"op":"controls","target":\#(target),"bearer_token":"fake"}"#,
+                #"{"version":1,"status":"controls","target":\#(target),"controls":{"revision":"r:1","model_id":"codexExec:example-low","model_ids":["codexExec:example-high"],"can_set_model":true,"computer_use_enabled":false,"can_set_computer_use":true,"presence":"here"},"reason":null}"#
+            ),
+            (#"{"version":1,"op":"set_model","target":\#(target),\#(mutation),"model_id":"codexExec:example-high","bearer_token":"fake"}"#, accepted),
+            (#"{"version":1,"op":"set_computer_use","target":\#(target),\#(mutation),"enabled":true,"bearer_token":"fake"}"#, accepted),
+            (#"{"version":1,"op":"receipt","app_epoch":"00000000-0000-0000-0000-000000000004","request_id":"00000000-0000-0000-0000-000000000006","bearer_token":"fake"}"#, accepted)
+        ]
+        for (request, response) in fixtures {
+            let input = Data(request.utf8)
+            let output = Data(response.utf8)
+            let expected = try JSONDecoder().decode(Wire.Response.self, from: output)
+            let reply = await AgentsMapDirectSendCLI.exchange(input, externalClient: false) { outbound in
+                guard case let .agentsMap(document) = outbound else { throw AgentsMapDirectSendCLI.CallFailure.notSent }
+                XCTAssertEqual(
+                    try JSONSerialization.jsonObject(with: JSONEncoder().encode(document)) as? NSDictionary,
+                    try JSONSerialization.jsonObject(with: input) as? NSDictionary
+                )
+                return expected
+            }
+            XCTAssertEqual(
+                try JSONSerialization.jsonObject(with: JSONEncoder().encode(reply)) as? NSDictionary,
+                try JSONSerialization.jsonObject(with: output) as? NSDictionary
+            )
+        }
+    }
+
+    func testConnectedControlsV1ExactShapesAndCLIReplyBinding() async throws {
+        typealias Wire = AgentsMapDirectSend
+        let requestID = UUID()
+        let target = try Wire.Target(
+            windowID: 1, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(), appEpoch: UUID(),
+            persistentBindingGeneration: UUID(), bindingTransitionGeneration: .max
+        )
+        let model = "codexExec:example-high"
+        let controls = try Wire.Controls(
+            revision: "rev:01", modelID: model, modelIDs: [model], canSetModel: true,
+            computerUseEnabled: false, canSetComputerUse: true, presence: nil
+        )
+        let snapshot = Wire.Response.controls(status: .controls, target: target, controls: controls, reason: nil)
+        let encoded = try JSONEncoder().encode(snapshot)
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(fields["status"] as? String, "controls")
+        let values = try XCTUnwrap(fields["controls"] as? [String: Any])
+        XCTAssertEqual(values as NSDictionary, [
+            "revision": "rev:01", "model_id": model, "model_ids": [model], "can_set_model": true,
+            "computer_use_enabled": false, "can_set_computer_use": true
+        ] as NSDictionary)
+        for extra: [String: Any] in [["presence": NSNull()], ["presence": "hidden"], ["grant": true], ["model_ids": ["pair"]]] {
+            var bad = fields
+            bad["controls"] = values.merging(extra) { _, new in new }
+            XCTAssertThrowsError(try JSONDecoder().decode(Wire.Response.self, from: JSONSerialization.data(withJSONObject: bad)))
+        }
+        let accepted = Wire.Response.receipt(
+            id: requestID, status: .accepted, accepted: true, persisted: false, dispatched: false,
+            transcriptItemID: nil, target: target, reason: nil
+        )
+        let other = try Wire.Target(
+            windowID: 2, workspaceID: target.workspaceID, tabID: target.tabID, sessionID: target.sessionID,
+            appEpoch: target.appEpoch, persistentBindingGeneration: target.persistentBindingGeneration, bindingTransitionGeneration: .max
+        )
+        let base: [String: Any] = try [
+            "version": 1, "bearer_token": "test", "target": JSONSerialization.jsonObject(with: JSONEncoder().encode(target))
+        ]
+        let mutation = base.merging(["request_id": requestID.uuidString, "expected_revision": "rev:01"]) { _, new in new }
+        let cases: [(String, [String: Any], Wire.ControlChange?)] = [
+            ("controls", base, nil),
+            ("set_model", mutation.merging(["model_id": model]) { _, new in new }, .model(model)),
+            ("set_computer_use", mutation.merging(["enabled": true]) { _, new in new }, .computerUse(true)),
+            ("set_computer_use", mutation.merging(["enabled": false]) { _, new in new }, .computerUse(false))
+        ]
+        for (op, input, change) in cases {
+            var object = input
+            object["op"] = op
+            let bytes = try JSONSerialization.data(withJSONObject: object)
+            let request = change.map { Wire.Request.setControl(id: requestID, target: target, expectedRevision: "rev:01", change: $0) } ?? .controls(target)
+            let document = try Wire.Document.decodeDocument(bytes)
+            XCTAssertEqual(document, .request(request, bearerToken: "test"))
+            XCTAssertEqual(document.replySeconds, change == nil || change == .computerUse(false) ? 35 : 150)
+            XCTAssertEqual(try Wire.Document.decodeDocument(JSONEncoder().encode(document)), document)
+            XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(bytes))
+            let reply = change == nil ? snapshot : accepted
+            let result = await AgentsMapDirectSendCLI.exchange(bytes, externalClient: false) { outbound in
+                guard case let .agentsMap(actual) = outbound, actual == document else { throw AgentsMapDirectSendCLI.CallFailure.notSent }
+                return try JSONDecoder().decode(Wire.Response.self, from: JSONEncoder().encode(reply))
+            }
+            XCTAssertEqual(result, reply)
+            let mismatched = await AgentsMapDirectSendCLI.exchange(bytes, externalClient: false) { _ in
+                if change == nil {
+                    return .controls(status: .controls, target: other, controls: controls, reason: nil)
+                }
+                return .receipt(
+                    id: requestID, status: .accepted, accepted: true, persisted: false, dispatched: false,
+                    transcriptItemID: nil, target: other, reason: nil
+                )
+            }
+            if change == nil {
+                XCTAssertEqual(mismatched, .controls(status: .error, target: nil, controls: nil, reason: .init(.outcomeUnknown)))
+            } else {
+                guard case let .receipt(_, .error, false, false, false, nil, nil, reason) = mismatched else { return XCTFail() }
+                XCTAssertEqual(reason, .init(.outcomeUnknown, acceptanceUnknown: true))
+            }
+            var invalid: [[String: Any]] = [["target": ["session_id": id]], ["grant": true], ["bearer_token": NSNull()]]
+            if op == "controls" {
+                invalid.append(["request_id": id])
+            }
+            if op == "set_model" {
+                invalid += [["model_id": "pair"], ["enabled": true], ["expected_revision": " "]]
+            }
+            if op == "set_computer_use" {
+                invalid += [["enabled": 1], ["enabled": "true"], ["request_id": "invalid"]]
+            }
+            for extra in invalid {
+                let bad = object.merging(extra) { _, new in new }
+                XCTAssertThrowsError(try Wire.Document.decodeDocument(JSONSerialization.data(withJSONObject: bad)))
+            }
+            object["bearer_token"] = nil
+            XCTAssertThrowsError(try Wire.Document.decodeDocument(JSONSerialization.data(withJSONObject: object)))
+        }
+    }
+
+    func testOnlyConnectedMapReceiptCanReturnControlAcceptance() async throws {
+        typealias Wire = AgentsMapDirectSend
+        let target = try Wire.Target(
+            windowID: 1, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(), appEpoch: UUID(),
+            persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+        )
+        let requestID = UUID()
+        let accepted = Wire.Response.receipt(
+            id: requestID, status: .accepted, accepted: true, persisted: false, dispatched: false,
+            transcriptItemID: nil, target: target, reason: nil
+        )
+        let request = Wire.Request.receipt(id: requestID, appEpoch: target.appEpoch)
+        for (external, token) in [(true, nil), (false, nil), (false, "test")] as [(Bool, String?)] {
+            let bytes = try JSONEncoder().encode(Wire.Document.request(request, bearerToken: token))
+            let reply = await AgentsMapDirectSendCLI.exchange(bytes, externalClient: external) { _ in accepted }
+            if token != nil {
+                XCTAssertEqual(reply, accepted)
+            } else {
+                guard case let .receipt(_, .error, false, false, false, nil, nil, reason) = reply else { return XCTFail() }
+                XCTAssertEqual(reason, .init(.outcomeUnknown, acceptanceUnknown: true))
+            }
+        }
+    }
+
+    func testPresenceIsConnectedReadOnlyAndOmitsUnsharedValue() async throws {
+        typealias Wire = AgentsMapDirectSend
+        let input = Data(#"{"version":1,"op":"presence","bearer_token":"test"}"#.utf8)
+        XCTAssertEqual(try Wire.Document.decodeDocument(input), .request(.presence, bearerToken: "test"))
+        XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(input))
+        for value in [nil, .here, .away] as [Wire.Presence?] {
+            let reply = await AgentsMapDirectSendCLI.exchange(input, externalClient: false) { _ in .presence(value) }
+            let bytes = try JSONEncoder().encode(reply)
+            var expected: [String: Any] = ["version": 1, "status": "presence"]
+            expected["presence"] = value?.rawValue
+            XCTAssertEqual(try JSONSerialization.jsonObject(with: bytes) as? NSDictionary, expected as NSDictionary)
+            XCTAssertEqual(try JSONDecoder().decode(Wire.Response.self, from: bytes), .presence(value))
+        }
+        for raw in [
+            #"{"version":1,"op":"presence"}"#,
+            #"{"version":1,"op":"presence","bearer_token":"test","target":{}}"#,
+            #"{"version":1,"op":"set_presence","bearer_token":"test","presence":"away"}"#
+        ] {
+            XCTAssertThrowsError(try Wire.Document.decodeDocument(Data(raw.utf8)))
+        }
+        XCTAssertThrowsError(try JSONDecoder().decode(Wire.Response.self, from: Data(#"{"version":1,"status":"presence","presence":null}"#.utf8)))
+    }
+
     func testConnectEnvelopeDeadlinesAndFailures() async throws {
         typealias Wire = AgentsMapDirectSend
         let uuid = UUID()

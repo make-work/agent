@@ -153,7 +153,16 @@ extension ServerNetworkManager {
         guard let service = await admittedDirectSendService(connectionID: connectionID, clientName: AgentsMapDirectSend.clientName),
               let socket = connections[connectionID] as? BootstrapSocketConnectionManager
         else { return AgentsMapDirectSendService.refusal(document, status: .error, code: .unauthorized, unknown: document.refusalAcceptanceUnknown) }
-        guard case .connect = document else { return await service.handle(document) }
+        guard case .connect = document else {
+            let peer = AgentsMapDirectSendService.ControlPeer(isCurrent: { [weak self, weak socket] in
+                guard let socket, await socket.canConfirm() else { return false }
+                return await self?.agentsMapConnectionIsAdmitted(connectionID, clientName: AgentsMapDirectSend.clientName) == true
+            }, whileConnected: { [weak socket] prompt in
+                guard let socket else { return .refused(.connectionDenied) }
+                return await socket.confirmWhileConnected(busy: .refused(.confirmationOpen), prompt) ?? .refused(.connectionDenied)
+            })
+            return await service.handle(document, controlPeer: peer)
+        }
         let busy = AgentsMapDirectSendService.refusal(document, status: .busy, code: .confirmationOpen)
         return await socket.confirmWhileConnected(busy: busy) {
             await service.handle(document) { replacing in
