@@ -1,8 +1,11 @@
 import Foundation
+import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
+import RepoPromptClaudeProvider
+import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import XCTest
@@ -17,8 +20,76 @@ final class ProviderTurnGateTests: XCTestCase {
     }
 
     override func tearDown() async throws {
-        GlobalSettingsStore.shared.setFeatures([.compatibleBackends: true, .cursor: true, .devin: true])
+        GlobalSettingsStore.shared.setFeatures([.glmZAI: true, .cursor: true, .devin: true])
         try await super.tearDown()
+    }
+
+    func testDetectionAndCachedAvailabilityOnlyExposeEnabledSibling() {
+        let features = OptionalFeatureSnapshot(stored: [
+            .codex: false, .claudeCode: false, .antigravity: false, .devin: false,
+            .cursor: false, .openCode: false, .grokBuild: false,
+            .glmZAI: false, .kimiCode: true, .customClaudeCompatible: false
+        ])
+        var probes: [ClaudeCodeCompatibleBackendID] = []
+        let detected = AgentModelCatalog.AvailabilityContext.detect(
+            features: features,
+            isAntigravityInstalled: { XCTFail("Disabled runtime probe"); return true },
+            isAntigravityCLIInstalled: { XCTFail("Disabled CLI probe"); return true },
+            isDevinInstalled: { XCTFail("Disabled Devin probe"); return true },
+            isBackendAvailable: { probes.append($0); return true }
+        )
+        let cached = AgentModelCatalog.AvailabilityContext(
+            cursorAvailable: true, grokBuildAvailable: true, antigravityAvailable: true,
+            antigravityCLIAvailable: true, devinAvailable: true, zaiConfigured: true,
+            kimiConfigured: true, customClaudeCompatibleConfigured: true
+        )
+        XCTAssertEqual(probes, [.kimi])
+        XCTAssertEqual(detected, .none.assumingAvailable(.kimiCode))
+        XCTAssertEqual(cached.masked(by: features), detected)
+    }
+
+    func testManagedAuthenticationCannotResumeDisabledCodexPolling() async {
+        actor Client: CodexModelListingClient {
+            var calls = 0
+            func listModels(limit _: Int) async throws -> [CodexAppServerClient.RemoteModel] {
+                calls += 1
+                return []
+            }
+            func stop() async {}
+        }
+        let client = Client()
+        let service = CodexModelPollingService(client: client)
+        await service.suspend()
+        await service.suspendForManagedSignOut()
+        await service.resumeAfterManagedAuthentication()
+        let blocked = await service.refreshNow()
+        XCTAssertEqual(blocked, .skipped)
+        await service.resume()
+        let allowed = await service.refreshNow()
+        XCTAssertEqual(allowed, .noModelsAdvertised)
+        let calls = await client.calls
+        XCTAssertEqual(calls, 1)
+        await service.shutdown()
+    }
+
+    func testDisabledAntigravityDoesNotWarmOrDiscover() async throws {
+        struct Client: AntigravityACPModelDiscoveryClient {
+            func discoverModels(workspacePath _: String?) async throws -> ACPDiscoveredSessionModels? {
+                XCTFail("Disabled discovery")
+                return nil
+            }
+        }
+        let registry = AgentACPModelRegistry(dependencies: .init(
+            loadAll: { XCTFail("Disabled warm"); return [:] }, load: { _ in XCTFail("Disabled load"); return nil },
+            save: { _, _ in XCTFail("Disabled save") }, remove: { _ in }, invalidate: { _ in }
+        ))
+        let service = AntigravityACPModelPollingService(client: Client(), registry: registry, logFailure: { _ in }, isEnabled: { false })
+        let stream = await service.subscribe(workspacePath: nil)
+        for await _ in stream { XCTFail("Disabled subscription") }
+        let result = try await service.discoverOnce(workspacePath: nil)
+        XCTAssertNil(result)
+        guard case .cancelled = await service.refreshNow(workspacePath: nil) else { return XCTFail("Disabled refresh") }
+        await service.shutdown()
     }
 
     func testProcessStopsOnceTheFinishedTurnIsTornDown() async throws {
@@ -39,7 +110,7 @@ final class ProviderTurnGateTests: XCTestCase {
         let teardown = TestReleaseFence(name: "slow teardown")
         defer { teardown.release() }
         try await finishTurn(f, teardown: teardown)
-        GlobalSettingsStore.shared.setFeatures([.compatibleBackends: false])
+        GlobalSettingsStore.shared.setFeatures([.glmZAI: false])
         let retirement = Task { @AgentSessionActor in
             await service.retireIdleProvider(of: f.session, in: f.vm.test_runtimeScope)
         }
@@ -73,7 +144,7 @@ final class ProviderTurnGateTests: XCTestCase {
         let teardown = TestReleaseFence(name: "slow teardown")
         defer { teardown.release() }
         try await finishTurn(f, teardown: teardown)
-        GlobalSettingsStore.shared.setFeatures([.compatibleBackends: false])
+        GlobalSettingsStore.shared.setFeatures([.glmZAI: false])
         let service = await f.vm.w25_ensureRunService()
         let started = expectation(description: "Retirement started")
         let retirement = Task { @AgentSessionActor in
@@ -83,7 +154,7 @@ final class ProviderTurnGateTests: XCTestCase {
         await fulfillment(of: [started], timeout: 5)
         await teardown.waitUntilEntered()
 
-        GlobalSettingsStore.shared.setFeatures([.compatibleBackends: true])
+        GlobalSettingsStore.shared.setFeatures([.glmZAI: true])
         teardown.release()
         let stopped = await retirement.value
         XCTAssertFalse(stopped)

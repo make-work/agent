@@ -900,6 +900,7 @@ import SwiftUI
                         requiresPro: false,
                         onTest: { viewModel.testCodex() }
                     )
+                    .disabled(!viewModel.isEnabled(.codex))
 
                     CompactProviderRow(
                         name: "Claude Code",
@@ -913,6 +914,7 @@ import SwiftUI
                         requiresPro: false,
                         onTest: { viewModel.testClaudeCode() }
                     )
+                    .disabled(!viewModel.isEnabled(.claudeCode))
 
                     if viewModel.installedProviders.contains(.openCode) || viewModel.openCodeConnected {
                         CompactProviderRow(
@@ -986,14 +988,14 @@ import SwiftUI
                         requiresPro: false,
                         onTest: { viewModel.testAntigravity() }
                     )
+                    .disabled(!viewModel.isEnabled(.antigravity))
                 }
                 if viewModel.hasDisabledCLIs {
-                    Button("Find Other Installed CLIs") {
-                        Task { await viewModel.findInstalledProviders(includeDisabled: true) }
-                    }
+                    Text("Turn on other CLIs in Settings → Providers → Agent CLIs.")
+                        .foregroundStyle(.secondary)
                 }
             }
-            .task { await viewModel.findInstalledProviders() }
+            .task(id: viewModel.enabledCandidates) { await viewModel.findInstalledProviders() }
         }
     }
 

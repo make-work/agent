@@ -47,7 +47,12 @@ final class OptionalFeatureUpgradeTests: XCTestCase {
             upgraded.setFeatures([
                 .mobileRemote: isOn, .contextBuilder: isOn, .spotlight: isOn, .operatorPresence: isOn, .history: isOn,
                 .agentsMapLiveState: isOn, .branchSwitcher: isOn, .openCode: isOn, .cursor: isOn, .devin: isOn, .grokBuild: isOn,
-                .compatibleBackends: isOn, .openRouter: isOn, .customEndpoint: isOn, .azure: isOn, .otherHTTP: isOn
+                .codex: isOn,
+                .claudeCode: isOn,
+                .antigravity: isOn,
+                .glmZAI: isOn,
+                .kimiCode: isOn,
+                .customClaudeCompatible: isOn, .openRouter: isOn, .customEndpoint: isOn, .azure: isOn, .otherHTTP: isOn
             ])
             XCTAssertEqual(try savedSettings(), expected)
         }

@@ -28,7 +28,7 @@ extension APISettingsViewModel {
 
     func shouldReadStoredKey(for provider: AIProviderType) -> Bool {
         // The Z.AI key also serves the GLM backend.
-        isOn(provider.optionalFeature) || (provider == .zAI && isOn(.compatibleBackends))
+        isOn(provider.optionalFeature) || (provider == .zAI && isOn(.glmZAI))
     }
 
     func applyStoredCredentials(_ credentials: [AIProviderType: StoredCredential], setupPending: Bool) {
@@ -226,8 +226,14 @@ extension APISettingsViewModel {
     /// - Parameter provider: Skipped while loading stored keys, because the user is replacing its key.
     func turnOn(_ feature: OptionalFeature?, connecting provider: AIProviderType? = nil) {
         guard let feature else { return }
-        featureSettings.setFeatures([feature: true])
+        guard saveProviderSwitch(feature, enabled: true) else { return }
         applyProviderSwitches(connecting: provider)
+    }
+
+    func saveProviderSwitch(_ feature: OptionalFeature, enabled: Bool) -> Bool {
+        let saved = featureSettings.setFeatures([feature: enabled])
+        connectorSaveError = saved ? nil : "Couldn’t save the change to \(feature.name). Try again."
+        return saved
     }
 
     /// Brings this view model in line with the switches. Does nothing if it already is.
@@ -267,8 +273,15 @@ extension APISettingsViewModel {
         case .devin:
             _ = await refreshCLIAvailability()
             refreshDevinModels()
-        case .compatibleBackends:
-            if !hasStoredZAIKey {
+        case .codex:
+            if isCodexConnected { startCodexModelsSubscriptionIfNeeded() }
+        case .claudeCode:
+            refreshSettingsCLIStatus()
+        case .antigravity:
+            _ = await refreshCLIAvailability()
+            startAntigravityModelsSubscriptionIfNeeded()
+        case .glmZAI, .kimiCode, .customClaudeCompatible:
+            if feature == .glmZAI, !hasStoredZAIKey {
                 await loadStoredKey(for: .zAI, feature: feature)
             }
             await loadCompatibleBackendState()
@@ -306,8 +319,21 @@ extension APISettingsViewModel {
             setIsDiscoveringDevinModels(false)
             setDevinModelDiscoveryMessage(nil)
             Task { await DevinModelDiscoveryService.shared.cancelDiscovery() }
-        case .compatibleBackends:
-            compatibleBackendSecretPresence = [:]
+        case .codex:
+            cancelSettingsLogin()
+            stopCodexModelsSubscription()
+            setAvailableCodexModels([])
+            setContextBuilderProviderVerified(.codexExec, verified: false)
+        case .claudeCode:
+            setContextBuilderProviderVerified(.claudeCode, verified: false)
+        case .antigravity:
+            antigravityModelsTask?.cancel()
+            antigravityModelsTask = nil
+        case .glmZAI, .kimiCode, .customClaudeCompatible:
+            for id in ClaudeCodeCompatibleBackendID.allCases where id.connectorFeature == feature {
+                compatibleBackendSecretPresence[id] = nil
+                invalidateCompatibleBackendTestResult(for: id)
+            }
         case .openRouter:
             openRouterModelsTask?.cancel()
             openRouterModelsTask = nil
@@ -339,7 +365,7 @@ extension APISettingsViewModel {
             setStoredKey("", for: provider)
         }
         // Forget the shared Z.AI key only when neither side uses it. GLM's saved state stays.
-        if !isOn(.otherHTTP), !isOn(.compatibleBackends) {
+        if !isOn(.otherHTTP), !isOn(.glmZAI) {
             hasStoredZAIKey = false
         }
     }

@@ -105,6 +105,13 @@ package struct GlobalSettingsDocument: Codable {
     package var schemaVersion: Int
     package var schemaLineage: String?
     package var updatedAt: Date
+
+    mutating func recordSave(at date: Date) {
+        updatedAt = date
+        if scalarPreferences?.compatibleSplitSavedAt != nil {
+            scalarPreferences?.compatibleSplitSavedAt = date
+        }
+    }
     package var copySettingsByWorkspaceID: [String: CopyGlobalSettings]
     package var chatSettingsByWorkspaceID: [String: ChatGlobalSettings]
     package var agentModelsSettingsByWorkspaceID: [String: WorkspaceAgentModelsSettings]?
@@ -754,6 +761,8 @@ package struct GlobalScalarPreferences: Codable, Equatable {
     /// On/off choices keyed by `OptionalFeature` raw value. Plain names keep choices written by other
     /// builds across a save. Schema-neutral like `notifications`.
     package var features: [String: Bool]?
+    /// A mixed selection mirrors Off for older readers. Older writers only advance updatedAt.
+    var compatibleSplitSavedAt: Date?
 
     package init(
         ui: UISettings? = nil,

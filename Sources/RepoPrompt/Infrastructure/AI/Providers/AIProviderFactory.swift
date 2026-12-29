@@ -107,7 +107,22 @@ class AIProviderFactory {
         azureConfiguration: AzureOpenAIConfiguration? = nil,
         model: String? = nil
     ) async throws -> AIProvider {
-        try GlobalSettingsStore.sharedOptionalFeatures().require(providerType.optionalFeature)
+        if providerType == .claudeCode, let model {
+            let prefix = ClaudeCodeAIModelCatalog.rawPrefix
+            let target: AIModel = model.hasPrefix(prefix) ? .claudeCodeModel(specifier: String(model.dropFirst(prefix.count))) : .claudeCode
+            try GlobalSettingsStore.sharedOptionalFeatures().require(target.connectorFeature)
+            if let backend = ClaudeCodeAIModelCatalog.compatibleBackendID(for: target) {
+                guard ClaudeCodeAIModelCatalog.compatibleBackendDescriptor(for: target)?.backendID == backend else {
+                    throw AIProviderError.invalidModel
+                }
+                guard AgentModelCatalog.backendIsAvailable(backend) else { throw AIProviderError.providerNotConfigured }
+            } else if case let .claudeCodeModel(specifier) = target,
+                      specifier.hasPrefix(ClaudeCodeAIModelCatalog.compatibleBackendSpecifierPrefix) {
+                throw AIProviderError.invalidModel
+            }
+        } else {
+            try GlobalSettingsStore.sharedOptionalFeatures().require(providerType.optionalFeature)
+        }
         switch providerType {
         case .anthropic:
             return AnthropicProvider(apiKey: key, host: AnthropicAppHost())

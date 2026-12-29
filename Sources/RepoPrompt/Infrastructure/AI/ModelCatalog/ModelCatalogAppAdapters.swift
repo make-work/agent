@@ -7,7 +7,7 @@ import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
 /// Keeps an app-lifetime poller in step with its provider's switch.
-/// Each pass reads the current answer, so switching quickly back and forth settles on the last one.
+/// Preserve Off edges even when On follows before the poller has drained its previous refresh.
 @MainActor
 func followProviderSwitch(
     _ feature: OptionalFeature,
@@ -15,12 +15,15 @@ func followProviderSwitch(
     suspend: () async -> Void,
     resume: () async -> Void
 ) async {
-    let (changes, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-    let subscription = settings.optionalFeatureChanges.sink { _ in continuation.yield() }
+    let (changes, continuation) = AsyncStream<Bool>.makeStream()
+    let subscription = settings.optionalFeatureChanges
+        .map { $0.isOn(feature) }
+        .prepend(settings.optionalFeatures().isOn(feature))
+        .removeDuplicates()
+        .sink { continuation.yield($0) }
     defer { subscription.cancel() }
-    continuation.yield()
-    for await _ in changes {
-        if settings.optionalFeatures().isOn(feature) {
+    for await enabled in changes {
+        if enabled && settings.optionalFeatures().isOn(feature) {
             await resume()
         } else {
             await suspend()

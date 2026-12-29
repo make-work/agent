@@ -10,6 +10,14 @@ struct ProviderAction {
     }
 }
 
+struct CLIProviderControls {
+    let enabled: Binding<Bool>
+    var saved = false
+    var focus: (binding: FocusState<CLIProviderCard?>.Binding, card: CLIProviderCard)?
+    var error: String?
+    var revokeEndpoint: (() -> Void)?
+}
+
 struct ProviderRow<Detail: View>: View {
     let title: String
     let status: String
@@ -17,27 +25,61 @@ struct ProviderRow<Detail: View>: View {
     var primary: ProviderAction?
     var disclosure = "Manage"
     var infoURL: String?
+    var cli: CLIProviderControls?
     @Binding var expanded: Bool
     @ViewBuilder var detail: () -> Detail
 
     var body: some View {
         VStack(alignment: .leading) {
-            ViewThatFits(in: .horizontal) {
-                HStack {
-                    identity.frame(idealWidth: 240, maxWidth: .infinity, alignment: .leading)
-                    actions.fixedSize()
-                }
-                VStack(alignment: .leading) {
-                    identity
-                    ViewThatFits(in: .horizontal) {
-                        actions.fixedSize()
-                        VStack(alignment: .trailing) { buttons }
+            if let cli {
+                HStack(alignment: .top) {
+                    if let focus = cli.focus {
+                        detailsButton.focused(focus.binding, equals: focus.card)
+                    } else {
+                        detailsButton
                     }
-                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    Toggle(title, isOn: cli.enabled)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .accessibilityLabel("\(title) connector")
+                }
+                if let notice {
+                    Text(notice).font(.callout).fixedSize(horizontal: false, vertical: true)
+                }
+                if let error = cli.error {
+                    Text(error).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack {
+                        identity.frame(idealWidth: 240, maxWidth: .infinity, alignment: .leading)
+                        actions.fixedSize()
+                    }
+                    VStack(alignment: .leading) {
+                        identity
+                        ViewThatFits(in: .horizontal) {
+                            actions.fixedSize()
+                            VStack(alignment: .trailing) { buttons }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                    }
                 }
             }
             if expanded {
-                detail()
+                if let cli, !cli.enabled.wrappedValue {
+                    Text("Turn on to set up.")
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let revoke = cli.revokeEndpoint {
+                        Button("Revoke endpoint permission", role: .destructive, action: revoke)
+                    }
+                } else {
+                    if cli != nil, let primary {
+                        Button(primary.title) { primary.run?() }
+                            .disabled(primary.run == nil)
+                            .accessibilityLabel("\(primary.title), \(title)")
+                    }
+                    detail()
+                }
                 if let infoURL, let url = URL(string: infoURL) {
                     Link("Provider website ↗", destination: url).accessibilityLabel("Open \(title) website")
                 }
@@ -47,11 +89,31 @@ struct ProviderRow<Detail: View>: View {
         .padding(.vertical, 4)
     }
 
+    private var displayedStatus: String {
+        guard let cli, !cli.enabled.wrappedValue else { return status }
+        return cli.saved ? "Off · Configuration saved" : "Off"
+    }
+
+    private var detailsButton: some View {
+        Button { expanded.toggle() } label: {
+            HStack(alignment: .firstTextBaseline) {
+                Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                    .frame(width: 12)
+                identity.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .lineLimit(nil)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(title) details, \(displayedStatus)")
+        .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+    }
+
     private var identity: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(title).font(.headline)
-            Text(status).foregroundStyle(.secondary)
-            if let notice {
+            Text(displayedStatus).foregroundStyle(.secondary)
+            if cli == nil, let notice {
                 Text(notice).font(.callout)
             }
         }
@@ -101,15 +163,12 @@ struct ProviderSwitch: View {
 }
 
 enum ProviderNotice {
+    static let runs = "Turning off blocks new runs. Current runs finish and chats are kept."
+    static let endpoint = "Only use a trusted endpoint. It receives your key and prompts. Requests may incur charges."
+    static let test = "Testing sends a prompt and may use your plan or incur charges."
     static let codex = "Separate from ~/.codex. ChatGPT may require identity verification."
     static let grok = "Grok Build gets your saved xAI key even after login. It chooses credentials for Agent Mode, Chat, Oracle, Context Builder and model discovery (including setup). xAI bills key use."
     static let zai = "Saving or deleting this key affects both the Z.ai API and its Claude Code backend."
-
-    static func compatible(enabled: Bool) -> String {
-        enabled
-            ? "Disabling all three keeps keys and settings."
-            : "Enabling restores all configured backends. Claude Code uses each provider’s key, not your Claude login. Z.ai shares its API key. Charges may apply."
-    }
 
     static func otherAPI(enabled: Bool) -> String {
         enabled

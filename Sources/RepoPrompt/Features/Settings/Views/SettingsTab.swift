@@ -461,6 +461,7 @@ enum SettingsTab: String, CaseIterable {
                 "compatible backend support",
                 "compatible backends",
                 "kimi",
+                "kimi code",
                 "glm",
                 "z.ai",
                 "zai",

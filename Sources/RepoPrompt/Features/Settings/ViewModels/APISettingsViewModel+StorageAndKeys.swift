@@ -126,9 +126,9 @@ extension APISettingsViewModel {
         await contextBuilderProviderValidationWillBegin?()
         guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
 
-        let shouldValidateClaude = isClaudeCodeConnected
+        let shouldValidateClaude = contextBuilderProviderIsConnected(.claudeCode)
         let shouldValidateClaudeBinary = hasActiveClaudeCompatibleBackend
-        let shouldValidateCodex = isCodexConnected
+        let shouldValidateCodex = contextBuilderProviderIsConnected(.codexExec)
         let codexPublicationToken = codexSessionFence.capturePublicationToken()
         let shouldValidateOpenCode = contextBuilderProviderIsConnected(.openCode)
         let shouldValidateCursor = contextBuilderProviderIsConnected(.cursor)
@@ -174,56 +174,36 @@ extension APISettingsViewModel {
         ifNeeded: Bool,
         verifyBinaryForCompatibleBackends: Bool
     ) async -> Bool {
+        let ifNeeded = ifNeeded && isOn(.claudeCode)
         guard ifNeeded || verifyBinaryForCompatibleBackends else { return false }
         guard ifNeeded else {
             _ = await refreshClaudeCodeBinaryStatus(timeout: 10, forceProbe: true)
             return false
         }
 
-        var config = CLIProcessConfiguration(
-            shellLookupMode: .fallbackOnly,
-            captureStdoutTailBytes: 8 * 1024,
-            captureStderrTailBytes: 8 * 1024
-        )
-        config.ensureAdditionalPaths(CLILaunchProfiles.claudeCodeProviderSpecificPaths)
-        let runner = CLIProcessRunner(config: config)
-        do {
-            let result = try await runner.run(
-                args: ["auth", "status", "--json"],
-                stdin: nil,
-                outputMode: .none,
-                timeout: 10
-            )
-            await runner.cancelAll()
-
-            if !result.timedOut,
-               let object = try? JSONSerialization.jsonObject(with: result.stdout),
-               let payload = object as? [String: Any],
-               let loggedIn = payload["loggedIn"] as? Bool
-            {
-                let previousStatus = claudeCodeCLIStatus
-                setClaudeCodeCLIStatus(.binaryPresent)
-                notifyClaudeCompatibleBackendRuntimeAvailabilityIfNeeded(previousStatus: previousStatus)
-                return loggedIn
-            }
-
-            let diagnostic = String(data: result.stderr + result.stdout, encoding: .utf8)?.lowercased() ?? ""
-            if diagnostic.contains("unknown command") || diagnostic.contains("unknown option") {
-                return await refreshClaudeCodeBinaryStatus(timeout: 10, forceProbe: true)
-            }
-            return false
-        } catch {
-            await runner.cancelAll()
+        let result = await ClaudeCodeCLIDiagnostics.accountStatus()
+        guard isOn(.claudeCode), !Task.isCancelled, !hasPreparedForWindowClose else { return false }
+        switch result {
+        case let .reported(loggedIn):
+            let previousStatus = claudeCodeCLIStatus
+            setClaudeCodeCLIStatus(.binaryPresent)
+            notifyClaudeCompatibleBackendRuntimeAvailabilityIfNeeded(previousStatus: previousStatus)
+            return loggedIn
+        case .unsupported:
+            return await refreshClaudeCodeBinaryStatus(timeout: 10, forceProbe: true)
+        case .failed:
             _ = await refreshClaudeCodeBinaryStatus(timeout: 10, forceProbe: true)
+            return false
+        case .unverified:
             return false
         }
     }
 
     func probeCachedCodexConnection(ifNeeded: Bool) async -> Bool {
-        guard ifNeeded else { return false }
+        guard isOn(.codex), ifNeeded else { return false }
         let publicationToken = codexSessionFence.capturePublicationToken()
         let refreshResult = await codexManagedAuthRecovery.refreshManagedAccount()
-        guard codexSessionFence.allowsAuthenticationPublication(publicationToken) else { return false }
+        guard isOn(.codex), codexSessionFence.allowsAuthenticationPublication(publicationToken) else { return false }
         switch refreshResult {
         case let .recovered(account):
             setManagedCodexAccount(account)
@@ -566,18 +546,18 @@ extension APISettingsViewModel {
     }
 
     func testAntigravityConnection() async {
-        guard !isTestingAntigravity else { return }
+        guard isOn(.antigravity), !isTestingAntigravity else { return }
         setIsTestingAntigravity(true)
         defer { setIsTestingAntigravity(false) }
         await refreshDirectCLIProviderConnectionState()
-        guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
+        guard !Task.isCancelled, !hasPreparedForWindowClose, isOn(.antigravity) else { return }
         guard isAntigravityRuntimeInstalled else {
             setAntigravityError("Install the Antigravity CLI, then run agy to sign in with Google.")
             return
         }
         setAntigravityError(nil)
         let outcome = await AntigravityACPModelPollingService.shared.refreshNow(workspacePath: nil)
-        guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
+        guard isOn(.antigravity), !Task.isCancelled, !hasPreparedForWindowClose else { return }
         switch outcome {
         case .cancelled:
             return
@@ -595,7 +575,7 @@ extension APISettingsViewModel {
     func startAntigravityModelsSubscriptionIfNeeded() {
         // The managed legacy runtime can launch OAuth in a browser. Poll it only after
         // the user connects or opens an Agent Mode session.
-        guard isAntigravityCLIInstalled,
+        guard isOn(.antigravity), isAntigravityCLIInstalled,
               AntigravityRuntimeManager.installedRuntimeSync() == nil,
               antigravityModelsTask == nil
         else { return }
@@ -743,7 +723,7 @@ extension APISettingsViewModel {
         }
 
         // ── Claude Code provider ────────────────────────────────
-        if isClaudeCodeConnected {
+        if contextBuilderProviderIsConnected(.claudeCode) {
             modelSet.formUnion(AIModel.modelsForProvider(.claudeCode))
         }
         for backendID in ClaudeCodeCompatibleBackendID.allCases where compatibleBackendIsActive(backendID) {
@@ -754,7 +734,7 @@ extension APISettingsViewModel {
             modelSet.formUnion(AIModel.modelsForProvider(.cursor))
         }
 
-        if isAntigravityCLIInstalled {
+        if isOn(.antigravity), isAntigravityCLIInstalled {
             modelSet.formUnion(AIModel.modelsForProvider(.antigravity))
         }
 
@@ -779,12 +759,13 @@ extension APISettingsViewModel {
             modelSet.formUnion(AIModel.modelsForProvider(.ollama))
         }
 
-        modelSet = modelSet.filter { isOn($0.providerType.optionalFeature) }
+        modelSet = modelSet.filter { isOn($0.connectorFeature) }
 
         let openCode = contextBuilderProviderIsConnected(.openCode)
         let grokBuild = contextBuilderProviderIsConnected(.grokBuild)
-        let projection = isCodexConnected || openCode || grokBuild
-            ? CLIPickerProjection.capture(codex: isCodexConnected, openCode: openCode, grokBuild: grokBuild)
+        let codex = contextBuilderProviderIsConnected(.codexExec)
+        let projection = codex || openCode || grokBuild
+            ? CLIPickerProjection.capture(codex: codex, openCode: openCode, grokBuild: grokBuild)
             : nil
         let standard = codexModelPollingService === CodexModelPollingService.shared && codexSessionFence === CodexManagedSessionFence.shared
         let groups = projection?.orderedGroups(reusing: standard ? Self.pickerOrder : nil, fence: codexSessionFence) ?? [:]

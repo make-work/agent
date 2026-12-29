@@ -651,7 +651,10 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     /// Observers and model polling exist only while Context Builder is on.
     private func applyFeatureSwitch(_ features: OptionalFeatureSnapshot) {
         let isObserving = workspaceSwitchListenerToken != nil
-        guard features.isOn(.contextBuilder) != isObserving else { return }
+        guard features.isOn(.contextBuilder) != isObserving else {
+            if isObserving { updateDynamicModelPolling() }
+            return
+        }
         guard isObserving else { return startObserving() }
         persistCurrentSession()
         stopObserving()
@@ -843,6 +846,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
     func handleAgentProviderAvailabilityChanged() {
         refreshAvailableAgents()
+        defer { updateDynamicModelPolling() }
+        guard selectedAgent.optionalFeature.map(settingsManager.optionalFeatures().isOn) != false else { return }
         guard let normalized = resolvedPersistedContextBuilderSelection() else { return }
         guard normalized.agent != selectedAgent || normalized.modelRaw.caseInsensitiveCompare(selectedModelRaw) != .orderedSame else {
             return
@@ -852,7 +857,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         selectedModelRaw = normalized.modelRaw
         selectedModel = AgentModel.resolvedModel(forRaw: normalized.modelRaw, agentKind: normalized.agent) ?? .defaultModel
         isRestoringState = false
-        updateDynamicModelPolling()
     }
 
     func updateDynamicModelPolling(startCursorPolling: Bool = true) {
@@ -865,7 +869,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     func updateCodexModelPolling() {
-        if selectedAgent == .codexExec {
+        if selectedAgent == .codexExec, settingsManager.optionalFeatures().isOn(.codex) {
             startCodexModelsSubscriptionIfNeeded()
         } else {
             stopCodexModelsSubscription()
@@ -877,12 +881,12 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         guard codexModelsSubscriptionTask == nil else { return }
         let codexModelPollingService = codexModelPollingService
         codexModelsSubscriptionTask = Task { [weak self, codexModelPollingService] in
-            guard let self else { return }
+            guard !Task.isCancelled, self?.settingsManager.optionalFeatures().isOn(.codex) == true else { return }
             let stream = await codexModelPollingService.subscribe()
             for await snapshot in stream {
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
-                    guard snapshot.isAuthorizedForPublication else { return }
+                    guard !Task.isCancelled, self?.settingsManager.optionalFeatures().isOn(.codex) == true, snapshot.isAuthorizedForPublication else { return }
                     self?.codexDynamicModels = snapshot.models
                 }
             }
@@ -912,7 +916,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     #endif
 
     func updateOpenCodeModelPolling() {
-        if selectedAgent == .openCode {
+        if selectedAgent == .openCode, settingsManager.optionalFeatures().isOn(.openCode) {
             startOpenCodeModelsSubscriptionIfNeeded()
         } else {
             stopOpenCodeModelsSubscription()
@@ -924,11 +928,12 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         guard openCodeModelsSubscriptionTask == nil else { return }
         let workspacePath = currentWorkspacePath
         openCodeModelsSubscriptionTask = AgentOnboardingGate.discoveryTask { [weak self, workspacePath] in
+            guard self?.settingsManager.optionalFeatures().isOn(.openCode) == true else { return }
             let stream = await OpenCodeACPModelPollingService.shared.subscribe(workspacePath: workspacePath)
             for await _ in stream {
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard !Task.isCancelled, let self, selectedAgent.optionalFeature.map(settingsManager.optionalFeatures().isOn) != false else { return }
                     acpDynamicModelRevision &+= 1
                     handleAgentProviderAvailabilityChanged()
                     syncSelectedACPModelFromRegistryIfNeeded(for: .openCode)
@@ -943,7 +948,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     func updateCursorModelPolling(startPolling: Bool = true) {
-        guard selectedAgent == .cursor else {
+        guard selectedAgent == .cursor, settingsManager.optionalFeatures().isOn(.cursor) else {
             stopCursorModelsSubscription()
             return
         }
@@ -960,11 +965,12 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         guard cursorModelsSubscriptionTask == nil else { return }
         let workspacePath = currentWorkspacePath
         cursorModelsSubscriptionTask = AgentOnboardingGate.discoveryTask { [weak self, workspacePath] in
+            guard self?.settingsManager.optionalFeatures().isOn(.cursor) == true else { return }
             let stream = await CursorACPModelPollingService.shared.subscribe(workspacePath: workspacePath)
             for await _ in stream {
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard !Task.isCancelled, let self, selectedAgent.optionalFeature.map(settingsManager.optionalFeatures().isOn) != false else { return }
                     acpDynamicModelRevision &+= 1
                     handleAgentProviderAvailabilityChanged()
                     syncSelectedACPModelFromRegistryIfNeeded(for: .cursor)
@@ -979,7 +985,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     func updateGrokBuildModelPolling(startPolling: Bool = true) {
-        guard selectedAgent == .grokBuild else {
+        guard selectedAgent == .grokBuild, settingsManager.optionalFeatures().isOn(.grokBuild) else {
             stopGrokBuildModelsSubscription()
             return
         }
@@ -996,11 +1002,12 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         guard grokBuildModelsSubscriptionTask == nil else { return }
         let workspacePath = currentWorkspacePath
         grokBuildModelsSubscriptionTask = AgentOnboardingGate.discoveryTask { [weak self, workspacePath] in
+            guard self?.settingsManager.optionalFeatures().isOn(.grokBuild) == true else { return }
             let stream = await GrokBuildACPModelPollingService.shared.subscribe(workspacePath: workspacePath)
             for await _ in stream {
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard !Task.isCancelled, let self, selectedAgent.optionalFeature.map(settingsManager.optionalFeatures().isOn) != false else { return }
                     acpDynamicModelRevision &+= 1
                     handleAgentProviderAvailabilityChanged()
                     syncSelectedACPModelFromRegistryIfNeeded(for: .grokBuild)

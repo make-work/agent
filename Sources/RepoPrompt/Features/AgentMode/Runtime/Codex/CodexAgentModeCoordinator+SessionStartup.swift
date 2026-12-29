@@ -707,16 +707,23 @@ extension CodexAgentModeCoordinator {
         handoverStartup: HandoverStartup? = nil
     ) async {
         guard session.operationAdmissionFailureMessage == nil else { return }
+        // Reconnect and idle operations have no admitted turn to drain.
+        let admittedTurn = session.activeRunOwnership
+        func permitsInstallation() -> Bool {
+            session.selectedAgent.switchedOffMessage == nil || (admittedTurn != nil && admittedTurn == session.activeRunOwnership)
+        }
+        guard permitsInstallation() else { return }
         let (sessionInstallationToken, initialInstallationAllowed) = await MainActor.run {
             let managedSessionFence = CodexManagedSessionFence.shared
             let token = managedSessionFence.capturePublicationToken()
             return (token, managedSessionFence.allowsCodexSessionInstallation(token))
         }
         func allowsCodexInstallation() async -> Bool {
-            await MainActor.run { CodexManagedSessionFence.shared.allowsCodexSessionInstallation(sessionInstallationToken) }
+            let authorized = await MainActor.run { CodexManagedSessionFence.shared.allowsCodexSessionInstallation(sessionInstallationToken) }
+            return authorized && permitsInstallation()
         }
         guard session.selectedAgent == .codexExec,
-              initialInstallationAllowed,
+              initialInstallationAllowed, permitsInstallation(),
               providerLaunchInput?.isCurrent(for: session) != false,
               startupRouting.map({ session.runID == $0.lease.runID && $0.stopFence.permitsStart(of: session) }) != false
         else { return }

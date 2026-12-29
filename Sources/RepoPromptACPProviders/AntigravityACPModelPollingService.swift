@@ -43,13 +43,19 @@ package actor AntigravityACPModelPollingService {
     private var latest: Snapshot?
     private var preferredWorkspacePath: String?
     private var isShutdown = false
+    private var isSuspended = false
+    private var generation: UInt64 = 0
+    private let isEnabled: @Sendable () -> Bool
+    private var canPoll: Bool { !isShutdown && !isSuspended && isEnabled() && !Task.isCancelled }
 
     package init(
         client: any AntigravityACPModelDiscoveryClient,
         registry: AgentACPModelRegistry,
         logFailure: @escaping @Sendable (String) -> Void,
-        intervalNanos: UInt64 = 300_000_000_000
+        intervalNanos: UInt64 = 300_000_000_000,
+        isEnabled: @escaping @Sendable () -> Bool = { true }
     ) {
+        self.isEnabled = isEnabled
         self.client = client
         self.registry = registry
         self.logFailure = logFailure
@@ -57,8 +63,11 @@ package actor AntigravityACPModelPollingService {
     }
 
     package func latestSnapshot() async -> Snapshot? {
+        guard canPoll else { return nil }
         if let latest { return latest }
-        return await registrySnapshotAfterWarmingStore()
+        let epoch = generation
+        let cached = await registrySnapshotAfterWarmingStore()
+        return canPoll && epoch == generation ? cached : nil
     }
 
     #if DEBUG
@@ -74,17 +83,19 @@ package actor AntigravityACPModelPollingService {
     #endif
 
     package func discoverOnce(workspacePath: String?) async throws -> Snapshot? {
-        guard !isShutdown else { return nil }
+        guard canPoll else { return nil }
+        let epoch = generation
         preferredWorkspacePath = normalizedWorkspacePath(workspacePath)
         guard let discovered = try await client.discoverModels(workspacePath: preferredWorkspacePath) else {
             return nil
         }
+        guard canPoll, epoch == generation else { return nil }
         applyRefreshResult(discovered)
-        return await latestSnapshot()
+        return latest
     }
 
     package func subscribe(workspacePath: String?) async -> AsyncStream<Snapshot> {
-        guard !isShutdown else {
+        guard !isShutdown, isEnabled(), !Task.isCancelled else {
             return AsyncStream { continuation in
                 continuation.finish()
             }
@@ -98,8 +109,10 @@ package actor AntigravityACPModelPollingService {
             Task { await self?.removeSubscriber(id) }
         }
 
-        if latest == nil, let cached = await registrySnapshotAfterWarmingStore() {
-            guard !isShutdown else {
+        let epoch = generation
+        if canPoll, latest == nil, let cached = await registrySnapshotAfterWarmingStore() {
+            guard canPoll, epoch == generation else {
+                if !isShutdown, !Task.isCancelled { return stream }
                 continuation.finish()
                 return stream
             }
@@ -107,7 +120,7 @@ package actor AntigravityACPModelPollingService {
                 latest = cached
             }
         }
-        if let latest {
+        if canPoll, let latest {
             continuation.yield(latest)
         }
 
@@ -117,7 +130,7 @@ package actor AntigravityACPModelPollingService {
     }
 
     package func refreshNow(workspacePath: String?) async -> RefreshOutcome {
-        guard !isShutdown else { return .cancelled }
+        guard canPoll else { return .cancelled }
         preferredWorkspacePath = normalizedWorkspacePath(workspacePath)
         if let existing = inFlightRefresh {
             #if DEBUG
@@ -126,6 +139,24 @@ package actor AntigravityACPModelPollingService {
             return await existing.value
         }
         return await performRefresh()
+    }
+
+    package func suspend() async {
+        guard !isShutdown, !isSuspended else { return }
+        isSuspended = true
+        generation &+= 1
+        latest = nil
+        pollingTask?.cancel()
+        pollingTask = nil
+        let refresh = inFlightRefresh
+        refresh?.cancel()
+        await refresh?.value
+    }
+
+    package func resume() {
+        guard isSuspended else { return }
+        isSuspended = false
+        if !continuations.isEmpty { startPollingIfNeeded() }
     }
 
     package func shutdown(finishSubscribers: Bool = true) async {
@@ -151,7 +182,7 @@ package actor AntigravityACPModelPollingService {
     }
 
     private func startPollingIfNeeded() {
-        guard !isShutdown else { return }
+        guard canPoll else { return }
         guard pollingTask == nil else { return }
         pollingTask = Task { [weak self] in
             guard let self else { return }
@@ -190,17 +221,18 @@ package actor AntigravityACPModelPollingService {
     #endif
 
     private func performRefresh() async -> RefreshOutcome {
-        guard !isShutdown else { return .cancelled }
+        guard canPoll else { return .cancelled }
         if let existing = inFlightRefresh {
             return await existing.value
         }
 
         let workspacePath = preferredWorkspacePath
-        let task = Task<RefreshOutcome, Never> { [weak self, workspacePath] in
-            guard let self else { return .cancelled }
+        let task = Task<RefreshOutcome, Never> { [weak self, workspacePath, isEnabled] in
+            guard let self, isEnabled(), !Task.isCancelled else { return .cancelled }
             do {
                 let discovered = try await client.discoverModels(workspacePath: workspacePath)
                 try Task.checkCancellation()
+                guard isEnabled() else { return .cancelled }
                 if let discovered {
                     await applyRefreshResult(discovered)
                     return discovered.options.isEmpty ? .noModels : .connected
@@ -226,7 +258,7 @@ package actor AntigravityACPModelPollingService {
     }
 
     private func markCachedSnapshotNotLive() {
-        guard !isShutdown, let latest, latest.isLiveDiscovery else { return }
+        guard canPoll, let latest, latest.isLiveDiscovery else { return }
         // Keep the models, but let the next successful refresh publish recovery even
         // when the catalog has not changed.
         self.latest = Snapshot(models: latest.models, fetchedAt: latest.fetchedAt, isLiveDiscovery: false)
@@ -237,7 +269,7 @@ package actor AntigravityACPModelPollingService {
     }
 
     private func publishLiveReadinessWithoutModels() {
-        guard !isShutdown else { return }
+        guard canPoll else { return }
         let models = latest?.models
             ?? registry.resolvedSnapshot(for: .antigravity)
             ?? ACPDiscoveredSessionModels(options: [], currentModelRaw: nil)
@@ -250,7 +282,7 @@ package actor AntigravityACPModelPollingService {
     }
 
     private func applyRefreshResult(_ discovered: ACPDiscoveredSessionModels) {
-        guard !isShutdown else { return }
+        guard canPoll else { return }
         // A discovery response with no usable models publishes readiness but never writes a
         // fake snapshot; the static "default" option comes from the catalog, not the registry.
         guard !discovered.options.isEmpty else {

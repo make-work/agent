@@ -102,6 +102,8 @@ public class APISettingsViewModel: ObservableObject {
     /// Invalidate outstanding folder choices even after disconnecting and reconnecting the same account.
     private(set) var cliConnectionRevisions: [AgentProviderKind: UInt64] = [:]
 
+    @Published var connectorSaveError: String?
+
     /// Claude Code
     @Published var isClaudeCodeConnected: Bool = UserDefaults.standard.bool(forKey: "ClaudeCodeConnected") {
         didSet { if oldValue != isClaudeCodeConnected { connectionFlagChanged(.claudeCode) } }
@@ -131,7 +133,7 @@ public class APISettingsViewModel: ObservableObject {
         // Regular chat/oracle Claude Code models still route through the standard
         // Claude Code provider. Compatible backends are agent-mode runtimes, so do
         // not make `.claudeCode` chat models selectable from compatible backend state.
-        isClaudeCodeConnected
+        isOn(.claudeCode) && isClaudeCodeConnected
     }
 
     /// Codex CLI
@@ -369,8 +371,8 @@ public class APISettingsViewModel: ObservableObject {
             }
             return rebuilt
         }
-        let standaloneOverride = antigravityCLIInstalledProvider?()
-        let runtimeOverride = antigravityRuntimeInstalledProvider?()
+        let standaloneOverride = isOn(.antigravity) ? antigravityCLIInstalledProvider?() : false
+        let runtimeOverride = isOn(.antigravity) ? antigravityRuntimeInstalledProvider?() : false
         let devinOverride = isOn(.devin) ? devinRuntimeInstalledProvider?() : false
         let task = Task { [weak self] in
             guard !Task.isCancelled, self?.hasPreparedForWindowClose == false else {
@@ -604,7 +606,7 @@ public class APISettingsViewModel: ObservableObject {
         ])
         .receive(on: DispatchQueue.main)
         .sink { [weak self] provider in
-            guard let self else { return }
+            guard let self, isOn(provider.optionalFeature) else { return }
             // Another window may have connected a different account without changing the saved flag.
             cliConnectionRevisions[provider, default: 0] &+= 1
             reloadCLIConnectionFlagsFromDefaults()
@@ -626,6 +628,7 @@ public class APISettingsViewModel: ObservableObject {
         NotificationCenter.default.publisher(for: .claudeCodeDiscoveredModelsChanged)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
+                guard self?.isOn(.claudeCode) == true else { return }
                 Task { [weak self] in await self?.updateAvailableModels() }
             }
             .store(in: &cliConnectionCancellables)
@@ -640,10 +643,10 @@ public class APISettingsViewModel: ObservableObject {
     }
 
     func refreshManagedCodexAccountSnapshotIfConnected() async {
-        guard isCodexConnected else { return }
+        guard isOn(.codex), isCodexConnected else { return }
         let publicationToken = codexSessionFence.capturePublicationToken()
         let account = await codexManagedAuthRecovery.managedAccountSnapshot()
-        guard isCodexConnected,
+        guard isOn(.codex), isCodexConnected,
               codexSessionFence.allowsAuthenticationPublication(publicationToken)
         else { return }
         managedCodexAccount = account
@@ -682,7 +685,7 @@ public class APISettingsViewModel: ObservableObject {
 
     func refreshClaudeCodeGLMAvailability() {
         ClaudeCodeGLMIntegration.setConfigured(hasStoredZAIKey)
-        compatibleBackendSecretPresence[.glmZAI] = hasStoredZAIKey
+        compatibleBackendSecretPresence[.glmZAI] = isOn(.glmZAI) ? hasStoredZAIKey : nil
         refreshAgentAvailability()
     }
 
@@ -740,9 +743,9 @@ public class APISettingsViewModel: ObservableObject {
         installProviderSwitchObserver()
         installStoredKeyObserver()
         if antigravityCLIInstalledProvider != nil || antigravityRuntimeInstalledProvider != nil || devinRuntimeInstalledProvider != nil {
-            let standalone = antigravityCLIInstalledProvider?() ?? false
+            let standalone = isOn(.antigravity) && (antigravityCLIInstalledProvider?() ?? false)
             let devin = isOn(.devin) && devinRuntimeInstalledProvider?() ?? false
-            applyCLIAvailability(standalone: standalone, runtime: antigravityRuntimeInstalledProvider?() ?? standalone, devin: devin)
+            applyCLIAvailability(standalone: standalone, runtime: isOn(.antigravity) && (antigravityRuntimeInstalledProvider?() ?? standalone), devin: devin)
             if standalone || devin { rebuildAvailableModels() }
         }
         installAgentAvailabilityObservers()
@@ -980,7 +983,7 @@ extension APISettingsViewModel {
     }
 
     func isProviderConfigured(for model: AIModel) -> Bool {
-        guard isOn(model.providerType.optionalFeature) else { return false }
+        guard isOn(model.connectorFeature) else { return false }
         switch model.providerType {
         case .anthropic:
             return isAnthropicKeyValid

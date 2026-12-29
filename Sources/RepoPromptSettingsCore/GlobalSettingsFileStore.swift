@@ -455,7 +455,7 @@ package final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
         var documentToWrite = document
         documentToWrite.schemaVersion = documentToWrite.requiredSchemaVersion
         documentToWrite.schemaLineage = GlobalSettingsDocument.schemaLineage
-        documentToWrite.updatedAt = now()
+        documentToWrite.recordSave(at: now())
         let knownData = try Self.encoder.encode(documentToWrite)
         let data: Data
         if allowingCompatibleImport {
@@ -541,7 +541,7 @@ package final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
         var documentToWrite = document
         documentToWrite.schemaVersion = documentToWrite.requiredSchemaVersion
         documentToWrite.schemaLineage = GlobalSettingsDocument.schemaLineage
-        documentToWrite.updatedAt = now()
+        documentToWrite.recordSave(at: now())
         let knownData = try Self.encoder.encode(documentToWrite)
         guard let knownRoot = try JSONSerialization.jsonObject(with: knownData) as? [String: Any],
               var rawRoot = try JSONSerialization.jsonObject(with: currentData) as? [String: Any],
@@ -593,6 +593,7 @@ package final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
             }
             rawScalarPreferences["modelSelection"] = rawModelSelection
         }
+        rawScalarPreferences["compatibleSplitSavedAt"] = knownScalarPreferences["compatibleSplitSavedAt"]
         rawRoot["scalarPreferences"] = rawScalarPreferences
 
         let knownAgentModels = knownRoot["agentModelsSettingsByWorkspaceID"] as? [String: Any] ?? [:]
@@ -888,8 +889,11 @@ package final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
             }
             preferences.ui = ui
             preferences.features = Dictionary(
-                uniqueKeysWithValues: OptionalFeature.allCases.filter(\.isProvider).map { ($0.rawValue, false) }
+                uniqueKeysWithValues: OptionalFeature.allCases.filter {
+                    $0.isProvider && ![.claudeCode, .codex, .antigravity].contains($0)
+                }.map { ($0.rawValue, false) }
             )
+            preferences.features?["compatibleBackends"] = false
         }
         return GlobalSettingsDocument(
             schemaVersion: GlobalSettingsDocument.baselineSchemaVersion,

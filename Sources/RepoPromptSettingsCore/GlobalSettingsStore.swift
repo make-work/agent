@@ -1855,7 +1855,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     }
 
     /// Saves several choices as one write and at most one published change.
-    package func setFeatures(_ choices: [OptionalFeature: Bool]) {
+    @discardableResult
+    package func setFeatures(_ choices: [OptionalFeature: Bool]) -> Bool {
         var features = scalarPreferences.features ?? [:]
         for (feature, isOn) in choices {
             if let key = Self.legacyFeatureDefaultsKey(feature) {
@@ -1864,10 +1865,52 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
                 features[feature.rawValue] = isOn
             }
         }
+        let children = OptionalFeature.compatibleConnectors
+        let split = children.contains { choices[$0] != nil }
+        if split {
+            for child in children where choices[child] == nil {
+                features[child.rawValue] = optionalFeatures().isOn(child)
+            }
+            features["compatibleBackends"] = children.allSatisfy { features[$0.rawValue] == true }
+        }
         if features != scalarPreferences.features ?? [:] {
-            updateScalarPreferences(commit: true) { $0.features = features }
+            if choices.keys.contains(where: { $0.isAgentConnector }) {
+                var preferences = scalarPreferences
+                preferences.features = features
+                if split {
+                    let on = children.filter { features[$0.rawValue] == true }
+                    preferences.compatibleSplitSavedAt = on.isEmpty || on.count == children.count ? nil : Date()
+                }
+                var document = makeDocument()
+                document.scalarPreferences = preferences
+                guard persist({ try $0.save(document) }) else {
+                    refreshOptionalFeatures()
+                    return false
+                }
+                objectWillChange.send()
+                scalarPreferences = preferences
+            } else {
+                updateScalarPreferences(commit: true) { $0.features = features }
+            }
         }
         refreshOptionalFeatures()
+        return true
+    }
+
+    private static func resolvedPreferences(_ document: GlobalSettingsDocument) -> GlobalScalarPreferences {
+        var preferences = document.scalarPreferences ?? GlobalScalarPreferences()
+        guard var features = preferences.features, let legacy = features["compatibleBackends"] else { return preferences }
+        let mixed = preferences.compatibleSplitSavedAt == document.updatedAt
+        for child in OptionalFeature.compatibleConnectors {
+            if !legacy, !mixed {
+                features[child.rawValue] = false
+            } else if features[child.rawValue] == nil {
+                features[child.rawValue] = legacy
+            }
+        }
+        if !mixed { preferences.compatibleSplitSavedAt = nil }
+        preferences.features = features
+        return preferences
     }
 
     /// These two switches predate the `features` group. They stay in user defaults so that an older
@@ -2481,7 +2524,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         let migratedContextBuilderState = Self.migratingLegacyContextBuilderState(
             chatSettings: document.chatSettings,
             globalDefaults: document.globalDefaults,
-            scalarPreferences: document.scalarPreferences ?? GlobalScalarPreferences()
+            scalarPreferences: Self.resolvedPreferences(document)
         )
         chatSettings = migratedContextBuilderState.chatSettings
         agentModelsSettingsByWorkspaceID = document.agentModelsSettings
@@ -2592,7 +2635,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             let migratedContextBuilderState = Self.migratingLegacyContextBuilderState(
                 chatSettings: document.chatSettings,
                 globalDefaults: document.globalDefaults,
-                scalarPreferences: document.scalarPreferences ?? GlobalScalarPreferences()
+                scalarPreferences: Self.resolvedPreferences(document)
             )
             chatSettings = migratedContextBuilderState.chatSettings
             agentModelsSettingsByWorkspaceID = document.agentModelsSettings

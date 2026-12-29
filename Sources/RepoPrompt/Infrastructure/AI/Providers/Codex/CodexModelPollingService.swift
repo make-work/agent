@@ -1,5 +1,7 @@
 import Foundation
 import RepoPromptCodexProvider
+import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 
 protocol CodexModelListingClient: Sendable {
     func listModels(limit: Int) async throws -> [CodexAppServerClient.RemoteModel]
@@ -26,11 +28,18 @@ extension CodexAppServerClient: CodexModelListingClient {}
 /// - AgentCodexModelRegistry (canonical registry updated by this service)
 /// - AgentModelCatalog (consumes registry for model option resolution)
 actor CodexModelPollingService {
-    static let shared = CodexModelPollingService(
-        client: CodexProviderHelpers.makeOwnedNonAgentAppServerClient(),
-        stopClientOnShutdown: true,
-        stopClientWhenIdle: true
-    )
+    static let shared: CodexModelPollingService = {
+        let service = CodexModelPollingService(
+            client: nil, stopClientOnShutdown: true, stopClientWhenIdle: true,
+            isEnabled: { GlobalSettingsStore.sharedOptionalFeatures().isOn(.codex) }
+        )
+        Task {
+            await followProviderSwitch(
+                .codex, in: .shared, suspend: { await service.suspend() }, resume: { await service.resume() }
+            )
+        }
+        return service
+    }()
 
     enum RefreshOutcome: Equatable {
         case updated
@@ -48,11 +57,17 @@ actor CodexModelPollingService {
 
         @MainActor
         var isAuthorizedForPublication: Bool {
-            CodexManagedSessionFence.shared.allowsAuthenticationPublication(authPublicationToken)
+            GlobalSettingsStore.sharedOptionalFeatures().isOn(.codex)
+                && CodexManagedSessionFence.shared.allowsAuthenticationPublication(authPublicationToken)
         }
     }
 
-    private let client: any CodexModelListingClient
+    private var client: (any CodexModelListingClient)?
+    private let isEnabled: @Sendable () -> Bool
+    private var isSuspended = false
+    private var canPoll: Bool {
+        !isShutdown && !isSuspended && !isSuspendedForManagedSignOut && !isStoppingClientForIdle && isEnabled()
+    }
     private let intervalNanos: UInt64
     private let stopClientOnShutdown: Bool
     private let stopClientWhenIdle: Bool
@@ -70,12 +85,14 @@ actor CodexModelPollingService {
     private var isStoppingClientForIdle = false
 
     init(
-        client: any CodexModelListingClient,
+        client: (any CodexModelListingClient)?,
         intervalNanos: UInt64 = 60_000_000_000,
         stopClientOnShutdown: Bool = false,
         stopClientWhenIdle: Bool = false,
+        isEnabled: @escaping @Sendable () -> Bool = { true },
         waitForSetup: @escaping @Sendable () async -> Void = { await AgentOnboardingGate.waitForSetupIfNeeded() }
     ) {
+        self.isEnabled = isEnabled
         self.waitForSetup = waitForSetup
         self.client = client
         self.intervalNanos = intervalNanos
@@ -85,7 +102,7 @@ actor CodexModelPollingService {
 
     /// Returns the most recent snapshot if available (non-blocking).
     func latestSnapshot() -> Snapshot? {
-        latest
+        canPoll ? latest : nil
     }
 
     #if DEBUG
@@ -115,7 +132,7 @@ actor CodexModelPollingService {
     /// - Starts the polling loop if not already running.
     /// - When the last subscriber detaches, the polling loop is cancelled.
     func subscribe() -> AsyncStream<Snapshot> {
-        guard !isShutdown else {
+        guard !isShutdown, isEnabled(), !Task.isCancelled else {
             return AsyncStream { continuation in
                 continuation.finish()
             }
@@ -128,7 +145,7 @@ actor CodexModelPollingService {
         #endif
 
         // Yield latest immediately so UI populates without waiting for the first tick.
-        if let latest {
+        if canPoll, let latest {
             continuation.yield(latest)
         }
 
@@ -144,7 +161,7 @@ actor CodexModelPollingService {
     /// Updates the registry and only broadcasts when the normalized model payload changes.
     /// Coalesces with any in-flight refresh to avoid overlapping network/process calls.
     func refreshNow() async -> RefreshOutcome {
-        guard !isShutdown, !isSuspendedForManagedSignOut else { return .skipped }
+        guard canPoll, !Task.isCancelled else { return .skipped }
         if let existing = inFlightRefresh {
             return await existing.value
         }
@@ -157,6 +174,22 @@ actor CodexModelPollingService {
     func suspendForManagedSignOut() async {
         guard !isShutdown else { return }
         isSuspendedForManagedSignOut = true
+        await stopForSuspension()
+    }
+
+    func suspend() async {
+        guard !isShutdown, !isSuspended else { return }
+        isSuspended = true
+        await stopForSuspension()
+    }
+
+    func resume() {
+        guard isSuspended else { return }
+        isSuspended = false
+        if !continuations.isEmpty { startPollingIfNeeded() }
+    }
+
+    private func stopForSuspension() async {
         latest = nil
         _ = AgentModelCatalogRuntime.shared.codexRegistry.updateLiveModels([])
         pollingTask?.cancel()
@@ -165,7 +198,7 @@ actor CodexModelPollingService {
         refresh?.cancel()
         isStoppingClientForIdle = true
         await refresh?.value
-        await client.stop()
+        await client?.stop()
         isStoppingClientForIdle = false
         if !isShutdown, !isSuspendedForManagedSignOut, !continuations.isEmpty {
             startPollingIfNeeded()
@@ -197,15 +230,14 @@ actor CodexModelPollingService {
             }
         }
         if stopClientOnShutdown {
-            await client.stop()
+            await client?.stop()
         }
     }
 
     // MARK: - Internal
 
     private func startPollingIfNeeded() {
-        guard !isShutdown, !isSuspendedForManagedSignOut else { return }
-        guard !isStoppingClientForIdle else { return }
+        guard canPoll else { return }
         guard pollingTask == nil else { return }
         pollingTask = Task { [weak self, waitForSetup] in
             // Agent, Context Builder and Settings can all subscribe before the first window appears.
@@ -234,7 +266,7 @@ actor CodexModelPollingService {
             inFlightRefresh.cancel()
             await inFlightRefresh.value
         }
-        await client.stop()
+        await client?.stop()
         isStoppingClientForIdle = false
 
         if !isShutdown, !isSuspendedForManagedSignOut, !continuations.isEmpty {
@@ -263,17 +295,20 @@ actor CodexModelPollingService {
     #endif
 
     private func performRefresh() async -> RefreshOutcome {
-        guard !isShutdown, !isSuspendedForManagedSignOut else { return .skipped }
+        guard canPoll, !Task.isCancelled else { return .skipped }
         // Single-flight: if a refresh is already running, return its actual result.
         if let existing = inFlightRefresh {
             return await existing.value
         }
-        let task = Task { [weak self] () -> RefreshOutcome in
+        let client = self.client ?? CodexProviderHelpers.makeOwnedNonAgentAppServerClient()
+        self.client = client
+        let task = Task { [weak self, isEnabled] () -> RefreshOutcome in
             guard let self else { return .cancelled }
             do {
                 let authPublicationToken = await MainActor.run {
                     CodexManagedSessionFence.shared.capturePublicationToken()
                 }
+                guard !Task.isCancelled, isEnabled() else { return .cancelled }
                 let models = try await client.listModels(limit: 100)
                 guard !Task.isCancelled else { return .cancelled }
                 guard !models.isEmpty else { return .noModelsAdvertised }
@@ -296,16 +331,17 @@ actor CodexModelPollingService {
     }
 
     private func applyRefreshResult(_ snapshot: Snapshot) async -> RefreshOutcome {
-        guard !isShutdown, !isSuspendedForManagedSignOut else { return .skipped }
+        guard canPoll, !Task.isCancelled else { return .skipped }
         // Fence at the canonical publication boundary: a reply captured before managed sign-out
         // cannot repopulate candidates after the logout generation changes.
-        let outcome = await MainActor.run { () -> RefreshOutcome in
-            guard CodexManagedSessionFence.shared.allowsAuthenticationPublication(snapshot.authPublicationToken) else {
+        let outcome = await MainActor.run { [isEnabled] () -> RefreshOutcome in
+            guard !Task.isCancelled, isEnabled(), CodexManagedSessionFence.shared.allowsAuthenticationPublication(snapshot.authPublicationToken) else {
                 return .skipped
             }
             let didChange = AgentModelCatalogRuntime.shared.codexRegistry.updateLiveModels(snapshot.models)
             return didChange ? .updated : .unchanged
         }
+        guard canPoll, !Task.isCancelled else { return .cancelled }
         guard outcome == .updated else { return outcome }
         latest = snapshot
 

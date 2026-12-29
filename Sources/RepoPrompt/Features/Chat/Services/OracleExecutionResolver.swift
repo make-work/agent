@@ -209,9 +209,7 @@ enum OracleExecutionResolutionError: LocalizedError, Equatable {
     }
 
     private func switchedOffMessage(for model: AIModel) -> String? {
-        let feature = ClaudeCodeAIModelCatalog.compatibleBackendDescriptor(for: model) == nil
-            ? model.providerType.optionalFeature : .compatibleBackends
-        return feature.flatMap { GlobalSettingsStore.sharedOptionalFeatures().refusal(for: $0) }
+        model.connectorFeature.flatMap { GlobalSettingsStore.sharedOptionalFeatures().refusal(for: $0) }
     }
 
     private func laneDescription(presetName: String?, laneIndex: Int) -> String {

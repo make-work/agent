@@ -521,6 +521,10 @@ extension AgentModeViewModel {
         }
 
         if let apiSettingsViewModel = promptManager.apiSettingsViewModel {
+            // A disconnected provider can change switches without changing availability.
+            apiSettingsViewModel.featureSettings.optionalFeatureChanges
+                .sink { [weak self] _ in self?.updateDynamicModelPolling() }
+                .store(in: &cancellables)
             // Level-triggered: the current availability is replayed on subscription and
             // later changes arrive deduplicated by value.
             apiSettingsViewModel.$agentAvailability

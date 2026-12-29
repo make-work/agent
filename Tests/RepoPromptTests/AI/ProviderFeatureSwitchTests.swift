@@ -167,17 +167,17 @@ final class ProviderFeatureSwitchTests: XCTestCase {
             reads.add()
             return "zai-key"
         })
-        turn(.compatibleBackends, on: false)
-        await assertDisabled(.compatibleBackends) {
+        turn(.glmZAI, on: false)
+        await assertDisabled(.glmZAI) {
             _ = try await resolver.resolve(variant: .glm, requestedModel: nil)
         }
         XCTAssertEqual(reads.value, 0)
 
-        // Claude Code itself is not optional.
+        turn(.claudeCode, on: true)
         _ = try await resolver.resolve(variant: .standard, requestedModel: nil)
         XCTAssertEqual(reads.value, 0)
 
-        turn(.compatibleBackends, on: true)
+        turn(.glmZAI, on: true)
         _ = try await resolver.resolve(variant: .glm, requestedModel: nil)
         XCTAssertEqual(reads.value, 1)
     }
@@ -193,7 +193,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         enum Change: CaseIterable { case none, duringBinaryCheck, duringSecretRead, windowClosed, afterLaunch }
         preserveDefaults([ClaudeCodeCompatibleBackendStore.configsDefaultsKey])
         for change in Change.allCases {
-            let settings = try makeSettings(on: [.compatibleBackends])
+            let settings = try makeSettings(on: [.customClaudeCompatible])
             let model = settings.model
             var config = ClaudeCodeCompatibleBackendID.custom.defaultPreset
             config.baseURL = "https://backend.example"
@@ -202,7 +202,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
             model.compatibleBackendSecretPresence[.custom] = true
             var launches = 0
             let result = await model.testCompatibleBackendConnection(.custom, binaryStatus: {
-                if change == .duringBinaryCheck { settings.store.setFeatures([.compatibleBackends: false]) }
+                if change == .duringBinaryCheck { settings.store.setFeatures([.customClaudeCompatible: false]) }
                 return true
             }) { validate in
                 XCTAssertNotEqual(change, .duringBinaryCheck)
@@ -225,8 +225,8 @@ final class ProviderFeatureSwitchTests: XCTestCase {
                 try validate()
                 launches += 1
                 if change == .afterLaunch {
-                    settings.store.setFeatures([.compatibleBackends: false])
-                    settings.store.setFeatures([.compatibleBackends: true])
+                    settings.store.setFeatures([.customClaudeCompatible: false])
+                    settings.store.setFeatures([.customClaudeCompatible: true])
                 }
                 return true
             }
@@ -324,15 +324,20 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         let off = detect([])
         XCTAssertFalse(off.openCodeAvailable || off.devinAvailable || off.zaiConfigured || off.kimiConfigured)
         XCTAssertFalse(off.customClaudeCompatibleConfigured)
-        XCTAssertTrue(off.claudeCodeAvailable && off.codexAvailable)
+        XCTAssertFalse(off.claudeCodeAvailable || off.codexAvailable || off.antigravityAvailable)
         XCTAssertEqual(devinChecks.value, 0)
         XCTAssertEqual(backendChecks.value, 0)
 
-        let on = detect([.openCode, .devin, .compatibleBackends])
+        let single = detect([.kimiCode])
+        XCTAssertTrue(single.kimiConfigured)
+        XCTAssertFalse(single.zaiConfigured || single.customClaudeCompatibleConfigured || single.claudeCodeAvailable)
+        XCTAssertEqual(backendChecks.value, 1)
+
+        let on = detect([.openCode, .devin, .glmZAI, .kimiCode, .customClaudeCompatible])
         XCTAssertTrue(on.openCodeAvailable && on.devinAvailable && on.zaiConfigured && on.kimiConfigured)
         XCTAssertTrue(on.customClaudeCompatibleConfigured)
         XCTAssertEqual(devinChecks.value, 1)
-        XCTAssertEqual(backendChecks.value, 3)
+        XCTAssertEqual(backendChecks.value, 4)
     }
 
     func testMaskHidesOnlyProvidersThatAreOff() {
@@ -448,7 +453,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
     }
 
     func testGLMKeepsWorkingWhileOtherHTTPIsOff() async throws {
-        let settings = try makeSettings(on: [.compatibleBackends], values: [.zAIAPI: "zai-key"])
+        let settings = try makeSettings(on: [.glmZAI], values: [.zAIAPI: "zai-key"])
         ClaudeCodeGLMIntegration.setConfigured(false)
         await settings.model.loadAllKeys()
         XCTAssertEqual(settings.reads().filter(Self.otherHTTPAccounts.contains), [.zAIAPI])
@@ -457,12 +462,12 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         XCTAssertFalse(settings.model.isZaiKeyValid)
 
         // Neither a key nobody may read nor one that cannot be read means "not configured".
-        let bothOff = try makeSettings(values: [.zAIAPI: "zai-key"])
+        let bothOff = try makeSettings(on: [.kimiCode], values: [.zAIAPI: "zai-key"])
         await bothOff.model.loadAllKeys()
         XCTAssertFalse(bothOff.reads().contains(.zAIAPI))
         XCTAssertTrue(ClaudeCodeGLMIntegration.isConfigured())
 
-        let unreadable = try makeSettings(on: [.compatibleBackends])
+        let unreadable = try makeSettings(on: [.glmZAI])
         unreadable.storage.getErrors[.zAIAPI] = .interactionNotAllowed
         await unreadable.model.loadAllKeys()
         XCTAssertTrue(ClaudeCodeGLMIntegration.isConfigured())
@@ -518,7 +523,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
     }
 
     func testGLMValidationSavesSharedKeyWithoutEnablingOtherHTTP() async throws {
-        let settings = try makeSettings(on: [.compatibleBackends], queries: {
+        let settings = try makeSettings(on: [.glmZAI], queries: {
             let queries = StubbedQueries(keyManager: $0)
             queries.testResult = { true }
             return queries
@@ -589,7 +594,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         enum Scenario: CaseIterable { case off, disabledDuringProbe, reenabled, codingPlanOff, cancelled, enabled }
         for scenario in Scenario.allCases {
             let reply = HeldResponse()
-            let settings = try makeSettings(on: scenario == .off ? [.compatibleBackends] : [.compatibleBackends, .otherHTTP], queries: {
+            let settings = try makeSettings(on: scenario == .off ? [.glmZAI] : [.glmZAI, .otherHTTP], queries: {
                 let queries = StubbedQueries(keyManager: $0)
                 queries.pending = reply
                 return queries
@@ -600,7 +605,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
             await fulfillment(of: [reply.started], timeout: 5)
             if scenario == .disabledDuringProbe || scenario == .reenabled { settings.store.setFeatures([.otherHTTP: false]) }
             if scenario == .reenabled { settings.store.setFeatures([.otherHTTP: true]) }
-            if scenario == .codingPlanOff { settings.store.setFeatures([.compatibleBackends: false]) }
+            if scenario == .codingPlanOff { settings.store.setFeatures([.glmZAI: false]) }
             if scenario == .cancelled { check.cancel() }
             reply.answer.finish()
             let saved = try await check.value
@@ -997,19 +1002,22 @@ final class ProviderFeatureSwitchTests: XCTestCase {
     }
 
     func testSwitchingOffKeepsConnectedFlags() throws {
-        let flags = ["OpenCodeCLIConnected", "CursorCLIConnected", "GrokBuildCLIConnected"]
+        let flags = ["OpenCodeCLIConnected", "CursorCLIConnected", "GrokBuildCLIConnected", "ClaudeCodeConnected", "CodexCLIConnected"]
         preserveDefaults(flags)
         for flag in flags {
             UserDefaults.standard.set(true, forKey: flag)
         }
         // Stored keys are never loaded here, so no subscription starts while the providers are on.
-        let settings = try makeSettings(on: [.openCode, .cursor, .grokBuild])
+        let settings = try makeSettings(on: [.openCode, .cursor, .grokBuild, .claudeCode, .codex])
         let whileOn = settings.model.agentModeAvailabilityContext
         XCTAssertTrue(whileOn.openCodeAvailable && whileOn.cursorAvailable && whileOn.grokBuildAvailable)
 
-        settings.store.setFeatures([.openCode: false, .cursor: false, .grokBuild: false])
+        XCTAssertTrue(whileOn.codexAvailable && whileOn.claudeCodeAvailable)
+        settings.store.setFeatures([.openCode: false, .cursor: false, .grokBuild: false, .codex: false, .claudeCode: false])
         settings.model.applyProviderSwitches()
         let whileOff = settings.model.agentModeAvailabilityContext
+        XCTAssertFalse(whileOff.codexAvailable || whileOff.claudeCodeAvailable)
+        XCTAssertTrue(settings.model.isCodexConnected && settings.model.isClaudeCodeConnected)
         XCTAssertFalse(whileOff.openCodeAvailable || whileOff.cursorAvailable || whileOff.grokBuildAvailable)
         XCTAssertTrue(settings.model.directConnectedCLIProviders.isDisjoint(with: [.openCode, .cursor, .grokBuild]))
         XCTAssertTrue(settings.model.isOpenCodeConnected && settings.model.isCursorConnected && settings.model.isGrokBuildConnected)
@@ -1036,16 +1044,16 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         var backend = ClaudeCodeCompatibleBackendID.custom.defaultPreset
         backend.isEnabled = false
         settings.model.saveCompatibleBackendConfig(backend)
-        XCTAssertEqual(settings.store.storedFeatureChoice(.compatibleBackends), false)
+        XCTAssertEqual(settings.store.storedFeatureChoice(.customClaudeCompatible), false)
 
         backend.isEnabled = true
         settings.model.saveCompatibleBackendConfig(backend)
-        XCTAssertEqual(settings.store.storedFeatureChoice(.compatibleBackends), false)
+        XCTAssertEqual(settings.store.storedFeatureChoice(.customClaudeCompatible), false)
         XCTAssertTrue(settings.model.compatibleBackendConfig(for: .custom).isEnabled)
 
         backend.displayName = "Renamed"
         settings.model.saveCompatibleBackendConfig(backend)
-        XCTAssertEqual(settings.store.storedFeatureChoice(.compatibleBackends), false)
+        XCTAssertEqual(settings.store.storedFeatureChoice(.customClaudeCompatible), false)
     }
 
     func testSetupOffersOnlyInstalledProviders() throws {
@@ -1121,7 +1129,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
     func testSharedKeyDoesNotEnableCompatibleBackendsOrDirectAPIs() async throws {
         let settings = try makeSettings()
         try await settings.model.saveCompatibleBackendSecret("fixture", for: .glmZAI)
-        XCTAssertFalse(settings.model.isOn(.compatibleBackends))
+        XCTAssertFalse(settings.model.isOn(.glmZAI))
         XCTAssertFalse(settings.model.isOn(.otherHTTP))
         XCTAssertFalse(settings.model.canTestCompatibleBackend(.glmZAI))
         XCTAssertTrue(settings.model.hasStoredZAIKey)
@@ -1495,14 +1503,16 @@ final class ProviderRowTests: XCTestCase {
             ProviderDiscovery(enabled: enabled, verified: verified, checking: checking, discovering: discovering, error: error) { calls += 1 }
         }
         let disabled = row(enabled: false, verified: true)
-        XCTAssertEqual(disabled.status, "Disabled")
+        XCTAssertEqual(disabled.status, "Off")
+        XCTAssertNil(disabled.primary)
+        XCTAssertNil(row(enabled: false, checking: true, error: "Stale").primary)
         XCTAssertEqual(row().status, "Not checked")
         XCTAssertEqual(row(verified: true, error: "Failure").status, "Check failed")
         XCTAssertNil(row(verified: true).primary)
         row(checking: true).primary?.run?()
         row(discovering: true).primary?.run?()
         XCTAssertEqual(calls, 0)
-        disabled.primary?.run?()
+        row().primary?.run?()
         XCTAssertEqual(calls, 1)
     }
 
@@ -1532,7 +1542,80 @@ final class ProviderRowTests: XCTestCase {
         XCTAssertNil(APISettingsView.KeySection.otherProvider("Other API providers"))
     }
 
-    private func capture(_ rows: some View, name: String, width: CGFloat) throws -> Data {
+    func testExpandedOffRowDoesNotConstructSetupOrExposeStaleConnection() throws {
+        var builds = 0
+        func setup() -> Text {
+            builds += 1
+            return Text("Synthetic setup")
+        }
+        func row(on: Bool) -> some View {
+            ProviderRow(
+                title: "Codex", status: "Connected", primary: ProviderAction("Sign In") { XCTFail("Unexpected login") },
+                cli: CLIProviderControls(enabled: .constant(on), saved: true), expanded: .constant(true), detail: setup
+            )
+        }
+        _ = try capture(row(on: false), name: "codex-suspended", width: 340) { elements in
+            let names = elements.map(self.accessibleName)
+            XCTAssertTrue(names.contains("Codex details, Off · Configuration saved"))
+            XCTAssertFalse(names.contains("Sign In, Codex"))
+            XCTAssertTrue(elements.contains { self.accessibleName($0) == "Turn on to set up." || $0.accessibilityValue() as? String == "Turn on to set up." })
+        }
+        XCTAssertEqual(builds, 0)
+        _ = try capture(row(on: true), name: "codex-enabled", width: 340)
+        XCTAssertGreaterThan(builds, 0)
+    }
+
+    func testConnectorAndDisclosureHaveIndependentAccessibleActions() throws {
+        var enabled = false
+        var expanded = false
+        let row = ProviderRow(
+            title: "Kimi Code", status: "Not checked",
+            cli: CLIProviderControls(enabled: Binding(get: { enabled }, set: { enabled = $0 }), error: "Could not save. Try again."),
+            expanded: Binding(get: { expanded }, set: { expanded = $0 })
+        ) {}
+        _ = try capture(row, name: "kimi-save-error", width: 340) { elements in
+            let details = try XCTUnwrap(elements.first { self.accessibleName($0) == "Kimi Code details, Off" })
+            let toggle = try XCTUnwrap(elements.first { self.accessibleName($0) == "Kimi Code connector" })
+            XCTAssertEqual(details.accessibilityValue() as? String, "Collapsed")
+            XCTAssertNotNil(toggle.accessibilityValue())
+            XCTAssertTrue(details.accessibilityPerformPress())
+            XCTAssertTrue(expanded)
+            XCTAssertFalse(enabled)
+            XCTAssertTrue(toggle.accessibilityPerformPress())
+            XCTAssertTrue(enabled)
+            XCTAssertTrue(expanded)
+        }
+    }
+
+    func testCustomNeedsExplicitPermissionDespiteSavedKeyAndPastSuccess() throws {
+        var config = ClaudeCodeCompatibleBackendID.custom.defaultPreset
+        config.baseURL = "https://example.invalid/anthropic"
+        let status = ProviderStatus.backend(config, cli: .binaryPresent, hasSecret: true, active: true, testing: false, passed: true)
+        XCTAssertEqual(status, "Setup needed")
+        var decisions: [Bool] = []
+        config.isEnabled = true
+        let permission = CustomEndpointPermission(config: config) { decisions.append($0) }
+        _ = try capture(permission, name: "custom-revoke", width: 340) { elements in
+            XCTAssertTrue(decisions.isEmpty)
+            let revoke = try XCTUnwrap(elements.first { self.accessibleName($0) == "Revoke endpoint permission" })
+            XCTAssertTrue(revoke.accessibilityPerformPress())
+        }
+        XCTAssertEqual(decisions, [false])
+    }
+
+    private func accessibleName(_ element: any NSAccessibilityProtocol) -> String {
+        element.accessibilityLabel() ?? element.accessibilityTitle() ?? ""
+    }
+
+    private func descendants(_ parent: any NSAccessibilityProtocol) -> [any NSAccessibilityProtocol] {
+        let children = (parent.accessibilityChildren() ?? []).compactMap { $0 as? any NSAccessibilityProtocol }
+        return children.flatMap { [$0] + descendants($0) }
+    }
+
+    private func capture(
+        _ rows: some View, name: String, width: CGFloat,
+        inspect: (([any NSAccessibilityProtocol]) throws -> Void)? = nil
+    ) throws -> Data {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("provider-previews", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let host = NSHostingView(rootView: rows.frame(width: width).fixedSize(horizontal: false, vertical: true).background(Color(nsColor: .windowBackgroundColor)))
@@ -1547,6 +1630,7 @@ final class ProviderRowTests: XCTestCase {
         host.cacheDisplay(in: host.bounds, to: bitmap)
         let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
         try png.write(to: directory.appendingPathComponent(name + ".png"))
+        try inspect?(descendants(host))
         return png
     }
 
@@ -1564,9 +1648,25 @@ final class ProviderRowTests: XCTestCase {
             let size = width == 744 ? "native" : "narrow"
             let off = ProviderRowsFixture(enabled: false, longName: false)
             let on = ProviderRowsFixture(enabled: true, longName: width == 340)
-            let disabled = try capture(off.apps, name: "\(size)-off", width: width)
-            let enabled = try capture(on.apps, name: width == 744 ? "native-on" : "narrow-long", width: width)
-            XCTAssertNotEqual(disabled, enabled)
+            for scheme in [ColorScheme.light, .dark] {
+                let disabled = try capture(off.apps.environment(\.colorScheme, scheme), name: "\(size)-off-\(scheme)", width: width) { elements in
+                    XCTAssertEqual(elements.filter { self.accessibleName($0).hasSuffix(" connector") }.count, 10)
+                }
+                let enabled = try capture(on.apps.environment(\.colorScheme, scheme), name: "\(size)-mixed-\(scheme)", width: width) { elements in
+                    let names = elements.map(self.accessibleName)
+                    XCTAssertEqual(names.filter { $0.hasSuffix(" connector") }.count, 10)
+                    let text = names + elements.compactMap { $0.accessibilityValue() as? String }
+                    XCTAssertEqual(text.filter { $0 == ProviderNotice.runs }.count, 1)
+                    XCTAssertTrue(text.contains(ProviderNotice.endpoint))
+                    XCTAssertTrue(text.contains(ProviderNotice.test))
+                    XCTAssertTrue(names.contains("Allow this endpoint…"))
+                    XCTAssertTrue(names.contains("Kimi Code details, Off · Configuration saved"))
+                    XCTAssertTrue(names.contains("Z.ai details, Active"))
+                    XCTAssertTrue(names.contains { $0.hasPrefix("Custom") && $0.hasSuffix("details, Setup needed") })
+                    XCTAssertFalse(names.contains("Manage") || names.contains("Turn Off"))
+                }
+                XCTAssertNotEqual(disabled, enabled)
+            }
             let apiOff = try capture(off.api, name: "api-\(size)-off", width: width)
             let apiOn = try capture(on.api, name: "api-\(size)-on", width: width)
             XCTAssertNotEqual(apiOff, apiOn)
@@ -1581,36 +1681,52 @@ private struct ProviderRowsFixture {
 
     func grokRow(verified: Bool) -> ProviderRow<EmptyView> {
         let grok = ProviderDiscovery(enabled: enabled, verified: verified, checking: false, discovering: false, error: nil) {}
-        return ProviderRow(title: "Grok Build", status: grok.status, notice: ProviderNotice.grok, primary: grok.primary, expanded: .constant(false)) {}
+        return ProviderRow(
+            title: "Grok Build", status: grok.status, notice: ProviderNotice.grok, primary: grok.primary,
+            cli: CLIProviderControls(enabled: .constant(enabled)), expanded: .constant(false)
+        ) {}
+    }
+
+    private func row(_ title: String, _ status: String, on: Bool, saved: Bool = false, notice: String? = nil) -> some View {
+        ProviderRow(
+            title: title, status: status, notice: notice,
+            cli: CLIProviderControls(enabled: .constant(on), saved: saved), expanded: .constant(false)
+        ) {}
     }
 
     var apps: some View {
-        let login = ProviderAction.codexSignIn(signedIn: false, unavailable: false, loading: false, flow: nil, canAttempt: true) {}
-        let cursor = ProviderDiscovery(enabled: true, verified: false, checking: false, discovering: false, error: nil) {}
+        var config = ClaudeCodeCompatibleBackendID.custom.defaultPreset
+        config.baseURL = "https://example.invalid/anthropic"
         return VStack(alignment: .leading) {
             Text("Agent CLIs").font(.title2.bold())
-            ProviderRow(title: "Codex", status: "Sign-in required", notice: ProviderNotice.codex, primary: login, expanded: .constant(false)) {}
+            Text(ProviderNotice.runs)
+            row("Codex", "Connected", on: false, saved: true, notice: ProviderNotice.codex)
             Divider()
-            ProviderRow(title: "Claude Code", status: "Connected", expanded: .constant(false)) {}
+            row("Claude Code", "CLI not found", on: enabled)
             Divider()
-            VStack(alignment: .leading) {
-                ProviderSwitch(title: "Z.ai, Kimi Code and Custom", notice: ProviderNotice.compatible(enabled: enabled), enabled: .constant(enabled))
-                if enabled {
-                    ProviderRow(title: "Z.ai", status: "Active", expanded: .constant(false)) {}
-                    ProviderRow(title: "Kimi Code", status: "Needs API key", disclosure: "Set Up", expanded: .constant(false)) {}
-                    ProviderRow(title: longName ? "Custom · SyntheticDevelopmentEndpointWithAnUnusuallyLongUnbrokenDisplayName" : "Custom", status: "Disabled", disclosure: "Set Up", expanded: .constant(false)) {}
-                }
+            row("Z.ai", "Active", on: enabled, notice: ProviderNotice.zai)
+            Divider()
+            row("Kimi Code", "Connected", on: false, saved: true)
+            Divider()
+            ProviderRow(
+                title: longName ? "Custom · SyntheticDevelopmentEndpointWithAnUnusuallyLongUnbrokenDisplayName" : "Custom",
+                status: ProviderStatus.backend(config, cli: .binaryPresent, hasSecret: true, active: false, testing: false, passed: nil),
+                notice: ProviderNotice.endpoint,
+                cli: CLIProviderControls(enabled: .constant(enabled), saved: true), expanded: .constant(true)
+            ) {
+                CustomEndpointPermission(config: config) { _ in XCTFail("Rendering must not grant consent") }
+                Text(ProviderNotice.test)
             }
             Divider()
-            ProviderRow(title: "OpenCode", status: "Connected", expanded: .constant(false)) {}
+            row("OpenCode", "Connected", on: enabled)
             Divider()
-            ProviderRow(title: "Cursor CLI", status: cursor.status, primary: cursor.primary, expanded: .constant(false)) {}
+            row("Cursor CLI", "Not checked", on: enabled)
             Divider()
             grokRow(verified: enabled)
             Divider()
-            ProviderRow(title: "Google Antigravity", status: "Runtime not found", primary: ProviderAction("Install Managed Runtime") {}, expanded: .constant(false)) {}
+            row("Google Antigravity", "Runtime not found", on: enabled)
             Divider()
-            ProviderRow(title: "Devin", status: "Disabled", primary: ProviderAction("Enable & Check Installation") {}, expanded: .constant(false)) {}
+            row("Devin", "Installed", on: enabled)
         }
         .padding(16)
     }

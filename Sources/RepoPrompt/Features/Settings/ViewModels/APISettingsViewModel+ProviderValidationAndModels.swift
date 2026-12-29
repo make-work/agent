@@ -387,7 +387,7 @@ extension APISettingsViewModel {
 
     func validateZAICodingPlanKey() async throws -> Bool {
         let trimmed = zaiApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let current = validationCheck(.compatibleBackends, for: .zAI) { [self] in [zaiApiKey] }
+        let current = validationCheck(.glmZAI, for: .zAI) { [self] in [zaiApiKey] }
         guard current() else { return false }
         let ok: Bool
         do {
@@ -956,7 +956,7 @@ extension APISettingsViewModel {
     /// Replaces the previous ephemeral-client one-shot refresh.
     func startCodexModelsSubscriptionIfNeeded() {
         guard !hasPreparedForWindowClose else { return }
-        guard codexModelsTask == nil else { return }
+        guard isOn(.codex), codexModelsTask == nil else { return }
         let codexModelPollingService = codexModelPollingService
         codexModelsTask = Task { [weak self, codexModelPollingService] in
             guard let self else { return }
@@ -968,7 +968,7 @@ extension APISettingsViewModel {
             for await snapshot in stream {
                 guard !Task.isCancelled else { return }
                 let didPublish = await MainActor.run {
-                    guard snapshot.isAuthorizedForPublication else { return false }
+                    guard isOn(.codex), snapshot.isAuthorizedForPublication else { return false }
                     setAvailableCodexModels(snapshot.models)
                     return true
                 }

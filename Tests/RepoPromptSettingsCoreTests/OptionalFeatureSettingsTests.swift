@@ -38,18 +38,18 @@ final class OptionalFeatureSettingsTests: XCTestCase {
         XCTAssertEqual(providersOn(makeStore()), providers)
     }
 
-    func testNewProfileKeepsItsProvidersOffAfterOtherChanges() throws {
+    func testFreshProfileKeepsOnboardingConnectorsAfterOtherChanges() throws {
         let store = makeStore()
-        XCTAssertEqual(providersOn(store), [])
+        XCTAssertEqual(providersOn(store), onboarding)
         XCTAssertTrue(store.optionalFeatures().isOn(.contextBuilder))
 
         store.setMCPAutoStart(false)
         let restarted = makeStore()
-        XCTAssertEqual(providersOn(restarted), [])
-        XCTAssertEqual(try savedFeatures(), Dictionary(uniqueKeysWithValues: providers.map { ($0, false) }))
+        XCTAssertEqual(providersOn(restarted), onboarding)
+        XCTAssertEqual(try savedFeatures(), Dictionary(uniqueKeysWithValues: providers.subtracting(onboarding).union(["compatibleBackends"]).map { ($0, false) }))
 
         restarted.setFeatures([.cursor: true])
-        XCTAssertEqual(providersOn(makeStore()), ["cursor"])
+        XCTAssertEqual(providersOn(makeStore()), onboarding.union(["cursor"]))
     }
 
     func testPresenceStaysOffForUsersWhoTurnedItOff() throws {
@@ -135,8 +135,49 @@ final class OptionalFeatureSettingsTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: fileURL), original)
     }
 
+    func testSplitKeepsSiblingsAndHonorsSubsequentLegacyOff() throws {
+        for legacy in [true, false] {
+            try writeSettings(features: ["compatibleBackends": legacy, "future": true])
+            let store = makeStore()
+            XCTAssertEqual(store.optionalFeatures().isOn(.glmZAI), legacy)
+            XCTAssertTrue(store.setFeatures([.kimiCode: !legacy]))
+            let reopened = makeStore(GlobalSettingsFileStore(fileURL: fileURL, now: { Date(timeIntervalSince1970: 123456) }))
+            XCTAssertEqual(reopened.optionalFeatures().isOn(.kimiCode), !legacy)
+            reopened.setMCPAutoStart(false)
+            let mixed = makeStore()
+            XCTAssertEqual(mixed.optionalFeatures().isOn(.glmZAI), legacy)
+            XCTAssertEqual(mixed.optionalFeatures().isOn(.kimiCode), !legacy)
+            XCTAssertEqual(mixed.optionalFeatures().isOn(.customClaudeCompatible), legacy)
+            let saved = try XCTUnwrap(savedFeatures())
+            XCTAssertEqual(saved["compatibleBackends"], false)
+            XCTAssertEqual(saved["future"], true)
+            var root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [String: Any])
+            root["updatedAt"] = "2001-01-01T00:00:00Z"
+            try JSONSerialization.data(withJSONObject: root).write(to: fileURL)
+            let returned = makeStore()
+            XCTAssertFalse(returned.optionalFeatures().isOn(.glmZAI) || returned.optionalFeatures().isOn(.kimiCode) || returned.optionalFeatures().isOn(.customClaudeCompatible))
+            returned.setFeatures([.customClaudeCompatible: true])
+            let explicit = makeStore().optionalFeatures()
+            XCTAssertTrue(explicit.isOn(.customClaudeCompatible))
+            XCTAssertFalse(explicit.isOn(.glmZAI) || explicit.isOn(.kimiCode))
+        }
+    }
+
+    func testFailedConnectorWriteDoesNotPublishOrChangeLegacyState() throws {
+        try writeSettings(features: ["compatibleBackends": false])
+        let store = makeStore(GlobalSettingsFileStore(fileURL: fileURL, atomicWriter: { _, _ in
+            throw CocoaError(.fileWriteUnknown)
+        }))
+        let before = store.optionalFeatures()
+        XCTAssertFalse(store.setFeatures([.kimiCode: true]))
+        XCTAssertEqual(store.optionalFeatures(), before)
+        XCTAssertEqual(try savedFeatures(), ["compatibleBackends": false])
+    }
+
+    private let onboarding: Set = ["codex", "claudeCode", "antigravity"]
     private let providers: Set = [
-        "openCode", "cursor", "devin", "grokBuild", "compatibleBackends", "openRouter", "customEndpoint", "azure", "otherHTTP"
+        "openCode", "cursor", "devin", "grokBuild", "glmZAI", "kimiCode", "customClaudeCompatible",
+        "codex", "claudeCode", "antigravity", "openRouter", "customEndpoint", "azure", "otherHTTP"
     ]
 
     private func providersOn(_ store: GlobalSettingsStore) -> Set<String> {

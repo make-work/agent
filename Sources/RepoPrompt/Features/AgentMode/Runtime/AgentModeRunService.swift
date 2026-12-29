@@ -242,7 +242,7 @@ final class AgentModeRunService {
         guard prepared, !Task.isCancelled, listener.isCurrent(), fence.permitsStart(of: session),
               listener.pendingProviderTurnID == turnID, listener.subscription == nil, listener.runtimeFailure == nil,
               !session.runState.isActive, session.agentTask == nil, queueAllowsAdoption(),
-              session.operationAdmissionFailureMessage == nil
+              session.operationAdmissionFailureMessage == nil, session.selectedAgent.switchedOffMessage == nil
         else { return listener.subscription != nil ? .accepted : .refused(writer) }
         return claudeRunner.adoptProviderTurn(session: session, listener: listener, turnID: turnID) ? .accepted : .refused(writer)
     }

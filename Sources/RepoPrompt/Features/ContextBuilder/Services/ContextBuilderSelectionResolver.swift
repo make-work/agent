@@ -26,8 +26,9 @@ enum ContextBuilderSelectionResolver {
     ) -> AgentModelCatalog.NormalizedAgentSelection? {
         if let agentRaw = persistedAgentRaw?.trimmingCharacters(in: .whitespacesAndNewlines),
            let agent = AgentProviderKind(rawValue: agentRaw),
-           savedSelectionIssue(agentRaw: agentRaw, modelRaw: persistedModelRaw, availability: availability) == nil
+           agent.switchedOffMessage != nil || savedSelectionIssue(agentRaw: agentRaw, modelRaw: persistedModelRaw, availability: availability) == nil
         {
+            guard AgentModelCatalog.AgentSelectionSurface.contextBuilder.allows(agent) else { return nil }
             return AgentModelCatalog.normalizeSelection(
                 agentRaw: agent.rawValue,
                 modelRaw: persistedModelRaw?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -77,6 +78,7 @@ enum ContextBuilderSelectionResolver {
     ) -> String? {
         guard let raw = agentRaw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
         guard let agent = AgentProviderKind(rawValue: raw) else { return "Unknown provider: \(raw)." }
+        if let refusal = agent.switchedOffMessage { return refusal }
         switch AgentModelCatalog.AgentSelectionSurface.contextBuilder.eligibility(for: agent, availability: availability) {
         case .unsupportedOperation:
             return "\(agent.displayName) does not support Context Builder discovery."

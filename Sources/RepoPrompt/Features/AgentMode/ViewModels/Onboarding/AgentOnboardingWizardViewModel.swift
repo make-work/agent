@@ -133,6 +133,9 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
     private func setupSubscriptions() {
         // React to provider connection changes
         if let api = apiSettingsViewModel {
+            api.featureSettings.optionalFeatureChanges.sink { [weak self] _ in
+                self?.refreshProviderStatus()
+            }.store(in: &cancellables)
             Publishers.MergeMany(
                 api.$isClaudeCodeConnected.map { _ in () }.eraseToAnyPublisher(),
                 api.$isCodexConnected.map { _ in () }.eraseToAnyPublisher(),
@@ -210,11 +213,11 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
     // MARK: - Inline Provider Testing
 
     var claudeCodeConnected: Bool {
-        apiSettingsViewModel?.isClaudeCodeConnected ?? false
+        isConnected(.claudeCode, \.isClaudeCodeConnected)
     }
 
     var codexConnected: Bool {
-        apiSettingsViewModel?.isCodexConnected ?? false
+        isConnected(.codex, \.isCodexConnected)
     }
 
     var openCodeConnected: Bool {
@@ -233,7 +236,9 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
         isConnected(.devin, \.isDevinRuntimeInstalled)
     }
 
-    /// A provider that was connected and then switched off is offered again.
+    func isEnabled(_ feature: OptionalFeature) -> Bool {
+        apiSettingsViewModel?.isOn(feature) == true
+    }
     private func isConnected(_ feature: OptionalFeature, _ flag: KeyPath<APISettingsViewModel, Bool>) -> Bool {
         apiSettingsViewModel.map { $0.isOn(feature) && $0[keyPath: flag] } ?? false
     }
@@ -241,18 +246,24 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
     private static let optionalCLIs: Set<OptionalFeature> = [.openCode, .cursor, .devin, .grokBuild]
 
     var hasDisabledCLIs: Bool {
-        Self.optionalCLIs.contains { apiSettingsViewModel?.isOn($0) != true }
+        Self.optionalCLIs.union([.codex, .claudeCode, .antigravity]).contains { !isEnabled($0) }
     }
 
-    func findInstalledProviders(includeDisabled: Bool = false) async {
-        let candidates = Self.optionalCLIs.filter { includeDisabled || apiSettingsViewModel?.isOn($0) == true }
+    var enabledCandidates: Set<OptionalFeature> {
+        Self.optionalCLIs.filter { isEnabled($0) }
+    }
+
+    func findInstalledProviders() async {
+        let candidates = enabledCandidates
+        installedProviders.formIntersection(candidates)
         guard !candidates.isEmpty else { return }
         let environment = await CLIEnvironmentCache.shared.environment(enableLogging: false)
+        guard !Task.isCancelled, candidates == enabledCandidates else { return }
         let found = await Task.detached(priority: .utility) {
             Self.installedProviders(environment: environment, candidates: candidates)
         }.value
         guard !Task.isCancelled else { return }
-        installedProviders = found
+        installedProviders = found.intersection(enabledCandidates)
     }
 
     nonisolated static func installedProviders(
@@ -272,7 +283,7 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
     }
 
     var antigravityConnected: Bool {
-        apiSettingsViewModel?.isAntigravityConnected ?? false
+        isConnected(.antigravity, \.isAntigravityConnected)
     }
 
     var antigravitySetupHint: String {
@@ -291,6 +302,7 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
 
     func testAntigravity() {
         Task {
+            guard isEnabled(.antigravity) else { return }
             await apiSettingsViewModel?.testAntigravityConnection()
             refreshProviderStatus()
         }
@@ -320,7 +332,7 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
         isLoadingClaudeCode = true
         Task {
             do {
-                _ = try await apiSettingsViewModel?.testClaudeCodeConnection()
+                if isEnabled(.claudeCode) { _ = try await apiSettingsViewModel?.testClaudeCodeConnection() }
             } catch {
                 // Error state is set on apiSettingsViewModel
             }
@@ -333,7 +345,7 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
         isLoadingCodex = true
         Task {
             do {
-                _ = try await apiSettingsViewModel?.testCodexConnection()
+                if isEnabled(.codex) { _ = try await apiSettingsViewModel?.testCodexConnection() }
             } catch {
                 // Error state is set on apiSettingsViewModel
             }
@@ -346,7 +358,7 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
         isLoadingOpenCode = true
         Task {
             do {
-                _ = try await apiSettingsViewModel?.testOpenCodeConnection()
+                if isEnabled(.openCode) { _ = try await apiSettingsViewModel?.testOpenCodeConnection() }
             } catch {
                 // Error state is set on apiSettingsViewModel
             }
@@ -359,7 +371,7 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
         isLoadingCursor = true
         Task {
             do {
-                _ = try await apiSettingsViewModel?.testCursorConnection()
+                if isEnabled(.cursor) { _ = try await apiSettingsViewModel?.testCursorConnection() }
             } catch {
                 // Error state is set on apiSettingsViewModel
             }
@@ -372,7 +384,7 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
         isLoadingGrokBuild = true
         Task {
             do {
-                _ = try await apiSettingsViewModel?.testGrokBuildConnection()
+                if isEnabled(.grokBuild) { _ = try await apiSettingsViewModel?.testGrokBuildConnection() }
             } catch {
                 // Error state is set on apiSettingsViewModel
             }
@@ -387,7 +399,7 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
         devinError = nil
         Task {
             do {
-                try await apiSettingsViewModel?.connectDevin()
+                if isEnabled(.devin) { try await apiSettingsViewModel?.connectDevin() }
             } catch {
                 devinError = error.localizedDescription
             }

@@ -1,7 +1,9 @@
 import Foundation
 import RepoPromptACPProviders
 import RepoPromptAIContracts
+import RepoPromptDomainRuntime
 import RepoPromptProcess
+import RepoPromptSettingsCore
 
 extension AntigravityACPModelPollingService.RefreshOutcome {
     var connectionError: String? {
@@ -41,13 +43,22 @@ enum AntigravityLaunchDiagnostic {
 }
 
 extension AntigravityACPModelPollingService {
-    static let shared = AntigravityACPModelPollingService(
-        client: AntigravityACPControllerModelDiscoveryClient(),
-        registry: AgentModelCatalogRuntime.shared.acpRegistry,
-        logFailure: { message in
-            if AgentRuntimeProviderService.enableDebugLogging {
-                print("[AntigravityACPModelPolling] refresh failed: \(message)")
-            }
+    static let shared: AntigravityACPModelPollingService = {
+        let service = AntigravityACPModelPollingService(
+            client: AntigravityACPControllerModelDiscoveryClient(),
+            registry: AgentModelCatalogRuntime.shared.acpRegistry,
+            logFailure: { message in
+                if AgentRuntimeProviderService.enableDebugLogging {
+                    print("[AntigravityACPModelPolling] refresh failed: \(message)")
+                }
+            },
+            isEnabled: { GlobalSettingsStore.sharedOptionalFeatures().isOn(.antigravity) }
+        )
+        Task {
+            await followProviderSwitch(
+                .antigravity, in: .shared, suspend: { await service.suspend() }, resume: { await service.resume() }
+            )
         }
-    )
+        return service
+    }()
 }
