@@ -239,6 +239,7 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
     func isEnabled(_ feature: OptionalFeature) -> Bool {
         apiSettingsViewModel?.isOn(feature) == true
     }
+
     private func isConnected(_ feature: OptionalFeature, _ flag: KeyPath<APISettingsViewModel, Bool>) -> Bool {
         apiSettingsViewModel.map { $0.isOn(feature) && $0[keyPath: flag] } ?? false
     }

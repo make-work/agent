@@ -1650,13 +1650,13 @@ final class ProviderRowTests: XCTestCase {
             let on = ProviderRowsFixture(enabled: true, longName: width == 340)
             for scheme in [ColorScheme.light, .dark] {
                 let disabled = try capture(off.apps.environment(\.colorScheme, scheme), name: "\(size)-off-\(scheme)", width: width) { elements in
-                    XCTAssertEqual(elements.filter { self.accessibleName($0).hasSuffix(" connector") }.count, 10)
+                    XCTAssertEqual(elements.count(where: { self.accessibleName($0).hasSuffix(" connector") }), 10)
                 }
                 let enabled = try capture(on.apps.environment(\.colorScheme, scheme), name: "\(size)-mixed-\(scheme)", width: width) { elements in
                     let names = elements.map(self.accessibleName)
-                    XCTAssertEqual(names.filter { $0.hasSuffix(" connector") }.count, 10)
+                    XCTAssertEqual(names.count(where: { $0.hasSuffix(" connector") }), 10)
                     let text = names + elements.compactMap { $0.accessibilityValue() as? String }
-                    XCTAssertEqual(text.filter { $0 == ProviderNotice.runs }.count, 1)
+                    XCTAssertEqual(text.count(where: { $0 == ProviderNotice.runs }), 1)
                     XCTAssertTrue(text.contains(ProviderNotice.endpoint))
                     XCTAssertTrue(text.contains(ProviderNotice.test))
                     XCTAssertTrue(names.contains("Allow this endpoint…"))

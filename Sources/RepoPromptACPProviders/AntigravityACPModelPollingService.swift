@@ -46,7 +46,9 @@ package actor AntigravityACPModelPollingService {
     private var isSuspended = false
     private var generation: UInt64 = 0
     private let isEnabled: @Sendable () -> Bool
-    private var canPoll: Bool { !isShutdown && !isSuspended && isEnabled() && !Task.isCancelled }
+    private var canPoll: Bool {
+        !isShutdown && !isSuspended && isEnabled() && !Task.isCancelled
+    }
 
     package init(
         client: any AntigravityACPModelDiscoveryClient,

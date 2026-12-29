@@ -112,6 +112,7 @@ package struct GlobalSettingsDocument: Codable {
             scalarPreferences?.compatibleSplitSavedAt = date
         }
     }
+
     package var copySettingsByWorkspaceID: [String: CopyGlobalSettings]
     package var chatSettingsByWorkspaceID: [String: ChatGlobalSettings]
     package var agentModelsSettingsByWorkspaceID: [String: WorkspaceAgentModelsSettings]?

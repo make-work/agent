@@ -195,7 +195,8 @@ enum ClaudeCodeCLIDiagnostics {
             let result = try await probe(["auth", "status", "--json"], timeout: 10, tail: 8 * 1024)
             if !result.timedOut,
                let payload = try? JSONSerialization.jsonObject(with: result.stdout) as? [String: Any],
-               let loggedIn = payload["loggedIn"] as? Bool {
+               let loggedIn = payload["loggedIn"] as? Bool
+            {
                 return .reported(loggedIn)
             }
             let diagnostic = String(data: result.stderr + result.stdout, encoding: .utf8)?.lowercased() ?? ""

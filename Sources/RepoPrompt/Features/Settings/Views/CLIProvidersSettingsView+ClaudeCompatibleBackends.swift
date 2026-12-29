@@ -24,11 +24,10 @@ extension CLIProvidersSettingsView {
         // Only the loader should fall back to the store: reading an uncached config can migrate it.
         let config = viewModel.compatibleBackendConfigs[id]
         let title = config.map { $0.normalizedDisplayName == id.defaultDisplayName ? name : "\(name) · \($0.normalizedDisplayName)" } ?? name
-        let revoke: (() -> Void)?
-        if id == .custom, let config, config.isEnabled {
-            revoke = { setCustomPermission(false, for: config) }
+        let revoke: (() -> Void)? = if id == .custom, let config, config.isEnabled {
+            { setCustomPermission(false, for: config) }
         } else {
-            revoke = nil
+            nil
         }
         return providerCard(
             .backend(id),
@@ -790,11 +789,11 @@ private struct CompatibleBackendLimitField: View {
                     value = Int(trimmedInput)
                 }
             ))
-                .textFieldStyle(RoundedBorderTextFieldStyle())
-                .onAppear { input = value.map(String.init) ?? "" }
-                .onChange(of: value) { _, newValue in
-                    input = newValue.map(String.init) ?? ""
-                }
+            .textFieldStyle(RoundedBorderTextFieldStyle())
+            .onAppear { input = value.map(String.init) ?? "" }
+            .onChange(of: value) { _, newValue in
+                input = newValue.map(String.init) ?? ""
+            }
             Text(helpText + " Leave blank to use the default.")
                 .font(.caption)
                 .foregroundColor(isValid ? .secondary : .red)

@@ -23,7 +23,7 @@ func followProviderSwitch(
         .sink { continuation.yield($0) }
     defer { subscription.cancel() }
     for await enabled in changes {
-        if enabled && settings.optionalFeatures().isOn(feature) {
+        if enabled, settings.optionalFeatures().isOn(feature) {
             await resume()
         } else {
             await suspend()

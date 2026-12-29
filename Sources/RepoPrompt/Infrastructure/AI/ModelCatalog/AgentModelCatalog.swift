@@ -37,7 +37,7 @@ enum AgentModelCatalog {
 
         /// Reports every provider that is switched off as unavailable.
         func masked(by features: OptionalFeatureSnapshot) -> AvailabilityContext {
-            return AvailabilityContext(
+            AvailabilityContext(
                 claudeCodeAvailable: claudeCodeAvailable && features.isOn(.claudeCode),
                 codexAvailable: codexAvailable && features.isOn(.codex),
                 openCodeAvailable: openCodeAvailable && features.isOn(.openCode),
@@ -64,7 +64,7 @@ enum AgentModelCatalog {
             isDevinInstalled: () -> Bool = { DevinRuntimeLocator.isInstalledSync() },
             isBackendAvailable: (ClaudeCodeCompatibleBackendID) -> Bool = { AgentModelCatalog.backendIsAvailable($0) }
         ) -> AvailabilityContext {
-            return AvailabilityContext(
+            AvailabilityContext(
                 claudeCodeAvailable: features.isOn(.claudeCode),
                 codexAvailable: features.isOn(.codex),
                 openCodeAvailable: features.isOn(.openCode),

@@ -117,7 +117,8 @@ class AIProviderFactory {
                 }
                 guard AgentModelCatalog.backendIsAvailable(backend) else { throw AIProviderError.providerNotConfigured }
             } else if case let .claudeCodeModel(specifier) = target,
-                      specifier.hasPrefix(ClaudeCodeAIModelCatalog.compatibleBackendSpecifierPrefix) {
+                      specifier.hasPrefix(ClaudeCodeAIModelCatalog.compatibleBackendSpecifierPrefix)
+            {
                 throw AIProviderError.invalidModel
             }
         } else {

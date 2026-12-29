@@ -141,7 +141,7 @@ final class OptionalFeatureSettingsTests: XCTestCase {
             let store = makeStore()
             XCTAssertEqual(store.optionalFeatures().isOn(.glmZAI), legacy)
             XCTAssertTrue(store.setFeatures([.kimiCode: !legacy]))
-            let reopened = makeStore(GlobalSettingsFileStore(fileURL: fileURL, now: { Date(timeIntervalSince1970: 123456) }))
+            let reopened = makeStore(GlobalSettingsFileStore(fileURL: fileURL, now: { Date(timeIntervalSince1970: 123_456) }))
             XCTAssertEqual(reopened.optionalFeatures().isOn(.kimiCode), !legacy)
             reopened.setMCPAutoStart(false)
             let mixed = makeStore()

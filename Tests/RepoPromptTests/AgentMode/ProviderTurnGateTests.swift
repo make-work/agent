@@ -33,10 +33,22 @@ final class ProviderTurnGateTests: XCTestCase {
         var probes: [ClaudeCodeCompatibleBackendID] = []
         let detected = AgentModelCatalog.AvailabilityContext.detect(
             features: features,
-            isAntigravityInstalled: { XCTFail("Disabled runtime probe"); return true },
-            isAntigravityCLIInstalled: { XCTFail("Disabled CLI probe"); return true },
-            isDevinInstalled: { XCTFail("Disabled Devin probe"); return true },
-            isBackendAvailable: { probes.append($0); return true }
+            isAntigravityInstalled: {
+                XCTFail("Disabled runtime probe")
+                return true
+            },
+            isAntigravityCLIInstalled: {
+                XCTFail("Disabled CLI probe")
+                return true
+            },
+            isDevinInstalled: {
+                XCTFail("Disabled Devin probe")
+                return true
+            },
+            isBackendAvailable: {
+                probes.append($0)
+                return true
+            }
         )
         let cached = AgentModelCatalog.AvailabilityContext(
             cursorAvailable: true, grokBuildAvailable: true, antigravityAvailable: true,
@@ -55,6 +67,7 @@ final class ProviderTurnGateTests: XCTestCase {
                 calls += 1
                 return []
             }
+
             func stop() async {}
         }
         let client = Client()
@@ -80,12 +93,21 @@ final class ProviderTurnGateTests: XCTestCase {
             }
         }
         let registry = AgentACPModelRegistry(dependencies: .init(
-            loadAll: { XCTFail("Disabled warm"); return [:] }, load: { _ in XCTFail("Disabled load"); return nil },
+            loadAll: {
+                XCTFail("Disabled warm")
+                return [:]
+            },
+            load: { _ in
+                XCTFail("Disabled load")
+                return nil
+            },
             save: { _, _ in XCTFail("Disabled save") }, remove: { _ in }, invalidate: { _ in }
         ))
         let service = AntigravityACPModelPollingService(client: Client(), registry: registry, logFailure: { _ in }, isEnabled: { false })
         let stream = await service.subscribe(workspacePath: nil)
-        for await _ in stream { XCTFail("Disabled subscription") }
+        for await _ in stream {
+            XCTFail("Disabled subscription")
+        }
         let result = try await service.discoverOnce(workspacePath: nil)
         XCTAssertNil(result)
         guard case .cancelled = await service.refreshNow(workspacePath: nil) else { return XCTFail("Disabled refresh") }

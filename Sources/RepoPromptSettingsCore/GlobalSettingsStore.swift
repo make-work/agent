@@ -1874,7 +1874,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             features["compatibleBackends"] = children.allSatisfy { features[$0.rawValue] == true }
         }
         if features != scalarPreferences.features ?? [:] {
-            if choices.keys.contains(where: { $0.isAgentConnector }) {
+            if choices.keys.contains(where: \.isAgentConnector) {
                 var preferences = scalarPreferences
                 preferences.features = features
                 if split {

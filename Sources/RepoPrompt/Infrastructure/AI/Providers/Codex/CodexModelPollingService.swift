@@ -68,6 +68,7 @@ actor CodexModelPollingService {
     private var canPoll: Bool {
         !isShutdown && !isSuspended && !isSuspendedForManagedSignOut && !isStoppingClientForIdle && isEnabled()
     }
+
     private let intervalNanos: UInt64
     private let stopClientOnShutdown: Bool
     private let stopClientWhenIdle: Bool
@@ -300,7 +301,7 @@ actor CodexModelPollingService {
         if let existing = inFlightRefresh {
             return await existing.value
         }
-        let client = self.client ?? CodexProviderHelpers.makeOwnedNonAgentAppServerClient()
+        let client = client ?? CodexProviderHelpers.makeOwnedNonAgentAppServerClient()
         self.client = client
         let task = Task { [weak self, isEnabled] () -> RefreshOutcome in
             guard let self else { return .cancelled }
