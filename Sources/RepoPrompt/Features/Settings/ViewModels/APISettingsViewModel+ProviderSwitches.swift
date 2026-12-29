@@ -31,32 +31,33 @@ extension APISettingsViewModel {
         isOn(provider.optionalFeature) || (provider == .zAI && isOn(.compatibleBackends))
     }
 
-    func applyStoredCredentials(_ credentials: [AIProviderType: StoredCredential]) {
+    func applyStoredCredentials(_ credentials: [AIProviderType: StoredCredential], setupPending: Bool) {
         for (provider, credential) in credentials {
-            publish(credential, for: provider)
+            publish(credential, for: provider, setupPending: setupPending)
         }
 
         let unread = Self.storedKeyProviders.filter { credentials[$0] == nil }.compactMap(\.optionalFeature)
         appliedProviders.formUnion(providersOn.subtracting(unread))
     }
 
-    func publish(_ credential: StoredCredential, for provider: AIProviderType) {
+    func publish(_ credential: StoredCredential, for provider: AIProviderType, setupPending: Bool? = nil) {
         let key: String
         switch credential {
         case let .endpoint(value, config, revision):
             guard let account = provider.secureStorageAccount, isOn(provider.optionalFeature),
                   !Task.isCancelled, !windowCloseRequested, !hasPreparedForWindowClose,
                   SecureKeysService.changes(in: account) == revision else { return }
+            let setupPending = setupPending ?? AgentOnboardingGate.isSetupPending
             if provider == .customProvider {
                 customModelsTask?.cancel()
                 applyCustomProviderConfiguration(config, key: value)
-                guard let config, !AgentOnboardingGate.isSetupPending else { return }
+                guard let config, !setupPending else { return }
                 let current = endpointCheck(for: provider, revision: revision)
                 customModelsTask = Task { await self.fetchCustomModels(config, key: value, ifCurrent: current) }
             } else {
                 azureModelsTask?.cancel()
                 setStoredAzureConfiguration(value)
-                guard isAzureKeyValid, !AgentOnboardingGate.isSetupPending else { return }
+                guard isAzureKeyValid, !setupPending else { return }
                 let current = endpointCheck(for: provider, revision: revision)
                 azureModelsTask = Task { await self.updateAzureModels(ifCurrent: current) }
             }
@@ -152,9 +153,8 @@ extension APISettingsViewModel {
         return { current() && (revision == nil || SecureKeysService.changes(in: account) == revision) }
     }
 
-    func startModelFetchIfNeeded(for provider: AIProviderType) {
-        // Only a fresh load should start HTTP discovery, never Setup completion.
-        guard !AgentOnboardingGate.isSetupPending else { return }
+    func startModelFetchIfNeeded(for provider: AIProviderType, setupPending: Bool? = nil) {
+        guard !(setupPending ?? AgentOnboardingGate.isSetupPending) else { return }
         switch provider {
         case .openAI where isOpenAIKeyValid:
             openAIModelsTask = Task { await self.updateOpenAIModels() }

@@ -22,6 +22,7 @@ enum AgentOnboardingGate {
 
     static var isSetupPending: Bool {
         #if DEBUG
+            if let testSetupPending { return testSetupPending() }
             if testSetupWait != nil { return true }
         #endif
         return MinibrainProfileBootstrap.pendingSetupTransaction != nil
@@ -31,6 +32,7 @@ enum AgentOnboardingGate {
     private static let setupFinished = PassthroughSubject<Void, Never>()
 
     #if DEBUG
+        @TaskLocal static var testSetupPending: (@Sendable () -> Bool)?
         @TaskLocal static var testSetupWait: (@Sendable () async -> Void)?
     #endif
 
