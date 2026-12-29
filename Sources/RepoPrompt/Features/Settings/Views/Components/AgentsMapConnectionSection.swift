@@ -46,7 +46,7 @@ struct AgentsMapConnectionSection: View {
     @State private var promptCopied = false
 
     static let installPrompt = """
-    Install minibrain Map on this Mac following https://github.com/make-work/minibrain/blob/main/plugins/app/SETUP.md
+    Install \(AgentsMapDirectSend.displayName) on this Mac following https://github.com/make-work/minibrain/blob/main/plugins/app/SETUP.md
     Reuse an existing installation. Ask before enabling startup at login. Verify Map is running and let me confirm the connection in Agent. Keep connection codes out of chat.
     """
 

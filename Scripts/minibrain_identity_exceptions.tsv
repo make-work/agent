@@ -257,6 +257,9 @@ trust	Sources/RepoPromptSecureStorage/SecureStorageAccountCatalog.swift	1	case .
 trust	Sources/RepoPromptSecureStorage/SecureStorageIdentityMigration.swift	1	static let account =	RepoPromptIdentityMigrationStateV2
 trust	Sources/RepoPromptSecureStorage/SecureStorageIdentityMigration.swift	1	static let bridgeManifestAccount =	RepoPromptIdentityMigrationBridgeManifestV2
 wire	Sources/RepoPrompt/Features/Settings/Views/Components/AgentsMapConnectionSection.swift	1	URL(string:	connect-minibrain-agent
+wire	Sources/RepoPrompt/Features/Settings/Views/Components/AgentsMapConnectionSection.swift	1	URL(string:	web+minibrain://agent/
+wire	Sources/RepoPrompt/Features/Settings/Views/Components/AgentsMapConnectionSection.swift	1	URL(string:	web+minibrain://card/
+wire	Sources/RepoPrompt/Features/Settings/Views/Components/AgentsMapConnectionSection.swift	1	static let installPrompt =	https://github.com/make-work/minibrain/blob/main/plugins/app/SETUP.md
 wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	.union(	RepoPrompt__*
 wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	let canonical = toolName ==	RepoPrompt__*
 wire	Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentModePrompts.swift	1	let codeQuestionWorkflow =	RepoPrompt__*

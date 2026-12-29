@@ -2,6 +2,7 @@ import Combine
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
+import RepoPromptShared
 import SwiftUI
 
 /// Settings cannot leave Setup or open a workspace. Only the main window passes these actions.
@@ -93,7 +94,7 @@ struct AgentSetupView: View {
                     Text(error).foregroundStyle(.red)
                 }
             } header: {
-                Text(firstLaunch == nil ? "Setup Wizard" : "Welcome to minibrain Agent").font(.title2.bold())
+                Text(firstLaunch == nil ? "Setup Wizard" : "Welcome to \(MCPFilesystemIdentity.current.menuDisplayName)").font(.title2.bold())
             }
             Section("Your defaults") {
                 LabeledContent("Default Models") {

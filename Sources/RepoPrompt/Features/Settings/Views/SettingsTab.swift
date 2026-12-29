@@ -699,7 +699,7 @@ enum SettingsTab: String, CaseIterable {
             ]
         case .agentsMap:
             [
-                "experimental features", "turn off", "minibrain map live updates", "live chat status", "install map", "agents map", "connection", "connect \(AgentsMapDirectSend.displayName.lowercased())", "replace connection", "disconnect"
+                "experimental features", "turn off", "\(AgentsMapDirectSend.displayName.lowercased()) live updates", "live chat status", "install map", "agents map", "connection", "connect \(AgentsMapDirectSend.displayName.lowercased())", "replace connection", "disconnect"
             ]
         case .agentMode: []
         case .agentModels:

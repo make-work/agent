@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import RepoPromptFileSystem
+import RepoPromptShared
 
 //
 //  WorkspaceEntryRootView.swift
@@ -77,7 +78,7 @@ struct WorkspaceEntryRootView: View {
             topPadding: 0,
             horizontalPadding: 32,
             layoutStyle: .expanded,
-            greetingText: AgentOnboardingGate.usesAgentSetup ? "Welcome to minibrain Agent" : "Welcome to RepoPrompt",
+            greetingText: "Welcome to \(MCPFilesystemIdentity.current.menuDisplayName)",
             onSetupGuide: {
                 if AgentOnboardingGate.usesAgentSetup {
                     host.presentAgentSetup(manual: true)
