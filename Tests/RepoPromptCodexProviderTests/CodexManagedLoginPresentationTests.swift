@@ -42,7 +42,9 @@ final class CodexManagedLoginPresentationTests: XCTestCase {
                 await service.startManagedChatgptDeviceCodeLogin { _, initiator in
                     XCTAssertTrue(initiator)
                     presented.fulfill()
-                    await Task { for await _ in gate.stream { break } }.value
+                    await Task { for await _ in gate.stream {
+                        break
+                    } }.value
                 }
             }
             await fulfillment(of: [presented], timeout: 5)

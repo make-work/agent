@@ -576,12 +576,11 @@ extension APISettingsViewModel {
         setupSignInTask = Task { [self] in
             defer { finishCodexManagedLogin(operationID: id) }
             guard !Task.isCancelled, codexManagedLoginOperationID == id else { return }
-            let ok: Bool?
-            switch flow {
+            let ok: Bool? = switch flow {
             case .browser:
-                ok = try? await startCodexManagedChatgptLogin(reserved: id, openURL: openURL)
+                try? await startCodexManagedChatgptLogin(reserved: id, openURL: openURL)
             case .deviceCode:
-                ok = try? await startCodexManagedChatgptDeviceCodeLogin(reserved: id) { [weak self] code, initiator in
+                try? await startCodexManagedChatgptDeviceCodeLogin(reserved: id) { [weak self] code, initiator in
                     guard let self, codexManagedLoginOperationID == id else { return }
                     settingsDeviceCode = code
                     if initiator { openURL(code.verificationURL) }

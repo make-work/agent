@@ -118,6 +118,7 @@ struct CLIProvidersSettingsView: View {
         if viewModel.codexManagedLoginFlow == .deviceCode { return .deviceCode }
         return browserLoginID == viewModel.codexManagedLoginOperationID ? .browser : nil
     }
+
     @State var showCodexSignOutConfirmation = false
     @State var isLoadingOpenCode = false
     @State var isLoadingCursor = false
