@@ -56,6 +56,7 @@ actor CodexModelPollingService {
     private let intervalNanos: UInt64
     private let stopClientOnShutdown: Bool
     private let stopClientWhenIdle: Bool
+    private let waitForSetup: @Sendable () async -> Void
 
     private var pollingTask: Task<Void, Never>?
     private var inFlightRefresh: Task<RefreshOutcome, Never>?
@@ -72,8 +73,10 @@ actor CodexModelPollingService {
         client: any CodexModelListingClient,
         intervalNanos: UInt64 = 60_000_000_000,
         stopClientOnShutdown: Bool = false,
-        stopClientWhenIdle: Bool = false
+        stopClientWhenIdle: Bool = false,
+        waitForSetup: @escaping @Sendable () async -> Void = { await AgentOnboardingGate.waitForSetupIfNeeded() }
     ) {
+        self.waitForSetup = waitForSetup
         self.client = client
         self.intervalNanos = intervalNanos
         self.stopClientOnShutdown = stopClientOnShutdown
@@ -204,7 +207,9 @@ actor CodexModelPollingService {
         guard !isShutdown, !isSuspendedForManagedSignOut else { return }
         guard !isStoppingClientForIdle else { return }
         guard pollingTask == nil else { return }
-        pollingTask = Task { [weak self] in
+        pollingTask = Task { [weak self, waitForSetup] in
+            // Agent, Context Builder and Settings can all subscribe before the first window appears.
+            await waitForSetup()
             guard let self else { return }
             while !Task.isCancelled {
                 _ = await performRefresh()

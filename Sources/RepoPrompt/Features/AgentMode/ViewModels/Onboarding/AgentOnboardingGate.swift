@@ -20,14 +20,29 @@ enum AgentOnboardingGate {
         MCPFilesystemIdentity.current.product == .minibrainAgent
     }
 
+    static var isSetupPending: Bool {
+        MinibrainProfileBootstrap.pendingSetupTransaction != nil
+    }
+
+    /// Window claims come and go. Only a durable acknowledgement releases automatic discovery.
+    private static let setupFinished = PassthroughSubject<Void, Never>()
+
+    static func waitForSetupIfNeeded() async {
+        guard isSetupPending else { return }
+        for await _ in setupFinished.values {
+            return
+        }
+    }
+
     static func shouldShow() -> Bool {
-        if usesAgentSetup { return MinibrainProfileBootstrap.pendingSetupTransaction != nil }
+        if usesAgentSetup { return isSetupPending }
         return !UserDefaults.standard.bool(forKey: hasSeenOnboardingKey)
     }
 
     static func finishSetup() async throws -> Bool {
         guard let transaction = MinibrainProfileBootstrap.pendingSetupTransaction else { return true }
         guard try await MinibrainProfileBootstrap.acknowledgeSetup(of: transaction) else { return false }
+        setupFinished.send(completion: .finished)
         WindowStatesManager.applyProAutoRestoreDefaultIfUnset()
         return true
     }
