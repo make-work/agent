@@ -168,8 +168,8 @@ struct CLIProvidersSettingsView: View {
             codexManagedDeviceCode == nil
                 ? "Waiting for ChatGPT login to complete…"
                 : "Waiting for device-code sign-in to complete…"
-        case .authRequired:
-            "Sign in with ChatGPT to use Codex."
+        case let .authRequired(message):
+            message.isEmpty ? nil : message
         case let .failed(message):
             message.isEmpty ? nil : message
         case .idle, .executableUnavailable, .connected:
@@ -217,27 +217,23 @@ struct CLIProvidersSettingsView: View {
     }
 
     private var providerCards: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Agent CLIs")
-                    .font(.title2)
-                    .fontWeight(.semibold)
-                Text("Choose a command-line agent to set up. Installing a CLI doesn’t sign you in.")
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.bottom, 4)
-
+        VStack(alignment: .leading) {
+            Text("Agent CLIs").font(.title2.bold())
             AgentPermissionSecureStorageDegradedBanner(diagnostics: providerPermissionsVM.diagnostics)
             codexCard
+            Divider()
             claudeCodeCard
-            SubscriptionAccountsReadOnlySection()
+            Divider()
             claudeCompatibleBackendsSection.id(CLIProviderCard.compatible)
+            Divider()
             openCodeCard
+            Divider()
             cursorCard
+            Divider()
             grokBuildCard
+            Divider()
             antigravityCard
+            Divider()
             devinCard
         }
         .padding(16)
@@ -305,113 +301,36 @@ struct CLIProvidersSettingsView: View {
         }
     }
 
-    var claudeCodeCLIUnavailableDetail: String {
-        if case let .binaryMissing(message) = viewModel.claudeCodeCLIStatus {
-            return "\(message) This backend uses the `claude` command as its launcher, but not your Claude account."
-        }
-        return "Claude CLI isn't installed. Install Claude Code first — this backend uses the `claude` command as its launcher, but not your Claude account."
-    }
-
-    // MARK: - Provider Card Shell
-
     func providerCard(
+        _ card: CLIProviderCard,
         title: String,
-        subtitle: String,
-        infoURL: String,
-        isConnected: Bool,
-        connectedLabel: String = "Connected",
-        disconnectedLabel: String = "Not Connected",
-        card: CLIProviderCard,
-        @ViewBuilder expandedContent: () -> some View
+        status: String,
+        notice: String? = nil,
+        primary: ProviderAction? = nil,
+        disclosure: String = "Manage",
+        infoURL: String?,
+        @ViewBuilder detail: @escaping () -> some View
     ) -> some View {
-        let expanded = expandedCards.contains(card)
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 10) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        if expanded {
-                            expandedCards.remove(card)
-                        } else {
-                            expandedCards.insert(card)
-                        }
+        ProviderRow(
+            title: title,
+            status: status,
+            notice: notice,
+            primary: primary,
+            disclosure: disclosure,
+            infoURL: infoURL,
+            expanded: Binding(
+                get: { expandedCards.contains(card) },
+                set: {
+                    if $0 {
+                        expandedCards.insert(card)
+                    } else {
+                        expandedCards.remove(card)
                     }
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .rotationEffect(.degrees(expanded ? 90 : 0))
-                        Text(title).font(.headline)
-                        Spacer()
-                        connectionBadge(
-                            isConnected: isConnected,
-                            connectedLabel: connectedLabel,
-                            disconnectedLabel: disconnectedLabel
-                        )
-                    }
-                    .padding(.vertical, 10)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(title)
-                .accessibilityValue("\(isConnected ? connectedLabel : disconnectedLabel), \(expanded ? "expanded" : "collapsed")")
-                .accessibilityHint(expanded ? "Collapse provider settings" : "Expand provider settings")
-
-                Button(action: { openURL(infoURL) }) {
-                    Image(systemName: "info.circle")
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("More information about \(title)")
-            }
-            .padding(.horizontal, 12)
-
-            if expanded {
-                VStack(alignment: .leading, spacing: 12) {
-                    Divider()
-                        .padding(.horizontal, 12)
-
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .padding(.horizontal, 12)
-
-                    expandedContent()
-                        .padding(.horizontal, 12)
-                }
-                .padding(.bottom, 12)
-                .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-        }
-        .background(Color(NSColor.controlBackgroundColor))
-        .cornerRadius(8)
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(Color(NSColor.separatorColor).opacity(0.5), lineWidth: 0.5)
+            ),
+            detail: detail
         )
         .id(card)
-    }
-
-    func connectionBadge(
-        isConnected: Bool,
-        connectedLabel: String = "Connected",
-        disconnectedLabel: String = "Not Connected"
-    ) -> some View {
-        HStack(spacing: 4) {
-            Circle()
-                .fill(isConnected ? Color.green : Color.secondary.opacity(0.4))
-                .frame(width: 7, height: 7)
-            Text(isConnected ? connectedLabel : disconnectedLabel)
-                .font(.caption)
-                .foregroundColor(isConnected ? .green : .secondary)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
-        .background(
-            Capsule()
-                .fill(isConnected ? Color.green.opacity(0.1) : Color.secondary.opacity(0.08))
-        )
     }
 
     // MARK: - Direct-Provider Permissions Summary
@@ -430,8 +349,7 @@ struct CLIProvidersSettingsView: View {
                     .fontWeight(summary.isWarning ? .medium : .regular)
             }
             .font(.caption)
-            .lineLimit(1)
-            .truncationMode(.tail)
+            .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
             if let onNavigate {
                 Button {
@@ -454,80 +372,67 @@ struct CLIProvidersSettingsView: View {
 
     // MARK: - Claude Code Card
 
-    private var claudeSetupStatus: String {
-        if viewModel.claudeCodeCLIStatus.isKnownMissing {
+    var claudeCodeCard: some View {
+        let missing = viewModel.claudeCodeCLIStatus.isKnownMissing
+        let setup = "https://docs.claude.com/en/docs/claude-code/setup"
+        return providerCard(
+            .claude,
+            title: "Claude Code",
+            status: ProviderStatus.claude(
+                viewModel.claudeCodeCLIStatus,
+                verified: viewModel.showsClaudeCodeConnectedBadge && viewModel.isVerifiedContextBuilderProvider(.claudeCode),
+                error: viewModel.claudeCodeError,
+                testing: isLoadingClaudeCode
+            ),
+            primary: missing ? ProviderAction("Install Guide ↗") { openURL(setup) } : nil,
+            disclosure: viewModel.isClaudeCodeConnected ? "Manage" : "Set Up",
+            infoURL: missing ? nil : setup
+        ) {
+            if case let .binaryMissing(message) = viewModel.claudeCodeCLIStatus {
+                Text(message).foregroundStyle(.orange)
+            }
+            if let error = viewModel.claudeCodeError {
+                Text(error).foregroundStyle(.red)
+            }
+            if !viewModel.isClaudeCodeConnected {
+                Text("Run `claude login` in Terminal, then test the connection.")
+            }
+            ProviderTestButton(provider: "Claude Code", isLoading: isLoadingClaudeCode, action: testClaudeCodeConnection)
+            if viewModel.isClaudeCodeConnected {
+                Button("Disconnect", action: signOutFromClaudeCode)
+                directProviderPermissionsSummaryRow(for: .claude)
+                claudeCodePromptSettingsDisclosure
+            }
+            SavedSubscriptionAccounts(store: viewModel.featureSettings, backend: .claudeCode)
+        }
+    }
+}
+
+enum ProviderStatus {
+    static func claude(_ cli: ClaudeCodeCLIStatus, verified: Bool, error: String?, testing: Bool) -> String {
+        if testing || cli == .probing {
+            return "Checking…"
+        }
+        if cli.isKnownMissing {
             return "CLI not found"
         }
-        if viewModel.claudeCodeError != nil {
+        if error != nil {
             return "Check failed"
         }
-        return viewModel.isClaudeCodeBinaryPresent ? "Installed · Not connected" : "Not connected"
+        if verified {
+            return "Connected"
+        }
+        return cli.binaryPresent ? "Installed · Connection unverified" : "Not checked"
     }
 
-    var claudeCodeCard: some View {
-        providerCard(
-            title: "Claude Code CLI",
-            subtitle: "Use your Claude Code sign-in for Anthropic models. Compatible backends use their own keys.",
-            infoURL: "https://docs.claude.com/en/docs/claude-code/setup",
-            isConnected: viewModel.showsClaudeCodeConnectedBadge,
-            disconnectedLabel: claudeSetupStatus,
-            card: .claude
-        ) {
-            VStack(alignment: .leading, spacing: 12) {
-                if viewModel.isClaudeCodeConnected {
-                    // Actions
-                    HStack(spacing: 8) {
-                        ProviderTestButton(provider: "Claude Code", isLoading: isLoadingClaudeCode, action: testClaudeCodeConnection)
-                            .buttonStyle(CustomButtonStyle())
-
-                        Spacer()
-
-                        Button(action: { signOutFromClaudeCode() }) {
-                            Text("Disconnect")
-                                .foregroundColor(.secondary)
-                        }
-                        .buttonStyle(CustomButtonStyle())
-                    }
-
-                    directProviderPermissionsSummaryRow(for: .claude)
-
-                    Text("Routing GLM models through claude? See CC Zai below.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    // Advanced prompt settings — tucked away
-                    claudeCodePromptSettingsDisclosure
-                } else {
-                    HStack(spacing: 10) {
-                        if viewModel.claudeCodeCLIStatus.isKnownMissing {
-                            Button("Set Up…") { openURL("https://docs.claude.com/en/docs/claude-code/setup") }
-                                .accessibilityLabel("Open Claude Code setup instructions")
-                        }
-                        Text(
-                            viewModel.claudeCodeCLIStatus.isKnownMissing
-                                ? "Install Claude Code or add it to PATH, then sign in and test."
-                                : "Sign in with `claude login` in Terminal, then test the connection."
-                        )
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        ProviderTestButton(provider: "Claude Code", isLoading: isLoadingClaudeCode, action: testClaudeCodeConnection)
-                            .buttonStyle(CustomButtonStyle())
-                    }
-                }
-
-                if let error = viewModel.claudeCodeError {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(error)
-                            .foregroundColor(.red)
-                        Text("Compatible backends below use their own API keys when `claude` is installed.")
-                            .foregroundColor(.secondary)
-                    }
-                    .font(.caption)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-            }
+    static func codex(_ phase: CodexConnectionPhase, verified: Bool) -> String {
+        switch phase {
+        case .executableUnavailable: "Runtime unavailable"
+        case .failed: "Check failed"
+        case .loggingIn: "Signing in…"
+        case .authRequired: "Sign-in required"
+        case .resolvingExecutable, .refreshingAuth, .testingAppServer: "Checking…"
+        case .connected, .idle: verified ? "Connected" : "Not checked"
         }
     }
 }

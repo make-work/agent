@@ -13,7 +13,7 @@ struct OpenRouterSettingsView: View {
 
     var body: some View {
         ScrollView {
-            APIProviderSetup(settings: viewModel.featureSettings, feature: .openRouter) {
+            APIProviderSetup(settings: viewModel.featureSettings, feature: .openRouter, configured: viewModel.isOpenRouterKeyValid) {
                 settingsContent
             }
             .padding(.horizontal)
@@ -29,53 +29,20 @@ struct OpenRouterSettingsView: View {
 
     private var settingsContent: some View {
         VStack(alignment: .leading, spacing: 12) {
-            headerSection
-
-            Divider()
-                .padding(.horizontal, -16)
-
             openRouterApiSection
 
             if viewModel.isOpenRouterKeyValid {
                 Divider()
                     .padding(.horizontal, -16)
 
-                // Advanced settings with custom implementation where entire header is clickable
-                VStack(alignment: .leading, spacing: 0) {
-                    Button(action: {
-                        withAnimation {
-                            showAdvancedSettings.toggle()
-                        }
-                    }) {
-                        HStack {
-                            Image(systemName: showAdvancedSettings ? "chevron.down" : "chevron.right")
-
-                            Text("Advanced Configuration")
-                                .font(.headline)
-                            Spacer()
-                        }
-                        .padding(.vertical, 8)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PlainButtonStyle())
-
-                    if showAdvancedSettings {
-                        VStack(alignment: .leading, spacing: 12) {
-                            providerConfigSection
-
-                            Divider()
-                                .padding(.horizontal, -16)
-
-                            customHeadersSection
-
-                            Spacer()
-                        }
-                        .padding(.vertical, 8)
-                    }
+                DisclosureGroup("Advanced", isExpanded: $showAdvancedSettings) {
+                    providerConfigSection
+                    Divider()
+                    customHeadersSection
                 }
             }
 
-            if !showAdvancedSettings {
+            if !viewModel.isOpenRouterKeyValid || !showAdvancedSettings {
                 Divider()
                     .padding(.horizontal, -16)
                 openRouterFetchedModelsSection
@@ -87,25 +54,9 @@ struct OpenRouterSettingsView: View {
 // MARK: - Subviews
 
 extension OpenRouterSettingsView {
-    private var headerSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("OpenRouter Models")
-                    .font(.headline)
-                if viewModel.isOpenRouterKeyValid {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundColor(.green)
-                }
-            }
-            Text("Fetch the catalog and choose which models to show. Fetching the list doesn’t test a model.")
-                .font(.caption)
-                .foregroundColor(.secondary)
-        }
-    }
-
     private var openRouterApiSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("OpenRouter API Key").font(.subheadline)
+            Text("Fetching models sends the key to OpenRouter but doesn’t test a model.").font(.callout)
             SecureField("Enter your OpenRouter API key", text: $viewModel.openRouterApiKey)
                 .textFieldStyle(RoundedBorderTextFieldStyle())
 
@@ -114,14 +65,14 @@ extension OpenRouterSettingsView {
                     Text("Save Key & Fetch Models")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(CustomButtonStyle())
+                .buttonStyle(.bordered)
                 .disabled(viewModel.openRouterApiKey.isEmpty)
 
                 Button(action: deleteOpenRouterKey) {
                     Text("Delete Key")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(CustomButtonStyle())
+                .buttonStyle(.bordered)
                 .disabled(!viewModel.isOpenRouterKeyValid)
             }
         }
@@ -174,7 +125,6 @@ extension OpenRouterSettingsView {
             HStack {
                 Text("Custom Headers").font(.subheadline)
                 Spacer()
-                Text("(You can add multiple headers)").font(.caption).foregroundColor(.secondary)
             }
 
             // Display existing headers in a more compact format
@@ -248,7 +198,7 @@ extension OpenRouterSettingsView {
 
             Divider()
 
-            Text("Available Models (from OpenRouter)")
+            Text("Available Models")
                 .font(.subheadline)
                 .padding(.top, 8)
 

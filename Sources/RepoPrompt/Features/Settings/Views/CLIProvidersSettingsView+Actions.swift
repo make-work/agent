@@ -126,7 +126,7 @@ extension CLIProvidersSettingsView {
 
     func backendSavedAlertMessage(for backendID: ClaudeCodeCompatibleBackendID) -> String {
         switch backendID {
-        case .kimi: "Kimi API key saved. CC Moonshot is now available in Agent Mode."
+        case .kimi: "Kimi Code key saved."
         case .custom: "Custom backend API key saved."
         case .glmZAI: ""
         }

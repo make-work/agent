@@ -8,266 +8,74 @@ import RepoPromptProcess
 import SwiftUI
 
 extension CLIProvidersSettingsView {
-    // MARK: - Claude Code-Compatible Backends Section
-
-    // SEARCH-HELPER: Claude Code-Compatible Backends, GLM/Z.ai, Kimi Code, Custom Claude-Compatible,
-    // Claude-compatible backend presets, editable slot mappings, no-model backend
-
-    /// Grouped section containing preset-backed cards for GLM/Z.ai and Kimi, plus a single
-    /// Custom Claude-compatible backend card. All three share the `claude` binary launcher
-    /// prerequisite but use their own backend API keys rather than the Claude account login.
-    ///
-    /// Visual treatment: wrapped in a subtle container with a left accent bar so the three
-    /// nested cards clearly read as sub-providers that hang off the Claude Code CLI card
-    /// immediately above. The header shows a compact summary badge (active count, or a
-    /// prerequisite warning when the Claude CLI binary is missing).
     var claudeCompatibleBackendsSection: some View {
         let enabled = viewModel.isOn(.compatibleBackends)
-        let backends: [ClaudeCodeCompatibleBackendID] = [.glmZAI, .kimi, .custom]
-        let activeCount = backends.count(where: { viewModel.compatibleBackendIsActive($0) })
-        let claudeBinaryPresent = viewModel.isClaudeCodeBinaryPresent || !viewModel.claudeCodeCLIStatus.isKnownMissing
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 8) {
-                Image(systemName: "arrow.turn.down.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.secondary)
-                Text("Claude Code–Compatible Backends")
-                    .font(.subheadline)
-                    .fontWeight(.semibold)
-                Spacer()
-                if enabled {
-                    claudeCompatibleBackendsStatusBadge(
-                        activeCount: activeCount,
-                        claudeBinaryPresent: claudeBinaryPresent
-                    )
-                }
-            }
-
-            Toggle("Enable Z.ai, Kimi Code and custom backend support", isOn: Binding(
-                get: { viewModel.isOn(.compatibleBackends) },
-                set: { on in
-                    if on {
-                        viewModel.turnOn(.compatibleBackends)
-                    } else {
-                        viewModel.turnOffCLI(.compatibleBackends)
+        return VStack(alignment: .leading) {
+            ProviderSwitch(
+                title: "Z.ai, Kimi Code and Custom",
+                notice: ProviderNotice.compatible(enabled: enabled),
+                enabled: Binding(
+                    get: { viewModel.isOn(.compatibleBackends) },
+                    set: { on in
+                        if on {
+                            viewModel.turnOn(.compatibleBackends)
+                        } else {
+                            viewModel.turnOffCLI(.compatibleBackends)
+                        }
                     }
-                }
-            ))
-            Text("These backends use the `claude` command and their own API keys. Turning support on restores all configured backends. Turning it off keeps their keys and settings.")
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
+                )
+            )
             if enabled {
-                claudeCompatibleBackendCard(for: .glmZAI)
-                claudeCompatibleBackendCard(for: .kimi)
-                claudeCompatibleBackendCard(for: .custom)
+                claudeCompatibleBackendCard(for: .glmZAI, name: "Z.ai")
+                claudeCompatibleBackendCard(for: .kimi, name: "Kimi Code")
+                claudeCompatibleBackendCard(for: .custom, name: "Custom")
             }
-        }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(Color.secondary.opacity(0.05))
-        )
-        .overlay(alignment: .leading) {
-            // Left accent bar signals that these cards are a sub-group dependent on
-            // the Claude Code card above.
-            RoundedRectangle(cornerRadius: 1.5)
-                .fill(Color.accentColor.opacity(claudeBinaryPresent ? 0.55 : 0.25))
-                .frame(width: 3)
-                .padding(.vertical, 10)
-        }
-        .padding(.top, 2)
-    }
-
-    @ViewBuilder
-    func claudeCompatibleBackendsStatusBadge(
-        activeCount: Int,
-        claudeBinaryPresent: Bool
-    ) -> some View {
-        if !claudeBinaryPresent {
-            HStack(spacing: 4) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 10))
-                Text("Claude CLI missing")
-                    .font(.caption)
-            }
-            .foregroundColor(.orange)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(Capsule().fill(Color.orange.opacity(0.12)))
-        } else if activeCount > 0 {
-            Text("\(activeCount) active")
-                .font(.caption)
-                .foregroundColor(.green)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Capsule().fill(Color.green.opacity(0.12)))
-        } else {
-            Text("None configured")
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Capsule().fill(Color.secondary.opacity(0.08)))
         }
     }
 
-    // MARK: - Compatible Backend Card (shared)
-
-    @ViewBuilder
-    func claudeCompatibleBackendCard(for backendID: ClaudeCodeCompatibleBackendID) -> some View {
-        let config = viewModel.compatibleBackendConfig(for: backendID)
-        let testResult = viewModel.compatibleBackendLastTestResult[backendID]
-        let active = testResult?.isSuccess == true
-        let disconnectedLabel = viewModel.compatibleBackendStatusLabel(for: backendID)
-
-        providerCard(
-            title: claudeCompatibleBackendTitle(for: backendID, config: config),
-            subtitle: claudeCompatibleBackendSubtitle(for: backendID, config: config),
-            infoURL: claudeCompatibleBackendInfoURL(for: backendID),
-            isConnected: active,
-            connectedLabel: "Active · Tested",
-            disconnectedLabel: disconnectedLabel,
-            card: .backend(backendID)
+    private func claudeCompatibleBackendCard(for id: ClaudeCodeCompatibleBackendID, name: String) -> some View {
+        // Only the loader should fall back to the store: reading an uncached config can migrate it.
+        let config = viewModel.compatibleBackendConfigs[id]
+        let title = config.map { $0.normalizedDisplayName == id.defaultDisplayName ? name : "\(name) · \($0.normalizedDisplayName)" } ?? name
+        let active = viewModel.agentAvailability.isCompatibleBackendConfigured(id)
+        return providerCard(
+            .backend(id),
+            title: title,
+            status: ProviderStatus.backend(
+                config,
+                cli: viewModel.claudeCodeCLIStatus,
+                hasSecret: viewModel.compatibleBackendSecretPresence[id],
+                active: active,
+                testing: testingCompatibleBackends[id] != nil,
+                passed: viewModel.compatibleBackendLastTestResult[id]?.isSuccess
+            ),
+            disclosure: active ? "Manage" : "Set Up",
+            infoURL: claudeCompatibleBackendInfoURL(for: id)
         ) {
-            VStack(alignment: .leading, spacing: 12) {
-                claudeCompatibleBackendPrerequisiteRow()
-
-                claudeCompatibleBackendKeySection(for: backendID, config: config)
-
-                claudeCompatibleBackendBehaviorSection(for: backendID, config: config)
-
-                claudeCompatibleBackendTestSection(for: backendID, config: config)
-
-                claudeCompatibleBackendAdvancedDisclosure(for: backendID, config: config)
+            if let config {
+                if config.normalizedDisplayName == id.defaultDisplayName {
+                    Text("Agent Mode: \(config.normalizedDisplayName)").foregroundStyle(.secondary)
+                }
+                Text("Only use a trusted endpoint. It receives your key and prompts. Requests may incur charges.")
+                claudeCompatibleBackendKeySection(for: id, config: config)
+                claudeCompatibleBackendBehaviorSection(for: id, config: config)
+                if id != .custom {
+                    claudeCompatibleAdvancedBlock(backendID: id, isExpanded: id == .glmZAI ? $isGLMAdvancedExpanded : $isKimiAdvancedExpanded)
+                }
+                claudeCompatibleBackendTestSection(for: id, config: config)
             }
         }
     }
 
-    func claudeCompatibleBackendTitle(
-        for backendID: ClaudeCodeCompatibleBackendID,
-        config: ClaudeCodeCompatibleBackendConfig
-    ) -> String {
-        // Titles follow the configured display name so edits in Advanced are reflected
-        // in the card header. Preset cards get a "(via Z.ai)" suffix only when their
-        // display name is still the default.
-        let name = config.normalizedDisplayName
-        switch backendID {
-        case .glmZAI:
-            return name
-        case .kimi:
-            return name
-        case .custom:
-            return name
-        }
-    }
-
-    func claudeCompatibleBackendSubtitle(
-        for backendID: ClaudeCodeCompatibleBackendID,
-        config: ClaudeCodeCompatibleBackendConfig
-    ) -> String {
-        switch backendID {
-        case .glmZAI:
-            if case let .claudeSlotMapping(mapping) = config.modelBehavior {
-                let m = mapping.normalized
-                return "Claude Code routed through Z.ai's Anthropic-compatible backend. Haiku → \(m.haiku) · Sonnet → \(m.sonnet) · Opus → \(m.opus)."
-            }
-            return "Claude Code routed through Z.ai's Anthropic-compatible backend."
-        case .kimi:
-            return "Claude Code routed through Kimi's coding backend. Kimi manages model selection — RepoPrompt does not pass `--model`."
-        case .custom:
-            switch config.modelBehavior {
-            case .noModel:
-                return "Your own Claude-compatible endpoint. No model flag is passed to `claude`."
-            case .claudeSlotMapping:
-                return "Your own Claude-compatible endpoint, using Claude slot mappings for Haiku / Sonnet / Opus."
-            }
-        }
-    }
-
-    func claudeCompatibleBackendInfoURL(for backendID: ClaudeCodeCompatibleBackendID) -> String {
+    func claudeCompatibleBackendInfoURL(for backendID: ClaudeCodeCompatibleBackendID) -> String? {
         switch backendID {
         case .glmZAI:
             "https://z.ai/manage-apikey/apikey-list"
         case .kimi:
             "https://www.kimi.com/code/console"
         case .custom:
-            "https://docs.claude.com/en/docs/claude-code/setup"
+            nil
         }
-    }
-
-    func claudeCompatibleBackendPrerequisiteRow() -> some View {
-        if viewModel.claudeCodeCLIStatus.isKnownMissing {
-            claudeCompatibleBackendPrerequisiteRowContent(
-                title: "Claude CLI",
-                detail: claudeCodeCLIUnavailableDetail,
-                systemImage: "exclamationmark.triangle.fill",
-                tint: .orange,
-                actionTitle: "Install Claude Code"
-            ) {
-                openURL("https://docs.claude.com/en/docs/claude-code/setup")
-            }
-        } else if viewModel.isClaudeCodeAccountAuthorized {
-            claudeCompatibleBackendPrerequisiteRowContent(
-                title: "Claude CLI",
-                detail: "Claude Code is installed and connected. This backend uses its own API key.",
-                systemImage: "checkmark.circle.fill",
-                tint: .green
-            )
-        } else if viewModel.isClaudeCodeBinaryPresent {
-            claudeCompatibleBackendPrerequisiteRowContent(
-                title: "Claude CLI",
-                detail: "Claude CLI is installed. This backend will run through `claude` with its own API key — a Claude account isn't required.",
-                systemImage: "checkmark.circle.fill",
-                tint: .green
-            )
-        } else {
-            claudeCompatibleBackendPrerequisiteRowContent(
-                title: "Claude CLI",
-                detail: "Checking for the `claude` command. Compatible backends only require the binary, not a Claude account login.",
-                systemImage: "clock.arrow.circlepath",
-                tint: .secondary
-            )
-        }
-    }
-
-    func claudeCompatibleBackendPrerequisiteRowContent(
-        title: String,
-        detail: String,
-        systemImage: String,
-        tint: Color,
-        actionTitle: String? = nil,
-        action: (() -> Void)? = nil
-    ) -> some View {
-        HStack(alignment: .center, spacing: 8) {
-            Image(systemName: systemImage)
-                .font(.system(size: 12))
-                .foregroundColor(tint)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(.secondary)
-                Text(detail)
-                    .font(.caption)
-                    .foregroundColor(.primary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 8)
-            if let actionTitle, let action {
-                Button(action: action) {
-                    Text(actionTitle)
-                        .font(.caption)
-                        .foregroundColor(.blue)
-                }
-                .buttonStyle(PlainButtonStyle())
-            }
-        }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(tint.opacity(0.08))
-        .cornerRadius(6)
     }
 
     @ViewBuilder
@@ -284,7 +92,7 @@ extension CLIProvidersSettingsView {
                     testCompatibleBackend(backendID)
                 }
                 .disabled(isTesting || !canAttempt)
-                .buttonStyle(CustomButtonStyle())
+                .buttonStyle(.bordered)
                 .onDisappear { testingCompatibleBackends[backendID]?.cancel() }
                 .onChange(of: canAttempt) { _, allowed in
                     if !allowed {
@@ -307,7 +115,7 @@ extension CLIProvidersSettingsView {
             } else {
                 Text(
                     canAttempt
-                        ? "Tests this backend with the same environment overrides Agent Mode uses. Claude account login is not required."
+                        ? "Uses the same environment overrides as Agent Mode."
                         : compatibleBackendTestDisabledReason(for: backendID)
                 )
                 .font(.caption)
@@ -315,10 +123,6 @@ extension CLIProvidersSettingsView {
                 .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.05))
-        .cornerRadius(6)
     }
 
     func compatibleBackendTestDisabledReason(for backendID: ClaudeCodeCompatibleBackendID) -> String {
@@ -355,7 +159,7 @@ extension CLIProvidersSettingsView {
     ) -> some View {
         switch backendID {
         case .glmZAI:
-            glmKeySection(config: config)
+            glmKeySection
         case .kimi:
             kimiKeySection(config: config)
         case .custom:
@@ -363,7 +167,7 @@ extension CLIProvidersSettingsView {
         }
     }
 
-    func glmKeySection(config: ClaudeCodeCompatibleBackendConfig) -> some View {
+    var glmKeySection: some View {
         let hasSecret = viewModel.compatibleBackendHasSecret(.glmZAI)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -385,15 +189,7 @@ extension CLIProvidersSettingsView {
                 }
             }
 
-            Text(
-                hasSecret
-                    ? "The shared Z.ai key is saved."
-                    : "Enter your Z.ai API key to activate CC Zai in Agent Mode."
-            )
-            .font(.caption)
-            .foregroundColor(.primary)
-            .fixedSize(horizontal: false, vertical: true)
-
+            Text(ProviderNotice.zai)
             SecureField("Enter Z.ai API key", text: $viewModel.zaiApiKey)
                 .textFieldStyle(RoundedBorderTextFieldStyle())
 
@@ -405,7 +201,7 @@ extension CLIProvidersSettingsView {
                     action: validateAndSaveZAIKey
                 )
                 .disabled(viewModel.zaiApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoadingZAI)
-                .buttonStyle(CustomButtonStyle())
+                .buttonStyle(.bordered)
 
                 Button(action: deleteZAIKey) {
                     Text("Delete")
@@ -413,13 +209,8 @@ extension CLIProvidersSettingsView {
                 }
                 // Enabled whenever a stored key exists, regardless of the current editable text buffer.
                 .disabled(!hasSecret || isLoadingZAI)
-                .buttonStyle(CustomButtonStyle())
+                .buttonStyle(.bordered)
             }
-
-            Text("This key is shared with Z.ai in Providers → API keys. Changing it here changes it there too.")
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
 
             codingPlanFootnote(
                 provider: "Z.ai",
@@ -427,10 +218,6 @@ extension CLIProvidersSettingsView {
                 linkLabel: "View Z.ai plans"
             )
         }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.05))
-        .cornerRadius(6)
     }
 
     func kimiKeySection(config: ClaudeCodeCompatibleBackendConfig) -> some View {
@@ -443,14 +230,6 @@ extension CLIProvidersSettingsView {
                 Text(keyFieldLabel(for: config.auth))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(.secondary)
-                Button(action: { openURL("https://www.kimi.com/code/console") }) {
-                    Image(systemName: "info.circle")
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
-                }
-                .buttonStyle(PlainButtonStyle())
-                .hoverTooltip("Open the Kimi Code console to create or manage a Kimi API key")
-                .accessibilityLabel("Open the Kimi Code console to create or manage a Kimi API key")
                 Spacer()
                 if isSavingKimiSecret {
                     ProgressView()
@@ -463,15 +242,6 @@ extension CLIProvidersSettingsView {
                 }
             }
 
-            Text(
-                hasSecret
-                    ? "Saved — CC Moonshot is active in Agent Mode pickers."
-                    : "Enter your Kimi API key to activate CC Moonshot in Agent Mode."
-            )
-            .font(.caption)
-            .foregroundColor(.primary)
-            .fixedSize(horizontal: false, vertical: true)
-
             SecureField("Enter Kimi API key", text: $kimiSecretInput)
                 .textFieldStyle(RoundedBorderTextFieldStyle())
 
@@ -481,14 +251,14 @@ extension CLIProvidersSettingsView {
                         .frame(maxWidth: .infinity)
                 }
                 .disabled(kimiSecretInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSavingKimiSecret)
-                .buttonStyle(CustomButtonStyle())
+                .buttonStyle(.bordered)
 
                 Button(action: { deleteCompatibleBackendSecret(for: .kimi) }) {
                     Text("Delete")
                         .frame(maxWidth: .infinity)
                 }
                 .disabled(!hasSecret || isSavingKimiSecret)
-                .buttonStyle(CustomButtonStyle())
+                .buttonStyle(.bordered)
             }
 
             codingPlanFootnote(
@@ -497,10 +267,6 @@ extension CLIProvidersSettingsView {
                 linkLabel: "View Kimi plans"
             )
         }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.05))
-        .cornerRadius(6)
     }
 
     /// Compact footnote showing that the Claude-compatible backend works with the provider's
@@ -589,7 +355,7 @@ extension CLIProvidersSettingsView {
             compatibleHTTPConsentView(for: .custom)
 
             // Auth style picker
-            HStack(spacing: 8) {
+            VStack(alignment: .leading) {
                 Text("Auth header")
                     .font(.caption)
                     .foregroundColor(.secondary)
@@ -605,8 +371,6 @@ extension CLIProvidersSettingsView {
                     Text("ANTHROPIC_AUTH_TOKEN").tag(ClaudeCodeCompatibleBackendConfig.Auth.anthropicAuthToken)
                 }
                 .pickerStyle(.menu)
-                .fixedSize()
-                Spacer()
             }
 
             // API key field
@@ -639,21 +403,17 @@ extension CLIProvidersSettingsView {
                             .frame(maxWidth: .infinity)
                     }
                     .disabled(customSecretInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSavingCustomSecret)
-                    .buttonStyle(CustomButtonStyle())
+                    .buttonStyle(.bordered)
 
                     Button(action: { deleteCompatibleBackendSecret(for: .custom) }) {
                         Text("Delete")
                             .frame(maxWidth: .infinity)
                     }
                     .disabled(!hasSecret || isSavingCustomSecret)
-                    .buttonStyle(CustomButtonStyle())
+                    .buttonStyle(.bordered)
                 }
             }
         }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.05))
-        .cornerRadius(6)
     }
 
     func keyFieldLabel(for auth: ClaudeCodeCompatibleBackendConfig.Auth) -> String {
@@ -677,7 +437,7 @@ extension CLIProvidersSettingsView {
             claudeCompatibleSlotMappingEditor(
                 backendID: .glmZAI,
                 config: config,
-                resetTitle: "Reset to GLM defaults"
+                resetTitle: "Reset Z.ai Settings (Keep Key)"
             )
         case .kimi:
             claudeCompatibleNoModelRow()
@@ -687,25 +447,8 @@ extension CLIProvidersSettingsView {
     }
 
     func claudeCompatibleNoModelRow() -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "info.circle")
-                .font(.system(size: 12))
-                .foregroundColor(.secondary)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Model behavior: No `--model` flag")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(.secondary)
-                Text("Backend manages model selection. RepoPrompt does not pass a Claude slot or Claude Code effort level.")
-                    .font(.caption)
-                    .foregroundColor(.primary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 8)
-        }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.05))
-        .cornerRadius(6)
+        Text("The backend selects the model. No `--model` flag or Claude effort level is sent.")
+            .font(.caption)
     }
 
     func customBehaviorSection(config: ClaudeCodeCompatibleBackendConfig) -> some View {
@@ -741,7 +484,7 @@ extension CLIProvidersSettingsView {
         )
 
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
+            VStack(alignment: .leading) {
                 Text("Model behavior")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(.secondary)
@@ -749,9 +492,7 @@ extension CLIProvidersSettingsView {
                     Text("No model flag").tag(CustomBehaviorChoice.noModel)
                     Text("Claude slot mappings").tag(CustomBehaviorChoice.claudeSlotMapping)
                 }
-                .pickerStyle(.segmented)
-                .fixedSize()
-                Spacer()
+                .pickerStyle(.menu)
             }
 
             switch config.modelBehavior {
@@ -761,7 +502,7 @@ extension CLIProvidersSettingsView {
                 claudeCompatibleSlotMappingEditor(
                     backendID: .custom,
                     config: config,
-                    resetTitle: "Reset custom backend"
+                    resetTitle: "Reset Custom Settings (Keep Key)"
                 )
             }
         }
@@ -844,19 +585,10 @@ extension CLIProvidersSettingsView {
                 Button(action: { viewModel.resetCompatibleBackendPreset(backendID) }) {
                     Text(resetTitle)
                 }
-                .buttonStyle(CustomButtonStyle())
+                .buttonStyle(.bordered)
                 Spacer()
             }
-
-            Text("RepoPrompt passes the selected Claude slot to `claude`; these env vars tell the backend which model each slot should use.")
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.05))
-        .cornerRadius(6)
     }
 
     private enum ClaudeSlot {
@@ -901,173 +633,87 @@ extension CLIProvidersSettingsView {
 
     // MARK: Advanced disclosure (base URL + auth style) for presets
 
-    @ViewBuilder
-    func claudeCompatibleBackendAdvancedDisclosure(
-        for backendID: ClaudeCodeCompatibleBackendID,
-        config: ClaudeCodeCompatibleBackendConfig
-    ) -> some View {
-        switch backendID {
-        case .glmZAI:
-            claudeCompatibleAdvancedBlock(
-                backendID: .glmZAI,
-                isExpanded: $isGLMAdvancedExpanded,
-                config: config
-            )
-        case .kimi:
-            claudeCompatibleAdvancedBlock(
-                backendID: .kimi,
-                isExpanded: $isKimiAdvancedExpanded,
-                config: config
-            )
-        case .custom:
-            EmptyView() // custom backend already exposes base URL and auth style up top.
-        }
-    }
-
-    func claudeCompatibleAdvancedBlock(
-        backendID: ClaudeCodeCompatibleBackendID,
-        isExpanded: Binding<Bool>,
-        config: ClaudeCodeCompatibleBackendConfig
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button(action: {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    isExpanded.wrappedValue.toggle()
-                }
-            }) {
-                HStack(spacing: 4) {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
+    func claudeCompatibleAdvancedBlock(backendID: ClaudeCodeCompatibleBackendID, isExpanded: Binding<Bool>) -> some View {
+        DisclosureGroup("Advanced", isExpanded: isExpanded) {
+            VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Display name")
+                        .font(.caption)
                         .foregroundColor(.secondary)
-                        .rotationEffect(.degrees(isExpanded.wrappedValue ? 90 : 0))
-                    Text("Advanced")
-                        .font(.subheadline)
+                    TextField(backendID.defaultDisplayName, text: Binding(
+                        get: { viewModel.compatibleBackendConfig(for: backendID).displayName },
+                        set: { newValue in
+                            var updated = viewModel.compatibleBackendConfig(for: backendID)
+                            updated.displayName = newValue
+                            viewModel.saveCompatibleBackendConfig(updated)
+                        }
+                    ))
+                    .textFieldStyle(RoundedBorderTextFieldStyle())
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Base URL")
+                        .font(.caption)
                         .foregroundColor(.secondary)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(PlainButtonStyle())
-
-            if isExpanded.wrappedValue {
-                VStack(alignment: .leading, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Display name")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                        TextField(backendID.defaultDisplayName, text: Binding(
-                            get: { viewModel.compatibleBackendConfig(for: backendID).displayName },
-                            set: { newValue in
-                                var updated = viewModel.compatibleBackendConfig(for: backendID)
-                                updated.displayName = newValue
-                                viewModel.saveCompatibleBackendConfig(updated)
-                            }
-                        ))
-                        .textFieldStyle(RoundedBorderTextFieldStyle())
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Base URL")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                        TextField(backendID.defaultPreset.baseURL, text: Binding(
-                            get: { viewModel.compatibleBackendConfig(for: backendID).baseURL },
-                            set: { newValue in
-                                var updated = viewModel.compatibleBackendConfig(for: backendID)
-                                updated.baseURL = newValue
-                                viewModel.saveCompatibleBackendConfig(updated)
-                            }
-                        ))
-                        .textFieldStyle(RoundedBorderTextFieldStyle())
-                    }
-
-                    compatibleHTTPConsentView(for: backendID)
-
-                    HStack(spacing: 8) {
-                        Text("Auth header")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                        Picker("", selection: Binding(
-                            get: { viewModel.compatibleBackendConfig(for: backendID).auth },
-                            set: { newValue in
-                                var updated = viewModel.compatibleBackendConfig(for: backendID)
-                                updated.auth = newValue
-                                viewModel.saveCompatibleBackendConfig(updated)
-                            }
-                        )) {
-                            Text("ANTHROPIC_API_KEY").tag(ClaudeCodeCompatibleBackendConfig.Auth.anthropicAPIKey)
-                            Text("ANTHROPIC_AUTH_TOKEN").tag(ClaudeCodeCompatibleBackendConfig.Auth.anthropicAuthToken)
+                    TextField(backendID.defaultPreset.baseURL, text: Binding(
+                        get: { viewModel.compatibleBackendConfig(for: backendID).baseURL },
+                        set: { newValue in
+                            var updated = viewModel.compatibleBackendConfig(for: backendID)
+                            updated.baseURL = newValue
+                            viewModel.saveCompatibleBackendConfig(updated)
                         }
-                        .pickerStyle(.menu)
-                        .fixedSize()
-                        Spacer()
-                    }
-
-                    HStack {
-                        Button(action: { viewModel.resetCompatibleBackendPreset(backendID) }) {
-                            Text("Reset to defaults")
-                        }
-                        .buttonStyle(CustomButtonStyle())
-                        Spacer()
-                    }
+                    ))
+                    .textFieldStyle(RoundedBorderTextFieldStyle())
                 }
-                .padding(.top, 8)
-                .transition(.opacity.combined(with: .move(edge: .top)))
+
+                compatibleHTTPConsentView(for: backendID)
+
+                VStack(alignment: .leading) {
+                    Text("Auth header")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Picker("", selection: Binding(
+                        get: { viewModel.compatibleBackendConfig(for: backendID).auth },
+                        set: { newValue in
+                            var updated = viewModel.compatibleBackendConfig(for: backendID)
+                            updated.auth = newValue
+                            viewModel.saveCompatibleBackendConfig(updated)
+                        }
+                    )) {
+                        Text("ANTHROPIC_API_KEY").tag(ClaudeCodeCompatibleBackendConfig.Auth.anthropicAPIKey)
+                        Text("ANTHROPIC_AUTH_TOKEN").tag(ClaudeCodeCompatibleBackendConfig.Auth.anthropicAuthToken)
+                    }
+                    .pickerStyle(.menu)
+                }
+
+                if backendID == .kimi {
+                    Button("Reset Kimi Settings (Keep Key)") { viewModel.resetCompatibleBackendPreset(backendID) }
+                }
             }
         }
     }
 
     var claudeCodePromptSettingsDisclosure: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // Tappable header
-            Button(action: {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    isClaudePromptSettingsExpanded.toggle()
-                }
-            }) {
-                HStack(spacing: 4) {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundColor(.secondary)
-                        .rotationEffect(.degrees(isClaudePromptSettingsExpanded ? 90 : 0))
-                    Text("Advanced")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(PlainButtonStyle())
-
-            if isClaudePromptSettingsExpanded {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Sys Prompt Packaging")
-                            .font(.caption)
-                        Picker("", selection: Binding(
-                            get: { claudeNativePromptMode },
-                            set: { newValue in
-                                claudeNativePromptMode = newValue
-                                providerPermissionsVM.applyClaudeToolSettingMutation(
-                                    .agentModePromptDelivery(delivery: newValue)
-                                )
-                            }
-                        )) {
-                            ForEach(ClaudeAgentToolPreferences.AgentModePromptDelivery.allCases, id: \.rawValue) { mode in
-                                Text(mode.displayName).tag(mode)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                        .fixedSize()
-
-                        Spacer()
+        DisclosureGroup("System prompt packaging", isExpanded: $isClaudePromptSettingsExpanded) {
+            VStack(alignment: .leading, spacing: 6) {
+                Picker("Prompt delivery", selection: Binding(
+                    get: { claudeNativePromptMode },
+                    set: { newValue in
+                        claudeNativePromptMode = newValue
+                        providerPermissionsVM.applyClaudeToolSettingMutation(
+                            .agentModePromptDelivery(delivery: newValue)
+                        )
                     }
-
-                    Text(claudeNativePromptMode.detailText)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                )) {
+                    ForEach(ClaudeAgentToolPreferences.AgentModePromptDelivery.allCases, id: \.rawValue) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
                 }
-                .padding(.top, 8)
-                .transition(.opacity.combined(with: .move(edge: .top)))
+                .pickerStyle(.menu)
+                Text(claudeNativePromptMode.detailText)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -1134,5 +780,43 @@ private struct CompatibleBackendLimitField: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+}
+
+extension ProviderStatus {
+    static func backend(
+        _ config: ClaudeCodeCompatibleBackendConfig?,
+        cli: ClaudeCodeCLIStatus,
+        hasSecret: Bool?,
+        active: Bool,
+        testing: Bool,
+        passed: Bool?
+    ) -> String {
+        guard let config else { return "Not checked" }
+        guard config.isEnabled else { return "Disabled" }
+        if testing {
+            return "Testing…"
+        }
+        if cli.isKnownMissing {
+            return "Claude CLI not found"
+        }
+        guard let hasSecret else { return "Not checked" }
+        guard hasSecret else { return "Needs API key" }
+        if !active {
+            if !config.isValid {
+                return "Incomplete"
+            }
+            if let passed {
+                return passed ? "Test passed · Not active" : "Test failed"
+            }
+            return "Not active"
+        }
+        if passed == false {
+            return "Active · Test failed"
+        }
+        if !cli.binaryPresent {
+            return "Active · CLI unverified"
+        }
+        return passed == true ? "Active · Tested" : "Active"
     }
 }
