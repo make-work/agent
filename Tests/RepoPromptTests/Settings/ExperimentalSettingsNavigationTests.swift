@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -91,10 +92,74 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
         XCTAssertEqual(AutomaticWakesSettingsView.summary(paused: false, turnLimit: 0), "Active · Unlimited turns per pair")
         XCTAssertEqual(AutomaticWakesSettingsView.summary(paused: false, turnLimit: 1), "Active · 1 turn per pair")
         XCTAssertEqual(AutomaticWakesSettingsView.summary(paused: false, turnLimit: 12), "Active · 12 turns per pair")
-        XCTAssertEqual(
-            AutomaticLinkTurnLimitSettingRow.helpText,
-            "Caps automatic back-and-forth turns between linked agents (0 = unlimited)."
+        XCTAssertTrue(AutomaticLinkTurnLimitSettingRow.helpText.contains("Both directions share one limit"))
+    }
+
+    func testPairLimitEditorKeepsExistingCustomLimitUntilValidSubmission() {
+        typealias Editor = AutomaticLinkTurnLimitSettingRow.Editor
+        var editor = Editor()
+        XCTAssertEqual(editor.selection(for: 0), .unlimited)
+        XCTAssertEqual(editor.selection(for: 17), .custom)
+        XCTAssertNil(editor.select(.custom, current: 10))
+        XCTAssertEqual(editor.selection(for: 10), .custom)
+        for bad in ["", "-1", "2.5", "5x", String(Int.max) + "0"] {
+            editor.draft = bad
+            XCTAssertNil(editor.submit())
+            XCTAssertTrue(editor.invalid)
+            XCTAssertEqual(editor.draft, bad)
+        }
+        editor.draft = " 17 "
+        XCTAssertEqual(editor.submit(), 17)
+        XCTAssertEqual(Editor.presets, [5, 10, 20, 50])
+        for value in Editor.presets {
+            XCTAssertEqual(editor.select(.preset(value), current: 17), value)
+            XCTAssertEqual(editor.selection(for: value), .preset(value))
+        }
+        XCTAssertNil(editor.select(.custom, current: 17))
+        editor.draft = "99"
+        XCTAssertEqual(editor.select(.unlimited, current: 17), 0)
+        XCTAssertNil(editor.draft)
+    }
+
+    func testPauseBurstSchedulesOneActorHopPerWindowAndNeverChangesPairLimit() throws {
+        let id = UUID().uuidString
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = GlobalSettingsStore(
+            defaults: try XCTUnwrap(UserDefaults(suiteName: id)),
+            fileStore: GlobalSettingsFileStore(fileURL: root.appendingPathComponent("settings.json"))
         )
+        store.setAutomaticLinkTurnLimit(17, commit: false)
+        let windows = (0 ..< 35).map { _ in AutomaticWakePauseDelivery() }
+        var hops = 0
+        var limitChanges = 0
+        let limit = store.automaticLinkTurnLimitChanges.sink { _ in limitChanges += 1 }
+        let tokens = windows.map { delivery in
+            store.automaticWakePauseChanges.sink { paused in
+                if delivery.enqueue(paused: paused) { hops += 1 }
+            }
+        }
+        defer { limit.cancel(); tokens.forEach { $0.cancel() } }
+        // Hold the fake executor while toggles race. A final Resume cannot erase the pause fence.
+        for _ in 0 ..< 10 {
+            store.setAutomaticWakesPaused(true, commit: false)
+            store.setAutomaticWakesPaused(false, commit: false)
+        }
+        XCTAssertEqual(hops, 35)
+        for window in windows {
+            XCTAssertTrue(window.blocksAdmission)
+            XCTAssertEqual(window.take(), .pauseThenResume)
+            XCTAssertNil(window.take())
+            XCTAssertFalse(window.blocksAdmission)
+        }
+        store.setAutomaticWakesPaused(false, commit: false)
+        XCTAssertEqual(hops, 35)
+        store.setAutomaticWakesPaused(true, commit: false)
+        XCTAssertEqual(hops, 70)
+        XCTAssertTrue(windows.allSatisfy { $0.take() == .pause })
+        XCTAssertEqual(limitChanges, 0)
+        XCTAssertEqual(store.sessionSettings().automaticLinkTurnLimit, 17)
     }
 
     func testSidebarListsEveryPageOnceInItsOwnSection() {

@@ -79,6 +79,15 @@ final class AgentSessionLinkExecutionRuntime {
     /// Required host-owned drain probe. Absence blocks terminal dispatch.
     var activeMCPToolProbe: (@AgentSessionActor (UUID) -> Bool)?
 
+    private let pauseDelivery = AutomaticWakePauseDelivery()
+    var automaticWakeAdmissionPaused: Bool {
+        GlobalSettingsStore.sharedSessionSettings().automaticWakesPaused || pauseDelivery.blocksAdmission
+    }
+
+    func agentSessionLinkAutomaticWakePauseDidChange(_ paused: Bool) {
+        pauseDelivery.reconcile(self, paused: paused)
+    }
+
     private var automaticWakePauseObservation: AnyCancellable?
     private var automaticLinkTurnLimitObservation: AnyCancellable?
 
@@ -88,11 +97,7 @@ final class AgentSessionLinkExecutionRuntime {
         self.routeID = routeID
         self.commands = commands
         catalogDiagnosticsSink = diagnostics
-        automaticWakePauseObservation = GlobalSettingsStore.addSharedAutomaticWakePauseObserver { [weak self] paused in
-            Task { @AgentSessionActor [weak self] in
-                self?.agentSessionLinkAutomaticWakePauseDidChange(paused)
-            }
-        }
+        automaticWakePauseObservation = pauseDelivery.observe(self)
         automaticLinkTurnLimitObservation = GlobalSettingsStore.addSharedAutomaticLinkTurnLimitObserver { [weak self] limit in
             Task { @AgentSessionActor [weak self] in
                 guard let self else { return }

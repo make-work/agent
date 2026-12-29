@@ -79,7 +79,11 @@ enum AgentPermissionSecureStoreNotificationKey {
     static let writeSucceeded = "writeSucceeded"
 }
 
-struct SecureSubagentPermissionDocument: Codable, Equatable {
+private protocol ReviewedPermissionDocument: Codable, Equatable, Sendable {
+    var updatedAt: Date { get set }
+}
+
+struct SecureSubagentPermissionDocument: ReviewedPermissionDocument {
     static let currentSchemaVersion = 2
 
     var schemaVersion: Int
@@ -117,7 +121,7 @@ struct SecureSubagentPermissionDocument: Codable, Equatable {
     }
 }
 
-struct SecureCodexPermissionDocument: Codable, Equatable {
+struct SecureCodexPermissionDocument: ReviewedPermissionDocument {
     static let currentSchemaVersion = 1
 
     var schemaVersion: Int
@@ -154,6 +158,12 @@ struct SecureCodexPermissionDocument: Codable, Equatable {
         )
     }
 
+    mutating func setLevel(_ level: CodexAgentToolPreferences.PermissionLevel) {
+        approvalPolicyRaw = level.approvalPolicy.persistedValue
+        sandboxModeRaw = level.sandboxMode.persistedValue
+        approvalReviewerRaw = level.approvalReviewer.persistedValue
+    }
+
     func approvalPolicy() -> CodexAgentToolPreferences.ApprovalPolicy {
         CodexAgentToolPreferences.ApprovalPolicy(storedValue: approvalPolicyRaw ?? "") ?? .onRequest
     }
@@ -184,7 +194,7 @@ struct SecureCodexPermissionDocument: Codable, Equatable {
     }
 }
 
-struct SecureClaudePermissionDocument: Codable, Equatable {
+struct SecureClaudePermissionDocument: ReviewedPermissionDocument {
     static let currentSchemaVersion = 1
 
     var schemaVersion: Int
@@ -238,7 +248,7 @@ struct SecureClaudePermissionDocument: Codable, Equatable {
     }
 }
 
-struct SecureOpenCodePermissionDocument: Codable, Equatable {
+struct SecureOpenCodePermissionDocument: ReviewedPermissionDocument {
     static let currentSchemaVersion = 1
 
     var schemaVersion: Int
@@ -268,7 +278,7 @@ struct SecureOpenCodePermissionDocument: Codable, Equatable {
     }
 }
 
-struct SecureCursorPermissionDocument: Codable, Equatable {
+struct SecureCursorPermissionDocument: ReviewedPermissionDocument {
     static let currentSchemaVersion = 1
 
     var schemaVersion: Int
@@ -294,7 +304,7 @@ struct SecureCursorPermissionDocument: Codable, Equatable {
     }
 }
 
-struct SecureGrokBuildPermissionDocument: Codable, Equatable {
+struct SecureGrokBuildPermissionDocument: ReviewedPermissionDocument {
     static let currentSchemaVersion = 1
 
     var schemaVersion: Int
@@ -320,7 +330,7 @@ struct SecureGrokBuildPermissionDocument: Codable, Equatable {
     }
 }
 
-struct SecureDevinPermissionDocument: Codable, Equatable {
+struct SecureDevinPermissionDocument: ReviewedPermissionDocument {
     static let currentSchemaVersion = 1
 
     var schemaVersion: Int
@@ -349,7 +359,7 @@ struct SecureDevinPermissionDocument: Codable, Equatable {
     }
 }
 
-struct SecureAntigravityPermissionDocument: Codable, Equatable {
+struct SecureAntigravityPermissionDocument: ReviewedPermissionDocument {
     static let currentSchemaVersion = 1
 
     var schemaVersion: Int
@@ -723,11 +733,7 @@ final class AgentPermissionSecureStore: @unchecked Sendable {
 
     @discardableResult
     func setCodexPermissionLevel(_ level: CodexAgentToolPreferences.PermissionLevel) -> Bool {
-        updateCodexPermissions { document in
-            document.approvalPolicyRaw = level.approvalPolicy.persistedValue
-            document.sandboxModeRaw = level.sandboxMode.persistedValue
-            document.approvalReviewerRaw = level.approvalReviewer.persistedValue
-        }
+        updateCodexPermissions { $0.setLevel(level) }
     }
 
     @discardableResult
@@ -1429,6 +1435,225 @@ final class AgentPermissionSecureStore: @unchecked Sendable {
         }
         performDeferredSideEffects(effects)
         return result
+    }
+
+    // MARK: - Human-reviewed permission changes
+
+    struct ReviewedChange: Sendable {
+        let name: String
+        let previous: String
+        let proposed: String
+        var changesValue: Bool {
+            before != after
+        }
+
+        fileprivate let domain: AgentPermissionSecureDomain
+        fileprivate let before: String?
+        fileprivate let after: String?
+        fileprivate let publish: @Sendable (AgentPermissionSecureStore, Bool) -> Void
+    }
+
+    enum ReviewError: Error { case unavailable }
+
+    /// Unlike the normal cold load, a cancelled preview must not create or repair any documents.
+    func reviewFullAccess(providers: [AgentProviderBindingID]) -> Result<[ReviewedChange], ReviewError> {
+        withLock {
+            do {
+                var rows = try providers.map { try reviewProvider($0) }
+                try rows.append(review(
+                    .subagent, "Subagents", missing: SecureSubagentPermissionDocument.failClosedDocument(),
+                    normalize: normalizeSubagent, publish: { $0.subagentCache = $1 },
+                    label: { $0.globalPolicy().displayName }
+                ) { $0.globalPolicyRaw = AgentSubagentPermissionPolicy.inheritProviderSettings.rawValue })
+                return .success(rows)
+            } catch {
+                return .failure(.unavailable)
+            }
+        }
+    }
+
+    private func reviewProvider(_ id: AgentProviderBindingID) throws -> ReviewedChange {
+        let name = id.displayName
+        switch id {
+        case .codex:
+            return try review(
+                .codex,
+                name,
+                missing: SecureCodexPermissionDocument(),
+                normalize: normalizeCodex,
+                publish: { $0.codexCache = $1 },
+                label: {
+                    "\($0.permissionLevel().displayName) (\($0.approvalPolicy().displayName), \($0.approvalReviewer().displayName))"
+                }
+            ) {
+                $0.setLevel(.fullAccess)
+            }
+        case .claude:
+            let missing = SecureClaudePermissionDocument(bashToolEnabled: identity.enablesClaudeBashToolByDefault)
+            return try review(
+                .claude,
+                name + " (including GLM, Kimi and custom compatibles)",
+                missing: missing,
+                normalize: normalizeClaude,
+                publish: { $0.claudeCache = $1 },
+                label: { $0.permissionLevel().displayName }
+            ) {
+                $0.permissionModeRaw = ClaudeAgentToolPreferences.PermissionLevel.fullAccess.permissionMode
+            }
+        case .openCode:
+            return try review(
+                .openCode,
+                name,
+                missing: SecureOpenCodePermissionDocument.failClosedDocument(),
+                normalize: normalizeOpenCode,
+                publish: { $0.openCodeCache = $1 },
+                label: { $0.permissionLevel().displayName }
+            ) {
+                $0.permissionLevelRaw = OpenCodeAgentToolPreferences.PermissionLevel.fullAccess.rawValue
+            }
+        case .cursor:
+            return try review(
+                .cursor,
+                name,
+                missing: SecureCursorPermissionDocument.failClosedDocument(),
+                normalize: normalizeCursor,
+                publish: { $0.cursorCache = $1 },
+                label: { $0.permissionLevel().displayName }
+            ) {
+                $0.permissionLevelRaw = CursorAgentToolPreferences.PermissionLevel.fullAccess.rawValue
+            }
+        case .grokBuild:
+            return try review(
+                .grokBuild,
+                name,
+                missing: SecureGrokBuildPermissionDocument.failClosedDocument(),
+                normalize: normalizeGrokBuild,
+                publish: { $0.grokBuildCache = $1 },
+                label: { $0.permissionLevel().displayName }
+            ) {
+                $0.permissionLevelRaw = GrokBuildAgentToolPreferences.PermissionLevel.fullAccess.rawValue
+            }
+        case .antigravity:
+            return try review(
+                .antigravity,
+                name,
+                missing: SecureAntigravityPermissionDocument.failClosedDocument(),
+                normalize: normalizeAntigravity,
+                publish: { $0.antigravityCache = $1 },
+                label: { $0.permissionLevel() == .yolo ? "YOLO" : $0.permissionLevel().displayName }
+            ) {
+                $0.permissionLevelRaw = AntigravityAgentToolPreferences.PermissionLevel.yolo.rawValue
+            }
+        case .devin:
+            return try review(
+                .devin,
+                name,
+                missing: SecureDevinPermissionDocument.failClosedDocument(),
+                normalize: normalizeDevin,
+                publish: { $0.devinCache = $1 },
+                label: { $0.permissionLevel().displayName }
+            ) {
+                $0.permissionLevelRaw = DevinAgentToolPreferences.PermissionLevel.fullApproval.rawValue
+            }
+        }
+    }
+
+    private func payload(_ domain: AgentPermissionSecureDomain) throws -> String? {
+        guard diagnosticsByDomain[domain] == nil else { throw ReviewError.unavailable }
+        return try secureStrings.getPlainValue(for: domain.secureStorageAccount, accessMode: permissionDecisionAccessMode)
+    }
+
+    private func review<Document: ReviewedPermissionDocument>(
+        _ domain: AgentPermissionSecureDomain, _ name: String, missing: Document,
+        normalize: (inout Document) -> Bool, publish: @escaping @Sendable (AgentPermissionSecureStore, Document) -> Void,
+        label: (Document) -> String, change: (inout Document) -> Void
+    ) throws -> ReviewedChange {
+        let before = try payload(domain)
+        var document = missing
+        if let before {
+            let bytes = Data(before.utf8)
+            // Refuse migrations, unknown fields and future schemas rather than rewriting unrelated choices.
+            guard case let .success(decoded, false) = decodeStoredDocument(before, normalize: normalize),
+                  let original = try JSONSerialization.jsonObject(with: bytes) as? NSDictionary,
+                  try original.isEqual(JSONSerialization.jsonObject(with: encoder.encode(decoded)))
+            else { throw ReviewError.unavailable }
+            document = decoded
+        } else {
+            _ = normalize(&document)
+        }
+        let previous = document
+        change(&document)
+        let changed = document != previous
+        if changed {
+            document.updatedAt = now()
+        }
+        let proposed = document
+        let after = changed ? try String(decoding: encoder.encode(proposed), as: UTF8.self) : before
+        return ReviewedChange(
+            name: name, previous: label(previous) + (before == nil ? " (default)" : ""), proposed: label(proposed),
+            domain: domain, before: before, after: after,
+            // Keep the effective default warm after deleting a previously absent document on Undo.
+            publish: { store, undo in publish(store, undo ? previous : proposed) }
+        )
+    }
+
+    struct ReviewedResult: Sendable {
+        var completed: [ReviewedChange] = []
+        var skipped: [String] = []
+        var failed: [String] = []
+    }
+
+    /// One lock covers comparison and writes. Apply requires the entire preview to match; Undo
+    /// restores only untouched documents. Publish the committed subset after releasing the lock.
+    func commitReviewed(_ rows: [ReviewedChange], undo: Bool, stillCurrent: () -> Bool) -> ReviewedResult {
+        let committed = withLockAndDeferredSideEffects { _ in
+            var result = ReviewedResult()
+            var ready: [ReviewedChange] = []
+            for row in rows {
+                do {
+                    guard try payload(row.domain) == (undo ? row.after : row.before) else {
+                        result.skipped.append(row.name)
+                        continue
+                    }
+                    if row.changesValue {
+                        ready.append(row)
+                    }
+                } catch {
+                    result.failed.append(row.name)
+                }
+            }
+            if !undo {
+                guard stillCurrent() else {
+                    result.skipped.append("Provider availability or Overseer choice")
+                    return result
+                }
+                guard result.failed.isEmpty, result.skipped.isEmpty else { return result }
+            }
+            for row in ready {
+                let account = row.domain.secureStorageAccount
+                do {
+                    if let value = undo ? row.before : row.after {
+                        try secureStrings.savePlainValue(value, for: account, accessMode: permissionDecisionAccessMode)
+                    } else {
+                        try secureStrings.deletePlainValue(for: account, accessMode: permissionDecisionAccessMode)
+                    }
+                    row.publish(self, undo)
+                    result.completed.append(row)
+                } catch {
+                    result.failed.append(row.name)
+                    if !undo {
+                        break
+                    }
+                }
+            }
+            return result
+        }
+        if !committed.completed.isEmpty {
+            // Refresh settings once. A single-domain notification also hot-switches live controllers;
+            // this review changes saved preferences, not in-flight provider requests.
+            notificationCenter.post(name: .agentPermissionSecureStoreDidChange, object: self)
+        }
+        return committed
     }
 
     private enum AgentPermissionSecureStoreError: LocalizedError {

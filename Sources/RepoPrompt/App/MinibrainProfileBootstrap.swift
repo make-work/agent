@@ -124,6 +124,7 @@ enum MinibrainProfileBootstrap {
                     locations: locations, defaults: .standard, discardsOrphanedStorage: discardsOrphanedStorage
                 )
                 let admitted = try MinibrainProfileReceipt.requireReady(in: locations.applicationSupportRoot, domain: locations.preferencesDomain)
+                OverseerGlobalAutoApprove.admit(admitted)
                 blocksNativeWindowRestoration = receipt == nil || admitted.chooserPending == true
                 if admitted.chooserPending == true {
                     chooserTransaction = admitted.transactionID
@@ -189,6 +190,8 @@ enum MinibrainProfileBootstrap {
         let storageKey = locations.identity.customStoragePreferenceKey
         let lease = try MinibrainProfileAdmission.open(locations) {
             try clearOrphanedPreferences(locations: locations, defaults: defaults, discardsOrphanedStorage: discardsOrphanedStorage)
+            // A crash after atomic publication must not bring an orphaned opt-in back on restart.
+            guard defaults.synchronize() else { throw CocoaError(.fileWriteUnknown) }
         }
         if let path = defaults.string(forKey: storageKey) {
             do {

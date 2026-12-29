@@ -2,112 +2,112 @@ import RepoPromptDesignSystem
 import RepoPromptSettingsCore
 import SwiftUI
 
-/// Validated integer editor for the optional per-pair automatic turn limit.
-///
-/// Rejects fractional, negative, non-numeric, or overflowing input inline without changing the
-/// persisted preference, and commits once on Apply or Return.
 struct AutomaticLinkTurnLimitSettingRow: View {
     @ObservedObject var globalSettings: GlobalSettingsStore
     let fontPreset: FontScalePreset
+    @State private var editor = Editor()
 
-    @State private var draftText: String = ""
-    @State private var validationMessage: String?
-    @State private var isInitialized = false
+    /// Only an unfinished custom edit is local. Moving to Custom never changes a live pair budget.
+    struct Editor {
+        enum Choice: Hashable {
+            case unlimited, preset(Int), custom
+        }
 
-    private var committedLimit: Int {
-        globalSettings.automaticLinkTurnLimit()
-    }
+        static let presets = [5, 10, 20, 50]
+        var draft: String?
+        var invalid = false
 
-    private var statusSummary: String {
-        committedLimit == 0
-            ? "Unlimited"
-            : "\(committedLimit) per pair"
-    }
+        func selection(for limit: Int) -> Choice {
+            if draft != nil {
+                return .custom
+            }
+            if limit == 0 {
+                return .unlimited
+            }
+            return Self.presets.contains(limit) ? .preset(limit) : .custom
+        }
 
-    private var hasUncommittedEdit: Bool {
-        draftText.trimmingCharacters(in: .whitespacesAndNewlines) != String(committedLimit)
+        mutating func select(_ choice: Choice, current: Int) -> Int? {
+            self = Editor()
+            switch choice {
+            case .unlimited: return 0
+            case let .preset(value): return value
+            case .custom:
+                draft = current == 0 ? "" : String(current)
+                return nil
+            }
+        }
+
+        @MainActor mutating func submit() -> Int? {
+            guard let draft, let value = GlobalSettingsStore.parseAutomaticLinkTurnLimitInput(draft) else {
+                invalid = true
+                return nil
+            }
+            self = Editor()
+            return value
+        }
     }
 
     var body: some View {
+        let limit = globalSettings.automaticLinkTurnLimit()
+        let selection = editor.selection(for: limit)
         VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+            HStack {
                 Text("Automatic turns per linked pair")
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 13, weight: .medium))
-
-                Text(statusSummary)
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-
                 Spacer(minLength: 8)
-
-                TextField("0", text: $draftText)
-                    .textFieldStyle(.roundedBorder)
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
-                    .monospacedDigit()
-                    .frame(width: 84)
-                    .onSubmit {
-                        commitDraft()
-                    }
-                    .onChange(of: draftText) { _, _ in
-                        if validationMessage != nil {
-                            validationMessage = nil
+                Picker("Automatic turns per linked pair", selection: Binding(
+                    get: { selection },
+                    set: { choice in
+                        if let value = editor.select(choice, current: limit) {
+                            globalSettings.setAutomaticLinkTurnLimit(value)
                         }
                     }
-                    .accessibilityLabel("Automatic turns per linked pair")
-                    .accessibilityValue(statusSummary)
-
-                Button("Apply") {
-                    commitDraft()
+                )) {
+                    Text("Unlimited").tag(Editor.Choice.unlimited)
+                    ForEach(Editor.presets, id: \.self) { Text(String($0)).tag(Editor.Choice.preset($0)) }
+                    Text("Custom").tag(Editor.Choice.custom)
                 }
-                .controlSize(.small)
-                .disabled(!hasUncommittedEdit && validationMessage == nil)
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(width: 120)
             }
-
-            if let validationMessage {
-                Text(validationMessage)
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
+            if selection == .custom {
+                HStack {
+                    Text(limit == 0 ? "Current: Unlimited" : "Current: \(limit)")
+                        .foregroundStyle(.secondary)
+                    TextField("Turns", text: Binding(
+                        get: { editor.draft ?? String(limit) },
+                        set: { value in
+                            editor.draft = value
+                            editor.invalid = false
+                        }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                    .monospacedDigit()
+                    .frame(width: 100)
+                    .onSubmit { commitDraft() }
+                    .accessibilityLabel("Custom turns per pair")
+                    Button("Apply") { commitDraft() }
+                        .disabled(editor.draft == nil)
+                }
+                if editor.invalid {
+                    Text("Enter 0 for unlimited or a positive whole number.")
+                        .foregroundStyle(.red)
+                }
             }
-
             Text(Self.helpText)
                 .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .onAppear {
-            syncDraftFromStore()
-        }
-        .onChange(of: globalSettings.automaticLinkTurnLimit()) { _, newValue in
-            draftText = String(newValue)
-            validationMessage = nil
-        }
-    }
-
-    private func syncDraftFromStore() {
-        guard !isInitialized else { return }
-        draftText = String(committedLimit)
-        validationMessage = nil
-        isInitialized = true
+        .onChange(of: limit) { _, _ in editor = Editor() }
     }
 
     private func commitDraft() {
-        guard let parsed = GlobalSettingsStore.parseAutomaticLinkTurnLimitInput(draftText) else {
-            validationMessage = Self.validationErrorText
-            return
-        }
-        validationMessage = nil
-        guard globalSettings.setAutomaticLinkTurnLimit(parsed) else {
-            validationMessage = Self.validationErrorText
-            return
-        }
-        draftText = String(parsed)
+        guard editor.draft != nil, let value = editor.submit() else { return }
+        globalSettings.setAutomaticLinkTurnLimit(value)
     }
 
-    static let validationErrorText =
-        "Enter 0 for unlimited or a positive whole number."
-
-    static let helpText =
-        "Caps automatic back-and-forth turns between linked agents (0 = unlimited)."
+    static let helpText = "Both directions share one limit per pair. With a limit of 10, six automatic turns in one direction leave four in the other."
 }

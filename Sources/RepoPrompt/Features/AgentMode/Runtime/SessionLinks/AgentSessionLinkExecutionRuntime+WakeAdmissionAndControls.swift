@@ -2,7 +2,6 @@ import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
-import RepoPromptSettingsCore
 
 extension AgentSessionLinkExecutionRuntime {
     // MARK: - Routine wake interval
@@ -422,6 +421,7 @@ extension AgentSessionLinkExecutionRuntime {
         endpoint: DomainAgentSessionLinkEndpointIdentity,
         session: TabSession
     ) {
+        guard !automaticWakeAdmissionPaused else { return }
         let clock = session.oversight.snoozeClock
         let now = clock.now()
         let nextDeadline = session.oversight.nextAutoWakeDeadline(
@@ -503,7 +503,7 @@ extension AgentSessionLinkExecutionRuntime {
     func statusWakeLanes(
         for endpoint: DomainAgentSessionLinkEndpointIdentity, queueEpoch: UUID, queueRevision: UInt64
     ) -> [DomainAgentSessionLinkReference: DomainAgentSessionLinkEndpointIdentity] {
-        guard let session = agentSessionLinkAutoWakeSession(for: endpoint),
+        guard !automaticWakeAdmissionPaused, let session = agentSessionLinkAutoWakeSession(for: endpoint),
               !session.hasLinkedWakeDraft, session.oversight.suppressedWakeFingerprint == nil,
               !session.oversight.pendingAutoWakeOwnsTransportBoundary,
               let context = agentSessionLinkPromptContext(for: session), context.epoch.allowsSupplement,
@@ -725,15 +725,15 @@ extension AgentSessionLinkExecutionRuntime {
         acquiredAttempt: AgentSessionLinkAutoWakeAttempt? = nil
     ) -> AgentSessionLinkAutoWakeAdmission {
         let isManual = basis == .manual
-        let turnBudget = AgentSessionLinkRuntimeBridge.shared.turnBudget
-        let turnLimitEnabled = !isManual && turnBudget.effectiveLimit() > 0
-        if !isManual, GlobalSettingsStore.sharedSessionSettings().automaticWakesPaused {
+        if !isManual, automaticWakeAdmissionPaused {
             return AgentSessionLinkAutoWakeAdmission(
                 routineLanesBeforeInterval: [:], hasConcreteEntryBeforeInterval: false,
                 overflowAloneMayWakeBeforeInterval: false, admittingAttentionOccurrences: [],
                 admittingOverseerMessageOccurrences: [], routineDeferredUntil: nil, isManual: false
             )
         }
+        let turnBudget = AgentSessionLinkRuntimeBridge.shared.turnBudget
+        let turnLimitEnabled = !isManual && turnBudget.effectiveLimit() > 0
         if turnLimitEnabled, turnBudget.isStorageUnavailable {
             return AgentSessionLinkAutoWakeAdmission(
                 routineLanesBeforeInterval: [:], hasConcreteEntryBeforeInterval: false,
