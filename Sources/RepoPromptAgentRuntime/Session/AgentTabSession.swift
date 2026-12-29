@@ -576,6 +576,9 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         }
     }
 
+    /// Reply evidence is local to the accepted prompt attempt, never inferred from retained rows.
+    package var antigravityReplyAttempt: UUID?
+
     package var runningStatusText: String? {
         didSet {
             guard runningStatusText != oldValue else { return }
@@ -652,6 +655,10 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     /// Ephemeral cancellation generation and managed-stop gate; never persisted.
     package var stopState = AgentRunStopState() {
         didSet {
+            if oldValue.explicitStopGeneration != stopState.explicitStopGeneration, case .boundedWait = runningStatusSource {
+                codexWatchdogState.suppressUntil = nil
+                _ = updateRunningStatus(nil, source: nil)
+            }
             if oldValue.explicitStopGeneration != stopState.explicitStopGeneration || oldValue.cancellationGeneration != stopState.cancellationGeneration
                 || oldValue.activeManagedStopID != stopState.activeManagedStopID
             {

@@ -4525,6 +4525,16 @@ final class WedgeFakeCodexController: CodexSessionControllerPassiveStubDefaults,
     private var recoverySnapshot: CodexNativeSessionController.ThreadSnapshot?
     private var recoverySnapshotGate: TestReleaseFence?
     private var recoverySnapshotFails = false
+    private var persistedWait = false
+
+    func reportStaleWait() {
+        lock.withLock { persistedWait = true }
+    }
+
+    func outstandingBlockingNativeToolCallNames() async -> [String] {
+        lock.withLock { persistedWait ? ["wait_agent"] : [] }
+    }
+
     private var pendingFailureGate: TestReleaseFence?
 
     func pausePendingFailure(at gate: TestReleaseFence) {
@@ -6665,6 +6675,143 @@ extension CodexResumeWedgeCommitTests {
         }
     }
 
+    func test969SecondCommandSurvivesIdleProbeAt601SecondsWithoutInventingProgress() async throws {
+        let (f, old) = try await makeGraceFixture()
+        let session = f.session
+        let start = Date(timeIntervalSince1970: 35353.914) // 09:49:13.914 UTC
+        let probe = Date(timeIntervalSince1970: 35955.094) // 09:59:15.094 UTC
+        let invocation = UUID()
+        let decoder = CodexNativeSessionController(
+            client: CodexAppServerClient(), runID: old.runID, tabID: session.tabID, windowID: -1, workspacePaths: .uniform(nil)
+        )
+        decoder.test_installThreadState(threadID: Self.oldThreadID, authoritativeTurnID: Self.graceTurnID, routingTurnID: Self.graceTurnID)
+        await decoder.test_handleNotification(method: "codex/event/exec_command_begin", params: [
+            "threadId": .string(Self.oldThreadID), "turnId": .string(Self.graceTurnID),
+            "msg": .object([
+                "call_id": .string(invocation.uuidString),
+                "process_id": .string("42"),
+                "command": .array([.string("/bin/zsh"), .string("-lc"), .string("sleep 969")])
+            ])
+        ])
+        await decoder.shutdown()
+        for await event in decoder.events {
+            switch event {
+            case .toolCall, .commandExecutionRunning:
+                await f.coordinator.handleCodexNativeEvent(event, session: session, sourceController: old, dispatchedOnEventTask: false, observedAt: start)
+            default: break
+            }
+        }
+        let span = try XCTUnwrap(session.codexNativeToolLiveness.inFlight.first { $0.key.invocationID == invocation }?.value)
+        XCTAssertTrue(span.sawRunningUpdate)
+        XCTAssertEqual(span.boundedWait?.until, start.addingTimeInterval(969))
+        let generation = session.codexWatchdogState.progressGeneration
+        let attempt = try XCTUnwrap(session.activeRunAttemptID)
+        for active in [true, false] {
+            old.setRecoverySnapshot(Self.graceSnapshot(active: active))
+            _ = await f.coordinator.attemptCodexRecovery(
+                session: session, trigger: .stallWatchdog, sourceController: old, expectedRunAttemptID: attempt, probeDate: probe
+            )
+            XCTAssertEqual(session.runningStatusSource, .boundedWait(nextCheck: probe.addingTimeInterval(10)))
+            XCTAssertEqual(session.codexWatchdogState.progressGeneration, generation)
+            XCTAssertEqual(old.shutdownCount, 0)
+        }
+        let deadline = start.addingTimeInterval(969)
+        XCTAssertTrue(f.coordinator.deferForBoundedWait(session, now: deadline.addingTimeInterval(-1)))
+        XCTAssertEqual(session.runningStatusSource, .boundedWait(nextCheck: deadline))
+        XCTAssertFalse(f.coordinator.shouldSuppressCodexWatchdog(for: session, now: deadline))
+        XCTAssertFalse(f.coordinator.deferForBoundedWait(session, now: deadline))
+        XCTAssertNil(session.runningStatusSource)
+        await f.coordinator.test_handleCodexNativeEvent(
+            .toolResult(name: "bash", invocationID: invocation, argsJSON: nil, resultJSON: #"{"exitCode":0}"#, isError: false),
+            session: session, sourceController: old
+        )
+        XCTAssertTrue(session.codexNativeToolLiveness.inFlight.isEmpty)
+    }
+
+    func testBoundedWaitRejectsFailedGoneForeignAndTerminalProbes() async throws {
+        let (f, old) = try await makeGraceFixture()
+        let session = f.session, start = Date().addingTimeInterval(-601)
+        let args = #"{"command":"sleep 969","processId":"73"}"#
+        for date in [start, start.addingTimeInterval(600)] {
+            f.coordinator.noteCodexNativeToolCall(toolName: "bash", invocationID: nil, argsJSON: args, session: session, at: date)
+        }
+        let span = try XCTUnwrap(session.codexNativeToolLiveness.inFlight.values.first)
+        XCTAssertEqual(span.processID, "73")
+        XCTAssertEqual(span.boundedWait?.until, start.addingTimeInterval(969))
+        typealias Snapshot = CodexNativeSessionController.ThreadSnapshot
+        for status: Snapshot.RuntimeStatus in [.systemError, .notLoaded, .unknown, .active(activeFlags: []), .idle] {
+            let snapshot = Snapshot(
+                conversationID: Self.oldThreadID, rolloutPath: nil, model: nil, reasoningEffort: nil,
+                runtimeStatus: status, currentTurnID: nil, activeTurnIDs: status.isActive ? ["foreign"] : [],
+                latestTurnStatus: status == .idle ? .interrupted : nil
+            )
+            XCTAssertFalse(CodexAgentModeCoordinator.permitsBoundedWait(snapshot, thread: Self.oldThreadID, turn: Self.graceTurnID))
+        }
+        old.setRecoverySnapshotFailure()
+        silence(f, for: 601)
+        _ = await probe(f)
+        XCTAssertEqual(session.codexWatchdogState.lastAmbiguousProbeKind, "probe-failed")
+        f.coordinator.completeCodexNativeTool(toolName: "bash", invocationID: nil, argsJSON: #"{"processId":"73"}"#, session: session)
+        XCTAssertTrue(session.codexNativeToolLiveness.inFlight.isEmpty)
+    }
+
+    func testProcessOnlyWaitUpgradesOnceAndClosesByInvocation() async throws {
+        let (f, old) = try await makeGraceFixture()
+        let args = #"{"command":"sleep 969","processId":"73"}"#
+        for running in [true, false] {
+            let id = UUID(), start = Date()
+            f.coordinator.noteCodexNativeToolCall(toolName: "bash", invocationID: nil, argsJSON: args, session: f.session, at: start)
+            let event: CodexNativeSessionController.Event = running
+                ? .commandExecutionRunning(.init(invocationID: id, processID: "73", appendedOutput: nil))
+                : .toolCall(name: "bash", invocationID: id, argsJSON: args)
+            await f.coordinator.handleCodexNativeEvent(event, session: f.session, sourceController: old, dispatchedOnEventTask: false, observedAt: start.addingTimeInterval(600))
+            let spans = f.session.codexNativeToolLiveness.inFlight
+            XCTAssertEqual(spans.count, 1)
+            XCTAssertEqual(spans.keys.first?.invocationID, id)
+            XCTAssertEqual(spans.values.first?.boundedWait?.until, start.addingTimeInterval(969))
+            f.coordinator.completeCodexNativeTool(toolName: "bash", invocationID: id, argsJSON: nil, session: f.session)
+            XCTAssertTrue(f.session.codexNativeToolLiveness.inFlight.isEmpty)
+        }
+    }
+
+    func testExpiredWaitCannotRenewFromPersistedNameOrStaleInProgress() async throws {
+        let (f, old) = try await makeGraceFixture()
+        old.reportStaleWait()
+        let id = UUID(), session = f.session
+        f.coordinator.noteCodexNativeToolCall(toolName: "wait_agent", invocationID: id, argsJSON: #"{"timeout_ms":600000}"#, session: session, at: Date().addingTimeInterval(-601))
+        old.setRecoverySnapshot(.init(
+            conversationID: Self.oldThreadID, rolloutPath: nil, model: nil, reasoningEffort: nil,
+            runtimeStatus: .active(activeFlags: []), currentTurnID: Self.graceTurnID, activeTurnIDs: [Self.graceTurnID], latestTurnStatus: nil,
+            activeToolItems: [.init(turnID: Self.graceTurnID, itemID: id.uuidString, invocationID: id, kind: .dynamicToolCall, toolName: "wait_agent", processID: nil, status: .inProgress)],
+            hasAuthoritativeActiveTurnItems: true
+        ))
+        silence(f, for: 601)
+        let generation = session.codexWatchdogState.progressGeneration
+        _ = await probe(f)
+        XCTAssertEqual(session.codexWatchdogState.lastAmbiguousProbeKind, "active")
+        XCTAssertEqual(session.codexWatchdogState.progressGeneration, generation)
+        XCTAssertNil(session.codexWatchdogState.activeTurnGrace)
+    }
+
+    func testOpaqueCommandStillStallsAndStopRevokesStructuredWait() async throws {
+        let (f, _) = try await makeGraceFixture()
+        let session = f.session, now = Date()
+        for command in ["echo sleep 969", "sleep 969 && build", "sleep $DELAY", "sleep 999999"] {
+            f.coordinator.noteCodexNativeToolCall(toolName: "bash", invocationID: UUID(), argsJSON: #"{"command":"\#(command)"}"#, session: session, at: now)
+        }
+        XCTAssertFalse(f.coordinator.deferForBoundedWait(session, now: now))
+        let reference = now.addingTimeInterval(-601)
+        XCTAssertFalse(f.coordinator.activeCodexProbeShouldReattach(fingerprint: "same", session: session, referenceDate: reference, now: now))
+        XCTAssertTrue(f.coordinator.activeCodexProbeShouldReattach(fingerprint: "same", session: session, referenceDate: reference, now: now.addingTimeInterval(10)))
+        f.coordinator.noteCodexNativeToolCall(toolName: "wait_agent", invocationID: UUID(), argsJSON: #"{"timeout_ms":900000}"#, session: session, at: now)
+        XCTAssertTrue(f.coordinator.deferForBoundedWait(session, now: now.addingTimeInterval(601)))
+        session.stopState.invalidateQueuedDeliveries()
+        XCTAssertNil(session.runningStatusSource)
+        XCTAssertFalse(f.coordinator.deferForBoundedWait(session, now: now.addingTimeInterval(602)))
+        f.coordinator.clearCodexNativeToolLiveness(session)
+        XCTAssertTrue(session.codexNativeToolLiveness.inFlight.isEmpty)
+    }
+
     func testSilentActiveTurnSurvivesRecoveryThresholdAndReattachesWhenGraceExpires() async throws {
         let startup = TestReleaseFence(name: "silent grace reattach startup")
         let (f, old) = try await makeGraceFixture([[.suspendedSuccess(Self.oldThreadID, startup)]])
@@ -7326,6 +7473,7 @@ extension CodexResumeWedgeCommitTests {
             sourceController: controller0
         )
 
+        let rowID = UUID()
         let firstQueued = AgentTabSession.CodexFallbackQueueEntry(
             id: UUID(),
             providerText: "Follow up after compaction",
@@ -7335,8 +7483,8 @@ extension CodexResumeWedgeCommitTests {
             reasoningEffort: nil,
             serviceTier: nil,
             attachmentReservationID: nil,
-            optimisticUserItemID: nil,
-            draftText: "Follow up after compaction",
+            optimisticUserItemID: rowID,
+            draftText: "local draft",
             origin: .manual,
             fallbackReason: .staleAuthoritativeIdentity,
             originThreadID: Self.oldThreadID,
@@ -7345,7 +7493,7 @@ extension CodexResumeWedgeCommitTests {
             originRunID: firstRunID,
             originRunAttemptID: compactAttemptID,
             blockingTurn: nil,
-            state: .queued
+            state: .queued, stopFence: .init(session: fixture.session)
         )
         let secondQueued = AgentTabSession.CodexFallbackQueueEntry(
             id: UUID(),
@@ -7369,6 +7517,7 @@ extension CodexResumeWedgeCommitTests {
             state: .queued
         )
         fixture.session.codexFallbackQueue = [firstQueued, secondQueued]
+        XCTAssertEqual(fixture.session.userQueuedComposerMessages { _ in false }.map(\.id), [rowID])
 
         // Completing the compact turn marks reconnect needed; dispatching the queued fallback
         // successor must reconnect before starting the user turn so RepoPrompt MCP tools return.
@@ -7398,6 +7547,7 @@ extension CodexResumeWedgeCommitTests {
         XCTAssertEqual(controller0.startedTurnCount, 0)
         XCTAssertEqual(controller1.startedTurnCount, 0)
         XCTAssertEqual(fixture.session.codexFallbackDispatchInFlight?.id, firstQueued.id)
+        XCTAssertEqual(fixture.session.userQueuedComposerMessages { _ in false }.map(\.displayText), ["local draft"])
         let review = try XCTUnwrap(fixture.session.pendingCodexHookReview)
         let sessionID = try XCTUnwrap(fixture.session.activeAgentSessionID)
         let resolvedCommand = try await fixture.viewModel.runtimeCommand(sessionID: sessionID)
@@ -7419,6 +7569,7 @@ extension CodexResumeWedgeCommitTests {
         XCTAssertEqual(fixture.session.codexFallbackQueue.first?.id, secondQueued.id)
         XCTAssertEqual(fixture.session.codexFallbackQueue.first?.originControllerInstanceID, ObjectIdentifier(controller1))
         XCTAssertEqual(fixture.session.codexFallbackQueue.first?.originRunID, controller1.runID)
+        XCTAssertTrue(fixture.session.userQueuedComposerMessages { _ in false }.isEmpty)
         await fixture.coordinator.shutdownCodexSession(fixture.session)
     }
 

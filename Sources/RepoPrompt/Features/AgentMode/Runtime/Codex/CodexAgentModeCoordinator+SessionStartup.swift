@@ -236,6 +236,7 @@ extension CodexAgentModeCoordinator {
         session.codexEventTask = nil
         session.codexEventTaskRunID = nil
         session.codexLastEventAt = nil
+        clearCodexNativeToolLiveness(session)
         resetCodexWatchdogState(session)
         clearCodexControllerInstanceState(
             for: session,

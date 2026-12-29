@@ -293,6 +293,7 @@ struct AgentQueuedComposerMessageProps: Equatable, Identifiable {
     let isReserved: Bool
     let canPromoteNow: Bool
     let sendsWhenReady: Bool
+    var isSending = false
 }
 
 struct AgentComposerProps: Equatable {

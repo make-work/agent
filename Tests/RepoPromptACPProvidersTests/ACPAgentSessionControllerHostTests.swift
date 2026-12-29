@@ -272,6 +272,18 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             XCTAssertEqual(inactive.inventory, .open)
         }
 
+        func testAntigravityLateOrForeignRepliesCannotReachNextConsumer() async throws {
+            let message: [String: Any] = ["sessionUpdate": "agent_message_chunk", "content": ["type": "text", "text": "late"]]
+            let foreign = try await observe([message, toolCall], session: "other")
+            let late = try await observe([message, toolCall], active: false)
+            for rows in [foreign.rows, late.rows] {
+                XCTAssertFalse(rows.contains { ["content", "tool_call"].contains($0.type) })
+            }
+            let current = try await observe([message, toolCall])
+            XCTAssertTrue(current.rows.contains { $0.text == "late" })
+            XCTAssertTrue(current.rows.contains { $0.type == "tool_call" })
+        }
+
         func testDroppedAntigravityMessageIsReportedWithoutDuplicatingDeliveredText() async throws {
             let messages: [[String: Any]] = [
                 ["sessionUpdate": "agent_message_chunk", "content": ""],

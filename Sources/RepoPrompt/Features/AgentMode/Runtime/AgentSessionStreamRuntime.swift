@@ -347,6 +347,9 @@ final class AgentSessionStreamRuntime {
     private func applyVerifiedStreamResult(_ result: AIStreamResult, to session: AgentTabSession, owner: AgentRunOwnership) {
         session.noteAcceptedStream(result, owner: owner)
         var shouldUpdateBindings = clearClaudeCompactionStatusIfEnded(result, session: session)
+        if session.selectedAgent == .antigravity, let controller = session.acpController, controller.providerID == .antigravity {
+            shouldUpdateBindings = session.updateAntigravityActivity(result, owner: owner, tools: controller.antigravityToolInventory) || shouldUpdateBindings
+        }
         @AgentSessionActor func consumedProviderToolEvent(_ toolName: String) -> Bool {
             flushPendingAssistantDelta(session)
             endActiveAssistantSegment(session)
