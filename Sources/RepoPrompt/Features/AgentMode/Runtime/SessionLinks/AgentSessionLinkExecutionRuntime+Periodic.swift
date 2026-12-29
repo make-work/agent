@@ -3,7 +3,6 @@ import Foundation
 import os
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
-import RepoPromptSettingsCore
 
 private struct PeriodicReconcileGate {
     var cancelled = false
@@ -22,7 +21,7 @@ extension AgentSessionLinkExecutionRuntime {
         _ session: TabSession, endpoint: DomainAgentSessionLinkEndpointIdentity,
         ignoresAutomaticWakePause: Bool = false
     ) -> Bool {
-        guard ignoresAutomaticWakePause || !GlobalSettingsStore.sharedSessionSettings().automaticWakesPaused,
+        guard ignoresAutomaticWakePause || !automaticWakeAdmissionPaused,
               !session.claudeContextBlocksAutoWake,
               session.oversight.periodicIdleWakeEnabled,
               session.permitsBoundOperationAndSave,
@@ -57,12 +56,20 @@ extension AgentSessionLinkExecutionRuntime {
 
     func agentSessionLinkReconcilePeriodicWake(for endpoint: DomainAgentSessionLinkEndpointIdentity) {
         guard let session = sessions[endpoint.tabID] else { return }
+        if session.oversight.periodicEndpoint == nil, session.oversight.pendingAutoWake?.isPeriodic != true,
+           automaticWakeAdmissionPaused { return }
         guard agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint else {
             if session.oversight.periodicEndpoint == endpoint { session.oversight.retirePeriodicScheduling() }
             return
         }
         agentSelfCompactSettleStaleParkedNote(session)
         agentSessionLinkReleasePeriodicACPContinuationSlot(for: session)
+        // Retain settlement for a live producer, but don't subscribe to readiness or arm timers
+        // for a paused chat, including one restored while the app-wide pause is already set.
+        if session.oversight.pendingAutoWake?.isPeriodic != true, automaticWakeAdmissionPaused {
+            if session.oversight.periodicEndpoint != nil { session.oversight.retirePeriodicScheduling() }
+            return
+        }
         if session.oversight.periodicEndpoint != endpoint {
             session.oversight.retirePeriodicScheduling()
             session.oversight.periodicEndpoint = endpoint
@@ -199,7 +206,8 @@ extension AgentSessionLinkExecutionRuntime {
     /// Uses the shared reservation, physical hooks and finalizer, but never a waiting continuation.
     func agentSessionLinkRunPeriodicAttempt(_ attempt: AgentSessionLinkAutoWakeAttempt, session: TabSession) async {
         let endpoint = attempt.observerEndpoint
-        guard let command = admit(endpoint: endpoint), command.writer.session === session,
+        guard session.oversight.pendingAutoWake?.wakeID == attempt.wakeID else { return }
+        guard !automaticWakeAdmissionPaused, let command = admit(endpoint: endpoint), command.writer.session === session,
               !session.runState.isActive, session.runState != .waitingForUser,
               !session.mcpFollowUpRunPending, !session.hasActiveCodexHookGateOperation,
               agentSessionLinkPeriodicPreparationIsUnblocked(session),
@@ -221,7 +229,7 @@ extension AgentSessionLinkExecutionRuntime {
         let switchPreparation: ProviderSwitchSendPreparation?
         switch await providerSwitchSendAdmission(
             session: session, input: Self.periodicWakeMessage, skipsAugmentation: true,
-            isCurrent: { command.isCurrent && self.composerSubmitClaimIsCurrent(claim)
+            isCurrent: { !self.automaticWakeAdmissionPaused && command.isCurrent && self.composerSubmitClaimIsCurrent(claim)
                 && session.oversight.pendingAutoWake?.wakeID == attempt.wakeID
                 && (attempt.stopFence?.permitsStart(of: session) ?? true)
             }

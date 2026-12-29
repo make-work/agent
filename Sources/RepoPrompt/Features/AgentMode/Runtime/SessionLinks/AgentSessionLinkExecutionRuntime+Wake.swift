@@ -24,6 +24,10 @@ extension AgentSessionLinkExecutionRuntime {
         _ snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot,
         endpoint: DomainAgentSessionLinkEndpointIdentity
     ) {
+        let paused = automaticWakeAdmissionPaused
+        if paused, snapshot.isAnyDeliverable, snapshot.hasDeliverableContent,
+           let local = sessions[endpoint.tabID], local.oversight.pendingAutoWake == nil,
+           local.oversight.autoWakeSnoozes.isEmpty { return }
         guard let session = agentSessionLinkAutoWakeSession(for: endpoint) else { return }
 
         agentSelfCompactSettleStaleParkedNote(session)
@@ -67,6 +71,8 @@ extension AgentSessionLinkExecutionRuntime {
             return
         }
 
+        // The reducer retains the latest snapshot. No new reservation work until Resume.
+        if paused, session.oversight.pendingAutoWake == nil { return }
         let fingerprint = snapshot.wakeEligibilityFingerprint
         // Manual permission and paid-cause identity belong only to the attempt's original endpoint
         // and queue epoch.
@@ -236,7 +242,7 @@ extension AgentSessionLinkExecutionRuntime {
     func linkedWakeStartIsCurrent(_ session: TabSession, wakeID: UUID) -> Bool {
         guard let attempt = session.oversight.pendingAutoWake, attempt.wakeID == wakeID,
               !attempt.isPeriodic, attempt.phase == .preparingDispatch else { return false }
-        return attempt.isManual || (!session.hasLinkedWakeDraft && !session.isComposerSubmissionInFlight)
+        return attempt.isManual || (!automaticWakeAdmissionPaused && !session.hasLinkedWakeDraft && !session.isComposerSubmissionInFlight)
     }
 
     /// Reserves this incarnation's one attempt and schedules its first evaluation.
@@ -1506,33 +1512,6 @@ extension AgentSessionLinkExecutionRuntime {
             return
         }
         agentSessionLinkNoteAutoWakeOpportunity(snapshot, endpoint: endpoint)
-    }
-
-    /// Reconcile only live runtime members on the settings edge, never during presentation.
-    func agentSessionLinkAutomaticWakePauseDidChange(_ paused: Bool) {
-        for session in sessions.values {
-            session.oversight.invalidatePeriodicIdleSpan()
-            if paused, let attempt = session.oversight.pendingAutoWake, !attempt.isManual {
-                cancelAgentSessionLinkAutoWake(for: attempt.observerEndpoint, reason: .settingDisabled)
-            }
-            guard commands.isAvailable(), scope?.isRetiring == false,
-                  let sessionID = session.activeAgentSessionID,
-                  session.oversight.periodicIdleWakeEnabled || agentSessionLinkPassiveNoticesBySessionID[sessionID] != nil,
-                  let endpoint = agentSessionLinkObserverEndpoint(tabID: session.tabID)
-            else { continue }
-            if paused {
-                if session.oversight.snoozeDeadlineTask != nil {
-                    agentSessionLinkRearmAutoWakeSnoozeDeadlineTask(endpoint: endpoint, session: session)
-                }
-            } else {
-                if let snapshot = agentSessionLinkCurrentPassiveSnapshot(for: endpoint) {
-                    agentSessionLinkNoteAutoWakeOpportunity(snapshot, endpoint: endpoint)
-                }
-                if session.oversight.periodicIdleWakeEnabled {
-                    agentSessionLinkReconcilePeriodicWake(for: endpoint)
-                }
-            }
-        }
     }
 
     /// Re-drives this observer's already-published passive snapshot through the ordinary Auto-wake
