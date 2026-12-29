@@ -133,6 +133,45 @@ package struct AgentCodexNativeToolLivenessState: Equatable {
         package var lastSignalAt: Date
         package var processID: String?
         package var sawRunningUpdate: Bool
+        package var boundedWait: BoundedWait?
+
+        package struct BoundedWait: Equatable {
+            package let until: Date
+            package let attempt: UUID
+            package let stopGeneration: UUID
+
+            /// Only explicit wait primitives up to one hour. Never treat a general RPC timeout as a wait.
+            package init?(tool: String, arguments: String?, startedAt: Date, attempt: UUID, stopGeneration: UUID) {
+                guard let arguments, arguments.utf8.count <= 4096 else { return nil }
+                struct Input: Decodable {
+                    let command: String?
+                    let argv: [String]?
+                    let timeout_ms: Int?
+                }
+                guard let input = try? JSONDecoder().decode(Input.self, from: Data(arguments.utf8)) else { return nil }
+                let duration: TimeInterval
+                if tool == "wait_agent", let ms = input.timeout_ms {
+                    duration = Double(ms) / 1000
+                } else if tool == "bash" {
+                    // Native commandExecution and exec_command_begin. Do not interpret shell syntax.
+                    let command: String
+                    switch (input.command, input.argv) {
+                    case let (text?, nil): command = text
+                    case let (nil, argv?) where argv.count == 2 && argv[0] == "sleep": command = "sleep " + argv[1]
+                    case let (nil, argv?) where argv.count == 3 && ["/bin/zsh", "/bin/bash", "/bin/sh"].contains(argv[0]) && ["-lc", "-c"].contains(argv[1]): command = argv[2]
+                    default: return nil
+                    }
+                    guard let match = command.wholeMatch(of: #/sleep ([0-9]{1,4})/#), let seconds = Int(match.1) else { return nil }
+                    duration = Double(seconds)
+                } else {
+                    return nil
+                }
+                guard duration > 0, duration <= 3600 else { return nil }
+                until = startedAt.addingTimeInterval(duration)
+                self.attempt = attempt
+                self.stopGeneration = stopGeneration
+            }
+        }
 
         package init(
             toolName: String,

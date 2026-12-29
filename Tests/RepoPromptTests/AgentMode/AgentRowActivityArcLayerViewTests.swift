@@ -231,12 +231,14 @@ final class AgentReservedIndicatorSlotTests: XCTestCase {
         run.selectedAgent = .antigravity
         run.runningStatusText = "Thinking…"
         let reply = AgentTranscriptPresentationSnapshot(tabID: run.currentTabID, workingRows: [.assistant("Answer", isStreaming: true)])
-        XCTAssertEqual(run.runningIndicatorText(in: reply), "Antigravity turn still open")
+        XCTAssertEqual(run.runningIndicatorText(in: reply), "Thinking…", "a retained reply from an earlier attempt is not activity")
+        run.runningStatusText = "Antigravity · tools pending"
+        XCTAssertEqual(run.runningIndicatorText(in: reply), "Antigravity · tools pending")
         XCTAssertEqual(run.runningIndicatorText(in: .empty), "Thinking…")
         run.runningStatusText = "Connecting…"
         XCTAssertEqual(run.runningIndicatorText(in: reply), "Connecting…")
         run.runningStatusText = nil
-        XCTAssertEqual(run.runningIndicatorText(in: reply), "Antigravity turn still open")
+        XCTAssertEqual(run.runningIndicatorText(in: reply), "Thinking…")
         run.selectedAgent = .claudeCode
         XCTAssertEqual(run.runningIndicatorText(in: reply), "Thinking…")
     }

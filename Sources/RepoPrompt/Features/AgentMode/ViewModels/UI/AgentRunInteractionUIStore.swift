@@ -37,12 +37,9 @@ struct AgentRunInteractionUISnapshot: Equatable {
     }
 
     func runningIndicatorText(in transcript: AgentTranscriptPresentationSnapshot) -> String {
-        // A completed tool call or visible reply doesn't close the provider's prompt.
-        if selectedAgent == .antigravity, runningStatusText == nil || runningStatusText == "Thinking…",
-           transcript.tabID == currentTabID, let last = transcript.workingRows.last,
-           last.kind == .assistant, !last.text.isEmpty
-        {
-            return "Antigravity turn still open"
+        // Retained rows can belong to a previous attempt, even within the same tab.
+        if selectedAgent == .antigravity, transcript.tabID != currentTabID {
+            return "Thinking…"
         }
         return runningStatusText ?? "Thinking…"
     }

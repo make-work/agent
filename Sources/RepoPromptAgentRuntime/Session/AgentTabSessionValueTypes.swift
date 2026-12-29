@@ -32,6 +32,8 @@ package struct AgentDeferredActiveAgentRunTimerRollback {
 }
 
 package enum AgentRunningStatusSource: Equatable {
+    case boundedWait(nextCheck: Date)
+    case antigravityActivity
     case transport
     case reasoning
     case reconnect

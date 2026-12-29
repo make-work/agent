@@ -336,6 +336,13 @@ extension ACPAgentSessionController {
             // Before normalizing, which may yield nothing for a sparse tool update.
             emitQuietSemanticUncertaintyIfCurrent(params: params, evidence: antigravityToolUpdate ? .rejectedTool : .rejectedUpdate)
         }
+        // Preserve quiet-ledger uncertainty above, but never project foreign text or tools.
+        let isPromptActivity = provider.providerID == .antigravity && (antigravityToolUpdate || ["agent_message_chunk", "agent_thought_chunk"].contains(update["sessionUpdate"] as? String ?? ""))
+        if isPromptActivity, !suppressSessionLoadReplayUpdates,
+           let current = self.sessionID, let incoming = params["sessionId"] as? String, incoming != current
+        {
+            return
+        }
         if update["sessionUpdate"] as? String == "config_option_update",
            provider.providerID != .antigravity || update["toolCallId"] == nil
         {
@@ -383,6 +390,11 @@ extension ACPAgentSessionController {
                     ]
                 )
             #endif
+            return
+        }
+
+        // Warm streams may already belong to the next consumer before its prompt starts.
+        if isPromptActivity, activePromptTurnID == nil {
             return
         }
 

@@ -42,6 +42,7 @@ package extension AgentTabSession {
 
     @discardableResult
     func beginRunAttempt(source: String, attemptID: UUID = UUID(), beginsProviderRun: Bool = true) -> AgentRunOwnership {
+        clearAntigravityActivity()
         claudeProviderOutputBoundary = nil
         claudeLiveSuccessorTurnIDs.removeAll()
         claudeAcceptedHostTurnIDs.removeAll()
@@ -165,7 +166,10 @@ package extension AgentTabSession {
     func endRunAttempt(ifCurrent ownership: AgentRunOwnership, source: String) -> Bool {
         let ownsQuietSource = isCurrentRunAttemptForCurrentBinding(ownership)
         guard runLifecycle.endAttempt(ifCurrent: ownership) else { return false }
-        if ownsQuietSource { _ = quietLedger.end(owner: ownership, authoritativeOwner: ownership) }
+        clearAntigravityActivity()
+        if ownsQuietSource {
+            _ = quietLedger.end(owner: ownership, authoritativeOwner: ownership)
+        }
         noteMonitorObservationInputsChanged()
         recordRunAttemptEnded(ownership, source: source)
         return true
@@ -176,7 +180,10 @@ package extension AgentTabSession {
         guard let ownership = activeRunOwnership else { return false }
         let ownsQuietSource = isCurrentRunAttemptForCurrentBinding(ownership)
         guard runLifecycle.endAttempt(ifCurrent: ownership) else { return false }
-        if ownsQuietSource { _ = quietLedger.end(owner: ownership, authoritativeOwner: ownership) }
+        clearAntigravityActivity()
+        if ownsQuietSource {
+            _ = quietLedger.end(owner: ownership, authoritativeOwner: ownership)
+        }
         noteMonitorObservationInputsChanged()
         recordRunAttemptEnded(ownership, source: source)
         return true
@@ -234,6 +241,36 @@ package extension AgentTabSession {
             || snapshot.hasPendingApproval || snapshot.hasPendingPermissionsRequest
             || snapshot.hasPendingMCPElicitationRequest || snapshot.hasPendingApplyEditsReview
             || snapshot.hasPendingWorktreeMergeReview
+    }
+
+    private func clearAntigravityActivity() {
+        antigravityReplyAttempt = nil
+        if runningStatusSource == .antigravityActivity {
+            _ = updateRunningStatus(nil, source: nil)
+        }
+    }
+
+    /// Narrative evidence only: neither a finished reply nor an empty inventory closes the prompt.
+    func updateAntigravityActivity(_ result: AIStreamResult, owner: AgentRunOwnership, tools: ACPAgentSessionController.ToolInventory) -> Bool {
+        guard selectedAgent == .antigravity, runState == .running, isCurrentRunAttemptForCurrentBinding(owner),
+              !stopState.isStopping(binding: persistentSessionBindingIdentity), runningStatusSource != .reconnect else { return false }
+        let text = (result.type == "content" || result.type == "final_content") && result.text?.isEmpty == false
+        let replied = antigravityReplyAttempt == owner.attemptID
+        if text {
+            antigravityReplyAttempt = owner.attemptID
+        }
+        guard text || result.type == "tool_call" || result.type == "tool_result" else { return false }
+        let detail: String = switch tools {
+        case .open: "tools pending"
+        case .uncertain: "turn open · tool state unknown"
+        case .empty:
+            if text, replied, result.type == "content" {
+                "more text received · turn open"
+            } else {
+                replied || text ? "reply received · turn open" : "turn open"
+            }
+        }
+        return updateRunningStatus("Antigravity · " + detail, source: .antigravityActivity)
     }
 
     func noteAcceptedStream(_ result: AIStreamResult, owner: AgentRunOwnership) {

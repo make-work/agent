@@ -113,6 +113,9 @@ extension CodexAgentModeCoordinator {
 
     /// Removes a watchdog-owned pill unless another status already replaced it.
     private func clearCodexWatchdogOwnedStatus(for session: AgentTabSession) {
+        if case .boundedWait = session.runningStatusSource {
+            setRunningStatus(nil, source: nil, session: session, urgent: true)
+        }
         guard let owned = session.codexWatchdogState.ownedStatusText else { return }
         session.codexWatchdogState.ownedStatusText = nil
         if session.runningStatusText == owned {
@@ -203,6 +206,9 @@ extension CodexAgentModeCoordinator {
             return true
         }
         session.codexWatchdogState.suppressUntil = nil
+        if case .boundedWait = session.runningStatusSource {
+            clearCodexWatchdogOwnedStatus(for: session)
+        }
         return false
     }
 
@@ -400,9 +406,18 @@ extension CodexAgentModeCoordinator {
         invocationID: UUID?,
         argsJSON: String?
     ) -> NativeToolLivenessState.Key? {
-        if let invocationID {
-            return state.inFlight.first(where: { $0.key.invocationID == invocationID })?.key
+        if let invocationID, let key = state.inFlight.first(where: { $0.key.invocationID == invocationID })?.key {
+            return key
         }
+        if toolName == "bash", let process = extractProcessIDFromArgsJSON(argsJSON) {
+            let matches = state.inFlight.filter { $0.value.toolName == toolName && processIDsMatch($0.value.processID, process) }
+            if matches.count == 1, let (key, span) = matches.first, span.boundedWait != nil,
+               invocationID == nil || key.invocationID == nil
+            {
+                return key
+            }
+        }
+        guard invocationID == nil else { return nil }
         let fallbackSignature = canonicalNativeToolFallbackSignature(toolName: toolName, argsJSON: argsJSON)
         let candidate = state.inFlight
             .filter { $0.key.fallbackSignature == fallbackSignature }
@@ -420,13 +435,14 @@ extension CodexAgentModeCoordinator {
         {
             return exact
         }
-        if let processID,
-           let exact = state.inFlight.first(where: { $0.value.processID == processID })?.key
-        {
-            return exact
+        if let processID {
+            let matches = state.inFlight.filter { $0.value.processID == processID }
+            if matches.count == 1, let key = matches.first?.key, invocationID == nil || key.invocationID == nil {
+                return key
+            }
         }
         let bashCandidates = state.inFlight.filter {
-            normalizedExternalToolName($0.value.toolName) == "bash"
+            $0.value.boundedWait == nil && normalizedExternalToolName($0.value.toolName) == "bash"
         }
         guard !bashCandidates.isEmpty else {
             return nil
@@ -441,6 +457,9 @@ extension CodexAgentModeCoordinator {
     }
 
     func clearCodexNativeToolLiveness(_ session: AgentTabSession) {
+        if case .boundedWait = session.runningStatusSource {
+            clearCodexWatchdogOwnedStatus(for: session)
+        }
         session.codexNativeToolLiveness = .init()
     }
 
@@ -455,6 +474,26 @@ extension CodexAgentModeCoordinator {
         return identity.turnID
     }
 
+    /// Promote the unique PID match in place. A later UUID-only terminal must close this same span.
+    private func identifiedKey(_ key: NativeToolLivenessState.Key, invocationID: UUID?, session: AgentTabSession) -> NativeToolLivenessState.Key {
+        guard key.invocationID == nil, let invocationID,
+              session.codexNativeToolLiveness.inFlight[key]?.boundedWait != nil,
+              let span = session.codexNativeToolLiveness.inFlight.removeValue(forKey: key) else { return key }
+        let identified = NativeToolLivenessState.Key(invocationID: invocationID, fallbackSignature: key.fallbackSignature)
+        session.codexNativeToolLiveness.inFlight[identified] = span
+        return identified
+    }
+
+    func repeatsBoundedWaitStart(toolName: String, invocationID: UUID?, argsJSON: String?, session: AgentTabSession) -> Bool {
+        guard toolName == "bash" || toolName == "wait_agent",
+              let key = Self.matchingNativeToolLivenessKey(in: session.codexNativeToolLiveness, toolName: toolName, invocationID: invocationID, argsJSON: argsJSON),
+              let span = session.codexNativeToolLiveness.inFlight[key], span.toolName == toolName,
+              let wait = span.boundedWait, wait.attempt == session.activeRunAttemptID else { return false }
+        guard span.turnID == currentAuthoritativeNativeToolTurnID(for: session) else { return false }
+        _ = identifiedKey(key, invocationID: invocationID, session: session)
+        return true
+    }
+
     func noteCodexNativeToolCall(
         toolName: String,
         invocationID: UUID?,
@@ -464,7 +503,7 @@ extension CodexAgentModeCoordinator {
     ) {
         // RepoPrompt MCP calls are included: Codex can start one before the app registers it
         // as an active tool, and only this span lets a probe corroborate it as in flight.
-        let key = Self.matchingNativeToolLivenessKey(
+        let matched = Self.matchingNativeToolLivenessKey(
             in: session.codexNativeToolLiveness,
             toolName: toolName,
             invocationID: invocationID,
@@ -473,15 +512,24 @@ extension CodexAgentModeCoordinator {
             invocationID: invocationID,
             fallbackSignature: Self.canonicalNativeToolFallbackSignature(toolName: toolName, argsJSON: argsJSON)
         )
+        let key = identifiedKey(matched, invocationID: invocationID, session: session)
         let existing = session.codexNativeToolLiveness.inFlight[key]
+        let processID = existing?.processID ?? (toolName == "bash" ? Self.extractProcessIDFromArgsJSON(argsJSON) : nil)
         session.codexNativeToolLiveness.inFlight[key] = .init(
             toolName: toolName,
             turnID: existing?.turnID ?? currentAuthoritativeNativeToolTurnID(for: session),
             startedAt: existing?.startedAt ?? timestamp,
             lastSignalAt: timestamp,
-            processID: existing?.processID,
+            processID: processID,
             sawRunningUpdate: existing?.sawRunningUpdate ?? false
         )
+        var wait = existing?.boundedWait
+        if existing == nil, toolName == "bash" || toolName == "wait_agent", invocationID != nil || processID != nil,
+           currentAuthoritativeNativeToolTurnID(for: session) != nil, let attempt = session.activeRunAttemptID
+        {
+            wait = .init(tool: toolName, arguments: argsJSON, startedAt: timestamp, attempt: attempt, stopGeneration: session.stopState.explicitStopGeneration)
+        }
+        session.codexNativeToolLiveness.inFlight[key]?.boundedWait = wait
     }
 
     func noteCodexNativeToolRunningSignal(
@@ -490,7 +538,7 @@ extension CodexAgentModeCoordinator {
         session: AgentTabSession,
         at timestamp: Date
     ) {
-        let key = Self.matchingNativeToolLivenessKeyForRunningSignal(
+        let match = Self.matchingNativeToolLivenessKeyForRunningSignal(
             in: session.codexNativeToolLiveness,
             invocationID: invocationID,
             processID: processID
@@ -501,7 +549,8 @@ extension CodexAgentModeCoordinator {
                 fallbackSignature: "bash\ninvocation:\(invocationID?.uuidString ?? "nil")"
             )
         }()
-        guard let key else { return }
+        guard let match else { return }
+        let key = identifiedKey(match, invocationID: invocationID, session: session)
         let existing = session.codexNativeToolLiveness.inFlight[key]
         let normalizedProcessID = processID?.trimmingCharacters(in: .whitespacesAndNewlines)
         session.codexNativeToolLiveness.inFlight[key] = .init(
@@ -512,6 +561,7 @@ extension CodexAgentModeCoordinator {
             processID: (normalizedProcessID?.isEmpty == false ? normalizedProcessID : nil) ?? existing?.processID,
             sawRunningUpdate: true
         )
+        session.codexNativeToolLiveness.inFlight[key]?.boundedWait = existing?.boundedWait
     }
 
     func completeCodexNativeTool(
@@ -670,12 +720,14 @@ extension CodexAgentModeCoordinator {
             $0.turnID == authoritativeTurnID && $0.status == .inProgress
         }
         return runningItems.contains { item in
-            correlatedNativeToolSpan(
+            guard let match = correlatedNativeToolSpan(
                 for: item,
                 among: snapshot.activeToolItems,
                 authoritativeTurnID: authoritativeTurnID,
                 session: session
-            ) != nil
+            ) else { return false }
+            // A stale in-progress bit must not renew a deadline already considered by recovery.
+            return match.execution.boundedWait == nil
         }
     }
 
@@ -795,6 +847,22 @@ extension CodexAgentModeCoordinator {
             }.sorted().joined(separator: "\u{1E}"),
             snapshot.latestTurnStatus.map { String(describing: $0) } ?? ""
         ].joined(separator: "\u{1F}")
+    }
+
+    /// Defer destructive recovery only. Keep probing for terminal evidence; silence is not progress.
+    func deferForBoundedWait(_ session: AgentTabSession, now: Date = Date()) -> Bool {
+        guard let turn = currentAuthoritativeNativeToolTurnID(for: session), session.runState == .running,
+              let end = session.codexNativeToolLiveness.inFlight.values.compactMap({ span -> Date? in
+                  guard span.turnID == turn, let wait = span.boundedWait, wait.attempt == session.activeRunAttemptID,
+                        wait.stopGeneration == session.stopState.explicitStopGeneration, wait.until > now else { return nil }
+                  return wait.until
+              }).min(), codexStallWatchdogProbeThreshold > 0 else { return false }
+        let next = min(end, now.addingTimeInterval(codexStallWatchdogProbeThreshold))
+        session.codexWatchdogState.suppressUntil = next
+        let time = next.formatted(date: .omitted, time: .standard)
+        session.codexWatchdogState.ownedStatusText = nil
+        setRunningStatus("Waiting · next check at \(time)", source: .boundedWait(nextCheck: next), session: session, urgent: true)
+        return true
     }
 
     func activeCodexProbeShouldReattach(
