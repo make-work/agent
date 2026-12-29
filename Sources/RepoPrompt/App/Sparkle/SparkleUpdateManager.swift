@@ -40,6 +40,12 @@ final class SparkleUpdaterManager: ObservableObject {
         case passiveProbe(generation: UInt64)
         case interactive(generation: UInt64)
 
+        var generation: UInt64 {
+            switch self {
+            case let .passiveProbe(generation), let .interactive(generation): generation
+            }
+        }
+
         var expectedSparkleCheck: SPUUpdateCheck {
             switch self {
             case .passiveProbe: .updateInformation
@@ -60,6 +66,7 @@ final class SparkleUpdaterManager: ObservableObject {
 
     private struct ValidatedReleaseItem {
         let item: SUAppcastItem
+        let channel: UpdateChannel
         let buildNumber: Int
         let installedBuildNumber: Int
         let fileURL: URL
@@ -72,8 +79,7 @@ final class SparkleUpdaterManager: ObservableObject {
                 && MakeWorkReleasePolicy.rawEnclosureURLString(from: other) == fileURL.absoluteString
                 && item.contentLength == other.contentLength
                 && other.signingValidationStatus == .succeeded
-                && other.channel == nil
-                && other.propertiesDictionary["sparkle:channel"] == nil
+                && MakeWorkReleasePolicy.releaseChannel(from: other) == channel
                 && other.installationType == "application"
                 && !other.isDeltaUpdate
                 && !other.isInformationOnlyUpdate
@@ -82,6 +88,7 @@ final class SparkleUpdaterManager: ObservableObject {
 
     private struct ActiveCycleState {
         let reservation: ReservedUpdateCheck
+        let channel: UpdateChannel
         let passiveOptInGeneration: UInt64
         let previousCheckState: SparkleAppcastCheckState
         var validatedAppcastItem: ValidatedReleaseItem?
@@ -121,8 +128,20 @@ final class SparkleUpdaterManager: ObservableObject {
     private var launchCheckWorkItem: DispatchWorkItem?
     private var cycleGeneration: UInt64 = 0
     private var passivePreferenceGeneration: UInt64 = 0
-    private var reservedCheck: ReservedUpdateCheck?
-    private var cycleState: ActiveCycleState?
+    // Switching hides the offer, not its replay guard. A promoted stable item still belongs to the alpha feed.
+    private var verifiedOfferBuildByFeed: [UpdateChannel: Int] = [:]
+    @Published private var cycleState: ActiveCycleState?
+
+    private var reservedCheck: ReservedUpdateCheck? {
+        cycleState?.reservation
+    }
+
+    /// Keep a superseded reservation until Sparkle finishes it. Callbacks have no request ID,
+    /// so another check of the same kind must not start while the old one drains.
+    private var currentCycle: ActiveCycleState? {
+        guard let cycleState, cycleState.reservation.generation == cycleGeneration else { return nil }
+        return cycleState
+    }
 
     /// How often to check for updates (12 hours in seconds)
     private nonisolated static let updateCheckInterval: TimeInterval = 12 * 60 * 60
@@ -142,7 +161,27 @@ final class SparkleUpdaterManager: ObservableObject {
     /// UserDefaults key for passive check opt-out preference (default-on for admitted installs)
     private nonisolated static let passiveAppcastChecksKey = "RepoPromptPassiveAppcastChecksEnabled"
 
-    let updateChannel: UpdateChannel = .stable
+    private nonisolated static let includeAlphaReleasesKey = "RepoPromptIncludeAlphaReleases"
+
+    @Published private(set) var updateChannel: UpdateChannel = .stable
+
+    var canChangeUpdateChannel: Bool {
+        // After interactive approval Sparkle owns the dialog; its choice callback cannot veto installation.
+        sparkleConfigurationValid && policy.alphaFeedURLString != nil
+            && !(reservedCheck?.isInteractive == true && cycleState?.proceedApproved == true)
+    }
+
+    var includeAlphaReleases: Bool {
+        get { updateChannel == .alpha }
+        set {
+            guard canChangeUpdateChannel, newValue != includeAlphaReleases else { return }
+            cycleGeneration &+= 1
+            updateChannel = newValue ? .alpha : .stable
+            availableUpdate = nil
+            appcastCheckState = .notChecked
+            defaults.set(newValue, forKey: Self.includeAlphaReleasesKey)
+        }
+    }
 
     @Published var canCheckForUpdates = false
     @Published private(set) var availableUpdate: AvailableUpdateNotice?
@@ -189,7 +228,7 @@ final class SparkleUpdaterManager: ObservableObject {
 
     var canInitiateUpdateCheck: Bool {
         guard updaterStarted, sparkleConfigurationValid, canCheckForUpdates else { return false }
-        if reservedCheck?.isInteractive == true, updater.sessionInProgress {
+        if currentCycle?.reservation.isInteractive == true, updater.sessionInProgress {
             return true
         }
         return reservedCheck == nil && !updater.sessionInProgress && appcastCheckState != .checking
@@ -296,6 +335,11 @@ final class SparkleUpdaterManager: ObservableObject {
         installedBuildNumber = admission.installedBuild
         sparkleConfigurationValid = admission.isAdmitted
         updatesDisabledMessage = admission.disabledReason
+        if admission.isAdmitted, policy.alphaFeedURLString != nil,
+           MakeWorkReleasePolicy.exactBool(defaults.object(forKey: Self.includeAlphaReleasesKey)) == true
+        {
+            updateChannel = .alpha
+        }
         automaticallyChecksForUpdates = admission.isAdmitted
             && Self.loadPassiveAppcastChecksPreference(defaults: defaults)
 
@@ -345,6 +389,7 @@ final class SparkleUpdaterManager: ObservableObject {
     }
 
     func installUpdate() {
+        guard availableUpdate != nil else { return }
         beginInteractiveCheck()
     }
 
@@ -360,24 +405,8 @@ final class SparkleUpdaterManager: ObservableObject {
             return false
         }
         activationCheckCoordinator.recordPassiveAttempt(at: clock())
-        let previousState = appcastCheckState
         cycleGeneration &+= 1
-        let reservation = ReservedUpdateCheck.passiveProbe(generation: cycleGeneration)
-        reservedCheck = reservation
-        cycleState = ActiveCycleState(
-            reservation: reservation,
-            passiveOptInGeneration: passivePreferenceGeneration,
-            previousCheckState: previousState
-        )
-        appcastCheckState = .checking
-        invokeProbe(updater)
-        if reservedCheck == reservation, !updater.sessionInProgress {
-            reservedCheck = nil
-            cycleState = nil
-            appcastCheckState = previousState
-            return false
-        }
-        return true
+        return runCheck(.passiveProbe(generation: cycleGeneration))
     }
 
     @discardableResult
@@ -385,7 +414,7 @@ final class SparkleUpdaterManager: ObservableObject {
         guard updaterStarted, sparkleConfigurationValid, updater.canCheckForUpdates else {
             return false
         }
-        if case .interactive = reservedCheck, updater.sessionInProgress {
+        if currentCycle?.reservation.isInteractive == true, updater.sessionInProgress {
             updater.checkForUpdates()
             return true
         }
@@ -394,21 +423,27 @@ final class SparkleUpdaterManager: ObservableObject {
         }
         launchCheckWorkItem?.cancel()
         launchCheckWorkItem = nil
-        let previousState = appcastCheckState
         cycleGeneration &+= 1
-        let reservation = ReservedUpdateCheck.interactive(generation: cycleGeneration)
-        reservedCheck = reservation
+        return runCheck(.interactive(generation: cycleGeneration))
+    }
+
+    private func runCheck(_ reservation: ReservedUpdateCheck) -> Bool {
+        let previousState = appcastCheckState
         cycleState = ActiveCycleState(
             reservation: reservation,
+            channel: updateChannel,
             passiveOptInGeneration: passivePreferenceGeneration,
             previousCheckState: previousState
         )
         appcastCheckState = .checking
-        updater.checkForUpdates()
+        if reservation.isPassiveProbe {
+            invokeProbe(updater)
+        } else {
+            updater.checkForUpdates()
+        }
         if reservedCheck == reservation, !updater.sessionInProgress {
-            reservedCheck = nil
             cycleState = nil
-            appcastCheckState = previousState
+            if reservation.generation == cycleGeneration { appcastCheckState = previousState }
             return false
         }
         return true
@@ -458,6 +493,13 @@ final class SparkleUpdaterManager: ObservableObject {
     // MARK: - Delegate Callbacks
 
     private func wireDelegate(_ feedDelegate: SparkleUpdateFeedDelegate) {
+        feedDelegate.selectedChannel = { [weak self] updater in
+            guard let self, updater === self.updater, sparkleConfigurationValid else { return .stable }
+            // Sparkle asks for these separately. A revoked reservation must never advertise
+            // alpha while it drains, even if the user has already opted back in.
+            guard reservedCheck != nil else { return updateChannel }
+            return currentCycle?.channel ?? .stable
+        }
         feedDelegate.mayPerformUpdateCheck = { [weak self] updater, updateCheck in
             guard let self else {
                 throw SparkleUpdateFeedDelegate.refusalError("Update manager is no longer available.")
@@ -491,18 +533,18 @@ final class SparkleUpdaterManager: ObservableObject {
         guard updateCheck != .updatesInBackground else {
             throw SparkleUpdateFeedDelegate.refusalError("Automatic background Sparkle checks are disabled.")
         }
-        guard let reservedCheck, reservedCheck.expectedSparkleCheck == updateCheck else {
+        guard currentCycle?.reservation.expectedSparkleCheck == updateCheck else {
             throw SparkleUpdateFeedDelegate.refusalError("Unreserved update check was refused.")
         }
     }
 
     private func handleDidFinishLoadingAppcast(updater: SPUUpdater, appcast: SUAppcast) {
-        guard updater === self.updater, var cycle = cycleState else { return }
+        guard updater === self.updater, var cycle = currentCycle else { return }
         cycle.validatedAppcastItem = nil
         cycle.appcastValidated = false
         if appcast.signingValidationStatus == .succeeded,
            appcast.items.count == 1,
-           let validated = validateReleaseItem(appcast.items[0])
+           let validated = validateReleaseItem(appcast.items[0], for: cycle.channel)
         {
             cycle.validatedAppcastItem = validated
             cycle.appcastValidated = true
@@ -518,18 +560,18 @@ final class SparkleUpdaterManager: ObservableObject {
         guard updater === self.updater,
               sparkleConfigurationValid,
               updaterStarted,
-              var cycle = cycleState,
+              var cycle = currentCycle,
               cycle.reservation.expectedSparkleCheck == updateCheck
         else {
             throw SparkleUpdateFeedDelegate.refusalError("Update cycle is not active or admitted.")
         }
         guard let validated = cycle.validatedAppcastItem,
               validated.matches(item),
-              let rechecked = validateReleaseItem(item),
+              let rechecked = validateReleaseItem(item, for: cycle.channel),
               rechecked.buildNumber == validated.buildNumber,
               supportsCurrentSystem(item),
               validated.buildNumber > validated.installedBuildNumber,
-              isNotOlderThanKnownNotice(validated.buildNumber)
+              isNotOlderThanKnownNotice(validated.buildNumber, on: cycle.channel)
         else {
             cycle.proceedVetoed = true
             cycleState = cycle
@@ -540,23 +582,24 @@ final class SparkleUpdaterManager: ObservableObject {
     }
 
     private func handleDidFindValidUpdate(updater: SPUUpdater, item: SUAppcastItem) {
-        guard updater === self.updater, var cycle = cycleState else { return }
+        guard updater === self.updater, var cycle = currentCycle else { return }
         guard let validated = cycle.validatedAppcastItem,
               cycle.proceedApproved,
               validated.matches(item),
-              let rechecked = validateReleaseItem(item),
+              let rechecked = validateReleaseItem(item, for: cycle.channel),
               rechecked.buildNumber == validated.buildNumber,
               supportsCurrentSystem(item),
               rechecked.buildNumber > rechecked.installedBuildNumber,
-              isNotOlderThanKnownNotice(rechecked.buildNumber)
+              isNotOlderThanKnownNotice(rechecked.buildNumber, on: cycle.channel)
         else {
             sparkleUpdaterManagerDebugLog("Ignoring unverified or resumed Sparkle update callback")
             return
         }
         guard !isProbeOptedOut(cycle) else { return }
         cycle.foundVerifiedUpdate = true
+        verifiedOfferBuildByFeed[cycle.channel] = rechecked.buildNumber
         cycleState = cycle
-        publishAvailableUpdate(from: item, fileURL: rechecked.fileURL)
+        publishAvailableUpdate(rechecked)
     }
 
     private func handleUserDidMakeChoice(
@@ -564,10 +607,13 @@ final class SparkleUpdaterManager: ObservableObject {
         choice: SPUUserUpdateChoice,
         item: SUAppcastItem
     ) {
-        guard updater === self.updater, choice == .skip else { return }
-        if availableUpdate?.buildNumber == item.versionString {
-            availableUpdate = nil
-        }
+        guard updater === self.updater, choice == .skip,
+              let cycle = currentCycle, cycle.reservation.isInteractive, cycle.proceedApproved,
+              let validated = cycle.validatedAppcastItem, validated.matches(item),
+              availableUpdate?.channel == validated.channel, availableUpdate?.buildNumber == item.versionString
+        else { return }
+        verifiedOfferBuildByFeed[cycle.channel] = nil
+        availableUpdate = nil
     }
 
     private func handleDidFinishUpdateCycle(
@@ -581,8 +627,8 @@ final class SparkleUpdaterManager: ObservableObject {
         else {
             return
         }
-        reservedCheck = nil
         cycleState = nil
+        guard completedCycle.reservation.generation == cycleGeneration else { return }
 
         let probeOptedOut = isProbeOptedOut(completedCycle)
         let nsError = error as NSError?
@@ -608,9 +654,10 @@ final class SparkleUpdaterManager: ObservableObject {
                 && !completedCycle.proceedVetoed
                 && completedCycle.validatedAppcastItem.map {
                     $0.buildNumber >= $0.installedBuildNumber
-                        && isNotOlderThanKnownNotice($0.buildNumber)
+                        && isNotOlderThanKnownNotice($0.buildNumber, on: completedCycle.channel)
                 } == true
             if verifiedNonStale, !probeOptedOut {
+                verifiedOfferBuildByFeed[completedCycle.channel] = nil
                 availableUpdate = nil
                 appcastCheckState = .succeeded
                 if completedCycle.reservation.isPassiveProbe {
@@ -633,10 +680,10 @@ final class SparkleUpdaterManager: ObservableObject {
 
     // MARK: - Validation & Scheduling Helpers
 
-    private func validateReleaseItem(_ item: SUAppcastItem) -> ValidatedReleaseItem? {
+    private func validateReleaseItem(_ item: SUAppcastItem, for channel: UpdateChannel) -> ValidatedReleaseItem? {
         guard item.signingValidationStatus == .succeeded,
-              item.channel == nil,
-              item.propertiesDictionary["sparkle:channel"] == nil,
+              let itemChannel = MakeWorkReleasePolicy.releaseChannel(from: item),
+              itemChannel == .stable || itemChannel == channel,
               item.installationType == "application",
               item.contentLength > 0,
               !item.isDeltaUpdate,
@@ -659,6 +706,7 @@ final class SparkleUpdaterManager: ObservableObject {
         }
         return ValidatedReleaseItem(
             item: item,
+            channel: itemChannel,
             buildNumber: candidateBuild,
             installedBuildNumber: installedBuild,
             fileURL: fileURL
@@ -672,12 +720,8 @@ final class SparkleUpdaterManager: ObservableObject {
             && item.isMacOsUpdate
     }
 
-    private var knownVerifiedNoticeBuild: Int? {
-        MakeWorkReleasePolicy.canonicalBuildNumber(availableUpdate?.buildNumber)
-    }
-
-    private func isNotOlderThanKnownNotice(_ candidateBuild: Int) -> Bool {
-        guard let knownBuild = knownVerifiedNoticeBuild else { return true }
+    private func isNotOlderThanKnownNotice(_ candidateBuild: Int, on feed: UpdateChannel) -> Bool {
+        guard let knownBuild = verifiedOfferBuildByFeed[feed] else { return true }
         return candidateBuild >= knownBuild
     }
 
@@ -686,15 +730,16 @@ final class SparkleUpdaterManager: ObservableObject {
             && (!automaticallyChecksForUpdates || cycle.passiveOptInGeneration != passivePreferenceGeneration)
     }
 
-    private func publishAvailableUpdate(from item: SUAppcastItem, fileURL: URL) {
+    private func publishAvailableUpdate(_ validated: ValidatedReleaseItem) {
+        let item = validated.item
         let notice = AvailableUpdateNotice(
-            channel: .stable,
+            channel: validated.channel,
             version: Self.sanitizeVersionString(item.displayVersionString),
             buildNumber: item.versionString,
             shortCommitSHA: nil,
             date: item.date,
             releaseNotes: item.releaseNotesURL?.absoluteString ?? item.itemDescription,
-            downloadURL: fileURL
+            downloadURL: validated.fileURL
         )
         if availableUpdate != notice {
             availableUpdate = notice
@@ -798,9 +843,9 @@ final class SparkleUpdaterManager: ObservableObject {
         cancelScheduledPassiveChecks()
         cancellables.removeAll()
         activationCheckObserverInstalled = false
-        reservedCheck = nil
         cycleState = nil
         availableUpdate = nil
+        updateChannel = .stable
         updaterStarted = false
         sparkleConfigurationValid = false
         canCheckForUpdates = false
@@ -891,11 +936,12 @@ final class SparkleUpdaterManager: ObservableObject {
         }
 
         func debugPublishedSnapshot() -> [String: Any] {
+            let activeFeedURL = updater.feedURL?.absoluteString ?? policy.feedURLString
             var snapshot: [String: Any] = [
                 "sparkle_configuration_valid": sparkleConfigurationValid,
                 "selected_update_channel": updateChannel.rawValue,
-                "active_feed_url": policy.feedURLString,
-                "accepted_feed_urls": [policy.feedURLString],
+                "active_feed_url": activeFeedURL,
+                "accepted_feed_urls": [activeFeedURL],
                 "updater_started": updaterStarted,
                 "updates_disabled_message": updatesDisabledMessage ?? NSNull(),
                 "appcast_check_state": String(describing: appcastCheckState),
