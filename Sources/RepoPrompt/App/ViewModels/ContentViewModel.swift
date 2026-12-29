@@ -237,7 +237,7 @@ class ContentViewModel: ObservableObject {
                     guard try await openSetupFolder(target, willActivate: { setupActivationID = $0 }) != nil,
                           coordinator.setupWindowID == state.windowID, !state.isClosing else { return false }
                 } else {
-                    state.apiSettingsViewModel.setupSignInTask?.cancel()
+                    state.apiSettingsViewModel.cancelSettingsLogin()
                 }
                 return try await AgentOnboardingGate.finishSetup()
             }

@@ -234,6 +234,7 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         let task: Task<CodexManagedChatgptLoginResult, Never>
         var presenters: [DeviceCodePresenter]
         var deviceCode: CodexManagedChatgptDeviceCode?
+        var switchingMethod = false
     }
 
     private struct InFlightLogout {
@@ -471,8 +472,14 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
             if Task.isCancelled { return .failed(message: "Codex sign-in was canceled.") }
             if let slot = inFlightLogin {
                 if slot.flow == flow {
-                    guard !slot.task.isCancelled else {
+                    if slot.switchingMethod {
                         return .failed(message: "A different Codex sign-in method was selected.")
+                    }
+                    if slot.task.isCancelled {
+                        // Explicit retry: retire the cancelled login before issuing a fresh code.
+                        _ = await slot.task.value
+                        if inFlightLogin?.id == slot.id { inFlightLogin = nil }
+                        continue
                     }
                     // The async presenter can outlive sign out or a browser replacement.
                     // Always join this exact attempt, including after a suspended presentation.
@@ -489,6 +496,7 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
                     }
                     return result
                 }
+                inFlightLogin?.switchingMethod = true
                 slot.task.cancel()
                 _ = await slot.task.value
                 if inFlightLogin?.id == slot.id {
@@ -520,15 +528,15 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
 
             let id = UUID()
             let task = Task<CodexManagedChatgptLoginResult, Never> {
-                await operation()
+                let result = await operation()
+                return Task.isCancelled ? .failed(message: "Codex sign-in was canceled.") : result
             }
             inFlightLogin = InFlightLogin(id: id, flow: flow, task: task, presenters: presenter.map { [$0] } ?? [])
-            // Only the browser initiator owns the prompt. A same-flow joiner above cannot
-            // cancel someone else's login. runLogin retires the exact server login ID.
+            // Only the initiator owns cancellation. Same-flow joiners above never cancel the shared attempt.
             let result = await withTaskCancellationHandler {
                 await task.value
             } onCancel: {
-                if flow == .browser { task.cancel() }
+                task.cancel()
             }
             if inFlightLogin?.id == id {
                 inFlightLogin = nil

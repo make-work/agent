@@ -333,7 +333,7 @@ final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDeleg
     }
 
     private func clearWindowReferences() {
-        targetedWindowState?.apiSettingsViewModel.setupSignInTask?.cancel()
+        targetedWindowState?.apiSettingsViewModel.cancelSettingsLogin()
         windowController?.window?.delegate = nil
         windowController = nil
         hostingController = nil

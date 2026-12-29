@@ -404,7 +404,7 @@ extension CLIProvidersSettingsView {
     var codexCard: some View {
         // A cached hint must not hide manual sign-in while automatic verification is deferred.
         let unverified = AgentOnboardingGate.isSetupPending && !viewModel.isVerifiedContextBuilderProvider(.codexExec)
-        let signedIn = viewModel.isCodexConnected && !unverified
+        let signedIn = viewModel.isCodexConnected && !unverified && activeCodexManagedLoginFlow != .deviceCode
         let unavailable = viewModel.isCodexExecutableUnavailable
         let loginElsewhere = viewModel.codexManagedLoginFlow != nil && activeCodexManagedLoginFlow == nil
         let login = loginElsewhere ? nil : ProviderAction.codexSignIn(
@@ -465,21 +465,17 @@ extension CLIProvidersSettingsView {
                     codexMCPImportControls
                     directProviderPermissionsSummaryRow(for: .codex)
                 } else {
-                    VStack(alignment: .leading) {
-                        Button(action: { startCodexManagedChatgptDeviceCodeLogin() }) {
-                            if activeCodexManagedLoginFlow == .deviceCode {
-                                ProgressView()
-                                    .scaleEffect(0.6)
-                                    .frame(height: 16)
-                            } else {
-                                Text(CodexManagedAuthRecoveryClassifier.deviceCodeActionTitle)
-                            }
+                    if activeCodexManagedLoginFlow == .deviceCode {
+                        Button("Cancel Sign-In") { viewModel.cancelSettingsLogin() }
+                    } else {
+                        Button(CodexManagedAuthRecoveryClassifier.deviceCodeActionTitle) {
+                            startCodexManagedChatgptDeviceCodeLogin { url in NSWorkspace.shared.open(url) }
                         }
                         .disabled(!canStartCodexLogin(.deviceCode))
                         .buttonStyle(.bordered)
                     }
 
-                    if let code = codexManagedDeviceCode {
+                    if let code = viewModel.settingsDeviceCode {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("Enter this one-time code on the verification page:")
                                 .font(.caption)
@@ -488,19 +484,17 @@ extension CLIProvidersSettingsView {
                                 Text(code.userCode)
                                     .font(.system(size: 18, weight: .semibold, design: .monospaced))
                                     .textSelection(.enabled)
-                                Button(didCopyCodexManagedDeviceCode ? "Copied" : "Copy code") {
+                                Button(copiedDeviceLoginID == viewModel.codexManagedLoginOperationID ? "Copied" : "Copy code") {
+                                    guard viewModel.settingsDeviceCode == code else { return }
                                     copyCodexManagedDeviceCode(code.userCode)
                                 }
                                 .buttonStyle(.bordered)
                                 Button("Open verification page") {
+                                    guard viewModel.settingsDeviceCode == code else { return }
                                     NSWorkspace.shared.open(code.verificationURL)
                                 }
                                 .buttonStyle(.bordered)
                             }
-                            Text("Leave this panel open until sign-in completes or the code expires.")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
                         }
                         .padding(10)
                         .background(Color.secondary.opacity(0.08))

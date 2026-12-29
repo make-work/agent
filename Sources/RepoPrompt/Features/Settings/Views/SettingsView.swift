@@ -97,7 +97,7 @@ struct SettingsView: View {
             guard selectedTab.destination != .setupWizard else { return }
             await apiSettingsViewModel.loadStoredDataIfNeeded()
         }
-        .onDisappear { apiSettingsViewModel.setupSignInTask?.cancel() }
+        .onDisappear { apiSettingsViewModel.cancelSettingsLogin() }
         .onChange(of: searchText) { providerReveal = nil }
         .onChange(of: selectedTab) { _, page in
             if providerReveal?.tab != page {

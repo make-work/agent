@@ -1532,24 +1532,33 @@ final class ProviderRowTests: XCTestCase {
         XCTAssertNil(APISettingsView.KeySection.otherProvider("Other API providers"))
     }
 
-    func testProviderConnectionPreviews() throws {
+    private func capture(_ rows: some View, name: String, width: CGFloat) throws -> Data {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("provider-previews", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        func capture(_ rows: some View, name: String, width: CGFloat) throws -> Data {
-            let host = NSHostingView(rootView: rows.frame(width: width).fixedSize(horizontal: false, vertical: true).background(Color(nsColor: .windowBackgroundColor)))
-            let window = NSWindow(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: .borderless, backing: .buffered, defer: false)
-            window.isReleasedWhenClosed = false
-            defer { window.close() }
-            window.colorSpace = .sRGB
-            window.contentView = host
-            host.layoutSubtreeIfNeeded()
-            host.display()
-            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-            host.cacheDisplay(in: host.bounds, to: bitmap)
-            let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
-            try png.write(to: directory.appendingPathComponent(name + ".png"))
-            return png
-        }
+        let host = NSHostingView(rootView: rows.frame(width: width).fixedSize(horizontal: false, vertical: true).background(Color(nsColor: .windowBackgroundColor)))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.colorSpace = .sRGB
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        host.display()
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        try png.write(to: directory.appendingPathComponent(name + ".png"))
+        return png
+    }
+
+    func testEnabledGrokBuildNoticePreview() throws {
+        let row = ProviderRowsFixture(enabled: true, longName: false).grokRow(verified: false)
+        XCTAssertEqual(row.notice, ProviderNotice.grok)
+        XCTAssertEqual(row.primary?.title, "Check Connection")
+        XCTAssertNotNil(row.primary?.run)
+        _ = try capture(row.padding(16), name: "grok-build-enabled-unverified", width: 744)
+    }
+
+    func testProviderConnectionPreviews() throws {
         // Default 960 pt window less 215 pt sidebar and divider.
         for width in [CGFloat(744), CGFloat(340)] {
             let size = width == 744 ? "native" : "narrow"
@@ -1570,9 +1579,13 @@ private struct ProviderRowsFixture {
     let enabled: Bool
     let longName: Bool
 
+    func grokRow(verified: Bool) -> ProviderRow<EmptyView> {
+        let grok = ProviderDiscovery(enabled: enabled, verified: verified, checking: false, discovering: false, error: nil) {}
+        return ProviderRow(title: "Grok Build", status: grok.status, notice: ProviderNotice.grok, primary: grok.primary, expanded: .constant(false)) {}
+    }
+
     var apps: some View {
         let login = ProviderAction.codexSignIn(signedIn: false, unavailable: false, loading: false, flow: nil, canAttempt: true) {}
-        let grok = ProviderDiscovery(enabled: enabled, verified: enabled, checking: false, discovering: false, error: nil) {}
         let cursor = ProviderDiscovery(enabled: true, verified: false, checking: false, discovering: false, error: nil) {}
         return VStack(alignment: .leading) {
             Text("Agent CLIs").font(.title2.bold())
@@ -1593,7 +1606,7 @@ private struct ProviderRowsFixture {
             Divider()
             ProviderRow(title: "Cursor CLI", status: cursor.status, primary: cursor.primary, expanded: .constant(false)) {}
             Divider()
-            ProviderRow(title: "Grok Build", status: grok.status, notice: enabled ? nil : ProviderNotice.grok, primary: grok.primary, expanded: .constant(false)) {}
+            grokRow(verified: enabled)
             Divider()
             ProviderRow(title: "Google Antigravity", status: "Runtime not found", primary: ProviderAction("Install Managed Runtime") {}, expanded: .constant(false)) {}
             Divider()

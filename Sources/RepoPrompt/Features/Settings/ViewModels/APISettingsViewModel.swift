@@ -154,6 +154,7 @@ public class APISettingsViewModel: ObservableObject {
     var codexLogCollector: CLIProcessLogCollector?
     var codexManagedLoginOperationID: UUID?
     var setupSignInTask: Task<Void, Never>?
+    @Published var settingsDeviceCode: CodexManagedChatgptDeviceCode?
     /// OpenCode CLI / ACP
     @Published var isOpenCodeConnected: Bool = UserDefaults.standard.bool(forKey: "OpenCodeCLIConnected") {
         didSet { if oldValue != isOpenCodeConnected { connectionFlagChanged(.openCode) } }
@@ -817,7 +818,7 @@ public class APISettingsViewModel: ObservableObject {
 
     func prepareForWindowClose() {
         closeRequested.withLock { $0 = true }
-        setupSignInTask?.cancel()
+        cancelSettingsLogin()
         guard managedRuntimeLeaseCount == 0, !hasPreparedForWindowClose else { return }
         hasPreparedForWindowClose = true
         cliAvailabilityRefresh?.task.cancel()

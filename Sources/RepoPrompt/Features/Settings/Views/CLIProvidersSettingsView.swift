@@ -111,10 +111,13 @@ struct CLIProvidersSettingsView: View {
     @State var isLoadingClaudeCode = false
     @State var isLoadingCodex = false
     @State var isSigningOutCodex = false
-    @State var activeCodexManagedLoginFlow: CodexManagedLoginFlow?
-    @State var codexManagedLoginOperationID: UUID?
-    @State var codexManagedDeviceCode: CodexManagedChatgptDeviceCode?
-    @State var didCopyCodexManagedDeviceCode = false
+    @State var browserLoginID: UUID?
+    @State var copiedDeviceLoginID: UUID?
+    var activeCodexManagedLoginFlow: CodexManagedLoginFlow? {
+        guard viewModel.setupSignInTask != nil else { return nil }
+        if viewModel.codexManagedLoginFlow == .deviceCode { return .deviceCode }
+        return browserLoginID == viewModel.codexManagedLoginOperationID ? .browser : nil
+    }
     @State var showCodexSignOutConfirmation = false
     @State var isLoadingOpenCode = false
     @State var isLoadingCursor = false
@@ -202,6 +205,9 @@ struct CLIProvidersSettingsView: View {
         ScrollViewReader { proxy in
             ScrollView { providerCards }
                 .onChange(of: revealProvider, initial: true) { revealCard(in: proxy) }
+                .onAppear {
+                    if activeCodexManagedLoginFlow == .deviceCode { expandedCards.insert(.codex) }
+                }
                 .onChange(of: viewModel.isOn(.compatibleBackends)) {
                     if case .backend? = CLIProviderCard.matching(revealProvider?.query) {
                         revealCard(in: proxy)

@@ -129,8 +129,8 @@ struct AgentSetupView: View {
             }
         } else if apiSettingsVM.codexManagedLoginFlow != nil {
             ProgressView("Signing in to Codex…").controlSize(.small)
-            if apiSettingsVM.codexManagedLoginFlow == .browser, apiSettingsVM.setupSignInTask != nil {
-                Button("Cancel") { apiSettingsVM.setupSignInTask?.cancel() }
+            if apiSettingsVM.setupSignInTask != nil {
+                Button("Cancel") { apiSettingsVM.cancelSettingsLogin() }
                     .accessibilityLabel("Cancel sign-in")
             }
         } else if apiSettingsVM.isCodexExecutableUnavailable {
@@ -145,7 +145,9 @@ struct AgentSetupView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
         }
-        if ready.isEmpty, apiSettingsVM.isCodexExecutableUnavailable {
+        if ready.isEmpty, apiSettingsVM.settingsDeviceCode != nil {
+            Button("Show Code in Providers") { onNavigate(.cliProviders) }.buttonStyle(.borderedProminent)
+        } else if ready.isEmpty, apiSettingsVM.isCodexExecutableUnavailable {
             Button("Open Providers…") { onNavigate(.cliProviders) }.buttonStyle(.borderedProminent)
         } else {
             Button(ready.isEmpty ? "Other Providers…" : "Manage Providers…") { onNavigate(.cliProviders) }
@@ -154,9 +156,8 @@ struct AgentSetupView: View {
     }
 
     func signIn(openURL: @escaping APISettingsViewModel.CodexLoginURLHandler) {
-        apiSettingsVM.requestSettingsBrowserLogin(openURL: openURL, begin: { [apiSettingsVM] in
-            apiSettingsVM.canAttemptCodexManagedLogin && apiSettingsVM.setupProviders.isEmpty
-        })
+        guard apiSettingsVM.canAttemptCodexManagedLogin, apiSettingsVM.setupProviders.isEmpty else { return }
+        apiSettingsVM.requestSettingsLogin(.browser, openURL: openURL)
     }
 
     private func perform(_ operation: @escaping @MainActor () async throws -> Void) {

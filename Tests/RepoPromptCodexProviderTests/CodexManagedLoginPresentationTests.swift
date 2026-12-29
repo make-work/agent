@@ -28,6 +28,53 @@ final class CodexManagedLoginPresentationTests: XCTestCase {
         XCTAssertEqual(client.starts.withLock { $0 }, ["chatgpt", "chatgpt"])
     }
 
+    func testDeviceCodeCancellationBelongsToInitiatorAndAllowsImmediateRetry() async {
+        for cancelOwner in [false, true] {
+            let presented = expectation(description: "Owner received device code")
+            let joined = expectation(description: "Joiner received same device code")
+            let cancelled = cancelOwner ? expectation(description: "Server cancellation") : nil
+            let client = LoginClient {
+                if let cancelled { cancelled.fulfill() } else { XCTFail("Joiner cancelled the owner") }
+            }
+            let service = CodexManagedAuthRecoveryService(clientFactory: { client }, deviceCodeLoginValidationTimeout: 0)
+            let gate = AsyncStream<Void>.makeStream()
+            let owner = Task {
+                await service.startManagedChatgptDeviceCodeLogin { _, initiator in
+                    XCTAssertTrue(initiator)
+                    presented.fulfill()
+                    await Task { for await _ in gate.stream { break } }.value
+                }
+            }
+            await fulfillment(of: [presented], timeout: 5)
+            let joiner = Task {
+                await service.startManagedChatgptDeviceCodeLogin { _, initiator in
+                    XCTAssertFalse(initiator)
+                    joined.fulfill()
+                }
+            }
+            await fulfillment(of: [joined], timeout: 5)
+            if let cancelled {
+                owner.cancel()
+                await fulfillment(of: [cancelled], timeout: 5)
+                let retry = Task {
+                    await service.startManagedChatgptDeviceCodeLogin { _, initiator in XCTAssertTrue(initiator) }
+                }
+                gate.continuation.finish()
+                let retried = await retry.value
+                assertFixtureAccount(retried)
+                guard case .failed = await owner.value, case .failed = await joiner.value else { return XCTFail("Retired login succeeded") }
+                XCTAssertEqual(client.starts.withLock { $0.count }, 2)
+            } else {
+                joiner.cancel()
+                gate.continuation.finish()
+                let result = await owner.value
+                _ = await joiner.value
+                assertFixtureAccount(result)
+                XCTAssertEqual(client.starts.withLock { $0.count }, 1)
+            }
+        }
+    }
+
     func testSuspendedDeviceCodeJoinerNeverRestartsLogin() async {
         enum Transition: CaseIterable { case completion, signOut, browser }
 

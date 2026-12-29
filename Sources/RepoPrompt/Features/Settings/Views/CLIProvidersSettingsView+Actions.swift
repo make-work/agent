@@ -279,70 +279,18 @@ extension CLIProvidersSettingsView {
 
     func startCodexManagedChatgptLogin(openURL: @escaping APISettingsViewModel.CodexLoginURLHandler) {
         guard canStartCodexLogin(.browser) else { return }
-        let operationID = UUID()
-        viewModel.requestSettingsBrowserLogin(openURL: openURL) {
-            guard canStartCodexLogin(.browser) else { return false }
-            codexManagedLoginOperationID = operationID
-            activeCodexManagedLoginFlow = .browser
-            clearCodexManagedDeviceCode()
-            return true
-        } finish: { ok in
-            guard codexManagedLoginOperationID == operationID else { return }
-            finishCodexManagedLogin(operationID: operationID)
-            guard ok else { return } // Errors are already visible in the provider card.
-            onAPIKeyUpdated?()
-        }
+        browserLoginID = viewModel.requestSettingsLogin(.browser, openURL: openURL, onSuccess: onAPIKeyUpdated)
     }
 
-    func startCodexManagedChatgptDeviceCodeLogin() {
+    func startCodexManagedChatgptDeviceCodeLogin(openURL: @escaping APISettingsViewModel.CodexLoginURLHandler) {
         guard canStartCodexLogin(.deviceCode) else { return }
-        Task { @MainActor in
-            guard canStartCodexLogin(.deviceCode) else { return }
-            let operationID = UUID()
-            codexManagedLoginOperationID = operationID
-            activeCodexManagedLoginFlow = .deviceCode
-            clearCodexManagedDeviceCode()
-            defer { finishCodexManagedLogin(operationID: operationID) }
-            do {
-                let ok = try await viewModel.startCodexManagedChatgptDeviceCodeLogin { code, shouldOpenVerificationURL in
-                    guard codexManagedLoginOperationID == operationID else { return }
-                    codexManagedDeviceCode = code
-                    if shouldOpenVerificationURL {
-                        NSWorkspace.shared.open(code.verificationURL)
-                    }
-                }
-                guard codexManagedLoginOperationID == operationID else { return }
-                if ok {
-                    alertMessage = "Signed in to Codex with a device code."
-                    showCodexTraceDump = false
-                    showAlert = true
-                    onAPIKeyUpdated?()
-                }
-            } catch {
-                guard codexManagedLoginOperationID == operationID else { return }
-                alertMessage = viewModel.codexError ?? error.asFriendlyString()
-                showCodexTraceDump = false
-                showAlert = true
-            }
-        }
-    }
-
-    func finishCodexManagedLogin(operationID: UUID) {
-        guard codexManagedLoginOperationID == operationID else { return }
-        codexManagedLoginOperationID = nil
-        activeCodexManagedLoginFlow = nil
-        clearCodexManagedDeviceCode()
-    }
-
-    func clearCodexManagedDeviceCode() {
-        codexManagedDeviceCode = nil
-        didCopyCodexManagedDeviceCode = false
+        viewModel.requestSettingsLogin(.deviceCode, openURL: openURL, onSuccess: onAPIKeyUpdated)
     }
 
     func copyCodexManagedDeviceCode(_ code: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(code, forType: .string)
-        didCopyCodexManagedDeviceCode = true
+        copiedDeviceLoginID = viewModel.codexManagedLoginOperationID
     }
 
     func requestCodexSignOutConfirmation() {
