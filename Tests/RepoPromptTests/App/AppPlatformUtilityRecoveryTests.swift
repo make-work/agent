@@ -1032,12 +1032,14 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         XCTAssertNil(manager.availableUpdate)
         XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), thirdNow.timeIntervalSince1970)
 
-        // 5b. With no prior notice, installed build 45 receiving signed build 44 (< installed) is stale
-        // and must NOT record passive success; signed build 45 (== installed) IS verified up-to-date.
+        // 5b. With no outstanding offer, older stable build 44 is neutral, not a passive success.
+        // Matching build 45 still verifies that the installed build is up to date.
         harness.now = thirdNow.addingTimeInterval(4000)
         harness.server.nextBody = harness.signedFeed(items: [harness.releaseItemXML(build: 44, marketing: "1.9.9")])
         XCTAssertTrue(manager.performPassiveProbe())
-        try await harness.waitUntil { !harness.updater.sessionInProgress && manager.appcastCheckState == .failed }
+        try await harness.waitUntil { !harness.updater.sessionInProgress && manager.appcastCheckState == .noNewerStableBuild }
+        XCTAssertEqual(manager.updateCheckMenuTitle, "Check for Updates… (No newer stable build)")
+        XCTAssertEqual(manager.updateStatusText, "No newer stable build")
         XCTAssertNil(manager.availableUpdate)
         XCTAssertEqual(harness.defaults.double(forKey: SparkleUpdaterManager.debugLastCheckKey), thirdNow.timeIntervalSince1970)
 
@@ -1198,7 +1200,8 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
             XCTAssertEqual(harness.server.requestPaths.last, channel == nil ? "/stable/appcast.xml" : "/alpha/appcast.xml")
             XCTAssertEqual(harness.lastLoadedSigningStatus, .succeeded)
             XCTAssertEqual(harness.lastLoadedItem?.versionString, build)
-            XCTAssertEqual(manager.appcastCheckState, .failed, "\(build) / \(channel ?? "stable")")
+            let expectedState: SparkleAppcastCheckState = channel == nil ? .noNewerStableBuild : .failed
+            XCTAssertEqual(manager.appcastCheckState, expectedState, "\(build) / \(channel ?? "stable")")
             XCTAssertNil(manager.availableUpdate)
             XCTAssertNil(harness.defaults.object(forKey: SparkleUpdaterManager.debugLastCheckKey))
         }
