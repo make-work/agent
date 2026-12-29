@@ -278,7 +278,7 @@ enum ClaudeCodeCLIDiagnostics {
             || message.contains("could not be launched")
     }
 
-    private static func friendlyErrorMessage(_ error: Error) -> String {
+    static func friendlyErrorMessage(_ error: Error) -> String {
         if let providerError = error as? AIProviderError {
             switch providerError {
             case let .invalidConfiguration(detail), let .invalidResponse(detail):

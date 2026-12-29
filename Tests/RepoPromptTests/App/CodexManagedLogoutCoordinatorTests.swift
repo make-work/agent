@@ -402,6 +402,45 @@ extension CodexManagedAccountRefreshTests {
 
 @MainActor
 final class ClaudeCodeConnectionSettingsTests: XCTestCase {
+    func testRevokedClaudeCheckDiscardsSuccessAndFailure() async throws {
+        let defaults = UserDefaults.standard
+        let key = "ClaudeCodeConnected"
+        let saved = defaults.object(forKey: key)
+        defaults.set(false, forKey: key)
+        defer { defaults.set(saved, forKey: key) }
+        for fails in [false, true] {
+            let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+            let settings = APISettingsViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false,
+                antigravityRuntimeInstalledProvider: { false }, antigravityCLIInstalledProvider: { false }, devinRuntimeInstalledProvider: { false }
+            )
+            defer { settings.prepareForWindowClose() }
+            settings.isLoadingStoredKeys = true
+            let started = expectation(description: "Claude probe entered")
+            let release = AsyncStream<Void>.makeStream()
+            let check = Task {
+                try await settings.testClaudeCodeConnection { _ in
+                    started.fulfill()
+                    for await _ in release.stream {}
+                    if fails { throw URLError(.timedOut) }
+                    return true
+                }
+            }
+            await fulfillment(of: [started], timeout: 3)
+            settings.featureSettings.setFeatures([.claudeCode: false])
+            defer { settings.featureSettings.setFeatures([.claudeCode: true]) }
+            if !fails { settings.featureSettings.setFeatures([.claudeCode: true]) }
+            release.continuation.finish()
+            let connected = try await check.value
+            XCTAssertFalse(connected)
+            XCTAssertFalse(settings.isClaudeCodeConnected)
+            XCTAssertFalse(settings.isVerifiedContextBuilderProvider(.claudeCode))
+            XCTAssertFalse(defaults.bool(forKey: key))
+            XCTAssertEqual(settings.claudeCodeCLIStatus, .unknown)
+            XCTAssertNil(settings.claudeCodeError)
+        }
+    }
+
     func testFailedChecksShowFailureAndPreserveSavedConnection() async throws {
         let key = "ClaudeCodeConnected"
         let defaults = UserDefaults.standard

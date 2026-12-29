@@ -1706,7 +1706,12 @@ final class ProviderRowTests: XCTestCase {
         _ rows: some View, name: String, width: CGFloat,
         inspect: (([any NSAccessibilityProtocol]) throws -> Void)? = nil
     ) throws -> Data {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("provider-previews", isDirectory: true)
+        // Local reviewers can pre-create this ignored directory to retain synthetic renders
+        // after the test runner removes its temporary home.
+        let previews = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(".build/provider-previews", isDirectory: true)
+        let directory = FileManager.default.fileExists(atPath: previews.path)
+            ? previews : FileManager.default.temporaryDirectory.appendingPathComponent("provider-previews", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let host = NSHostingView(rootView: rows.frame(width: width).fixedSize(horizontal: false, vertical: true).background(Color(nsColor: .windowBackgroundColor)))
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: .borderless, backing: .buffered, defer: false)

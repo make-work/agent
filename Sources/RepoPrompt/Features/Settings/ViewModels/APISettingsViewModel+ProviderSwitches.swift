@@ -177,6 +177,9 @@ extension APISettingsViewModel {
 
     func installProviderSwitchObserver() {
         featureSettings.optionalFeatureChanges
+            .handleEvents(receiveOutput: { [weak self] features in
+                if !features.isOn(.codex) { self?.cancelSettingsLogin() }
+            })
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.applyProviderSwitches() }
             .store(in: &cliConnectionCancellables)
@@ -320,7 +323,6 @@ extension APISettingsViewModel {
             setDevinModelDiscoveryMessage(nil)
             Task { await DevinModelDiscoveryService.shared.cancelDiscovery() }
         case .codex:
-            cancelSettingsLogin()
             stopCodexModelsSubscription()
             setAvailableCodexModels([])
             setContextBuilderProviderVerified(.codexExec, verified: false)

@@ -548,16 +548,21 @@ extension APISettingsViewModel {
     func testAntigravityConnection() async {
         guard isOn(.antigravity), !isTestingAntigravity else { return }
         setIsTestingAntigravity(true)
-        defer { setIsTestingAntigravity(false) }
+        var revoked = false
+        let observation = featureSettings.optionalFeatureChanges.first { !$0.isOn(.antigravity) }.sink { _ in revoked = true }
+        defer {
+            observation.cancel()
+            setIsTestingAntigravity(false)
+        }
         await refreshDirectCLIProviderConnectionState()
-        guard !Task.isCancelled, !hasPreparedForWindowClose, isOn(.antigravity) else { return }
+        guard !Task.isCancelled, !hasPreparedForWindowClose, !revoked else { return }
         guard isAntigravityRuntimeInstalled else {
             setAntigravityError("Install the Antigravity CLI, then run agy to sign in with Google.")
             return
         }
         setAntigravityError(nil)
         let outcome = await AntigravityACPModelPollingService.shared.refreshNow(workspacePath: nil)
-        guard isOn(.antigravity), !Task.isCancelled, !hasPreparedForWindowClose else { return }
+        guard !revoked, !Task.isCancelled, !hasPreparedForWindowClose else { return }
         switch outcome {
         case .cancelled:
             return
