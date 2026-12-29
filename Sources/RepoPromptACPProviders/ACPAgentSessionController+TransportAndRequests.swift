@@ -394,7 +394,7 @@ extension ACPAgentSessionController {
         }
 
         // Warm streams may already belong to the next consumer before its prompt starts.
-        if isPromptActivity, activePromptTurnID == nil {
+        if isPromptActivity, activePromptTurnID == nil, update["sessionUpdate"] as? String != "session_info_update" {
             return
         }
 
