@@ -88,7 +88,8 @@ package struct GlobalSettingsDocument: Codable {
     package static let workspaceRepromptActivationSchemaVersion = 14
     /// Older typed writers must not open documents containing a subscription catalog.
     package static let subscriptionProfileCatalogSchemaVersion = 15
-    package static let currentSchemaVersion = 15
+    package static let modelGuidanceSchemaVersion = 16
+    package static let currentSchemaVersion = 16
     /// Lineage marker for settings files written by this open-source CE schema family.
     ///
     /// CE inherited numeric schema versions from classic/internal builds, so version numbers
@@ -149,6 +150,9 @@ package struct GlobalSettingsDocument: Codable {
     /// minimum version of content that existing features already know how to represent.
     package var requiredSchemaVersion: Int {
         var requiredVersion = Self.baselineSchemaVersion
+        if scalarPreferences?.modelSelection?.modelGuidance != nil || agentModelsSettingsByWorkspaceID?.values.contains(where: { $0.profile?.modelGuidance != nil }) == true {
+            requiredVersion = max(requiredVersion, Self.modelGuidanceSchemaVersion)
+        }
         if scalarPreferences?.subscriptionProfileCatalog != nil {
             requiredVersion = max(requiredVersion, Self.subscriptionProfileCatalogSchemaVersion)
         }
@@ -286,6 +290,8 @@ package enum ContextBuilderSettingsWriteIntent {
 }
 
 package struct AgentModelsSettingsProfile: Codable, Equatable {
+    package static let starterGuidance = "Use the lightest connected model that can do the task well. Save higher effort for hard decisions. Ask before incurring extra charges."
+    package var modelGuidance: String?
     package var planningModelRaw: String?
     package var additionalOracleModelRaws: [String]
     /// Nil uses the delivery contract's built-in guidance, not a per-field global inheritance.
@@ -310,6 +316,7 @@ package struct AgentModelsSettingsProfile: Codable, Equatable {
 
     package init(
         planningModelRaw: String? = nil,
+        modelGuidance: String? = nil,
         additionalOracleModelRaws: [String] = [],
         oracleReconciliationGuidance: String? = nil,
         agentRepromptGuidance: String? = nil,
@@ -326,6 +333,7 @@ package struct AgentModelsSettingsProfile: Codable, Equatable {
         contextBuilderModelParametersByAgent: [String: [ACPModelParameterSelection]]? = nil
     ) {
         self.planningModelRaw = Self.normalizedChatModelRaw(planningModelRaw)
+        self.modelGuidance = Self.trimmedNonEmpty(modelGuidance)
         self.additionalOracleModelRaws = sanitizedAdditionalOracleModelRaws(additionalOracleModelRaws)
         self.oracleReconciliationGuidance = OracleGroupDeliveryContract.normalizedReconciliationGuidanceOverride(oracleReconciliationGuidance)
         self.agentRepromptGuidance = AgentRepromptGuidance.normalizedOverride(agentRepromptGuidance)
@@ -352,6 +360,7 @@ package struct AgentModelsSettingsProfile: Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case planningModelRaw
+        case modelGuidance
         case additionalOracleModelRaws
         case oracleReconciliationGuidance
         case agentRepromptGuidance
@@ -374,6 +383,7 @@ package struct AgentModelsSettingsProfile: Codable, Equatable {
             container.decodeIfPresent([String].self, forKey: .additionalOracleModelRaws) ?? [],
             codingPath: container.codingPath + [CodingKeys.additionalOracleModelRaws]
         )
+        modelGuidance = try Self.trimmedNonEmpty(container.decodeIfPresent(String.self, forKey: .modelGuidance))
         planningModelRaw = try Self.normalizedChatModelRaw(
             container.decodeIfPresent(String.self, forKey: .planningModelRaw)
         )
@@ -922,6 +932,7 @@ package struct GlobalScalarPreferences: Codable, Equatable {
     }
 
     package struct ModelSelectionSettings: Codable, Equatable {
+        package var modelGuidance: String?
         package var preferredComposeModel: String?
         package var planningModel: String?
         package var additionalOracleModels: [String]?
@@ -956,6 +967,7 @@ package struct GlobalScalarPreferences: Codable, Equatable {
 
         private enum CodingKeys: String, CodingKey {
             case preferredComposeModel
+            case modelGuidance
             case planningModel
             case additionalOracleModels
             case oracleReconciliationGuidance
@@ -968,6 +980,7 @@ package struct GlobalScalarPreferences: Codable, Equatable {
 
         package init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
+            modelGuidance = try container.decodeIfPresent(String.self, forKey: .modelGuidance)
             preferredComposeModel = try container.decodeIfPresent(String.self, forKey: .preferredComposeModel)
             planningModel = try container.decodeIfPresent(String.self, forKey: .planningModel)
             oracleReconciliationGuidance = try OracleGroupDeliveryContract.normalizedReconciliationGuidanceOverride(

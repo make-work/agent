@@ -36,6 +36,7 @@ final class OracleGuidancePersistenceTests: XCTestCase {
             let workspaceText = "Workspace evidence rule.  "
             let profile = AgentModelsSettingsProfile(
                 planningModelRaw: "planning-model",
+                modelGuidance: "Prefer the role defaults.",
                 additionalOracleModelRaws: ["other-model"],
                 oracleReconciliationGuidance: globalText,
                 preferredComposeModelRaw: "compose-model",
@@ -50,6 +51,9 @@ final class OracleGuidancePersistenceTests: XCTestCase {
 
             store.copyAgentModelsProfile(from: .global, to: .workspace(workspaceID))
             XCTAssertEqual(store.workspaceAgentModelsProfile(for: workspaceID), profile)
+            var local = profile
+            local.modelGuidance = "Use lower effort for inventories."
+            store.setWorkspaceAgentModelsProfile(workspaceID: workspaceID, profile: local)
             setGuidance(workspaceText, in: store, workspaceID: workspaceID)
             XCTAssertEqual(store.effectiveAgentModelsProfile(workspaceID: workspaceID).oracleReconciliationGuidance, workspaceText)
             XCTAssertEqual(store.globalAgentModelsProfile(), profile)
@@ -63,7 +67,7 @@ final class OracleGuidancePersistenceTests: XCTestCase {
             fresh.setWorkspaceAgentModelsInheritanceMode(workspaceID: workspaceID, mode: .useWorkspaceOverrides)
             XCTAssertEqual(fresh.effectiveAgentModelsProfile(workspaceID: workspaceID).oracleReconciliationGuidance, workspaceText)
             fresh.copyAgentModelsProfile(from: .workspace(workspaceID), to: .global)
-            var expected = profile
+            var expected = local
             expected.oracleReconciliationGuidance = workspaceText
             XCTAssertEqual(fresh.globalAgentModelsProfile(), expected)
             setGuidance(" \n\t", in: fresh, workspaceID: workspaceID)

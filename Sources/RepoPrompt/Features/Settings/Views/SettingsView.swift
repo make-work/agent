@@ -642,7 +642,7 @@ enum SettingsTab: String, CaseIterable {
         case .operatorPresence: "Operator Presence"
         case .agentsMap: AgentsMapDirectSend.displayName
         case .agentMode: "Overview"
-        case .agentModels: "Agent Models"
+        case .agentModels: "Default Models"
         case .agentPermissions: "Agent Permissions"
         case .agentWorkflows: "Agent Workflows"
         }
@@ -1236,6 +1236,10 @@ enum SettingsTab: String, CaseIterable {
         case .agentModels:
             [
                 "agent models",
+                "default models",
+                "model guidance",
+                "effort",
+                "model options",
                 "oracle model",
                 "planning model",
                 "chat model",
