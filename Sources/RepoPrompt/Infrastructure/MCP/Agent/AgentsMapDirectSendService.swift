@@ -415,12 +415,15 @@ actor AgentsMapDirectSendService {
         guard case let .setControl(id, target, revision, change) = request else {
             return Self.refusal(request, status: .error, code: .invalidRequest)
         }
+        // Computer Use requires a legacy controls revision, even for a no-op.
+        let v2 = revision.hasPrefix("v2.")
+        if v2, case .computerUse = change {
+            return Self.refusal(request, status: .closedOrMissing, code: .targetChanged)
+        }
         guard mutatingSessions.insert(target.sessionID).inserted else {
             return Self.refusal(request, status: .busy, code: .notSendable)
         }
         defer { mutatingSessions.remove(target.sessionID) }
-        // Only a matching v2 snapshot can authorize a routine write. Legacy stamps are bare base64.
-        let v2 = revision.hasPrefix("v2.")
         let result = await access.backend.controls(for: target, v2: v2, authorization: access.authorization)
         if let code = await access.reauthorize() {
             return Self.refusal(request, status: .error, code: code)

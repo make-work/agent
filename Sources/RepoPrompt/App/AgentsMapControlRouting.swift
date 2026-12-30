@@ -268,7 +268,7 @@ extension AgentsMapDirectSendRouting {
         if turn != nil, nextModelReady(capture) {
             let source = own.first { $0.id.rawValue.utf8.elementsEqual(modelID.utf8) }
             nextIDs = own.filter { modelRoute(from: source, to: $0) != .changed }.map(\.id.rawValue)
-            if let pending = session.nextModel, pending.owner == session.activeRunOwnership,
+            if let pending = pendingNextModel(for: session),
                pending.configuration == configuration(capture, authorization: authorization), nextIDs.contains(pending.modelID)
             {
                 pendingID = pending.modelID
@@ -324,6 +324,12 @@ extension AgentsMapDirectSendRouting {
         case model(ReviewedModel, routine: Bool)
         case next(UUID, ReviewedModel, clear: Bool)
         case computerUse(Bool)
+    }
+
+    static func pendingNextModel(for session: AgentTabSession) -> AgentTabSession.NextModel? {
+        guard let pending = session.nextModel, pending.owner == session.activeRunOwnership,
+              pending.turnID == activeTurn(session) else { return nil }
+        return pending
     }
 
     private static func activeTurn(_ session: AgentTabSession) -> UUID? {
@@ -429,23 +435,27 @@ extension AgentsMapDirectSendRouting {
             return current(capture, revision: expected, authorization: authorization)
         }
         switch change {
-        case let .next(_, destination, clear):
+        case let .next(turn, destination, clear):
             guard let owner = session.activeRunOwnership, nextModelReady(capture),
                   destination.selection.agent == session.selectedAgent, let available = availability(capture),
                   destination.isCurrent(availability: available) else { return stale }
             let config = configuration(capture, authorization: authorization)
             guard runningRevision(session, configuration: config) == expected, authorization.isCurrent else { return stale }
-            session.nextModel = clear ? nil : .init(owner: owner, modelID: destination.selection.id.rawValue, configuration: config) { session in
+            session.nextModel = clear ? nil : .init(
+                owner: owner, turnID: turn, modelID: destination.selection.id.rawValue, configuration: config
+            ) { session in
                 // Capture only value fences, the reviewed selection and a revocable grant. Never retain the host or CLI.
                 guard authorization.isCurrent, GlobalSettingsStore.sharedOptionalFeatures().isOn(.agentsMapLiveState),
                       case let .success(live) = await resolveExactHost(expected: target, forControls: true),
-                      await authorization.revalidate(), live.session === session, session.terminalCommitInProgress,
-                      session.lastTerminalCommitRevision?.ownership == owner, session.activeRunOwnership == nil,
-                      !session.runState.isActive, hostIsCurrent(live), nextModelReady(live),
-                      configuration(live, authorization: authorization) == config,
-                      let fresh = availability(live), destination.isCurrent(availability: fresh),
-                      destination.selection.agent == session.selectedAgent, authorization.isCurrent else { return }
-                _ = live.executor.agentSessionLinkCommitModel(destination.selection, command: live.writer)
+                      await authorization.revalidate() else { return nil }
+                return {
+                    guard live.session === session, hostIsCurrent(live), nextModelReady(live),
+                          configuration(live, authorization: authorization) == config,
+                          let fresh = availability(live), destination.isCurrent(availability: fresh),
+                          destination.selection.agent == session.selectedAgent, authorization.isCurrent else { return false }
+                    _ = live.executor.agentSessionLinkCommitModel(destination.selection, command: live.writer)
+                    return true
+                }
             }
             return nil
         case let .model(destination, routine):

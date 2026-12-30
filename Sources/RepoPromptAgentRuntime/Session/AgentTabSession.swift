@@ -225,6 +225,10 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         return indexedUserItemID
     }
 
+    package var currentTurnRequestID: UUID? {
+        latestUserItemID ?? transcript.turns.last?.request?.id
+    }
+
     var peerAssistantPositions = IndexSet()
     var stampedPeerAssistantPositions: [UUID: IndexSet] = [:]
     package internal(set) var stagedPeerAssistantPosition: (startKey: Int, position: Int?)?
@@ -1883,19 +1887,23 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
 
     /// One ephemeral choice for this attempt. Never part of dispatch input or persistence.
     package struct NextModel {
+        /// Final writer checks and assignment must not suspend between turn validation and queue handoff.
+        package typealias Commit = @AgentSessionActor () -> Bool
         package let owner: AgentRunOwnership
+        package let turnID: UUID
         package let modelID: String
         package let configuration: String
-        package let promote: @AgentSessionActor (AgentTabSession) async -> Void
+        package let prepare: @AgentSessionActor (AgentTabSession) async -> Commit?
 
         package init(
-            owner: AgentRunOwnership, modelID: String, configuration: String,
-            promote: @escaping @AgentSessionActor (AgentTabSession) async -> Void
+            owner: AgentRunOwnership, turnID: UUID, modelID: String, configuration: String,
+            prepare: @escaping @AgentSessionActor (AgentTabSession) async -> Commit?
         ) {
             self.owner = owner
+            self.turnID = turnID
             self.modelID = modelID
             self.configuration = configuration
-            self.promote = promote
+            self.prepare = prepare
         }
     }
 

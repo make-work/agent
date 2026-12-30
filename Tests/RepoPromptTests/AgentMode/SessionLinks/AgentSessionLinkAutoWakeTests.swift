@@ -1819,6 +1819,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let execution = try XCTUnwrap(host.scope.execution)
         let session = f.session
         let command = try XCTUnwrap(f.runtime.admit(endpoint: f.endpoint))
+        let user = AgentChatItem.user("current", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(user)
         let owner = session.beginRunAttempt(source: "map-next-model")
         session.runState = .running
         let original = session.selectedModelRaw
@@ -1827,21 +1829,27 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             .init(providerText: "expanded", localDraftText: "later", stopFence: .init(session: session), queuedTurn: turn)
         ]
         var events: [String] = []
-        session.nextModel = .init(owner: owner, modelID: "openCode:old", configuration: "first") { _ in XCTFail("Replaced choice") }
+        session.nextModel = .init(owner: owner, turnID: user.id, modelID: "openCode:old", configuration: "first") { _ in
+            XCTFail("Replaced choice")
+            return nil
+        }
         let firstGeneration = session.nextModelGeneration
-        session.nextModel = .init(owner: owner, modelID: "openCode:new", configuration: "second") { current in
+        session.nextModel = .init(owner: owner, turnID: user.id, modelID: "openCode:new", configuration: "second") { current in
             XCTAssertTrue(current.terminalCommitInProgress)
             XCTAssertTrue(current.mcpFollowUpRunPending)
             XCTAssertEqual(current.pendingInstructions.first?.queuedTurn?.id, turn.id)
             XCTAssertNil(current.nextModel)
-            XCTAssertTrue(command.isCurrent)
-            let receipt = f.runtime.agentSessionLinkCommitModel(.init(
-                id: .init(agentRaw: "openCode", modelRaw: "new"), agent: .openCode,
-                option: .init(rawValue: "new", displayName: "New", description: nil, isPlaceholderDefault: false, isProviderDefault: false),
-                reasoningEffortRaw: "high"
-            ), command: command)
-            XCTAssertTrue(receipt.changed)
-            events.append("promoted")
+            return {
+                XCTAssertTrue(command.isCurrent)
+                let receipt = f.runtime.agentSessionLinkCommitModel(.init(
+                    id: .init(agentRaw: "openCode", modelRaw: "new"), agent: .openCode,
+                    option: .init(rawValue: "new", displayName: "New", description: nil, isPlaceholderDefault: false, isProviderDefault: false),
+                    reasoningEffortRaw: "high"
+                ), command: command)
+                XCTAssertTrue(receipt.changed)
+                events.append("promoted")
+                return true
+            }
         }
         XCTAssertNotEqual(firstGeneration, session.nextModelGeneration)
         host.scope.mcp.test_terminalPublicationOverride = { _, successor, current in
@@ -1881,7 +1889,11 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         session.appendItem(.init(kind: .assistant, text: "stream", sequenceIndex: 1))
         XCTAssertNotEqual(session.sourceItemsRevision, items)
         XCTAssertEqual(stamp(), initial)
-        let pending = AgentTabSession.NextModel(owner: owner, modelID: "openCode:new", configuration: "same") { _ in XCTFail() }
+        let turnID = try XCTUnwrap(session.latestUserItemID)
+        let pending = AgentTabSession.NextModel(owner: owner, turnID: turnID, modelID: "openCode:new", configuration: "same") { _ in
+            XCTFail()
+            return nil
+        }
         session.nextModel = pending
         let staged = stamp()
         XCTAssertNotEqual(staged, initial)
@@ -1895,20 +1907,71 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertNotEqual(stamp(), cleared)
     }
 
+    func testMapNextModelRejectsSameAttemptSteerBeforeAndDuringPromotion() async throws {
+        for duringPreparation in [false, true] {
+            let session = try fixture().session
+            let user = AgentChatItem.user("current", sequenceIndex: 0)
+            session.appendItem(user)
+            let owner = session.beginRunAttempt(source: "map-turn-drift")
+            session.runState = .running
+            var prepared = false
+            session.nextModel = .init(owner: owner, turnID: user.id, modelID: "openCode:new", configuration: "same") { current in
+                prepared = true
+                await Task { @AgentSessionActor in
+                    current.appendItem(.user("steer", sequenceIndex: current.nextSequenceIndex))
+                }.value
+                return {
+                    XCTFail("A newly visible steer invalidates the accepted turn, even after reauthorization")
+                    return false
+                }
+            }
+            XCTAssertEqual(AgentsMapDirectSendRouting.pendingNextModel(for: session)?.turnID, user.id)
+            if !duringPreparation {
+                session.appendItem(.user("steer", sequenceIndex: session.nextSequenceIndex))
+                XCTAssertEqual(session.activeRunOwnership, owner)
+                XCTAssertNil(AgentsMapDirectSendRouting.pendingNextModel(for: session))
+            }
+            let revision = AgentRunTerminalCommitRevision(
+                commitID: UUID(), ownership: owner, terminalState: .completed, failureReason: nil, expectedRunID: session.runID,
+                sourceItemsRevision: session.sourceItemsRevision, assistantDeltaFlushGeneration: 0, providerDrainGeneration: 0,
+                mcpPublicationEnvelope: nil, successorKind: nil, providerSuccessorID: nil
+            )
+            XCTAssertTrue(session.runLifecycle.beginTerminalCommit())
+            session.runState = .completed
+            XCTAssertTrue(session.endRunAttempt(ifCurrent: owner, source: "map-turn-drift.completed"))
+            session.runLifecycle.stageTerminalRevision(revision)
+            await AgentSessionRuntimeHost.settleNextModel(for: session, revision: revision, publication: .accepted(successorEpoch: nil))
+            XCTAssertEqual(prepared, duringPreparation)
+            XCTAssertNil(session.nextModel)
+            session.runLifecycle.completeTerminalCommit()
+        }
+    }
+
     func testMapNextModelDropsOnStopFailureSuccessorAndStalePublication() async {
-        enum End: CaseIterable { case stop, failure, successor, stale, rejected, wrongOwner }
+        enum End: CaseIterable { case stop, stopDuringPreparation, failure, cancelled, successor, stale, rejected, wrongOwner }
         for end in End.allCases {
             let session = AgentTabSession(tabID: UUID())
             let owner = AgentRunOwnership(binding: .init(tabID: session.tabID, persistentSessionID: nil))
             let revision = AgentRunTerminalCommitRevision(
                 commitID: UUID(), ownership: end == .wrongOwner ? .init(binding: owner.binding) : owner,
-                terminalState: end == .failure ? .failed : .completed, failureReason: nil, expectedRunID: nil,
+                terminalState: end == .failure ? .failed : (end == .cancelled ? .cancelled : .completed), failureReason: nil, expectedRunID: nil,
                 sourceItemsRevision: 1, assistantDeltaFlushGeneration: 0, providerDrainGeneration: 0,
                 mcpPublicationEnvelope: nil, successorKind: nil, providerSuccessorID: end == .successor ? UUID() : nil
             )
-            session.nextModel = .init(owner: owner, modelID: "codexExec:test", configuration: "test") { _ in XCTFail("Unexpected promotion: \(end)") }
+            let user = AgentChatItem.user("current", sequenceIndex: 0)
+            session.appendItem(user)
+            var prepared = false
+            session.nextModel = .init(owner: owner, turnID: user.id, modelID: "codexExec:test", configuration: "test") { current in
+                prepared = true
+                if end == .stopDuringPreparation { current.stopState.invalidateScheduledStarts() }
+                return {
+                    XCTFail("Unexpected promotion: \(end)")
+                    return false
+                }
+            }
             if end == .stop { session.stopState.invalidateScheduledStarts() }
             XCTAssertTrue(session.runLifecycle.beginTerminalCommit())
+            session.runState = revision.terminalState
             session.runLifecycle.stageTerminalRevision(revision)
             let result: AgentRunTerminalPublicationResult = switch end {
             case .stale: .stale
@@ -1916,6 +1979,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             default: .accepted(successorEpoch: nil)
             }
             await AgentSessionRuntimeHost.settleNextModel(for: session, revision: revision, publication: result)
+            XCTAssertEqual(prepared, end == .stopDuringPreparation)
             XCTAssertEqual(session.nextModel != nil, end == .wrongOwner, "A stale terminal cannot consume another owner’s choice")
             session.runLifecycle.completeTerminalCommit()
         }
