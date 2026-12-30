@@ -1576,7 +1576,7 @@ struct AgentMonitorPopoverView: View {
                 sessionIDEditor.validationMessage = AgentMonitorAutoWakeCopy.unavailableMessage
                 return
             }
-            let suppress = AgentOversightLinkConfirmation.isSuppressed()
+            let suppress = AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .legacyOverseeShortcut)
             switch await AgentSessionLinkPairTransaction.evaluateLegacyOverseeShortcut(
                 observer: observerEndpoint,
                 target: candidate.domainEndpoint,

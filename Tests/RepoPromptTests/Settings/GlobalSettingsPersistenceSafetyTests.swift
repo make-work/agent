@@ -719,8 +719,9 @@ final class OversightLinkConfirmationSuppressionTests: XCTestCase {
         XCTAssertTrue(AgentOversightLinkConfirmation.isSuppressed(settings: store))
     }
 
-    /// Full Access skips only the Oversee shortcut dialog, and only while it is on.
-    func testFullAccessSkipsOnlyOverseeShortcutsWithoutSavingSuppression() async throws {
+    /// The UI gate answers for the saved choice alone. Full Access is decided, and re-proved, only
+    /// inside `AgentSessionLinkPairTransaction.evaluateLegacyOverseeShortcut`.
+    func testUIGateIgnoresFullAccessAndHonorsOnlyTheSavedChoice() throws {
         let (store, _, root, defaults, suite) = try makeStore()
         let previousFullAccess = OverseerGlobalAutoApprove.isEnabled
         defer {
@@ -729,35 +730,18 @@ final class OversightLinkConfirmationSuppressionTests: XCTestCase {
             defaults.removePersistentDomain(forName: suite)
         }
 
-        OverseerGlobalAutoApprove.isEnabled = { true }
-        let skipsShortcut = await AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .legacyOverseeShortcut, settings: store)
-        let skipsEditor = await AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .linkOrEditEditor, settings: store)
-        let skipsEscalation = await AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .escalation, settings: store)
-        XCTAssertFalse(skipsEditor)
-        XCTAssertFalse(skipsEscalation)
-        // Stop here on failure: `confirm` would otherwise block the run on a modal alert.
-        guard skipsShortcut else { return XCTFail("Full Access must skip the Oversee shortcut dialog") }
-        let confirmed = await AgentOversightLinkConfirmation.confirm(
-            observerLabel: "Observer",
-            targetLabel: "Target",
-            windowID: nil,
-            settings: store
-        )
-        XCTAssertTrue(confirmed)
-        XCTAssertFalse(store.suppressOversightLinkConfirmation())
-
-        OverseerGlobalAutoApprove.isEnabled = { false }
-        let skipsAfterTurningOff = await AgentOversightLinkConfirmation.shouldSkipConfirmation(
-            for: .legacyOverseeShortcut,
-            settings: store
-        )
-        XCTAssertFalse(skipsAfterTurningOff)
-
-        store.setSuppressOversightLinkConfirmation(true)
-        let skipsWithSavedChoice = await AgentOversightLinkConfirmation.shouldSkipConfirmation(
-            for: .legacyOverseeShortcut,
-            settings: store
-        )
-        XCTAssertTrue(skipsWithSavedChoice, "\"Don't ask again\" works without Full Access")
+        for saved in [false, true] {
+            store.setSuppressOversightLinkConfirmation(saved)
+            for fullAccess in [false, true] {
+                OverseerGlobalAutoApprove.isEnabled = { fullAccess }
+                XCTAssertEqual(
+                    AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .legacyOverseeShortcut, settings: store),
+                    saved,
+                    "fullAccess=\(fullAccess)"
+                )
+                XCTAssertFalse(AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .linkOrEditEditor, settings: store))
+                XCTAssertFalse(AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .escalation, settings: store))
+            }
+        }
     }
 }

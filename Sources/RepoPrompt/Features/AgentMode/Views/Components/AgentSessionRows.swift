@@ -570,7 +570,7 @@ struct AgentSessionRow: View {
         // Deliberately unstructured: dismissing the system menu or losing hover must not cancel an
         // authority transaction that already started.
         Task { @MainActor in
-            let suppress = AgentOversightLinkConfirmation.isSuppressed()
+            let suppress = AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .legacyOverseeShortcut)
             let initial = await AgentSessionLinkPairTransaction.evaluateLegacyOverseeShortcut(
                 observer: option.peerEndpoint,
                 target: menu.targetEndpoint,
@@ -648,7 +648,7 @@ struct AgentSessionRow: View {
         // Deliberately unstructured: dismissing the system menu or losing hover must not cancel an
         // authority transaction that already started.
         Task { @MainActor in
-            let suppress = AgentOversightLinkConfirmation.isSuppressed()
+            let suppress = AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .legacyOverseeShortcut)
             let initial = await AgentSessionLinkPairTransaction.evaluateLegacyOverseeShortcut(
                 observer: menu.targetEndpoint,
                 target: option.peerEndpoint,
@@ -908,7 +908,7 @@ struct AgentSessionRow: View {
         }
         let labels = direction.ordering(row: request.rowDisplayName, peer: peer.displayName)
         let endpoints = direction.ordering(row: request.rowEndpoint, peer: peer.endpoint)
-        let suppress = AgentOversightLinkConfirmation.isSuppressed()
+        let suppress = AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .legacyOverseeShortcut)
         let initial = await AgentSessionLinkPairTransaction.evaluateLegacyOverseeShortcut(
             observer: endpoints.observer,
             target: endpoints.target,
