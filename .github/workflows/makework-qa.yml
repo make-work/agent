@@ -11,7 +11,7 @@ on:
         type: boolean
         default: false
       release_tag:
-        description: Optional neutral tag for a new alpha (defaults to version, build and short SHA)
+        description: Optional neutral tag for a new alpha (defaults to version, release.attempt and short SHA)
         type: string
         required: false
         default: ''
@@ -36,6 +36,9 @@ jobs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
       digest: ${{ steps.stage.outputs.digest }}
       predecessor: ${{ steps.preflight.outputs.predecessor }}
+      build: ${{ steps.preflight.outputs.build }}
+      release: ${{ steps.preflight.outputs.release }}
+      attempt: ${{ steps.preflight.outputs.attempt }}
     steps:
       - &checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -113,6 +116,9 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 220
     env:
+      MAKEWORK_BUILD: ${{ needs.build.outputs.build }}
+      MAKEWORK_RELEASE: ${{ needs.build.outputs.release }}
+      MAKEWORK_ATTEMPT: ${{ needs.build.outputs.attempt }}
       STAGE_SHA256: ${{ needs.build.outputs.digest }}
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
@@ -128,7 +134,17 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/incoming
       - name: Verify stage before loading credentials
-        run: python3 -I Scripts/makework_artifact.py check "$RUNNER_TEMP/incoming/stage.zip" "$GITHUB_SHA" "$STAGE_SHA256"
+        env:
+          PUBLISH_ALPHA: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+          [[ -n "$MAKEWORK_BUILD" ]]
+          if [[ "$PUBLISH_ALPHA" == true ]]; then
+            [[ -n "$MAKEWORK_RELEASE" && -n "$MAKEWORK_ATTEMPT" ]]
+          else
+            [[ -z "$MAKEWORK_RELEASE" && -z "$MAKEWORK_ATTEMPT" ]]
+          fi
+          python3 -I Scripts/makework_artifact.py check "$RUNNER_TEMP/incoming/stage.zip" "$GITHUB_SHA" "$STAGE_SHA256"
       - name: Sign with a disposable keychain
         env:
           DEVELOPER_ID_APPLICATION_P12_BASE64: ${{ secrets.DEVELOPER_ID_APPLICATION_P12_BASE64 }}
@@ -199,6 +215,9 @@ jobs:
     environment: makework-sparkle-signing
     timeout-minutes: 20
     env:
+      MAKEWORK_BUILD: ${{ needs.build.outputs.build }}
+      MAKEWORK_RELEASE: ${{ needs.build.outputs.release }}
+      MAKEWORK_ATTEMPT: ${{ needs.build.outputs.attempt }}
       PREDECESSOR: ${{ needs.build.outputs.predecessor }}
       STAGE_SHA256: ${{ needs.build.outputs.digest }}
       RECEIPT_SHA256: ${{ needs.sign.outputs.receipt }}
@@ -245,6 +264,9 @@ jobs:
       needs.sign_updates.outputs.artifact != '' && needs.sign_updates.outputs.digest != '') ||
       (!inputs.publish_release && needs.sign_updates.result == 'skipped'))
     env:
+      MAKEWORK_BUILD: ${{ needs.build.outputs.build }}
+      MAKEWORK_RELEASE: ${{ needs.build.outputs.release }}
+      MAKEWORK_ATTEMPT: ${{ needs.build.outputs.attempt }}
       PREDECESSOR: ${{ needs.build.outputs.predecessor }}
       XML_SHA256: ${{ needs.sign_updates.outputs.digest }}
     runs-on: macos-26
@@ -304,6 +326,9 @@ jobs:
     environment: makework-updates-publish
     concurrency: {group: makework-updates-publish, cancel-in-progress: false}
     env:
+      MAKEWORK_BUILD: ${{ needs.build.outputs.build }}
+      MAKEWORK_RELEASE: ${{ needs.build.outputs.release }}
+      MAKEWORK_ATTEMPT: ${{ needs.build.outputs.attempt }}
       PREDECESSOR: ${{ needs.sign_updates.outputs.predecessor }}
       STAGE_SHA256: ${{ needs.build.outputs.digest }}
       RECEIPT_SHA256: ${{ needs.sign.outputs.receipt }}

@@ -96,6 +96,9 @@ if (( makework )); then
     if [[ ${GITHUB_ACTIONS:-} == true ]]; then
         ci_build=$(python3 -I "$SCRIPT_DIR/makework_artifact.py" build-number)
         plutil -replace CFBundleVersion -string "$ci_build" "$APP_BUNDLE/Contents/Info.plist"
+        if [[ -n ${MAKEWORK_RELEASE:-} ]]; then
+            plutil -insert MakeWorkRelease -string "$MAKEWORK_RELEASE" "$APP_BUNDLE/Contents/Info.plist"
+        fi
     fi
 fi
 

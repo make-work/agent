@@ -195,7 +195,26 @@ if [[ $* == *--deep* ]]; then [[ ! -e bad-deep ]]; exit; fi
         self.assertIn('Build 88 is in place', flow)
         self.assertEqual((self.target / 'Contents/MacOS/MinibrainAgent').read_text(), '88')
 
-    def test_only_87_accepts_settled_opt_in_and_schema_16(self):
+    def test_release_89_uses_signed_release_instead_of_previous_wire_build(self):
+        staged = self.script.parent / '.rollback-88.noindex' / NAME
+        make_app(staged, '88')
+        make_app(self.script.parent / '.rollback-87.noindex' / NAME, '87')
+        self.receipt.write_text(json.dumps(dict(RECEIPT, kind='fresh', requiresOverseerOptIn=True)))
+        self.settings.write_text(json.dumps(dict(SETTINGS, schemaVersion=16)))
+        for build in ('89', '90', '100'):
+            make_app(self.target, build, MakeWorkRelease='89')
+            self.assertIn(str(staged), self.invoke())
+        for build, release in [('90', '90'), ('90', '089'), ('89', 89), ('89', '89\n'), ('89.1', '89'), ('10000', '89')]:
+            make_app(self.target, build, MakeWorkRelease=release)
+            self.invoke(error='Expected signed')
+        make_app(self.target, '90', MakeWorkRelease='89')
+        self.settings.write_text(json.dumps(dict(SETTINGS, schemaVersion=17)))
+        self.invoke(error='production profile/settings')
+        self.settings.write_text(json.dumps(dict(SETTINGS, schemaVersion=16)))
+        self.invoke('--apply', reply='ROLLBACK 90 TO 89', error='Not confirmed')
+        self.assertIn('Build 88 installed', self.invoke('--apply', reply='ROLLBACK 90 TO 88'))
+
+    def test_87_accepts_settled_opt_in_and_schema_16(self):
         make_app(self.target, '88')
         make_app(self.script.parent / '.rollback-87.noindex' / NAME, '87')
         fresh = dict(RECEIPT, kind='fresh', requiresOverseerOptIn=True)
