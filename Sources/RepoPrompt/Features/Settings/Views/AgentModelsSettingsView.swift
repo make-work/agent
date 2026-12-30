@@ -74,7 +74,7 @@ struct AgentModelsSettingsView: View {
                     guidanceSection
                     roleDefaultsSection
                     oracleSection
-                    if product.showsBuiltInChatModelSettings {
+                    if SettingsTab.showsBuiltInChatModelSettings(for: product) {
                         settingsCard {
                             syncToggleRow
                             if !viewModel.syncChatWithOracle {

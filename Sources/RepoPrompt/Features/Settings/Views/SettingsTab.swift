@@ -205,10 +205,17 @@ enum SettingsTab: String, CaseIterable {
         sidebarTab == self ? title : "\(sidebarTab.title) › \(title)"
     }
 
-    static func searchResults(
-        for text: String,
-        product: MCPFilesystemIdentity.Product = MCPFilesystemIdentity.current.product
-    ) -> [SettingsTab] {
+    /// Settings-only visibility for the legacy Built-in Chat Model group.
+    /// RepoPrompt CE still ships the built-in chat UI; Minibrain Agent does not.
+    static func showsBuiltInChatModelSettings(for product: MCPFilesystemIdentity.Product) -> Bool {
+        product == .repoPromptCE
+    }
+
+    static func searchResults(for text: String) -> [SettingsTab] {
+        searchResults(for: text, product: MCPFilesystemIdentity.current.product)
+    }
+
+    static func searchResults(for text: String, product: MCPFilesystemIdentity.Product) -> [SettingsTab] {
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !query.isEmpty else { return [] }
         func tags(_ tab: SettingsTab) -> [String] {
@@ -256,7 +263,7 @@ enum SettingsTab: String, CaseIterable {
             "model selection",
             "model destinations"
         ]
-        if product.showsBuiltInChatModelSettings {
+        if showsBuiltInChatModelSettings(for: product) {
             tags.append("chat model")
         }
         return tags

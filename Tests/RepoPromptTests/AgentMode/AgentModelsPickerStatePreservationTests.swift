@@ -121,10 +121,14 @@ final class AgentModelsPickerStatePreservationTests: XCTestCase {
     }
 
     func testMinibrainAgentModelsPageOmitsBuiltInChatGroupForBothSyncStates() throws {
-        XCTAssertFalse(MCPFilesystemIdentity.Product.minibrainAgent.showsBuiltInChatModelSettings)
-        XCTAssertTrue(MCPFilesystemIdentity.Product.repoPromptCE.showsBuiltInChatModelSettings)
-        XCTAssertFalse(SettingsTab.searchResults(for: "chat model", product: .minibrainAgent).contains(.agentModels))
-        XCTAssertTrue(SettingsTab.searchResults(for: "chat model", product: .repoPromptCE).contains(.agentModels))
+        XCTAssertFalse(SettingsTab.showsBuiltInChatModelSettings(for: .minibrainAgent))
+        XCTAssertTrue(SettingsTab.showsBuiltInChatModelSettings(for: .repoPromptCE))
+        for query in ["chat", "chat m", "chat model"] {
+            XCTAssertFalse(SettingsTab.searchResults(for: query, product: .minibrainAgent).contains(.agentModels), query)
+            XCTAssertTrue(SettingsTab.searchResults(for: query, product: .repoPromptCE).contains(.agentModels), query)
+        }
+        XCTAssertTrue(SettingsTab.searchResults(for: "chat", product: .minibrainAgent).contains(.workflowPresets))
+        XCTAssertTrue(SettingsTab.searchResults(for: "model", product: .minibrainAgent).contains(.agentModels))
 
         let store = try makeStore()
         let id = UUID()
@@ -132,11 +136,16 @@ final class AgentModelsPickerStatePreservationTests: XCTestCase {
         let oracle = AIModel.gpt54Pro.rawValue
         let chat = AIModel.claude4Sonnet.rawValue
         let nextOracle = AIModel.gpt54ProXHigh.rawValue
-        let directory = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent(".build/agent-models-previews", isDirectory: true)
+        let base = ProcessInfo.processInfo.environment["RUNNER_TEMP"].map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.temporaryDirectory
+        let directory = base.appendingPathComponent("agent-models-previews", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let renders: [(sync: Bool, product: MCPFilesystemIdentity.Product, name: String, width: CGFloat, scheme: ColorScheme)] = [
+            (false, .minibrainAgent, "agent-off-narrow-dark", 599, .dark),
+            (true, .minibrainAgent, "agent-on-wide-light", 744, .light),
+            (false, .repoPromptCE, "ce-off-narrow-light", 599, .light),
+            (true, .repoPromptCE, "ce-on-wide-dark", 744, .dark)
+        ]
 
         for sync in [false, true] {
             let profile = AgentModelsSettingsProfile(
@@ -147,39 +156,30 @@ final class AgentModelsPickerStatePreservationTests: XCTestCase {
             store.setGlobalAgentModelsProfile(profile, contextBuilderWriteIntent: .preserveExistingOwnership)
             XCTAssertEqual(store.globalAgentModelsProfile(), profile)
 
-            for product in [MCPFilesystemIdentity.Product.minibrainAgent, .repoPromptCE] {
-                let widths: [(String, CGFloat)] = product == .minibrainAgent
-                    ? [("narrow", 599), ("wide", 744)]
-                    : [("wide", 744)]
-                let schemes: [ColorScheme] = product == .minibrainAgent ? [.light, .dark] : [.dark]
-                for (size, width) in widths {
-                    for scheme in schemes {
-                        let page = AgentModelsSettingsView(
-                            promptVM: fixture.prompt, apiSettingsVM: fixture.api, windowID: -574,
-                            workspaceID: id,
-                            workspaceName: "Design system — shared components and accessibility for desktop and mobile applications",
-                            settingsManager: fixture.settings,
-                            product: product
-                        )
-                        let name = "\(product == .minibrainAgent ? "agent" : "ce")-sync-\(sync ? "on" : "off")-\(size)-\(scheme == .light ? "light" : "dark")"
-                        _ = try captureModelsPage(page, name: name, width: width, scheme: scheme, directory: directory) { elements in
-                            let texts = elements.flatMap(self.accessibleText)
-                            XCTAssertTrue(texts.contains { $0.contains("Oracle Models") }, name)
-                            XCTAssertTrue(texts.contains { $0.contains("Add Oracle") }, name)
-                            XCTAssertTrue(texts.contains { $0.contains("Reconciliation guidance") }, name)
-                            if product == .minibrainAgent {
-                                XCTAssertFalse(texts.contains { $0.lowercased().contains("built-in chat") }, name)
-                                XCTAssertFalse(texts.contains { $0.contains("Using: Select a Built-in Chat model") }, name)
-                            } else {
-                                XCTAssertTrue(texts.contains { $0.contains("Keep Built-in Chat Model synced with Oracle Model") }, name)
-                                if sync {
-                                    XCTAssertFalse(texts.contains { $0.contains("Used by RepoPrompt's built-in chat UI") }, name)
-                                } else {
-                                    XCTAssertTrue(texts.contains { $0.contains("Used by RepoPrompt's built-in chat UI") }, name)
-                                    let chatName = AIModel.fromModelName(chat)?.displayName ?? chat
-                                    XCTAssertTrue(texts.contains { $0.contains("Using: \(chatName)") }, name)
-                                }
-                            }
+            for render in renders where render.sync == sync {
+                let page = AgentModelsSettingsView(
+                    promptVM: fixture.prompt, apiSettingsVM: fixture.api, windowID: -574,
+                    workspaceID: id,
+                    workspaceName: "Design system — shared components and accessibility for desktop and mobile applications",
+                    settingsManager: fixture.settings,
+                    product: render.product
+                )
+                _ = try captureModelsPage(page, name: render.name, width: render.width, scheme: render.scheme, directory: directory) { elements in
+                    let texts = elements.flatMap(self.accessibleText)
+                    XCTAssertTrue(texts.contains { $0.contains("Oracle Models") }, render.name)
+                    XCTAssertTrue(texts.contains { $0.contains("Add Oracle") }, render.name)
+                    XCTAssertTrue(texts.contains { $0.contains("Reconciliation guidance") }, render.name)
+                    if render.product == .minibrainAgent {
+                        XCTAssertFalse(texts.contains { $0.lowercased().contains("built-in chat") }, render.name)
+                        XCTAssertFalse(texts.contains { $0.contains("Using: Select a Built-in Chat model") }, render.name)
+                    } else {
+                        XCTAssertTrue(texts.contains { $0.contains("Keep Built-in Chat Model synced with Oracle Model") }, render.name)
+                        if sync {
+                            XCTAssertFalse(texts.contains { $0.contains("Used by RepoPrompt's built-in chat UI") }, render.name)
+                        } else {
+                            XCTAssertTrue(texts.contains { $0.contains("Used by RepoPrompt's built-in chat UI") }, render.name)
+                            let chatName = AIModel.fromModelName(chat)?.displayName ?? chat
+                            XCTAssertTrue(texts.contains { $0.contains("Using: \(chatName)") }, render.name)
                         }
                     }
                 }

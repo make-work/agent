@@ -502,13 +502,3 @@ public extension MCPFilesystemIdentity {
         }
     }
 }
-
-public extension MCPFilesystemIdentity.Product {
-    /// Whether Agent Models settings includes RepoPrompt's Built-in Chat Model group.
-    var showsBuiltInChatModelSettings: Bool {
-        switch self {
-        case .repoPromptCE: true
-        case .minibrainAgent: false
-        }
-    }
-}
