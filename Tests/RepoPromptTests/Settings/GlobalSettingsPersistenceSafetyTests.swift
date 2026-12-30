@@ -752,5 +752,12 @@ final class OversightLinkConfirmationSuppressionTests: XCTestCase {
             settings: store
         )
         XCTAssertFalse(skipsAfterTurningOff)
+
+        store.setSuppressOversightLinkConfirmation(true)
+        let skipsWithSavedChoice = await AgentOversightLinkConfirmation.shouldSkipConfirmation(
+            for: .legacyOverseeShortcut,
+            settings: store
+        )
+        XCTAssertTrue(skipsWithSavedChoice, "\"Don't ask again\" works without Full Access")
     }
 }

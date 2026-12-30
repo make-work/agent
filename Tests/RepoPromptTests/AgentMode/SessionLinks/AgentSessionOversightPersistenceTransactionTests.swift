@@ -575,6 +575,65 @@ final class AgentSessionOversightPersistenceTransactionTests: XCTestCase {
         await assertNothingLeftBehind(fixture, "a revoked delegated Add must not write durable intent")
     }
 
+    private func overseeShortcut(
+        _ fixture: Fixture, suppressConfirmation: Bool
+    ) async -> AgentSessionLinkPairTransaction.LegacyOverseeDecision {
+        await AgentSessionLinkPairTransaction.evaluateLegacyOverseeShortcut(
+            observer: fixture.observer.domainEndpoint,
+            target: fixture.target.domainEndpoint,
+            suppressConfirmation: suppressConfirmation,
+            bridge: fixture.bridge
+        )
+    }
+
+    func testFullAccessOverseeShortcutLinksWithoutConfirmation() async {
+        let fixture = makeFixture()
+        fixture.bridge.delegationScopes.isGlobalAutoApproveEnabled = { true }
+
+        let decision = await overseeShortcut(fixture, suppressConfirmation: false)
+
+        XCTAssertEqual(decision, .appliedDirectly)
+        let token = await fixture.store.token(for: fixture.pair)
+        XCTAssertNotNil(token)
+    }
+
+    /// Full Access turning off mid-Add must ask instead of linking; explicit consent does not lapse.
+    func testFullAccessRevokedBeforeTheDurableInsertRequiresConfirmation() async {
+        let fixture = makeFixture()
+        fixture.bridge.delegationScopes.isGlobalAutoApproveEnabled = { true }
+        var reachedInsert = false
+        fixture.bridge.test_beforeDurableAddInsert = { _ in
+            reachedInsert = true
+            fixture.bridge.delegationScopes.isGlobalAutoApproveEnabled = { false }
+        }
+
+        let decision = await overseeShortcut(fixture, suppressConfirmation: false)
+
+        XCTAssertTrue(reachedInsert)
+        XCTAssertEqual(decision, .proceedWithLegacyConfirmation)
+        await assertNothingLeftBehind(fixture, "revoked Full Access must not link without confirmation")
+
+        fixture.bridge.delegationScopes.isGlobalAutoApproveEnabled = { true }
+        let confirmed = await overseeShortcut(fixture, suppressConfirmation: true)
+        XCTAssertEqual(confirmed, .appliedDirectly)
+    }
+
+    func testFullAccessRevokedAfterTheInsertCompensatesAndRequiresConfirmation() async {
+        let fixture = makeFixture()
+        fixture.bridge.delegationScopes.isGlobalAutoApproveEnabled = { true }
+        var tokenAtSeam: AgentSessionOversightIntentToken?
+        fixture.bridge.test_afterAddInsertionBeforeEstablishment = { pair in
+            tokenAtSeam = await fixture.store.token(for: pair)
+            fixture.bridge.delegationScopes.isGlobalAutoApproveEnabled = { false }
+        }
+
+        let decision = await overseeShortcut(fixture, suppressConfirmation: false)
+
+        XCTAssertNotNil(tokenAtSeam)
+        XCTAssertEqual(decision, .proceedWithLegacyConfirmation)
+        await assertNothingLeftBehind(fixture, "the unconfirmed row must be compensated")
+    }
+
     /// Revoked during the insert hop: establishment refuses before reserving and the transaction
     /// compensates exactly the row it freshly inserted.
     func testDelegatedAddRevokedAfterTheInsertCompensatesItsOwnFreshRow() async {

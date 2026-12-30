@@ -14501,6 +14501,20 @@ final class OverseerAuthorizationEngineTests: XCTestCase {
         }
     }
 
+    func testOverseeShortcutDecisionNeverReconcilesCapabilityElevation() async {
+        let scopes = runtime(fullAccess: false)
+        let engine = scopes.authorization
+        let observer = UUID()
+        engine.linkCapabilityElevation.elevate(observer: observer)
+
+        XCTAssertFalse(engine.skipsOverseeShortcutConfirmation)
+        XCTAssertTrue(engine.linkCapabilityElevation.isElevated(observer: observer))
+
+        // The reconciling read of the same gate is what revokes.
+        XCTAssertFalse(engine.waives(.confirmationRequirement))
+        XCTAssertFalse(engine.linkCapabilityElevation.isElevated(observer: observer))
+    }
+
     func testModeComesFromTheRuntimeSettingInputOnly() async {
         let on = runtime(fullAccess: true), off = runtime(fullAccess: false)
         XCTAssertTrue(on.authorization.waives(.scopeCoverage))

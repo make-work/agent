@@ -892,7 +892,8 @@ extension AgentSessionLinkEndpointHost {
 
 // MARK: - Delegated Add authority
 
-/// The live delegated-scope authority behind one `session_admin link` Add.
+/// The live authority behind one Add that can end mid-transaction: the delegated scope of a
+/// `session_admin link`, or Overseer Full Access standing in for an Oversee shortcut's confirmation.
 ///
 /// A caller-side check before `addMonitorLink` cannot cover the Add's own suspensions (persistence
 /// admission, the pair lanes, the durable insert, reservation, activation), so the predicate travels
@@ -902,7 +903,7 @@ extension AgentSessionLinkEndpointHost {
 /// transaction's existing rollback: an unactivated reservation is abandoned, only this transaction's
 /// own grant reference is revoked, and only a durable row this transaction freshly inserted is
 /// compensated (expected token and assertion generation). A pre-existing or concurrently reasserted
-/// row or grant is never removed. Ordinary user Add and launch restoration never carry one.
+/// row or grant is never removed. A user-confirmed Add and launch restoration never carry one.
 ///
 /// Compared by identity so a delegated Add never joins another caller's establishment.
 @AgentSessionActor

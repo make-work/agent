@@ -163,6 +163,10 @@ enum AgentSessionLinkPairTransaction {
     /// existing reverse-only Observe/Manage, forward Observe, or Messages pair can never be
     /// escalated silently when `suppressOversightLinkConfirmation` is enabled or across a
     /// preflight/Add TOCTOU window, and never self-deadlocks by reacquiring the same lane.
+    ///
+    /// `suppressConfirmation` is the user's explicit consent: an accepted dialog or "Don't ask
+    /// again". Without it, Overseer Full Access permits the Add only while it stays on; if it turns
+    /// off before the Add completes, the new link is not kept and the caller must confirm.
     static func evaluateLegacyOverseeShortcut(
         observer: DomainAgentSessionLinkEndpointIdentity,
         target: DomainAgentSessionLinkEndpointIdentity,
@@ -184,7 +188,11 @@ enum AgentSessionLinkPairTransaction {
             observerSessionID: observer.sessionID,
             targetSessionID: target.sessionID
         )
-        if suppressConfirmation, let store = bridge.intentStore,
+        let engine = bridge.delegationScopes.authorization
+        let fullAccess = suppressConfirmation ? nil : AgentSessionLinkDelegatedAddAuthorization {
+            engine.skipsOverseeShortcutConfirmation
+        }
+        if suppressConfirmation || fullAccess?.isCurrent == true, let store = bridge.intentStore,
            await store.pairReview(for: canonical) == nil,
            case .blocked = await store.loadForLaunch()
         {
@@ -199,7 +207,7 @@ enum AgentSessionLinkPairTransaction {
             ) {
                 return .routeToPairEditor
             }
-            guard suppressConfirmation else {
+            guard suppressConfirmation || fullAccess?.isCurrent == true else {
                 return .proceedWithLegacyConfirmation
             }
             let outcome = await bridge.performAddMonitorLinkLocked(
@@ -208,10 +216,14 @@ enum AgentSessionLinkPairTransaction {
                     observer: observer,
                     target: target,
                     requiresExistingOutboundLink: requiresExistingOutboundLink,
-                    requiresExistingDirectLink: false
+                    requiresExistingDirectLink: false,
+                    delegatedAuthorization: fullAccess
                 ),
                 proof: nil
             )
+            if outcome.failureMessage != nil, fullAccess?.isCurrent == false {
+                return .proceedWithLegacyConfirmation
+            }
             switch outcome {
             case .added:
                 return .appliedDirectly

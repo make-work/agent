@@ -45,7 +45,8 @@ enum AgentOversightLinkConfirmation {
     }
 
     /// Presents the confirmation unless `shouldSkipConfirmation` applies. Returns `true` when the
-    /// link may proceed.
+    /// link may proceed. Only for established `.legacyOverseeShortcut` flows; the Link/Edit editor
+    /// and escalations have their own confirmation and must never call this.
     ///
     /// - Parameter windowID: the logical RepoPrompt window owning the initiating control; the alert
     ///   presents as a sheet there and falls back to an app-modal panel when the window is gone.
