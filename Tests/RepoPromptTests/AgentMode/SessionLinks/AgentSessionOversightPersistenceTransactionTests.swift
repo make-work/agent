@@ -634,6 +634,50 @@ final class AgentSessionOversightPersistenceTransactionTests: XCTestCase {
         await assertNothingLeftBehind(fixture, "the unconfirmed row must be compensated")
     }
 
+    /// A click made while Full Access was off still asks, even if it turns on before the lane runs.
+    func testFullAccessTurningOnAfterTheClickStillRequiresConfirmation() async {
+        let fixture = makeFixture()
+        var reads = 0
+        fixture.bridge.delegationScopes.isGlobalAutoApproveEnabled = {
+            reads += 1
+            return reads > 1
+        }
+
+        let decision = await overseeShortcut(fixture, suppressConfirmation: false)
+
+        XCTAssertEqual(decision, .proceedWithLegacyConfirmation)
+        await assertNothingLeftBehind(fixture, "a click made with Full Access off must not link unasked")
+    }
+
+    /// An Add that failed for its own reason reports it, even if Full Access also turned off.
+    func testUnrelatedFailureIsNotTurnedIntoAConfirmation() async {
+        let fixture = makeFixture()
+        fixture.bridge.delegationScopes.isGlobalAutoApproveEnabled = { true }
+        fixture.bridge.test_beforeDurableAddInsert = { _ in
+            fixture.host.candidates = [fixture.observer]
+            fixture.bridge.delegationScopes.isGlobalAutoApproveEnabled = { false }
+        }
+
+        let decision = await overseeShortcut(fixture, suppressConfirmation: false)
+
+        XCTAssertEqual(decision, .failed(message: AgentSessionLinkResolveFailure.notFound.uiMessage))
+        await assertNothingLeftBehind(fixture, "the missing target fails before the insert")
+    }
+
+    func testAddAuthorizationLatchesTheFirstObservedRevocation() {
+        var authorized = true
+        let authorization = AgentSessionLinkDelegatedAddAuthorization { authorized }
+        XCTAssertTrue(authorization.isCurrent)
+        XCTAssertFalse(authorization.didObserveRevocation)
+
+        authorized = false
+        XCTAssertFalse(authorization.didObserveRevocation, "only a proof observes the change")
+        XCTAssertFalse(authorization.isCurrent)
+        authorized = true
+        XCTAssertFalse(authorization.isCurrent)
+        XCTAssertTrue(authorization.didObserveRevocation)
+    }
+
     /// Quitting must not save a link whose only consent, Full Access, already ended. Consent that
     /// still stands (the user's own, or Full Access left on) keeps its row for the next launch.
     func testFreezeAfterTheInsertKeepsOnlyConsentedOverseeRows() async {

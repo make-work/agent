@@ -165,8 +165,9 @@ enum AgentSessionLinkPairTransaction {
     /// preflight/Add TOCTOU window, and never self-deadlocks by reacquiring the same lane.
     ///
     /// `suppressConfirmation` is the user's explicit consent: an accepted dialog or "Don't ask
-    /// again". Without it, Overseer Full Access permits the Add only while it stays on; if it turns
-    /// off before the Add completes, the new link is not kept and the caller must confirm.
+    /// again". Without it, Overseer Full Access permits the Add only if it is already on here and
+    /// stays on; if it turns off before the Add completes, the new link is not kept and the caller
+    /// must confirm.
     static func evaluateLegacyOverseeShortcut(
         observer: DomainAgentSessionLinkEndpointIdentity,
         target: DomainAgentSessionLinkEndpointIdentity,
@@ -189,16 +190,17 @@ enum AgentSessionLinkPairTransaction {
             targetSessionID: target.sessionID
         )
         let engine = bridge.delegationScopes.authorization
-        let fullAccess = suppressConfirmation ? nil : AgentSessionLinkDelegatedAddAuthorization(waivesConfirmation: true) {
-            engine.skipsOverseeShortcutConfirmation
+        var fullAccess: AgentSessionLinkDelegatedAddAuthorization?
+        if !suppressConfirmation, engine.skipsOverseeShortcutConfirmation {
+            fullAccess = .init(waivesConfirmation: true) { engine.skipsOverseeShortcutConfirmation }
         }
-        if suppressConfirmation || fullAccess?.isCurrent == true, let store = bridge.intentStore,
+        if suppressConfirmation || fullAccess != nil, let store = bridge.intentStore,
            await store.pairReview(for: canonical) == nil,
            case .blocked = await store.loadForLaunch()
         {
             return .failed(message: AgentSessionOversightPersistenceCopy.unreadable)
         }
-        return await bridge.withPairEstablishmentLane(canonical) {
+        return await bridge.withPairEstablishmentLane(canonical) { [fullAccess] in
             if await hasExistingPairRequiringEditorReviewLocked(
                 observer: observer,
                 target: target,
@@ -221,8 +223,9 @@ enum AgentSessionLinkPairTransaction {
                 ),
                 proof: nil
             )
-            // Ask only when nothing was left behind and the app can still act on the answer.
-            if let message = outcome.failureMessage, fullAccess?.isCurrent == false,
+            // Ask only when losing Full Access was seen during this Add, nothing was left behind, and
+            // the app can still act on the answer.
+            if let message = outcome.failureMessage, fullAccess?.didObserveRevocation == true,
                message != AgentSessionOversightPersistenceCopy.addCompensationFailed,
                !bridge.isFrozenForTermination
             {

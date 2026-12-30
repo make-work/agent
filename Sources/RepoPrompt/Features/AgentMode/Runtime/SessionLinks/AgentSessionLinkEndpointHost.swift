@@ -912,6 +912,8 @@ final class AgentSessionLinkDelegatedAddAuthorization: Hashable {
     /// Stands in for the user's confirmation, so a fresh row may not outlive it even at shutdown.
     /// Scope authority reads as ended during any quit, which must not discard its committed row.
     let waivesConfirmation: Bool
+    /// Latched by the first failed proof: authority that returns cannot revive the same Add.
+    private(set) var didObserveRevocation = false
     private let isCurrentPredicate: @AgentSessionActor () -> Bool
 
     init(
@@ -925,7 +927,8 @@ final class AgentSessionLinkDelegatedAddAuthorization: Hashable {
     }
 
     var isCurrent: Bool {
-        isCurrentPredicate()
+        if !didObserveRevocation, !isCurrentPredicate() { didObserveRevocation = true }
+        return !didObserveRevocation
     }
 
     nonisolated static func == (
