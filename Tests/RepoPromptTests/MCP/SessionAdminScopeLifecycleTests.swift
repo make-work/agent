@@ -14491,6 +14491,7 @@ final class OverseerAuthorizationEngineTests: XCTestCase {
             let scopes = runtime(fullAccess: fullAccess)
             let engine = scopes.authorization
             XCTAssertEqual(engine.mayOpenWorkspaceWithoutApproval, fullAccess)
+            XCTAssertEqual(engine.skipsOverseeShortcutConfirmation, fullAccess)
             for gate in OverseerAuthorizationGate.allCases {
                 XCTAssertEqual(
                     engine.waives(gate), fullAccess && gate.classification == .permission,

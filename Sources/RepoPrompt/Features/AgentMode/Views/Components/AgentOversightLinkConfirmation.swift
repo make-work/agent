@@ -15,20 +15,22 @@ import RepoPromptSettingsCore
 /// confirmations, never on Cancel/dismiss, and it never relaxes runtime authorization.
 @MainActor
 enum AgentOversightLinkConfirmation {
-    /// Whether the dialog must be shown for this request right now. `nil` resolves to the shared
+    /// Whether the user chose "Don't ask again". `nil` resolves to the shared
     /// store — defaulting at the call site keeps Swift 6's default-arg isolation rules happy.
     static func isSuppressed(settings: GlobalSettingsStore? = nil) -> Bool {
         (settings ?? .shared).suppressOversightLinkConfirmation()
     }
 
-    /// Strictly scopes `suppressOversightLinkConfirmation` to established Oversee shortcuts.
-    /// It can never skip the Link/Edit editor or authorize a later escalation of an existing link.
+    /// Established Oversee shortcuts skip the dialog after "Don't ask again" or while Overseer
+    /// Full Access is on (read fresh from its engine, never stored here). Neither can skip the
+    /// Link/Edit editor or authorize a later escalation of an existing link.
     static func shouldSkipConfirmation(
         for entryPoint: AgentSessionLinkPairConfirmationPolicy.EntryPoint,
         settings: GlobalSettingsStore? = nil
-    ) -> Bool {
-        AgentSessionLinkPairConfirmationPolicy.allowsLegacySuppression(for: entryPoint)
-            && isSuppressed(settings: settings)
+    ) async -> Bool {
+        guard AgentSessionLinkPairConfirmationPolicy.allowsLegacySuppression(for: entryPoint) else { return false }
+        if isSuppressed(settings: settings) { return true }
+        return await OverseerAuthorizationEngine.current.skipsOverseeShortcutConfirmation
     }
 
     /// Applies the dialog outcome to persisted state. Only an *accepted* confirmation with the
@@ -42,8 +44,8 @@ enum AgentOversightLinkConfirmation {
         (settings ?? .shared).setSuppressOversightLinkConfirmation(true)
     }
 
-    /// Presents the confirmation unless suppressed. Returns `true` when the link may proceed —
-    /// either because the user allowed it or because they previously chose "Don't ask again".
+    /// Presents the confirmation unless `shouldSkipConfirmation` applies. Returns `true` when the
+    /// link may proceed.
     ///
     /// - Parameter windowID: the logical RepoPrompt window owning the initiating control; the alert
     ///   presents as a sheet there and falls back to an app-modal panel when the window is gone.
@@ -54,7 +56,7 @@ enum AgentOversightLinkConfirmation {
         settings: GlobalSettingsStore? = nil
     ) async -> Bool {
         let settings = settings ?? .shared
-        guard !isSuppressed(settings: settings) else { return true }
+        if await shouldSkipConfirmation(for: .legacyOverseeShortcut, settings: settings) { return true }
 
         let alert = NSAlert()
         alert.messageText = AgentOversightUICopy.confirmationTitle(

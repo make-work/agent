@@ -181,6 +181,12 @@ final class OverseerAuthorizationEngine {
         waives(.confirmationRequirement)
     }
 
+    /// The user's own Oversee shortcuts skip the link confirmation. Read-only: a UI click never
+    /// reconciles capability elevation.
+    var skipsOverseeShortcutConfirmation: Bool {
+        waivesReadOnly(.confirmationRequirement)
+    }
+
     // MARK: - Presentation
 
     /// Read-only effective Full Access state for user-facing confirmation disclosures.

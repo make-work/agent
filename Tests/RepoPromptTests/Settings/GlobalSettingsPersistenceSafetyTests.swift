@@ -718,4 +718,39 @@ final class OversightLinkConfirmationSuppressionTests: XCTestCase {
         XCTAssertTrue(store.suppressOversightLinkConfirmation())
         XCTAssertTrue(AgentOversightLinkConfirmation.isSuppressed(settings: store))
     }
+
+    /// Full Access skips only the Oversee shortcut dialog, and only while it is on.
+    func testFullAccessSkipsOnlyOverseeShortcutsWithoutSavingSuppression() async throws {
+        let (store, _, root, defaults, suite) = try makeStore()
+        let previousFullAccess = OverseerGlobalAutoApprove.isEnabled
+        defer {
+            OverseerGlobalAutoApprove.isEnabled = previousFullAccess
+            try? FileManager.default.removeItem(at: root)
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        OverseerGlobalAutoApprove.isEnabled = { true }
+        let skipsShortcut = await AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .legacyOverseeShortcut, settings: store)
+        let skipsEditor = await AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .linkOrEditEditor, settings: store)
+        let skipsEscalation = await AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .escalation, settings: store)
+        XCTAssertFalse(skipsEditor)
+        XCTAssertFalse(skipsEscalation)
+        // Stop here on failure: `confirm` would otherwise block the run on a modal alert.
+        guard skipsShortcut else { return XCTFail("Full Access must skip the Oversee shortcut dialog") }
+        let confirmed = await AgentOversightLinkConfirmation.confirm(
+            observerLabel: "Observer",
+            targetLabel: "Target",
+            windowID: nil,
+            settings: store
+        )
+        XCTAssertTrue(confirmed)
+        XCTAssertFalse(store.suppressOversightLinkConfirmation())
+
+        OverseerGlobalAutoApprove.isEnabled = { false }
+        let skipsAfterTurningOff = await AgentOversightLinkConfirmation.shouldSkipConfirmation(
+            for: .legacyOverseeShortcut,
+            settings: store
+        )
+        XCTAssertFalse(skipsAfterTurningOff)
+    }
 }

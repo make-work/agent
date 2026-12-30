@@ -1924,7 +1924,7 @@ final class AgentMonitorPillPropsTests: XCTestCase {
     }
 
     @MainActor
-    func testLinkEditorCopyConfirmationSummaryAndSuppressionPolicyScope() throws {
+    func testLinkEditorCopyConfirmationSummaryAndSuppressionPolicyScope() async throws {
         XCTAssertEqual(
             AgentSessionLinkPairEditorCopy.wakeCostNotice,
             "Both sessions can message each other. Messages can start a turn even when routine status Auto-wake is off. Pausing all automatic wakes stops these starts."
@@ -1977,9 +1977,12 @@ final class AgentMonitorPillPropsTests: XCTestCase {
             fileStore: GlobalSettingsFileStore(fileURL: dir.appendingPathComponent("settings.json"))
         )
         settings.setSuppressOversightLinkConfirmation(true)
-        XCTAssertTrue(AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .legacyOverseeShortcut, settings: settings))
-        XCTAssertFalse(AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .linkOrEditEditor, settings: settings))
-        XCTAssertFalse(AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .escalation, settings: settings))
+        let skipsShortcut = await AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .legacyOverseeShortcut, settings: settings)
+        let skipsEditor = await AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .linkOrEditEditor, settings: settings)
+        let skipsEscalation = await AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .escalation, settings: settings)
+        XCTAssertTrue(skipsShortcut)
+        XCTAssertFalse(skipsEditor)
+        XCTAssertFalse(skipsEscalation)
     }
 
     func testScopedAndPairUnlinksExcludeUnscopedUndoAndObservePreviewRemainsSubmittable() throws {
