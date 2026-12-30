@@ -7,6 +7,7 @@ struct AgentFullAccessReviewButton: View {
     private let apiSettingsVM: APISettingsViewModel?
     @EnvironmentObject private var window: WindowState
     @ObservedObject private var review = AgentFullAccessReview.shared
+    @AppStorage(DelegationScopeRuntime.autoApproveAllRequestsKey) private var storedOverseerChoice: Bool?
     @State private var preview: AgentFullAccessReview.Preview?
     @State private var excluded: Set<String> = []
 
@@ -18,10 +19,18 @@ struct AgentFullAccessReviewButton: View {
         apiSettingsVM ?? window.apiSettingsViewModel
     }
 
+    private var fullAccessEnabled: Bool {
+        storedOverseerChoice ?? DelegationScopeRuntime.autoApproveAllRequestsDefault
+    }
+
+    static func entryActionTitle(fullAccessEnabled: Bool) -> String {
+        fullAccessEnabled ? "Review Full Access…" : "Enable Full Access…"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Button("Review Full Access…") {
+                Button(Self.entryActionTitle(fullAccessEnabled: fullAccessEnabled)) {
                     Task {
                         excluded.removeAll()
                         preview = await review.preview(settings.agentAvailabilitySnapshot)

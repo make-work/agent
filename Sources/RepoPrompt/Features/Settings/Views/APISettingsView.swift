@@ -4,6 +4,7 @@ import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import RepoPromptSettingsUI
+import RepoPromptShared
 import SwiftUI
 
 struct APIProviderSetup<Content: View>: View {
@@ -163,10 +164,16 @@ struct APISettingsView: View {
         }
     }
 
+    static func apiChargeNotice(for product: MCPFilesystemIdentity.Product) -> String {
+        SettingsTab.showsBuiltInChatModelSettings(for: product)
+            ? "Oracle and built-in chat can incur API charges separate from your subscription."
+            : "Oracle can incur API charges separate from your subscription."
+    }
+
     private var sections: some View {
         VStack(alignment: .leading) {
             Text("API keys").font(.title2.bold())
-            Text("Oracle and built-in chat can incur API charges separate from your subscription.")
+            Text(Self.apiChargeNotice(for: MCPFilesystemIdentity.current.product))
                 .foregroundStyle(.secondary)
 
             if secureStorageRepairViewModel.isAvailable {

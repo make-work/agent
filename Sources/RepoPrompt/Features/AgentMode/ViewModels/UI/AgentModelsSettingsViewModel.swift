@@ -177,15 +177,6 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         OracleRosterContract.displayLabel(laneIndex: index)
     }
 
-    func oracleModelName(at index: Int) -> String {
-        let raw = index == 0
-            ? profileSnapshot.planningModelRaw
-            : additionalOracleModelRaws.indices.contains(index - 1)
-            ? additionalOracleModelRaws[index - 1]
-            : nil
-        return displayName(forChatModelRaw: raw, fallback: "Select an Oracle model")
-    }
-
     var currentBuiltinChatModelName: String {
         let raw = profileSnapshot.syncChatModelWithOracle
             ? profileSnapshot.planningModelRaw

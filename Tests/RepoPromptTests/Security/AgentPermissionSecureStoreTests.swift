@@ -870,6 +870,11 @@ final class AgentFullAccessReviewTests: XCTestCase {
         write: { [choice] value in choice.withLock { $0 = Choice(stored: value, enabled: value ?? false) } }
     )
 
+    func testEntryActionTitleReflectsCurrentFullAccessState() {
+        XCTAssertEqual(AgentFullAccessReviewButton.entryActionTitle(fullAccessEnabled: false), "Enable Full Access…")
+        XCTAssertEqual(AgentFullAccessReviewButton.entryActionTitle(fullAccessEnabled: true), "Review Full Access…")
+    }
+
     private func preview(_ availability: Availability) async throws -> AgentFullAccessReview.Preview {
         let result = await review.preview(availability)
         return try XCTUnwrap(result)

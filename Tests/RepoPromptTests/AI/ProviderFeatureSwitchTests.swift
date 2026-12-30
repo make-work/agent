@@ -14,6 +14,7 @@ import RepoPromptDomainRuntime
 import RepoPromptHTTPProviders
 @testable import RepoPromptSecureStorage
 import RepoPromptSettingsCore
+import RepoPromptShared
 import SwiftUI
 import XCTest
 
@@ -1871,7 +1872,7 @@ private struct ProviderRowsFixture {
     var api: some View {
         VStack(alignment: .leading) {
             Text("API keys").font(.title2.bold())
-            Text("Oracle and built-in chat can incur API charges separate from your subscription.").foregroundStyle(.secondary)
+            Text(APISettingsView.apiChargeNotice(for: MCPFilesystemIdentity.current.product)).foregroundStyle(.secondary)
             key("Anthropic", configured: true)
             key("OpenAI")
             key("Gemini")

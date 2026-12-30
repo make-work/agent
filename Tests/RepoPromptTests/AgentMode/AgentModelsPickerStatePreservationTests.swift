@@ -195,6 +195,82 @@ final class AgentModelsPickerStatePreservationTests: XCTestCase {
         }
     }
 
+    func testAgentModelsOracleStatesUseHonestPlaceholderAndNoDuplicateCaption() throws {
+        let store = try makeStore()
+        let id = UUID()
+        let fixture = makeWindow(store: store, workspaceID: id)
+        let fake = AIModel.codexCustom(name: "fake-oracle-choice")
+        fixture.prompt.setAvailableModels([fake])
+        let available: [AIModel] = [fake]
+        let missingProfile = AgentModelsSettingsProfile(
+            planningModelRaw: nil,
+            preferredComposeModelRaw: nil,
+            syncChatModelWithOracle: false
+        )
+        store.setGlobalAgentModelsProfile(missingProfile, contextBuilderWriteIntent: .preserveExistingOwnership)
+        let editor = AgentModelsSettingsViewModel(
+            apiSettingsVM: fixture.api,
+            workspaceID: id,
+            settingsManager: fixture.settings,
+            settingsStore: store,
+            notificationCenter: NotificationCenter()
+        )
+        let destinations = [editor.oracleModelDestination, editor.additionalOracleModelDestination(at: 0)]
+        for destination in destinations {
+            func displayName(_ raw: String) -> String {
+                AIModelDropdown.displayName(
+                    forRawValue: raw,
+                    destinationID: destination.id,
+                    availableModels: available,
+                    customOpenRouterModels: []
+                )
+            }
+            XCTAssertEqual(displayName(""), "Choose a model…", destination.id)
+            XCTAssertEqual(displayName("  "), "Choose a model…", destination.id)
+            XCTAssertEqual(displayName("legacy-oracle-model"), "Invalid Oracle model", destination.id)
+            XCTAssertEqual(displayName(fake.rawValue), fake.displayName, destination.id)
+            let parsed = AIModel.claude4Sonnet
+            XCTAssertEqual(displayName(parsed.rawValue), parsed.displayName, destination.id)
+        }
+
+        let base = ProcessInfo.processInfo.environment["RUNNER_TEMP"].map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.temporaryDirectory
+        let directory = base.appendingPathComponent("agent-models-previews", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let missingPage = AgentModelsSettingsView(
+            promptVM: fixture.prompt, apiSettingsVM: fixture.api, windowID: -574,
+            workspaceID: id, workspaceName: "Workspace", settingsManager: fixture.settings,
+            product: .minibrainAgent
+        )
+        _ = try captureModelsPage(missingPage, name: "agent-oracle-missing-narrow-dark", width: 599, scheme: .dark, directory: directory) { elements in
+            let texts = elements.flatMap(self.accessibleText)
+            XCTAssertTrue(texts.contains { $0.contains("Choose a model…") })
+            XCTAssertFalse(texts.contains { $0.contains("Using:") })
+            XCTAssertFalse(texts.contains { $0.contains(fake.displayName) })
+        }
+        XCTAssertEqual(store.globalAgentModelsProfile(), missingProfile)
+
+        let invalidProfile = AgentModelsSettingsProfile(
+            planningModelRaw: "legacy-oracle-model",
+            preferredComposeModelRaw: nil,
+            syncChatModelWithOracle: false
+        )
+        store.setGlobalAgentModelsProfile(invalidProfile, contextBuilderWriteIntent: .preserveExistingOwnership)
+        let invalidPage = AgentModelsSettingsView(
+            promptVM: fixture.prompt, apiSettingsVM: fixture.api, windowID: -574,
+            workspaceID: id, workspaceName: "Workspace", settingsManager: fixture.settings,
+            product: .minibrainAgent
+        )
+        _ = try captureModelsPage(invalidPage, name: "agent-oracle-invalid-wide-light", width: 744, scheme: .light, directory: directory) { elements in
+            let texts = elements.flatMap(self.accessibleText)
+            XCTAssertTrue(texts.contains { $0.contains("Invalid Oracle model") })
+            XCTAssertTrue(texts.contains { $0.contains("MCP Oracle model raw value 'legacy-oracle-model' is invalid.") })
+            XCTAssertFalse(texts.contains { $0.contains("Using:") })
+            XCTAssertFalse(texts.contains { $0.contains(fake.displayName) })
+        }
+        XCTAssertEqual(store.globalAgentModelsProfile(), invalidProfile)
+    }
+
     func testExternalScopedUpdatesReachApplicableWindowsWithoutDiscardingOverlays() async throws {
         let store = try makeStore()
         store.setGlobalAgentModelsProfile(profile(.gpt56SolLow), contextBuilderWriteIntent: .userInitiated)

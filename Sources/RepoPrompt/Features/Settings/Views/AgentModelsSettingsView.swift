@@ -353,16 +353,6 @@ struct AgentModelsSettingsView: View {
                 }
             }
 
-            HStack(spacing: 6) {
-                Image(systemName: "cpu")
-                    .foregroundColor(.secondary)
-                    .font(.caption)
-                Text("Using: \(viewModel.oracleModelName(at: index))")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-            .padding(.leading, 124)
-
             let resolution = PromptViewModel.mcpOraclePlanningModelResolution(
                 rawValue: destination.currentRawValue,
                 isModelAvailable: { promptVM.mcpOracleIsProviderConfigured(for: $0) }

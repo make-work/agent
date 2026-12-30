@@ -641,6 +641,12 @@ extension CLIProvidersSettingsView {
 
     // MARK: - Antigravity Card
 
+    static func antigravityCLISetupNotice(for product: MCPFilesystemIdentity.Product) -> String {
+        SettingsTab.showsBuiltInChatModelSettings(for: product)
+            ? "Install and sign in with agy to also use Antigravity in Oracle and Built-in Chat."
+            : "Install and sign in with agy to also use Antigravity in Oracle."
+    }
+
     var antigravityCard: some View {
         let installed = viewModel.isAntigravityRuntimeInstalled
         let known = viewModel.isCLIAvailabilityInitialized
@@ -694,7 +700,7 @@ extension CLIProvidersSettingsView {
                 }
 
                 if !viewModel.isAntigravityCLIInstalled, installed {
-                    Text("Install and sign in with agy to also use Antigravity in Oracle and Built-in Chat.")
+                    Text(Self.antigravityCLISetupNotice(for: MCPFilesystemIdentity.current.product))
                 }
             }
         }
