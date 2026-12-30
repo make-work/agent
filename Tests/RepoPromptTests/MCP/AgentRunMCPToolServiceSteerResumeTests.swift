@@ -4283,6 +4283,29 @@ final class AgentsMapDirectSendTests: XCTestCase {
         XCTAssertEqual(state, .notConnected)
     }
 
+    func testPairingRefusesComputerUseChangesWhileConfirmationIsOpen() async throws {
+        for restore in [false, true] {
+            let connection = makeTestConnection()
+            let service = AgentsMapDirectSendService(connection: connection)
+            let gate = Gate()
+            let id = UUID()
+            let pending = Task {
+                await service.handle(.connect(id: id)) { _ in
+                    await gate.hold()
+                    return .approved
+                }
+            }
+            await gate.waitForAdmission()
+            let allowed = try await connection.setComputerUseAllowed(true, ifUnchanged: connection.computerUseChoice)
+            if restore { try await connection.setComputerUseAllowed(nil, ifUnchanged: allowed) }
+            await gate.release()
+            let reply = await pending.value
+            XCTAssertEqual(reply, .connect(id: id, connection: nil, reason: .init(.connectionDenied)))
+            let state = await connection.state()
+            XCTAssertEqual(state, .notConnected)
+        }
+    }
+
     func testAgentsMapUnreadableRecordBlocksConsentAndIssuance() async throws {
         let connection = makeTestConnection()
         let service = AgentsMapDirectSendService(connection: connection)

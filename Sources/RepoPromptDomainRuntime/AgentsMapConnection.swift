@@ -22,6 +22,8 @@ package actor AgentsMapConnection {
         fileprivate let connectionID: UUID
         fileprivate let mapGeneration: UInt64
         package let mapEnabled: Bool
+        /// Pairing must still match the permission disclosed before confirmation, even after an off/on cycle.
+        package fileprivate(set) var computerUse: ComputerUseChoice
         fileprivate var generation = UUID()
         package fileprivate(set) var routineAllowed = false
 
@@ -178,6 +180,8 @@ package actor AgentsMapConnection {
         }
         let updated = ComputerUseChoice(stored: value)
         choice.withLock { $0 = updated }
+        // Invalidate outstanding pairing reviews without rotating the model grant.
+        latest.withLock { $0?.computerUse = updated }
         NotificationCenter.default.post(name: Self.didChange, object: self)
         return updated
     }
@@ -204,7 +208,7 @@ package actor AgentsMapConnection {
         }
         let next = Snapshot(
             record: record, connectionID: connectionID,
-            mapGeneration: flags.mapGeneration, mapEnabled: flags.isOn(.agentsMapLiveState)
+            mapGeneration: flags.mapGeneration, mapEnabled: flags.isOn(.agentsMapLiveState), computerUse: computerUseChoice
         )
         publish(next)
         return next
@@ -231,7 +235,7 @@ package actor AgentsMapConnection {
         guard current.accepts(token) else { return nil }
         return ControlAuthorization(
             connectionID: current.connectionID, generation: current.generation,
-            routineAllowed: current.routineAllowed, connection: self, computerUse: computerUseChoice
+            routineAllowed: current.routineAllowed, connection: self, computerUse: current.computerUse
         )
     }
 

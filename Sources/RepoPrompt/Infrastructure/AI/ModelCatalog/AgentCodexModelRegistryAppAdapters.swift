@@ -148,10 +148,21 @@ private enum AgentCodexModelPolicy {
     ) -> [AgentModelOption] {
         var merged = primary
         var seen = Set(primary.flatMap { codexEquivalenceKeys(for: $0.rawValue, records: records) })
-        for option in fallback {
+        // Static efforts and tiers still execute the discovered base model. Use the same
+        // record snapshot as the mapper so an exact advertised ID wins over suffix parsing.
+        var inputsByID: [String: [String]] = [:]
+        for record in records {
+            if let inputs = record.inputModalities { inputsByID[CodexModelIdentity.key(record.id)] = inputs }
+        }
+        for var option in fallback {
             let keys = codexEquivalenceKeys(for: option.rawValue, records: records)
             guard !keys.isEmpty, keys.allSatisfy({ !seen.contains($0) }) else { continue }
             seen.formUnion(keys)
+            if !inputsByID.isEmpty, let base = CodexModelSpecifier(raw: option.rawValue, discoveredRecords: records).baseModel,
+               let inputs = inputsByID[CodexModelIdentity.key(base)]
+            {
+                option.inputModalities = inputs
+            }
             merged.append(option)
         }
         return merged

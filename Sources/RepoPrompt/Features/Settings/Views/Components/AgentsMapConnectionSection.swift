@@ -40,7 +40,6 @@ struct AgentsMapConnectionSection: View {
         fontScale.preset
     }
 
-    @State private var computerUse: AgentsMapConnection.ComputerUseChoice
     @State private var snapshot: AgentsMapConnection.Snapshot?
     @State private var pendingReplacement: AgentsMapConnection.Snapshot?
     @State private var justCopied = false
@@ -61,7 +60,6 @@ struct AgentsMapConnectionSection: View {
         copyToPasteboard: @escaping @MainActor @Sendable (Data) -> Bool = { AgentsMapConnectionClipboard.copyConnectJSON($0) }
     ) {
         _snapshot = State(initialValue: initialSnapshot)
-        _computerUse = State(initialValue: connection.computerUseChoice)
         self.connection = connection
         featureChanges = connection === AppDomainRuntimeComposition.agentsMapConnection
             ? GlobalSettingsStore.shared.optionalFeatureChanges
@@ -100,12 +98,14 @@ struct AgentsMapConnectionSection: View {
                 )
                 .fixedSize(horizontal: false, vertical: true)
             }
-            SettingToggle(
-                title: "Allow Computer Use without asking",
-                description: AgentsMapConfirmation.computerUseWarning,
-                isOn: Binding(get: { computerUse.allowed }, set: { setComputerUseAllowed($0, for: computerUse) })
-            )
-            .fixedSize(horizontal: false, vertical: true)
+            if let computerUse = snapshot?.computerUse {
+                SettingToggle(
+                    title: "Allow Computer Use without asking",
+                    description: AgentsMapConfirmation.computerUseWarning,
+                    isOn: Binding(get: { computerUse.allowed }, set: { setComputerUseAllowed($0, for: computerUse) })
+                )
+                .fixedSize(horizontal: false, vertical: true)
+            }
             if snapshot?.state == .notConnected {
                 if pairing == .unavailable {
                     Text("Map didn’t respond. Open it and retry, or use the setup prompt below.")
@@ -199,13 +199,12 @@ struct AgentsMapConnectionSection: View {
             } catch {
                 errorMessage = "Couldn’t save the Computer Use permission. Check the current setting."
             }
-            computerUse = connection.computerUseChoice
+            snapshot = await connection.snapshot()
             isWorking = false
         }
     }
 
     private func refreshState() {
-        computerUse = connection.computerUseChoice
         Task {
             let next = await connection.snapshot()
             if snapshot != next {

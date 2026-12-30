@@ -801,12 +801,21 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             let preflight: @AgentSessionActor () async -> String?
             let companionReady: Bool
             let reservedEntryExists: Bool
+            var features: OptionalFeatureSnapshot?
         }
 
         var test_computerUseProbes: TestComputerUseProbes?
     #endif
 
+    private var computerUseConnectorRefusal: String? {
+        #if DEBUG
+            if let features = test_computerUseProbes?.features { return features.refusal(for: .codex) }
+        #endif
+        return GlobalSettingsStore.sharedOptionalFeatures().refusal(for: .codex)
+    }
+
     func computerUseRuntimeRequirementMessage() async -> String? {
+        if let refusal = computerUseConnectorRefusal { return refusal }
         #if DEBUG
             if let test_computerUseProbes { return await test_computerUseProbes.preflight() }
         #endif
@@ -818,6 +827,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     }
 
     func computerUseAdmissionMessage(session: AgentTabSession, checkRuntime: Bool = true) -> String? {
+        if let refusal = computerUseConnectorRefusal { return refusal }
         guard featurePreferences().computerUseEnabled else { return CodexComputerUseWorkflow.disabledMessage }
         guard session.pendingCodexComputerUseActivation?.stayedOn != false else { return CodexComputerUseWorkflow.ineligibleMessage }
         guard session.selectedAgent == .codexExec, session.parentSessionID == nil,
@@ -846,8 +856,9 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         let generation = session.bindingTransitionGeneration
         let activation = CodexComputerUseActivation(id: UUID(), createdAt: Date())
         let runtimeMessage = await computerUseRuntimeRequirementMessage()
-        let admissionMessage = runtimeMessage ?? computerUseAdmissionMessage(session: session)
         let stillCurrent = await requestIsCurrent()
+        // The connector can be disabled while authorization is suspended.
+        let admissionMessage = runtimeMessage ?? computerUseAdmissionMessage(session: session)
         guard admissionMessage == nil, activation.stayedOn,
               stillCurrent, !Task.isCancelled,
               session.codexComputerUseArmingRequestID == requestID,

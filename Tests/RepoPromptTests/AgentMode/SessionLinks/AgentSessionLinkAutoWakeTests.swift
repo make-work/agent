@@ -1813,6 +1813,28 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertFalse(Routing.nextModelReady(session))
     }
 
+    func testArmedMapRejectsStaticEffortsForDiscoveredTextOnlyBase() async {
+        let base = "gpt-6.1-sol"
+        let available = AgentModelCatalog.AvailabilityContext()
+        let options = AgentModelCatalog.options(for: .codexExec, availability: available, codexDynamicModels: [
+            .init(
+                id: base, model: base, displayName: base, description: "", isDefault: true,
+                supportedReasoningEfforts: [.init(reasoningEffort: "medium", description: "")],
+                defaultReasoningEffort: "medium", inputModalities: ["text"]
+            )
+        ])
+        let catalog = AgentModelCatalogRuntime(registerBackendChanges: { _ in })
+        catalog.record(options, for: .codexExec, generation: catalog.productionGeneration(for: .codexExec))
+        let choices = catalog.advertisedSelections(for: .codexExec, availability: available)
+        let expected = Set(["low", "medium", "high"].map { "codexExec:\(base)-\($0)" })
+        let unarmed = AgentsMapDirectSendRouting.modelIDs(choices, policy: .unrestricted, v2: true)
+        XCTAssertTrue(expected.isSubset(of: unarmed))
+        for current in [nil, "codexExec:\(base)-medium"] {
+            let armed = AgentsMapDirectSendRouting.modelIDs(choices, policy: .armedCodex, v2: true, after: current)
+            XCTAssertTrue(expected.isDisjoint(with: armed))
+        }
+    }
+
     func testArmedMapProjectsOnlyV2CodexChoicesAndPinsTheRunningTier() async {
         let catalog = AgentModelCatalogRuntime(dependencies: .init(
             makeACPRegistry: { _ in preconditionFailure() }, makeCodexRegistry: { _ in preconditionFailure() },
