@@ -63,6 +63,8 @@ IDENTITY_MIGRATION_TARGET_REQUIREMENT="$EXPECTED_MIGRATION_ANCHOR_REQUIREMENT"
 APP_BUNDLE="$ROOT_DIR/.build/release/$APP_NAME.app"
 APP_EXECUTABLE="$APP_NAME"
 (( ! makework )) || APP_EXECUTABLE=MinibrainAgent
+IDENTITY_HELPER=repoprompt-mcp
+(( ! makework )) || IDENTITY_HELPER=minibrain-agent-mcp
 STAGED_SPARKLE_FRAMEWORK="$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"
 CODEX_BUNDLE="$APP_BUNDLE/Contents/Resources/BundledRuntimes/Codex"
 ARTIFACT_MANIFEST="$ROOT_DIR/.build/release/$APP_NAME-artifact-manifest.json"
@@ -107,7 +109,7 @@ REPOPROMPT_RELEASE_SOURCE_ROOT="$TRUSTED_ROOT" \
 "$SCRIPT_DIR/validate_app_architectures.sh" \
     "$APP_BUNDLE" \
     "$RELEASE_ARCHS" \
-    "Trusted Sparkle replacement pre-sign app"
+    "Trusted Sparkle replacement pre-sign app" "$IDENTITY_HELPER"
 python3 "$SCRIPT_DIR/validate_macos_runtime_symbols.py" "$APP_BUNDLE"
 
 profile_plist="$(mktemp)"
@@ -227,7 +229,7 @@ while IFS=$'\t' read -r relative_path entitlement_profile; do
     esac
 done <<< "$codex_signing_plan"
 if (( makework )); then
-    sign_path "$APP_BUNDLE/Contents/MacOS/repoprompt-mcp" --identifier repoprompt-mcp
+    sign_path "$APP_BUNDLE/Contents/MacOS/$IDENTITY_HELPER" --identifier repoprompt-mcp
 else
     sign_path "$APP_BUNDLE/Contents/MacOS/repoprompt-mcp"
 fi
@@ -245,7 +247,7 @@ python3 "$SCRIPT_DIR/codex_runtime_artifact.py" \
 "$SCRIPT_DIR/validate_app_architectures.sh" \
     "$APP_BUNDLE" \
     "$RELEASE_ARCHS" \
-    "Developer ID staged app post-sign"
+    "Developer ID staged app post-sign" "$IDENTITY_HELPER"
 "$SCRIPT_DIR/write_app_artifact_manifest.py" write \
     --app "$APP_BUNDLE" \
     --output "$ARTIFACT_MANIFEST" \
@@ -255,7 +257,7 @@ plutil -convert xml1 -o "$canonical_app_entitlements" "$app_entitlements"
 plutil -convert xml1 -o "$canonical_signed_entitlements" "$signed_entitlements"
 cmp "$canonical_app_entitlements" "$canonical_signed_entitlements" ||
     fail "Signed app entitlements do not match trusted release policy"
-"$SCRIPT_DIR/validate_embedded_mcp_helper_layout.sh" "$APP_BUNDLE" "Developer ID staged app MCP helper layout"
+"$SCRIPT_DIR/validate_embedded_mcp_helper_layout.sh" "$APP_BUNDLE" "Developer ID staged app MCP helper layout" "$IDENTITY_HELPER"
 
 signature_details="$(codesign -dv --verbose=4 "$APP_BUNDLE" 2>&1)"
 identifier="$(printf '%s\n' "$signature_details" | awk -F= '/^Identifier=/{print $2; exit}')"

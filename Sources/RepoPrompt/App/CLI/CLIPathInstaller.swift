@@ -45,7 +45,7 @@ enum CLIPathInstaller {
     /// Returns the path to the bundled CLI executable
     @MainActor
     static var bundledCLIPath: String? {
-        Bundle.main.url(forAuxiliaryExecutable: "repoprompt-mcp")?.path
+        CLISymlinkManagerUserSpace.bundledLinkTarget?.path
     }
 
     /// Built-in Claude Code tools to disable in the claude-rp wrapper.

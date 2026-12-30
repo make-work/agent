@@ -118,19 +118,23 @@ package enum ManagedCLIPathPolicy {
     }
 
     static func bundledHelper(for identity: MCPFilesystemIdentity) -> String {
-        "\(identity.appBundleFileName)/Contents/MacOS/repoprompt-mcp"
+        "\(identity.appBundleFileName)/Contents/MacOS/\(identity.bundledHelperExecutableName)"
+    }
+
+    private static func helperSuffixes(for identity: MCPFilesystemIdentity) -> Set<String> {
+        [bundledHelper(for: identity), "\(identity.appBundleFileName)/Contents/MacOS/\(identity.helperLinkName)"]
     }
 
     /// Where this flavor's own app can be installed. The opposite flavor and other products
     /// are never repairable destinations.
     private static func installedAppHelpers(for identity: MCPFilesystemIdentity, home: URL) -> Set<String> {
-        let helper = bundledHelper(for: identity)
+        let helpers = helperSuffixes(for: identity)
         let directories = [
             "/Applications",
             home.appendingPathComponent("Applications").path,
             home.appendingPathComponent("Library/Application Support/\(identity.applicationSupportDirectoryName) Apps").path
         ]
-        return Set(directories.map { "\($0)/\(helper)" })
+        return Set(directories.flatMap { directory in helpers.map { "\(directory)/\($0)" } })
     }
 
     /// Whether a link names this product's own helper in a copy of the app that is gone, for example one
@@ -147,7 +151,7 @@ package enum ManagedCLIPathPolicy {
         }
         guard fileType(atPath: path) == mode_t(S_IFLNK),
               let destination = try? fileManager.destinationOfSymbolicLink(atPath: path),
-              appBundleRelativeSuffix(destination) == bundledHelper(for: identity)
+              let suffix = appBundleRelativeSuffix(destination), helperSuffixes(for: identity).contains(suffix)
         else { return false }
         var target = stat()
         return stat(path, &target) != 0 && (errno == ENOENT || errno == ENOTDIR)

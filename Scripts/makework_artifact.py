@@ -39,7 +39,8 @@ REQUIREMENT = requirement(BUNDLE)
 AGENT = product_identity.IDENTITIES[product_identity.MINIBRAIN_AGENT, 'release']
 STAGE = 'RepoPrompt'
 EXECUTABLE = AGENT.executable
-HELPER = 'repoprompt-mcp'
+HELPER = AGENT.helper
+HELPER_IDENTIFIER = 'repoprompt-mcp'
 BUILD = Path('.build/release')
 DEBUG_SYMBOLS = Path('.build/debug-symbols/release')
 APP = BUILD / f'{STAGE}.app'
@@ -194,7 +195,15 @@ def check_architectures(app):
 
 def product_metadata(app, info, bundle):
     """The package is this product throughout, and nothing else registers or runs from it."""
-    require({path.name for path in (app / 'Contents/MacOS').iterdir()} == {EXECUTABLE, HELPER}, 'executable inventory')
+    binaries = app / 'Contents/MacOS'
+    links = product_identity.helper_links(app / 'Contents', HELPER)
+    expected_names = {EXECUTABLE, HELPER} | {path.name for path in links if path.parent == binaries}
+    require({path.name for path in binaries.iterdir()} == expected_names, 'executable inventory')
+    for name in (EXECUTABLE, HELPER):
+        path = binaries / name
+        require(path.is_file() and not path.is_symlink() and os.access(path, os.X_OK), 'invalid executable')
+    for link, target in links.items():
+        require(link.is_symlink() and os.readlink(link) == target, 'invalid helper link')
     expected = dict(CFBundleIdentifier=bundle, CFBundleExecutable=EXECUTABLE, CFBundleName=PRODUCT, CFBundleDisplayName=PRODUCT)
     require(all(info.get(key) == value for key, value in expected.items()), 'product names')
     require([scheme for entry in info['CFBundleURLTypes'] for scheme in entry['CFBundleURLSchemes']] == [AGENT.url_scheme]
@@ -254,7 +263,7 @@ def signed(app, selected=None):
     helper = app / 'Contents/MacOS' / HELPER
     require(helper.is_file() and not helper.is_symlink(), 'invalid MCP helper')
     check_architectures(app)
-    run('codesign', '--verify', '--strict', '--all-architectures', '-R=' + requirement('repoprompt-mcp'), helper)
+    run('codesign', '--verify', '--strict', '--all-architectures', '-R=' + requirement(HELPER_IDENTIFIER), helper)
     info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
     policy(info)
     if os.environ.get('GITHUB_ACTIONS') == 'true':
@@ -302,9 +311,9 @@ def archive_dsyms(destination, commit):
     reviewed(commit)
     require(not destination.exists(), 'existing debug symbols archive')
     run('bash', '-ec',
-        'source "$1"; configure_release_dsym_mappings "$2"; '
+        'source "$1"; configure_release_dsym_mappings "$2" "$5"; '
         'verify_release_dsym_uuids_before_signing "$3" "$4" "${RELEASE_DSYM_MAPPINGS[@]}"',
-        'makework-dsyms', SCRIPTS / 'release_debug_symbols.sh', EXECUTABLE, ROOT / DEBUG_SYMBOLS, ROOT / APP)
+        'makework-dsyms', SCRIPTS / 'release_debug_symbols.sh', EXECUTABLE, ROOT / DEBUG_SYMBOLS, ROOT / APP, HELPER)
     run('ditto', '-c', '-k', '--norsrc', ROOT / DEBUG_SYMBOLS, destination)
     print(digest(destination))
 
@@ -321,7 +330,7 @@ def process(archive, commit, checksum, destination=None):
         require(digest(local) == checksum, 'stage digest')
         # Keep the outer temporary directory private. App directories inside it
         # must be traversable after installation even with a private caller umask.
-        run('python3', SCRIPTS / 'extract_staged_release.py', local, base, STAGE, umask=0o022)
+        run('python3', SCRIPTS / 'extract_staged_release.py', local, base, STAGE, '--makework', umask=0o022)
         env = dict(child_env(), REPOPROMPT_APPROVED_SOURCE_ROOT=str(ROOT), REPOPROMPT_RELEASE_SOURCE_ROOT=str(base),
                    RELEASE_COMMIT=commit)
         if destination is None:

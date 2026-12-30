@@ -109,8 +109,8 @@ trap 'exit 130' INT TERM
     fail "REPOPROMPT_PACKAGED_SMOKE_TIMEOUT must be a positive integer, got $ROUNDTRIP_TIMEOUT"
 [[ "$HELPER_REQUEST_TIMEOUT" =~ ^[0-9]+$ && "$HELPER_REQUEST_TIMEOUT" -gt 0 ]] ||
     fail "REPOPROMPT_PACKAGED_SMOKE_HELPER_TIMEOUT must be a positive integer, got $HELPER_REQUEST_TIMEOUT"
-"$SCRIPT_DIR/validate_embedded_mcp_helper_layout.sh" "$APP_BUNDLE" "$SMOKE_LABEL layout"
-"$SCRIPT_DIR/validate_app_architectures.sh" "$APP_BUNDLE" "$EXPECTED_ARCHITECTURES" "$SMOKE_LABEL architectures"
+"$SCRIPT_DIR/validate_embedded_mcp_helper_layout.sh" "$APP_BUNDLE" "$SMOKE_LABEL layout" "$IDENTITY_HELPER"
+"$SCRIPT_DIR/validate_app_architectures.sh" "$APP_BUNDLE" "$EXPECTED_ARCHITECTURES" "$SMOKE_LABEL architectures" "$IDENTITY_HELPER"
 if [[ -n "$ARTIFACT_MANIFEST" ]]; then
     "$SCRIPT_DIR/write_app_artifact_manifest.py" verify \
         --app "$APP_BUNDLE" \
@@ -118,7 +118,7 @@ if [[ -n "$ARTIFACT_MANIFEST" ]]; then
         --expected-architectures "$EXPECTED_ARCHITECTURES"
 fi
 
-CANONICAL_PATHS="$(python3 - "$APP_BUNDLE" <<'PYTHON'
+CANONICAL_PATHS="$(python3 - "$APP_BUNDLE" "$IDENTITY_HELPER" <<'PYTHON'
 import plistlib
 import stat
 import sys
@@ -130,7 +130,7 @@ with (app / "Contents" / "Info.plist").open("rb") as source:
 if not isinstance(executable_name, str) or not executable_name or Path(executable_name).name != executable_name:
     raise SystemExit(f"ERROR: invalid packaged CFBundleExecutable: {executable_name!r}")
 app_executable = (app / "Contents" / "MacOS" / executable_name).resolve(strict=True)
-helper = (app / "Contents" / "MacOS" / "repoprompt-mcp").resolve(strict=True)
+helper = (app / "Contents" / "MacOS" / sys.argv[2]).resolve(strict=True)
 for label, path in (("app executable", app_executable), ("MCP helper", helper)):
     if not path.is_relative_to(app):
         raise SystemExit(f"ERROR: canonical {label} escapes app bundle: {path}")
@@ -145,7 +145,7 @@ APP_EXECUTABLE="$(printf '%s\n' "$CANONICAL_PATHS" | sed -n '1p')"
 MCP_HELPER="$(printf '%s\n' "$CANONICAL_PATHS" | sed -n '2p')"
 [[ -n "$APP_EXECUTABLE" && -n "$MCP_HELPER" ]] || fail "could not resolve contained packaged executables"
 
-"$SCRIPT_DIR/smoke_embedded_mcp_helper.sh" "$APP_BUNDLE" "$SMOKE_LABEL early helper" "$IDENTITY_COMMAND"
+"$SCRIPT_DIR/smoke_embedded_mcp_helper.sh" "$APP_BUNDLE" "$SMOKE_LABEL early helper" "$IDENTITY_COMMAND" "$IDENTITY_HELPER"
 [[ "$(basename "$APP_EXECUTABLE")" == "$IDENTITY_EXECUTABLE" ]] || fail "$SMOKE_LABEL is not a packaged $IDENTITY_DISPLAY_NAME: $APP_EXECUTABLE"
 
 TEMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/repoprompt-packaged-smoke.XXXXXX")"
@@ -400,6 +400,10 @@ while (( $(date +%s) <= deadline )); do
     if (( last_status == 0 )); then
         cat "$attempt_stdout"
         cat "$attempt_stderr" >&2
+        if [[ "$PRODUCT" != repoprompt-ce ]]; then
+            MCP_HELPER="$APP_BUNDLE/Contents/MacOS/repoprompt-mcp" run_windows_request ||
+                fail "$SMOKE_LABEL legacy helper windows request failed"
+        fi
         log_phase "$SMOKE_LABEL validating object-valued external initialize capability"
         external_stdout="$TEMP_ROOT/external-initialize.out"
         external_stderr="$TEMP_ROOT/external-initialize.err"

@@ -446,6 +446,12 @@ final class MinibrainProfileTests: XCTestCase {
 
     // MARK: - Launching the app from the helper
 
+    func testMissingProcessPathRejectsLaunchInsteadOfUsingArgv() {
+        XCTAssertThrowsError(try runningExecutable(pid: -1)) { error in
+            XCTAssertEqual(error as? AppLaunchError, .executablePathUnavailable)
+        }
+    }
+
     func testHelperOpensOnlyTheIntactAppAroundIt() throws {
         let identity = MCPFilesystemIdentity.minibrainAgent(.release)
         func app(_ name: String, bundle: String = "dev.minibrain.agent", executable: String = "MinibrainAgent") throws -> URL {
@@ -458,7 +464,7 @@ final class MinibrainProfileTests: XCTestCase {
             let main = binaries.appendingPathComponent(executable)
             try Data("#!/bin/sh\n".utf8).write(to: main)
             chmod(main.path, 0o755)
-            return binaries.appendingPathComponent("repoprompt-mcp")
+            return binaries.appendingPathComponent("minibrain-agent-mcp")
         }
         XCTAssertEqual(identity.productDisplayName, "minibrain Agent")
         XCTAssertEqual(identity.applicationStateDirectoryName, "Minibrain Agent")
@@ -468,6 +474,7 @@ final class MinibrainProfileTests: XCTestCase {
         XCTAssertEqual(opened.lastPathComponent, "Minibrain Agent.app")
         // Build 67 has the same bundle identifier, so asking Launch Services could open it instead.
         for wrong in try [
+            helper.deletingLastPathComponent().appendingPathComponent("repoprompt-mcp"),
             app("minibrain Agent.app"),
             app("RepoPrompt CE.app", executable: "RepoPrompt"),
             app("Minibrain Agent.app", executable: "RepoPrompt"),

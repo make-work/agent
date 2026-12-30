@@ -44,7 +44,7 @@ MAIN_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_BUNDLE
     fail "could not read CFBundleExecutable from $APP_BUNDLE"
 [[ -n "$MAIN_NAME" && "$MAIN_NAME" != */* ]] || fail "invalid CFBundleExecutable: $MAIN_NAME"
 MAIN="$APP_BUNDLE/Contents/MacOS/$MAIN_NAME"
-HELPER="$APP_BUNDLE/Contents/MacOS/repoprompt-mcp"
+HELPER="$APP_BUNDLE/Contents/MacOS/${4:-repoprompt-mcp}"
 require_regular_executable "$MAIN"
 require_regular_executable "$HELPER"
 MAIN_ARCHES="$(architectures "$MAIN")" || fail "could not read main executable architectures"

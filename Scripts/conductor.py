@@ -8221,7 +8221,7 @@ def resolve_debug_cli() -> Optional[str]:
     fallback = Path.home() / "Library" / "Application Support" / "RepoPrompt CE" / "repoprompt_ce_cli_debug"
     if product_identity.selected() == product_identity.REPOPROMPT_CE and fallback.is_file() and os.access(fallback, os.X_OK):
         return str(fallback)
-    bundled = debug_app_bundle_path() / "Contents" / "MacOS" / "repoprompt-mcp"
+    bundled = debug_app_bundle_path() / "Contents" / "MacOS" / debug_identity().helper
     if bundled.is_file() and os.access(bundled, os.X_OK):
         return str(bundled)
     return None
@@ -8229,7 +8229,7 @@ def resolve_debug_cli() -> Optional[str]:
 
 def resolve_embedded_helper(app_bundle: Path) -> str:
     app = app_bundle.expanduser().resolve(strict=True)
-    candidate = app / "Contents" / "MacOS" / "repoprompt-mcp"
+    candidate = app / "Contents" / "MacOS" / debug_identity().helper
     if candidate.is_symlink():
         raise ConductorError(f"embedded MCP helper must not be a symlink: {candidate}")
     helper = candidate.resolve(strict=True)

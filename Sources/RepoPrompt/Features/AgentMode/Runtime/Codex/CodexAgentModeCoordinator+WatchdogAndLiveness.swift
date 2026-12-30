@@ -584,7 +584,7 @@ extension CodexAgentModeCoordinator {
     func hardLocalToolLivenessReasons(for session: AgentTabSession) -> [String] {
         var reasons: [String] = []
         if hasActiveRepoPromptTools(for: session) {
-            reasons.append("repoprompt-mcp")
+            reasons.append(MCPFilesystemIdentity.current.bundledHelperExecutableName)
         }
         if hasActiveAgentRunWaits(for: session) {
             reasons.append("agent-run-wait")
