@@ -10,7 +10,7 @@ usage() {
         'Preview by default. Omit the path to use .rollback-<previous build>.noindex/Minibrain Agent.app beside this script.' \
         'Quit the app and helpers first. Run without sudo. Nothing will be launched.' \
         'Requires completed setup and compatible settings. Build 86 cannot use fresh 87 profiles or schema 16.' \
-        '--apply asks before replacing /Applications/Minibrain Agent.app (88 to 87 or 87 to 86).' \
+        '--apply asks before replacing /Applications/Minibrain Agent.app (release 89 to build 88, 88 to 87 or 87 to 86).' \
         'Both originals are kept. Existing grants and changes persist.'
 }
 die() { printf 'Rollback stopped: %s\n' "$1" >&2; exit 1; }
@@ -55,7 +55,9 @@ resolve() {
             absent "$dir/$name" && continue
             case ${dir##*/} in
                 ".rollback-$to.noindex") candidate=$dir/$name ;;
-                ".rollback-$other.noindex") verify "$dir/$name" "$other" >/dev/null || return 1 ;;
+                .rollback-8[678].noindex)
+                    local sibling=${dir##*/.rollback-}
+                    verify "$dir/$name" "${sibling%.noindex}" >/dev/null || return 1 ;;
                 *) return 1 ;;
             esac
         done
@@ -96,7 +98,7 @@ settled_keys() {
         /usr/bin/plutil -extract receipt raw -expect dictionary -o - - | /usr/bin/sort) || return 1
     [[ $keys == "$expected" ]] ||
         [[ $1 == imported && $keys == $'chooserPending\n'"$expected" && $(field "$receipt" chooserPending bool) == false ]] ||
-        [[ $to == 87 && $1 == fresh && $keys == $'createdAt\ndomain\nkind\nphase\nrequiresOverseerOptIn\ntransactionID\nversion' &&
+        [[ ( $to == 87 || $to == 88 ) && $1 == fresh && $keys == $'createdAt\ndomain\nkind\nphase\nrequiresOverseerOptIn\ntransactionID\nversion' &&
            $(field "$receipt" requiresOverseerOptIn bool) == true ]]
 }
 
@@ -122,7 +124,7 @@ compatible() {
     uuid=$(field "$receipt" transactionID) && [[ $uuid =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]] || return 1
     stamp=$(field "$receipt" createdAt) && [[ $stamp =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] &&
         [[ $(/bin/date -ju -f '%Y-%m-%dT%H:%M:%SZ' "$stamp" '+%Y-%m-%dT%H:%M:%SZ') == "$stamp" ]] || return 1
-    v=$(field "$settings" schemaVersion integer) && [[ $v =~ ^([1-5]|[7-9]|1[0-5])$ || ( $to == 87 && $v == 16 ) ]] &&
+    v=$(field "$settings" schemaVersion integer) && [[ $v =~ ^([1-5]|[7-9]|1[0-5])$ || ( ( $to == 87 || $to == 88 ) && $v == 16 ) ]] &&
         [[ $(field "$settings" schemaLineage) == repoprompt-ce.global-settings ]] || return 1
     [[ $(header_ids) == "$before" ]] && printf '%s' "$before"
 }
@@ -149,6 +151,9 @@ verify() {
     for p in "$bin/MinibrainAgent" "$helper"; do
         [[ -f $p && -x $p && ! -L $p ]] || return 1
     done
+    if [[ $2 != 8[678] ]]; then
+        [[ $(field "$info" MakeWorkRelease) == 89 ]] || return 1
+    fi
     [[ $(field "$info" CFBundleIdentifier) == "$bundle" && $(field "$info" CFBundleVersion) == "$2" &&
        $(field "$info" CFBundleExecutable) == MinibrainAgent && $(field "$info" CFBundleName) == 'minibrain Agent' &&
        $(field "$info" CFBundleDisplayName) == 'minibrain Agent' && $(field "$info" RepoPromptSigningMode) == makework-developer-id &&
@@ -164,9 +169,10 @@ apps_id=$(identity "$apps") && old_id=$(identity "$target") || die 'Missing app.
 info=$target/Contents/Info.plist
 plain "$info" && [[ -f $info ]] && from=$(field "$info" CFBundleVersion) || die 'Cannot read installed build.'
 case $from in
-    88) to=87; other=86 ;;
-    87) to=86; other=87 ;;
-    *) die 'Expected signed Make Work build 88 or 87 installed.' ;;
+    88) to=87 ;;
+    87) to=86 ;;
+    *) [[ $from =~ ^[1-9][0-9]{1,3}$ ]] && (( from >= 89 )) || die 'Expected signed Make Work release 89 or build 88 or 87 installed.'
+       to=88 ;;
 esac
 old_sig=$(verify "$target" "$from") || die "Expected signed Make Work build $from installed."
 source_app=$(resolve) || die "Supply exactly one distinct, non-symlinked staged app for build $to."

@@ -99,9 +99,24 @@ def render_info_plist(template, fields, product=product_identity.REPOPROMPT_CE, 
 
 
 def build_number():
-    number = os.environ.get('GITHUB_RUN_NUMBER', '')
-    require(re.fullmatch('[1-9][0-9]{0,3}', number) and int(number) <= 9999 - FLOOR, 'workflow build number')
-    return str(FLOOR + int(number))
+    number = os.environ.get('MAKEWORK_BUILD', '')
+    require(re.fullmatch('[1-9][0-9]{0,3}', number) and int(number) > 88, 'workflow build number')
+    return number
+
+
+def release_numbers():
+    build = int(build_number())
+    release, attempt = (os.environ.get(key, '') for key in ('MAKEWORK_RELEASE', 'MAKEWORK_ATTEMPT'))
+    require(all(re.fullmatch('[1-9][0-9]{0,3}', s) for s in (release, attempt))
+            and 89 <= int(release) <= build - int(attempt) + 1, 'workflow release numbers')
+    return dict(build=build, release=int(release), attempt=int(attempt))
+
+
+def signed_numbers():
+    fields = dict(CFBundleVersion=build_number())
+    if os.environ.get('MAKEWORK_RELEASE') or os.environ.get('MAKEWORK_ATTEMPT'):
+        fields['MakeWorkRelease'] = str(release_numbers()['release'])
+    return fields
 
 
 def canonical(value, size):
@@ -267,7 +282,8 @@ def signed(app, selected=None):
     info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
     policy(info)
     if os.environ.get('GITHUB_ACTIONS') == 'true':
-        require(info['CFBundleVersion'] == build_number(), 'signed build number')
+        require({k: info[k] for k in ('CFBundleVersion', 'MakeWorkRelease') if k in info} == signed_numbers(),
+                'signed build or release number')
     product_metadata(app, info, BUNDLE)
     require(info['RepoPromptSigningMode'] == 'makework-developer-id'
             and info['RepoPromptIdentityMigrationPhase'] == 'disabled'
@@ -338,9 +354,10 @@ def process(archive, commit, checksum, destination=None):
             candidate(base / APP)
             return
         before = plistlib.loads((base / APP / 'Contents/Info.plist').read_bytes())
-        run(SCRIPTS / 'sign_staged_release.sh', '--makework', env=env, umask=0o022)
         if os.environ.get('GITHUB_ACTIONS') == 'true':
-            before['CFBundleVersion'] = build_number()
+            require('MakeWorkRelease' not in before, 'unexpected candidate release number')
+            before.update(signed_numbers())
+        run(SCRIPTS / 'sign_staged_release.sh', '--makework', env=env, umask=0o022)
         before.update(CFBundleIdentifier=BUNDLE, RepoPromptSigningMode='makework-developer-id',
                       RepoPromptDebugSecureStorageBackend='keychain')
         require(before == plistlib.loads((base / APP / 'Contents/Info.plist').read_bytes()), 'unexpected plist changes')
@@ -467,10 +484,17 @@ def marketing():
     return output('bash', '-ec', 'source Scripts/load_release_metadata.sh; load_release_metadata .; echo "$MARKETING_VERSION"').decode().strip()
 
 
-def release_tag(directory, requested):
+def alpha_tag(version, commit, numbers, requested):
+    return validate_tag(requested or f"v{version}-b{numbers['release']}.{numbers['attempt']}-{commit[:8]}")
+
+
+def release_tag(directory, requested, numbers=None):
     if not requested:
         bundle = json.loads((directory / MANIFEST).read_bytes())['bundle']
         commit = json.loads((directory / 'receipt.json').read_bytes())['commit']
+        if numbers is not None:
+            require(bundle['build_number'] == str(numbers['build']), 'release tag build')
+            return alpha_tag(bundle['marketing_version'], commit, numbers, requested)
         requested = f"v{bundle['marketing_version']}-b{bundle['build_number']}-{commit[:8]}"
     return validate_tag(requested)
 

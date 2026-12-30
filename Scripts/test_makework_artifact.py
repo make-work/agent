@@ -244,15 +244,15 @@ class SigningTests(unittest.TestCase):
             mw.policy({key: value for key, value in TEMPLATE.items() if key != 'SUBundleName'})
 
     def test_build_and_plist_delta(self):
-        for number, expected in [('1','45'), ('9955','9999')]:
-            with patch.dict(os.environ, GITHUB_RUN_NUMBER=number): self.assertEqual(mw.build_number(), expected)
-        for bad in ('', '0', '01', '1\n', '１', '9956', '-1', '+1'):
-            with patch.dict(os.environ, GITHUB_RUN_NUMBER=bad), self.assertRaises(SystemExit): mw.build_number()
+        for number in ('89', '9999'):
+            with patch.dict(os.environ, MAKEWORK_BUILD=number): self.assertEqual(mw.build_number(), number)
+        for bad in ('', '0', '088', '88', '89\n', '９０', '10000', '-89', '+89', '89.1'):
+            with patch.dict(os.environ, MAKEWORK_BUILD=bad), self.assertRaises(SystemExit): mw.build_number()
         rp = json.loads((mw.SCRIPTS/'apple_identity_policy.json').read_bytes())['sparkle']
         for key, val in [('SUPublicEDKey','REPLACE_ME'), ('SUPublicEDKey',rp['sparklePublicEdDSAValue']), ('SUFeedURL',rp['stableFeedURL']),
                          ('LSMinimumSystemVersion',14), ('SUSignedFeedFailureExpirationInterval',False), ('SURequireSignedFeed',1)]:
             with self.assertRaises(SystemExit): mw.policy({**TEMPLATE,key:val})
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, GITHUB_ACTIONS='true', GITHUB_RUN_NUMBER='7'):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, GITHUB_ACTIONS='true', MAKEWORK_BUILD='90'):
             stage = Path(tmp)/'input'
             stage.write_bytes(b'stage')
             def fake(tool, *args, **kwargs):
@@ -262,7 +262,7 @@ class SigningTests(unittest.TestCase):
                     info.write_bytes(plistlib.dumps(dict(TEMPLATE, CFBundleVersion='44')))
                 elif str(tool).endswith('sign_staged_release.sh'):
                     env = kwargs['env']
-                    self.assertEqual((env['GITHUB_ACTIONS'], env['GITHUB_RUN_NUMBER']), ('true', '7'))
+                    self.assertEqual((env['GITHUB_ACTIONS'], env['MAKEWORK_BUILD']), ('true', '90'))
                     info = Path(env['REPOPROMPT_RELEASE_SOURCE_ROOT'])/mw.APP/'Contents/Info.plist'
                     self.assertEqual(plistlib.loads(info.read_bytes())['CFBundleVersion'], '44')
                     info.write_bytes(plistlib.dumps(dict(TEMPLATE, CFBundleIdentifier=mw.BUNDLE, CFBundleVersion=mw.build_number(),
@@ -270,6 +270,12 @@ class SigningTests(unittest.TestCase):
             with patch.object(mw,'reviewed'), patch.object(mw,'context'), patch.object(mw,'run',fake):
                 extra = {}
                 mw.process(stage,'sha',mw.digest(stage),Path(tmp)/'out')
+                with patch.dict(os.environ, MAKEWORK_RELEASE='89', MAKEWORK_ATTEMPT='2'):
+                    for extra in ({}, {'MakeWorkRelease': 89}, {'MakeWorkRelease': '90'}):
+                        with self.assertRaisesRegex(SystemExit, 'unexpected plist'):
+                            mw.process(stage,'sha',mw.digest(stage),Path(tmp)/'out')
+                    extra = {'MakeWorkRelease': '89'}
+                    mw.process(stage,'sha',mw.digest(stage),Path(tmp)/'out')
                 extra['Unexpected'] = True
                 with self.assertRaisesRegex(SystemExit,'unexpected plist'): mw.process(stage,'sha',mw.digest(stage),Path(tmp)/'out')
 
@@ -470,16 +476,16 @@ class SigningTests(unittest.TestCase):
                 elif tool == mw.SCRIPTS / 'write_app_artifact_manifest.py' and args[0] == 'write':
                     self.assertEqual(umask, 0o022)
                     output = args[args.index('--output') + 1]
-                    bundle = dict(identifier=mw.BUNDLE, build_number='51', marketing_version=mw.marketing(), signing_mode='makework-developer-id',
+                    bundle = dict(identifier=mw.BUNDLE, build_number='90', marketing_version=mw.marketing(), signing_mode='makework-developer-id',
                                   architecture_policy='host-native', architectures=['arm64'])
                     output.write_text(json.dumps(dict(bundle=bundle)))
                     output.chmod(0o666 & ~umask)
                 elif tool == mw.SCRIPTS / 'smoke_packaged_mcp_roundtrip.sh':
                     self.assertEqual(env['REPOPROMPT_EXPECTED_ARCHITECTURES'], 'arm64')
                     self.assertEqual(args[-1], 'minibrain-agent')
-                    self.assertEqual(json.loads(args[-2].read_bytes())['bundle']['build_number'], '51')
+                    self.assertEqual(json.loads(args[-2].read_bytes())['bundle']['build_number'], '90')
                     smoke.append(args[-2])
-            with patch.object(mw, 'run', run), patch.dict(os.environ, GITHUB_ACTIONS='true', GITHUB_RUN_NUMBER='7'):
+            with patch.object(mw, 'run', run), patch.dict(os.environ, GITHUB_ACTIONS='true', MAKEWORK_BUILD='90'):
                 previous = os.umask(0o077)
                 try:
                     mw.finish(app, root, dict(status='Accepted', id=str(uuid.uuid4())))
@@ -495,7 +501,7 @@ class SigningTests(unittest.TestCase):
                 mw.distribution_modes(app)
                 receipt = mw.digest(root / 'receipt.json')
                 mw.verify_return(root, 'approved', 'stage', receipt)
-                with patch.dict(os.environ, GITHUB_RUN_NUMBER='8'), self.assertRaisesRegex(SystemExit, 'signed manifest'):
+                with patch.dict(os.environ, MAKEWORK_BUILD='91'), self.assertRaisesRegex(SystemExit, 'signed manifest'):
                     mw.verify_return(root, 'approved', 'stage', receipt)
                 manifest_path = root / mw.MANIFEST
                 original = manifest_path.read_bytes()
@@ -805,6 +811,19 @@ esac''',
         self.assertEqual(workflow['permissions'], {'contents': 'read'})
         self.assertEqual({k: v['permissions'] for k, v in jobs.items() if 'permissions' in v}, {'publish': {'contents': 'write'}})
         self.assertEqual(jobs['publish']['concurrency'], {'group': 'makework-updates-publish', 'cancel-in-progress': False})
+        for field in ('build', 'release', 'attempt'):
+            self.assertEqual(jobs['build']['outputs'][field], '${{ steps.preflight.outputs.' + field + ' }}')
+            for job in ('sign', 'sign_updates', 'qualify', 'publish'):
+                self.assertEqual(jobs[job]['env']['MAKEWORK_' + field.upper()], '${{ needs.build.outputs.' + field + ' }}')
+        signing = jobs['sign']['steps']
+        first_secret = next(i for i, step in enumerate(signing) if 'secrets.' in str(step))
+        precheck = signing[first_secret - 1]
+        self.assertEqual(precheck['env'], {'PREDECESSOR': '${{ needs.build.outputs.predecessor }}'})
+        self.assertNotIn('if', precheck)
+        self.assertTrue(precheck['run'].strip().endswith('python3 -I -B Scripts/makework_updates.py check-numbering'))
+        self.assertEqual(signing[first_secret]['run'], 'bash Scripts/makework_ci.sh sign')
+        self.assertNotIn('if', signing[first_secret])
+        self.assertEqual(jobs['qualify']['env']['PREDECESSOR'], "${{ inputs.publish_release && needs.build.outputs.predecessor || '' }}")
         # Resolve YAML aliases too: promotion downloads signed default XML, never QA or the Apple transfer.
         def downloads(job):
             return [(s['with']['artifact-ids'], s.get('if')) for s in jobs[job]['steps'] if s.get('uses', '').startswith('actions/download-artifact@')]
@@ -925,29 +944,42 @@ class UpdateTests(unittest.TestCase):
         signature = base64.b64encode(b'f' * 64).decode()
         return prefix + f'<!-- sparkle-signatures:\nedSignature: {signature}\nlength: {len(prefix)}\n-->\n'.encode()
 
-    def fixture_release(self, build, parent, *, alpha=True):
-        tag = f'v1.0-b{build}-aaaaaaaa'
+    def fixture_release(self, build, parent, *, alpha=True, numbers=None):
+        tag = mw.alpha_tag('1.0', self.record['commit'], numbers, '') if numbers else f'v1.0-b{build}-aaaaaaaa'
         bundle = dict(identifier=mw.BUNDLE, build_number=str(build), marketing_version='1.0',
                       signing_mode='makework-developer-id', architecture_policy='host-native', architectures=['arm64'])
         files = {mw.ZIP: f'archive {build}'.encode(), mw.DMG: f'image {build}'.encode(),
                  mw.MANIFEST: json.dumps(dict(bundle=bundle)).encode()}
         files['SHA256SUMS'] = mw.checksums(*(hashlib.sha256(files[k]).hexdigest() for k in (mw.ZIP, mw.MANIFEST, mw.DMG)))
         files[up.XML] = self.framed(up.body(tag, build, len(files[mw.ZIP]), base64.b64encode(b'z' * 64).decode(),
-                                           '1.0', 'Thu, 01 Jan 1970 00:00:00 GMT', alpha=alpha))
+                                           '1.0', 'Thu, 01 Jan 1970 00:00:00 GMT', alpha=alpha,
+                                           release=numbers['release'] if numbers else None))
         assets = {k: dict(size=len(v), sha256=hashlib.sha256(v).hexdigest()) for k, v in files.items()}
-        return dict(self.record, tag=tag, build=build, predecessor=parent, assets=assets, runId=str(build)), files
+        return dict(self.record, tag=tag, build=build, predecessor=parent, assets=assets, runId=str(build)) | (numbers or {}), files
 
     def test_dispatch_and_recheck(self):
+        state = dict(schema=3, stable=dict(build=90, release=89), stableHighWater=90, alphaHighWater=90, pending=None)
         event = self.root/'event'
         with patch.dict(os.environ, GITHUB_ACTIONS='true', GITHUB_REPOSITORY=up.SOURCE, GITHUB_REF='refs/heads/main', GITHUB_REF_PROTECTED='true',
-                GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_RUN_NUMBER='7', GITHUB_SHA='a'*40, GITHUB_EVENT_PATH=str(event), RUNNER_TEMP=str(self.root),
+                GITHUB_EVENT_NAME='workflow_dispatch', MAKEWORK_BUILD='91', MAKEWORK_RELEASE='90', MAKEWORK_ATTEMPT='1', GITHUB_SHA='a'*40, GITHUB_EVENT_PATH=str(event), RUNNER_TEMP=str(self.root),
                 PREDECESSOR='c'*40, STAGE_SHA256='s', RECEIPT_SHA256='r', XML_SHA256='0'*64), patch.object(up,'api',return_value=None), \
-                patch.object(up,'branch_head',return_value='a'*40), patch.object(up,'snapshot',return_value=('c'*40,)), patch.object(up,'emit') as emit:
+                patch.object(up,'branch_head',return_value='a'*40), patch.object(up,'snapshot',return_value=('c'*40,state,'preview')), patch.object(up,'emit') as emit:
             for pub in (False,'false',True,'true'):
                 event.write_text(json.dumps(dict(inputs=dict(publish_release=pub, clean_cache=pub, release_tag='v1'))))
                 os.environ['GH_TOKEN'] = 'fixture'
-                up.main('preflight')
-                emit.assert_called_with('predecessor', 'c'*40 if pub in (True,'true') else '')
+                emit.reset_mock()
+                with patch.dict(os.environ, GITHUB_RUN_NUMBER=str(100 + len(str(pub)))):
+                    up.main('preflight')
+                outputs = dict(c.args for c in emit.call_args_list)
+                self.assertEqual(outputs, dict(predecessor='c'*40, build=91, release=90, attempt=1)
+                                 if pub in (True,'true') else dict(predecessor='c'*40, build=91))
+                if pub in (False, 'false'):
+                    with self.assertRaisesRegex(SystemExit, 'invalid QA preview'):
+                        up.main('check-numbering')
+                    with patch.dict(os.environ, MAKEWORK_RELEASE='', MAKEWORK_ATTEMPT=''):
+                        up.main('check-numbering')
+                        with patch.dict(os.environ, MAKEWORK_BUILD='92'), self.assertRaisesRegex(SystemExit, 'invalid QA preview'):
+                            up.main('check-numbering')
             xml = self.root/'xml'/up.XML
             xml.parent.mkdir()
             xml.write_bytes(b'changed')
@@ -987,13 +1019,36 @@ class UpdateTests(unittest.TestCase):
             path = self.root / ('xml' if name == up.XML else 'return') / name
             path.parent.mkdir(exist_ok=True)
             path.write_bytes(b'x')
-        r = self.record
+        r = dict(self.record, release=89, attempt=2, build=90)
         with patch.dict(os.environ, GITHUB_ACTIONS='true', GITHUB_REPOSITORY=up.SOURCE, GITHUB_REF='refs/heads/main', GITHUB_REF_PROTECTED='true',
-                GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_RUN_NUMBER='43', GITHUB_SHA=r['commit'], GITHUB_EVENT_PATH=str(event), RUNNER_TEMP=str(self.root),
+                GITHUB_EVENT_NAME='workflow_dispatch', MAKEWORK_BUILD='90', MAKEWORK_RELEASE='89', MAKEWORK_ATTEMPT='2', GITHUB_SHA=r['commit'], GITHUB_EVENT_PATH=str(event), RUNNER_TEMP=str(self.root),
                 PREDECESSOR=r['predecessor'], STAGE_SHA256=r['stageSha256'], RECEIPT_SHA256=r['receiptSha256'], XML_SHA256=r['assets'][up.XML]['sha256'],
                 GITHUB_RUN_ID=r['runId'], QA_ID=r['qaId'], XML_ID=r['xmlId']), patch.object(mw, 'verify_return'), patch.object(up, 'verify'), \
                 patch.object(subprocess, 'check_output', return_value=b'1') as output, patch.object(up,'snapshot') as snapshot:
             yield output, snapshot
+
+    def test_signing_precheck_rejects_competing_promotion_with_same_wire_build(self):
+        with self.release_inputs() as (_, snapshot), patch.object(up, 'api', return_value=None), \
+                patch.object(up, 'branch_head', return_value=os.environ['GITHUB_SHA']), patch.object(up, 'emit') as emit:
+            head = os.environ['PREDECESSOR']
+            alpha = dict(self.record, release=89, attempt=1, build=89)
+            state = dict(schema=3, stable=dict(build=88), alpha=alpha, pending=None, stableHighWater=88, alphaHighWater=89)
+            snapshot.return_value = (head, state, 'preview')
+            os.environ['GH_TOKEN'] = 'fixture'
+            up.main('preflight')
+            self.assertEqual(dict(c.args for c in emit.call_args_list), dict(predecessor=head, release=89, attempt=2, build=90))
+            up.main('check-numbering')
+            for change in (dict(MAKEWORK_BUILD='91'), dict(MAKEWORK_ATTEMPT='1'), dict(MAKEWORK_RELEASE='')):
+                with patch.dict(os.environ, change), self.assertRaises(SystemExit):
+                    up.main('check-numbering')
+
+            promoted = up.advancement(up.reservation(state, dict(alpha, promotion=dict(predecessor=head)), head))
+            snapshot.return_value = ('f'*40, promoted, 'preview')
+            self.assertEqual(up.next_alpha(promoted), dict(release=90, attempt=1, build=90))
+            with self.assertRaisesRegex(SystemExit, 'stale signing predecessor'):
+                up.main('check-numbering')
+            with patch.dict(os.environ, PREDECESSOR='f'*40), self.assertRaisesRegex(SystemExit, 'stale signing numbers'):
+                up.main('check-numbering')
 
     def test_appcast_titles(self):
         feed = up.body('v1', 51, 1, base64.b64encode(bytes(64)).decode(), '1.0', 'Thu, 01 Jan 1970 00:00:00 GMT')
@@ -1041,7 +1096,7 @@ class UpdateTests(unittest.TestCase):
                         with self.assertRaisesRegex(SystemExit, 'publication head'): invoke(action, 'new')
                     invoke(action, 'new' if action in ('inspect','reserve') else 'resume')
                     self.assertEqual((up.repo, up.token), (up.SOURCE,'source') if target is source else (up.META,'metadata'))
-                    snapshot.assert_called_with(87, self.record['predecessor'], self.record)
+                    snapshot.assert_called_with(90, self.record['predecessor'], dict(self.record, release=89, attempt=2, build=90))
                     other.assert_not_called()
                     target.assert_called_once()
                     self.assertIs(target.call_args.args[-1], action in ('release','advance'))
@@ -1321,13 +1376,40 @@ class UpdateTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, 'promotion feeds'):
                 up.replay_channels(None, parent, reserved, feeds, up.advancement(reserved), feeds)
 
+    def test_alpha_numbering_is_derived_and_abandonment_preserves_floors(self):
+        parent = 'c' * 40
+        alpha = dict(self.record, build=88)
+        state = dict(schema=2, stable=dict(alpha, promotion={}), alpha=alpha, pending=None,
+                     stableHighWater=88, alphaHighWater=88)
+        first = dict(self.record, release=89, attempt=1, build=89)
+        for changes in (dict(release=90), dict(attempt=2), dict(build=90), dict(build=88)):
+            with self.assertRaises(SystemExit):
+                up.reservation(state, dict(first, **changes), parent)
+        for changes in (dict(attempt=True), dict(release='89'), dict(attempt=1.0), dict(extra=1)):
+            with self.assertRaises(SystemExit):
+                up.validate(dict(first, **changes), numbered=True)
+        for changes in (dict(alpha=None), dict(alphaHighWater=89), dict(stable=alpha), dict(pending=first)):
+            with self.assertRaises(SystemExit):
+                up.next_alpha(dict(state, **changes))
+        pending = up.reservation(state, first, parent)
+        abandoned = dict(pending, pending=None)
+        self.assertEqual(up.next_alpha(abandoned), dict(build=90, release=89, attempt=2))
+        with self.assertRaises(SystemExit):
+            up.reservation(abandoned, first, parent)
+        promoted = up.reservation(up.advancement(pending), dict(first, promotion=dict(predecessor=parent)), parent)
+        self.assertEqual(up.next_alpha(dict(promoted, pending=None)), dict(build=90, release=89, attempt=2))
+        self.assertEqual(up.next_alpha(dict(abandoned, alphaHighWater=97)), dict(build=98, release=89, attempt=10))
+        with self.assertRaisesRegex(SystemExit, 'capacity'):
+            up.next_alpha(dict(abandoned, alphaHighWater=9999))
+
     def test_two_alphas_promote_exact_release_after_lost_patch_response_then_next_alpha(self):
         with self.metadata_repo() as (head, state, save), tempfile.TemporaryDirectory() as work:
             stable, alpha = self.root/up.STABLE, self.root/up.ALPHA
             original = stable.read_bytes()
             def add_alpha(build):
                 nonlocal head
-                record, files = self.fixture_release(build, head)
+                numbers = up.next_alpha(state) if build > 88 else None
+                record, files = self.fixture_release(build, head, numbers=numbers)
                 pending = up.reservation(up.channels(state), record, head)
                 state.clear()
                 state.update(pending)
@@ -1338,17 +1420,37 @@ class UpdateTests(unittest.TestCase):
                 head = save()
                 return record, files
 
-            first, _ = add_alpha(87)
-            record, files = add_alpha(88)
+            add_alpha(87)
+            legacy, files = add_alpha(88)
+            original = self.framed(up.split_feed(files[up.XML])[0].replace(up.CHANNEL.encode(), b''))
+            pin = dict(predecessor=head, signature=up.split_feed(original)[1], xmlSha256=hashlib.sha256(original).hexdigest())
+            state.update(up.reservation(state, dict(legacy, promotion=pin), head))
+            save()
+            state.update(up.advancement(state))
+            stable.write_bytes(original)
+            alpha.write_bytes(original)
+            head = save()
+            self.assertEqual(up.next_alpha(up.snapshot()[1]), dict(build=89, release=89, attempt=1))
+            with self.assertRaisesRegex(SystemExit, 'stale alpha numbering'):
+                up.snapshot(89, head, numbers=dict(build=89, release=90, attempt=1))
+            first, _ = add_alpha(89)
+            with self.assertRaisesRegex(SystemExit, 'stale build or predecessor'):
+                up.snapshot(90, first['predecessor'], numbers=dict(build=90, release=89, attempt=2))
+            self.assertEqual((state['schema'], state['stable']['build'], first['tag']), (3, 88, 'v1.0-b89.1-aaaaaaaa'))
+            record, files = add_alpha(90)
             tag = record['tag']
+            self.assertEqual(tag, 'v1.0-b89.2-aaaaaaaa')
+            self.assertIn(b'<title>minibrain Agent 89 (build 90)</title>', files[up.XML])
+            self.assertIn(b'<sparkle:version>90</sparkle:version>', files[up.XML])
+            self.assertEqual(up.snapshot(90, record['predecessor'], record)[2], 'completed')
             with self.assertRaisesRegex(SystemExit, 'high-water alpha'):
                 up.snapshot(promote=first['tag'])
             with self.assertRaisesRegex(SystemExit, 'high-water alpha'):
                 up.snapshot(promote=tag.upper())
             self.assertEqual((stable.read_bytes(), alpha.read_bytes()), (original, files[up.XML]))
-            self.assertEqual((state['stableHighWater'], state['alphaHighWater']), (86, 88))
+            self.assertEqual((state['stableHighWater'], state['alphaHighWater']), (88, 90))
             old_latest = dict(id=86, tag_name=state['stable']['tag'], prerelease=False, draft=False, immutable=True)
-            release = dict(id=88, tag_name=tag, name='minibrain Agent 88-alpha', body='Human-edited notes',
+            release = dict(id=88, tag_name=tag, name='minibrain Agent 89-alpha.2', body='Human-edited notes',
                            prerelease=True, draft=False, immutable=True, assets=[
                                dict(name=k, state='uploaded', size=v['size'], digest='sha256:' + v['sha256'])
                                for k, v in record['assets'].items()])
@@ -1364,7 +1466,7 @@ class UpdateTests(unittest.TestCase):
                     if method == 'GET':
                         return source[path]
                     self.assertEqual((method, path), ('PATCH', '/releases/88'))
-                    self.assertEqual(data, dict(prerelease=False, make_latest='true', name='minibrain Agent 88'))
+                    self.assertEqual(data, dict(prerelease=False, make_latest='true', name='minibrain Agent 89'))
                     patches.append(data)
                     release.update(data)
                     source['/releases/latest'] = release
@@ -1439,7 +1541,7 @@ class UpdateTests(unittest.TestCase):
 
             with patch.object(up, 'api', api), patch.object(up.http, 'open', fetch), patch.object(up, 'sign', side_effect=signer) as signed, \
                     patch.object(mw, 'reviewed'), patch.object(mw, 'output', return_value=b'0'), patch.object(mw, 'marketing', return_value='1.0'), \
-                    patch.object(mw, 'build_number', side_effect=AssertionError('must reuse B88')), \
+                    patch.object(mw, 'build_number', side_effect=AssertionError('must reuse B90')), \
                     patch.object(mw, 'verify_return', side_effect=AssertionError('must not require QA artifact')):
                 with self.assertRaisesRegex(SystemExit, 'approved candidate SHA'):
                     invoke('bad', 'prepare', GITHUB_SHA='c'*40)
@@ -1467,7 +1569,7 @@ class UpdateTests(unittest.TestCase):
                 with self.assertRaisesRegex(OSError, 'lost PATCH'):
                     publish('publisher', xml)
                 self.assertEqual((stable.read_bytes(), alpha.read_bytes()), (original, files[up.XML]))
-                self.assertEqual((state['stableHighWater'], state['alphaHighWater']), (88, 88))
+                self.assertEqual((state['stableHighWater'], state['alphaHighWater']), (90, 90))
                 self.assertEqual(state['pending']['assets'], record['assets'])
                 with self.assertRaisesRegex(SystemExit, 'foreign reservation'):
                     up.snapshot(90)
@@ -1487,9 +1589,11 @@ class UpdateTests(unittest.TestCase):
                 self.assertIsNone(state['pending'])
                 self.assertEqual(state['stable'], dict(record, promotion=state['stable']['promotion']))
                 self.assertEqual(mw.digest(Path(work)/'resume'/'alpha'/up.XML), record['assets'][up.XML]['sha256'])
-                next_record, later = add_alpha(90)  # Run 45 promoted B88, so no B89 was built.
+                self.assertEqual(up.next_alpha(state), dict(release=90, attempt=1, build=91))
+                next_record, later = add_alpha(91)
+                self.assertEqual(next_record['tag'], 'v1.0-b90.1-aaaaaaaa')
                 _, current, mode = up.snapshot(promote=next_record['tag'])
-                self.assertEqual((mode, current['alphaHighWater'], current['stableHighWater']), ('new', 90, 88))
+                self.assertEqual((mode, current['alphaHighWater'], current['stableHighWater']), ('new', 91, 90))
                 self.assertEqual((stable.read_bytes(), alpha.read_bytes()), (xml, later[up.XML]))
                 with self.assertRaisesRegex(SystemExit, 'high-water alpha'):
                     up.snapshot(promote=tag)

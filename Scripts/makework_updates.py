@@ -39,11 +39,12 @@ def emit(name, value):
     with open(ENV['GITHUB_OUTPUT'], 'a') as out:
         print(f'{name}={value}', file=out)
 
-def body(tag, build, size, signature, version, date, *, alpha=False):
+def body(tag, build, size, signature, version, date, *, alpha=False, release=None):
+    label = f'{escape(version)} ({build})' if release is None else f'{release} (build {build})'
     return f'''<?xml version="1.0" encoding="utf-8"?>
 <rss version="2.0" xmlns:sparkle="{SPARKLE}">
 <channel><title>{mw.PRODUCT}</title><item>
-<title>{mw.PRODUCT} {escape(version)} ({build})</title>
+<title>{mw.PRODUCT} {label}</title>
 <pubDate>{date}</pubDate>
 {CHANNEL if alpha else ''}<sparkle:version>{build}</sparkle:version>
 <sparkle:shortVersionString>{escape(version)}</sparkle:shortVersionString>
@@ -59,7 +60,7 @@ def split_feed(data):
             and str(len(prefix)).encode() == match[2], 'feed framing')
     return prefix, mw.canonical(match[1].decode(), 64)
 
-def verify(data, tag, build, size, archive=None, version=None, date=None, *, alpha=False):
+def verify(data, tag, build, size, archive=None, version=None, date=None, *, alpha=False, release=None):
     prefix, feed_signature = split_feed(data)
     with tempfile.TemporaryDirectory() as tmp:
         key, xml = Path(tmp)/'key', Path(tmp)/XML
@@ -85,6 +86,10 @@ def verify(data, tag, build, size, archive=None, version=None, date=None, *, alp
         else:
             require(not markers, 'default channel')
         version_nodes = item.findall(ns + 'version')
+        if release is not None:
+            titles = item.findall('title')
+            require(len(titles) == 1 and not len(titles[0]) and titles[0].text == f'{mw.PRODUCT} {release} (build {build})',
+                    'feed release title')
         enclosure = item.find('enclosure')
         require(len(version_nodes) == 1 and version_nodes[0].text == str(build) and len(version_nodes[0]) == 0
                 and enclosure is not None and root.findall('.//enclosure') == [enclosure]
@@ -92,11 +97,11 @@ def verify(data, tag, build, size, archive=None, version=None, date=None, *, alp
                 and enclosure.get('type') == 'application/octet-stream' and enclosure.get(ns + 'installationType') == 'application', 'feed enclosure')
         signature = mw.canonical(enclosure.get(ns + 'edSignature', ''), 64)
         if archive is not None:
-            require(prefix == body(tag, build, size, signature, version, date, alpha=alpha), 'unexpected appcast')
+            require(prefix == body(tag, build, size, signature, version, date, alpha=alpha, release=release), 'unexpected appcast')
             mw.run(*verifier, signature, archive)
         return signature
 
-def sign(seed, archive, xml, tag, build, version, date, *, alpha, signature=None):
+def sign(seed, archive, xml, tag, build, version, date, *, alpha, signature=None, release=None):
     def private(*args):
         result = subprocess.run(args, input=seed, capture_output=True, timeout=180)
         require(result.returncode == 0, 'Sparkle signer failed')
@@ -107,7 +112,7 @@ def sign(seed, archive, xml, tag, build, version, date, *, alpha, signature=None
     if alpha:
         signature = private(*signer, '-p', archive)
     xml.parent.mkdir()
-    xml.write_bytes(body(tag, build, archive.stat().st_size, signature, version, date, alpha=alpha))
+    xml.write_bytes(body(tag, build, archive.stat().st_size, signature, version, date, alpha=alpha, release=release))
     private(*signer, '--disable-signing-warning', xml)
     emit('digest', mw.digest(xml))
 
@@ -115,7 +120,7 @@ def unique(pairs):
     require(len(dict(pairs)) == len(pairs), 'duplicate JSON keys')
     return dict(pairs)
 
-def validate(record, *, allow_historical=False, allow_promotion=False):
+def validate(record, *, allow_historical=False, allow_promotion=False, numbered=False):
     # The original qualification record and asset inventory never change on promotion.
     if allow_promotion and 'promotion' in record:
         record = record.copy()
@@ -125,7 +130,12 @@ def validate(record, *, allow_historical=False, allow_promotion=False):
                 and re.fullmatch('[0-9a-f]{64}', promotion['xmlSha256']), 'promotion record')
         mw.canonical(promotion['signature'], 64)
     allowed_assets = (set(FILES), set(HISTORICAL_FILES)) if allow_historical else (set(FILES),)
-    require(set(record) == set('build tag commit predecessor runId qaId xmlId stageSha256 receiptSha256 assets'.split())
+    keys = set('build tag commit predecessor runId qaId xmlId stageSha256 receiptSha256 assets'.split())
+    if numbered:
+        keys.update(('release', 'attempt'))
+        require(all(type(record.get(k)) is int and 1 <= record[k] <= 9999 for k in ('release', 'attempt')),
+                'release numbers')
+    require(set(record) == keys
             and type(record['build']) is int and mw.FLOOR < record['build'] <= 9999 and set(record['assets']) in allowed_assets
             and all(re.fullmatch('[1-9][0-9]*', record[k]) for k in ('runId', 'qaId', 'xmlId'))
             and all(re.fullmatch('[0-9a-f]{40}', record[k]) for k in ('commit', 'predecessor'))
@@ -143,7 +153,7 @@ def read_state(git, sha):
         files[match[2].decode()] = match[1].decode()
     require('state.json' in files, 'missing state')
     state = json.loads(read_blob(git, files.pop('state.json')), object_pairs_hook=unique)
-    require(isinstance(state, dict) and type(state.get('schema')) is int and state['schema'] in (1, 2), 'state schema')
+    require(isinstance(state, dict) and type(state.get('schema')) is int and state['schema'] in (1, 2, 3), 'state schema')
     legacy = state['schema'] == 1
     slots = ('stable', 'pending') if legacy else ('stable', 'alpha', 'pending')
     floors = ('highWater',) if legacy else ('stableHighWater', 'alphaHighWater')
@@ -151,7 +161,8 @@ def read_state(git, sha):
             and all(type(state[k]) is int and mw.FLOOR <= state[k] <= 9999 for k in floors), 'state schema')
     for slot in slots:
         if state[slot] is not None:
-            validate(state[slot], allow_historical=legacy, allow_promotion=not legacy and slot != 'alpha')
+            validate(state[slot], allow_historical=legacy, allow_promotion=not legacy and slot != 'alpha',
+                     numbered=state['schema'] == 3 and state[slot]['build'] != 88)
     return state, files
 
 def read_blob(git, oid):
@@ -159,14 +170,27 @@ def read_blob(git, oid):
     return git('cat-file', 'blob', oid)
 
 def channels(state):
-    # The first alpha reservation is the only schema transition. No separate migration write.
-    if state['schema'] == 2:
+    # Schema transitions piggyback on reservations. Never write a standalone migration.
+    if state['schema'] >= 2:
         return state
     require(state['pending'] is None and state['stable'] and state['stable']['build'] == state['highWater'] == LAST_STABLE_ONLY,
             'expected completed B86 stable release')
     validate(state['stable'])  # Never carry a historical asset layout into schema 2.
     return dict(schema=2, stableHighWater=state['highWater'], alphaHighWater=state['highWater'],
                 stable=state['stable'], alpha=None, pending=None)
+
+def next_alpha(state):
+    require(state['pending'] is None, 'foreign reservation')
+    stable = state['stable']
+    if state['schema'] == 2:
+        require(stable and state['alpha'] and 'promotion' in stable
+                and stable == dict(state['alpha'], promotion=stable['promotion'])
+                and stable['build'] == state['stableHighWater'] == state['alphaHighWater'] == 88,
+                'expected completed B88 promotion')
+    build = state['alphaHighWater'] + 1
+    require(state['stableHighWater'] < build <= 9999, 'Sparkle build capacity exhausted')
+    return dict(release=stable.get('release', stable['build']) + 1, attempt=build - stable['build'], build=build)
+
 
 def parent_of(record):
     return record.get('promotion', record)['predecessor']
@@ -179,6 +203,10 @@ def reservation(state, record, head):
                 and build == state['alphaHighWater'] > state['stableHighWater'], 'invalid promotion')
         return dict(state, pending=record, stableHighWater=build)
     require(build > state['alphaHighWater'], 'stale alpha build')
+    if state['schema'] == 3 or build > 88:
+        expected = next_alpha(state)
+        require(all(record.get(k) == v for k, v in expected.items()), 'invalid alpha numbering')
+        return dict(state, schema=3, pending=record, alphaHighWater=build)
     return dict(state, pending=record, alphaHighWater=build)
 
 def advancement(state):
@@ -197,7 +225,7 @@ def promoted_feed(alpha_xml, promotion):
 
 def verify_release_feed(xml, record, *, alpha):
     require(record['assets'][XML] == dict(size=len(xml), sha256=hashlib.sha256(xml).hexdigest()), 'release feed')
-    verify(xml, record['tag'], record['build'], record['assets'][ZIP]['size'], alpha=alpha)
+    verify(xml, record['tag'], record['build'], record['assets'][ZIP]['size'], alpha=alpha, release=record.get('release'))
 
 def replay_channels(git, parent, previous, feeds, state, current):
     previous = channels(previous)
@@ -207,7 +235,7 @@ def replay_channels(git, parent, previous, feeds, state, current):
         require(state == reservation(previous, record, parent) and current == feeds, 'invalid reservation')
         if 'promotion' in record:
             xml = promoted_feed(read_blob(git, feeds[ALPHA]), record['promotion'])
-            verify(xml, record['tag'], record['build'], record['assets'][ZIP]['size'])
+            verify(xml, record['tag'], record['build'], record['assets'][ZIP]['size'], release=record.get('release'))
     elif state == advancement(previous):
         require(set(current) == {STABLE, ALPHA}, 'missing channel feed')
         xml = read_blob(git, current[ALPHA])
@@ -231,7 +259,8 @@ def history(git, head):
         sha, *parents = line.split()
         require(parents == [parent], 'nonlinear metadata history')
         state, current_feed = read_state(git, sha)
-        if state['schema'] == 2:
+        if state['schema'] >= 2:
+            require(state['schema'] >= previous['schema'], 'metadata schema rollback')
             require(anchored, 'metadata transition before the anchor release')
             replay_channels(git, parent, previous, feed, state, current_feed)
             previous, feed, parent = state, current_feed, sha
@@ -257,7 +286,7 @@ def history(git, head):
     require(anchored, 'metadata history without the anchor release')
     return previous
 
-def snapshot(build=None, predecessor='', record=None, *, promote=''):
+def snapshot(build=None, predecessor='', record=None, *, promote='', numbers=None):
     with tempfile.TemporaryDirectory() as tmp:
         def git(*args):
             return subprocess.check_output(['git', '-c', 'protocol.version=2', '-c', 'core.hooksPath=/dev/null',
@@ -270,6 +299,8 @@ def snapshot(build=None, predecessor='', record=None, *, promote=''):
         head = git('rev-parse', f'refs/heads/{META_BRANCH}').decode().strip()
         git('merge-base', '--is-ancestor', GENESIS, head)
         state = channels(history(git, head))
+    if build is None and not promote:
+        return head, state, 'preview'
     if record and 'promotion' in record:
         promote = record['tag']
     alpha, pending = state['alpha'], state['pending']
@@ -287,6 +318,10 @@ def snapshot(build=None, predecessor='', record=None, *, promote=''):
         mode = 'completed'
     else:
         require(build > high and (not predecessor or head == predecessor), 'stale build or predecessor')
+        if numbers is not None:
+            require(numbers == next_alpha(state) and numbers['build'] == build, 'stale alpha numbering')
+        if record is not None:
+            reservation(state, record, head)  # Reject a mismatched tuple before any publisher side effects.
         mode = 'new'
     return head, state, mode
 
@@ -371,6 +406,8 @@ def metadata(head, state, mode, record, xml, advance):
     sys.exit('Metadata committed; raw feed propagation unconfirmed. Retry publish only.')
 
 def title(record, alpha):
+    if 'release' in record:
+        return f"{mw.PRODUCT} {record['release']}" + (f"-alpha.{record['attempt']}" if alpha else '')
     return f"{mw.PRODUCT} {record['build']}" + ('-alpha' if alpha else '')
 
 def check_tag(value, commit):
@@ -500,7 +537,7 @@ def verify_public(directory, record, version, date):
     require((directory/'SHA256SUMS').read_bytes() == mw.checksums(*(assets[k]['sha256'] for k in (ZIP, MANIFEST, DMG))),
             'public checksums')
     return verify((directory/XML).read_bytes(), record['tag'], record['build'], assets[ZIP]['size'],
-                  directory/ZIP, version, date, alpha=True)
+                  directory/ZIP, version, date, alpha=True, release=record.get('release'))
 
 def promote(action, tag):
     require(action in ('prepare', 'sign', 'inspect', 'reserve', 'release', 'advance'), 'promotion action')
@@ -530,15 +567,16 @@ def promote(action, tag):
             mw.run(mw.SCRIPTS/'verify_sparkle_vendor.sh')
             if action == 'sign':
                 seed = ENV.pop('MAKEWORK_SPARKLE_SEED', '').encode()
-                return sign(seed, directory/ZIP, xml, tag, build, version, date, alpha=False, signature=signature)
+                return sign(seed, directory/ZIP, xml, tag, build, version, date, alpha=False, signature=signature, release=candidate.get('release'))
         return emit('predecessor', predecessor)
     check_xml(xml)
     data = xml.read_bytes()
-    require(verify(data, tag, build, candidate['assets'][ZIP]['size'], directory/ZIP, version, date) == signature,
+    require(verify(data, tag, build, candidate['assets'][ZIP]['size'], directory/ZIP, version, date,
+                   release=candidate.get('release')) == signature,
             'promotion changed enclosure signature')
     promotion = dict(predecessor=predecessor, xmlSha256=ENV['XML_SHA256'], signature=split_feed(data)[1])
     record = dict(candidate, promotion=promotion)
-    validate(record, allow_promotion=True)
+    validate(record, allow_promotion=True, numbered=state['schema'] == 3 and build > 88)
     require((not prior or prior == record) and data == promoted_feed((directory/XML).read_bytes(), promotion),
             'promotion evidence changed')
     publish(action, head, state, mode, record, xml)
@@ -560,38 +598,56 @@ def main(action):
         require(not release and not inputs.get('release_tag') and inputs.get('clean_cache', False) in (False, 'false'),
                 'promotion is separate from building or publishing an alpha')
         return promote(action, mw.validate_tag(promotion))
-    commit, build, version = ENV['GITHUB_SHA'], int(mw.build_number()), mw.marketing()
-    tag = mw.validate_tag(inputs.get('release_tag') or f'v{version}-b{build}-{commit[:8]}')
-    if action == 'preflight':
+    commit, version = ENV['GITHUB_SHA'], mw.marketing()
+    requested = inputs.get('release_tag', '')
+    if action in ('preflight', 'check-numbering'):
+        head, state, _ = snapshot()
+        numbers = next_alpha(state)
+        if action == 'check-numbering':
+            # A promotion can change the release and attempt without consuming a wire build.
+            require(ENV.get('PREDECESSOR') == head, 'stale signing predecessor')
+            if release:
+                return require(mw.release_numbers() == numbers, 'stale signing numbers')
+            return require(not ENV.get('MAKEWORK_RELEASE') and not ENV.get('MAKEWORK_ATTEMPT')
+                           and mw.build_number() == str(numbers['build']), 'invalid QA preview')
+        tag = mw.alpha_tag(version, commit, numbers, requested)
         if release:
             require(token and branch_head(SOURCE_BRANCH) == commit and not api('/git/ref/heads/' + tag, missing=True)
                     and not api('/git/ref/tags/' + tag, missing=True), 'source head or tag')
-        return emit('predecessor', snapshot(build)[0] if release else '')
+            emit('release', numbers['release'])
+            emit('attempt', numbers['attempt'])
+        label = f'{title(numbers, True)} · {tag}' if release else 'QA only (unreserved preview)'
+        print(f"{label} · Sparkle build {numbers['build']} · metadata {head}")
+        emit('build', numbers['build'])
+        return emit('predecessor', head)
     directory, xml = Path(ENV['RUNNER_TEMP'])/'return', Path(ENV['RUNNER_TEMP'])/'xml'/XML
     stage, receipt, predecessor = ENV['STAGE_SHA256'], ENV['RECEIPT_SHA256'], ENV['PREDECESSOR']
     mw.verify_return(directory, commit, stage, receipt)
     if action == 'recheck' and not release:
         return require(not predecessor and not ENV['XML_SHA256'], 'unexpected QA evidence')
-    require(release and re.fullmatch('[0-9a-f]{40}', predecessor) and mw.release_tag(directory, inputs.get('release_tag')) == tag, 'release inputs')
+    numbers = mw.release_numbers()
+    build = numbers['build']
+    tag = mw.alpha_tag(version, commit, numbers, requested)
+    require(release and re.fullmatch('[0-9a-f]{40}', predecessor) and mw.release_tag(directory, requested, numbers) == tag, 'release inputs')
     archive = directory/ZIP
     date = formatdate(int(mw.output('git', 'show', '-s', '--format=%ct', commit)), usegmt=True)
     if action in ('prepare', 'sign', 'verify'):
-        snapshot(build, predecessor)
+        snapshot(build, predecessor, numbers=numbers)
     if action in ('prepare', 'sign'):
         mw.run(mw.SCRIPTS/'verify_sparkle_vendor.sh')
         if action == 'sign':
             seed = ENV.pop('MAKEWORK_SPARKLE_SEED', '').encode()
-            sign(seed, archive, xml, tag, build, version, date, alpha=True)
+            sign(seed, archive, xml, tag, build, version, date, alpha=True, release=numbers['release'])
         return
     check_xml(xml)
     if action == 'recheck': return
-    verify(xml.read_bytes(), tag, build, archive.stat().st_size, archive, version, date, alpha=True)
+    verify(xml.read_bytes(), tag, build, archive.stat().st_size, archive, version, date, alpha=True, release=numbers['release'])
     if action == 'verify':
         return
     paths = {name: xml if name == XML else directory/name for name in FILES}
-    record = dict(build=build, tag=tag, commit=commit, predecessor=predecessor, runId=ENV['GITHUB_RUN_ID'], qaId=ENV['QA_ID'],
+    record = dict(numbers, tag=tag, commit=commit, predecessor=predecessor, runId=ENV['GITHUB_RUN_ID'], qaId=ENV['QA_ID'],
                   xmlId=ENV['XML_ID'], stageSha256=stage, receiptSha256=receipt, assets={k:dict(size=v.stat().st_size, sha256=mw.digest(v)) for k,v in paths.items()})
-    validate(record)
+    validate(record, numbered=True)
     head, state, mode = snapshot(build, predecessor, record)
     publish(action, head, state, mode, record, xml, paths)
 

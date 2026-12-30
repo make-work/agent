@@ -38,7 +38,9 @@ export SIGN_IDENTITY='Developer ID Application: Make Work Ltd (USTGZADT6L)'
 python3 -I Scripts/makework_artifact.py sign "$OUT/stage.zip" "$REVIEWED_SHA" "$STAGE_SHA256" "$OUT/Minibrain Agent.app"
 ```
 
-This stops before notarization and keeps the local stage build number. Never distribute a local stage. In CI only, after validating the candidate and before signing, QA and alpha builds use `CFBundleVersion = 44 + GITHUB_RUN_NUMBER`. A promotion consumes a workflow number but reuses the alpha's build B. For example, if run 44 builds B88 and run 45 promotes it, run 46 builds B90. Retries retain B; gaps are fine. Stop on a counter reset or before exceeding 9999; review a forward-only offset before replacing this workflow. Neither marketing versions nor attempts order updates.
+This stops before notarization and keeps the local stage build number. Never distribute a local stage. CI preflight prints the public release R, alpha attempt A, integer Sparkle build B and metadata predecessor before signing. Verified metadata determines R (last promoted release plus one), B (`alphaHighWater` plus one) and A (B minus the last promoted build). The signer stamps `CFBundleVersion` with B and, for publication only, `MakeWorkRelease` with R as a string. Sparkle orders updates by B. Stop before exceeding 9999.
+
+For example, `89-alpha.1` uses B89 and `89-alpha.2` uses B90. Promoting the latter keeps B90 and its bytes intact as release 89. `90-alpha.1` then uses B91. QA runs and promotion consume no new build. Abandoning an unexecuted alpha reservation burns its build and attempt. A competing run that loses its predecessor must qualify again. Never renumber a signed binary.
 
 ## Public test builds
 
@@ -129,7 +131,7 @@ If a build above 67 ever reaches `main`, stop. The pin needs a reviewed change; 
 
 ## Alpha publication and stable promotion
 
-**Ship B86 stable first.** The first alpha reservation requires completed schema-1 B86 with no pending work. The publisher replays history from genesis through the B67 anchor, then transitions to schema 2 on `minibrain-agent`. The `alphaHighWater` and `stableHighWater` floors start at 86. Both operations share one `pending` reservation and one serialized publisher. Reserving advances only the relevant floor and changes neither feed.
+The publisher replays history from genesis through the frozen B67 anchor and the B86 transition to schema 2. The first alpha reservation after completed B88 promotion transitions `minibrain-agent` to schema 3 automatically. Both floors start this transition at 88. Existing B88 records keep their original shape. New records include `release` and `attempt` alongside `build`. Never edit `state.json` to allocate numbers. Both operations share one `pending` reservation and one serialized publisher. Reserving advances only the relevant floor and changes neither feed.
 
 Manually dispatch `makework-qa.yml` on reviewed, protected source `main`. A push never publishes or promotes. Use exactly one mode:
 
@@ -139,17 +141,17 @@ Manually dispatch `makework-qa.yml` on reviewed, protected source `main`. A push
 | Build and publish alpha | `true` | empty or new neutral tag | empty | `false` or `true` |
 | Promote after dogfooding | `false` | empty | exact existing alpha tag | `false` |
 
-QA only uses Apple signing and qualification, without release, feed or cask writes. Test both cached and clean runs. **Installer:** use `install-makework-agent.sh --download-only <original-build-run-id>` while that green run's QA artifact is active. Without a run ID the installer selects the latest green run, which may be a promotion with no QA artifact.
+QA only uses Apple signing and qualification, without release, feed or cask writes. Its unreserved preview can share B with different bytes. Test in isolation and identify it by run and artifact ID. Sparkle cannot replace it with an equal build. Only dogfood and promote the exact published alpha. Test both cached and clean runs. **Installer:** use `install-makework-agent.sh --download-only <original-build-run-id>` while that green run's QA artifact is active. Without a run ID the installer selects the latest green run, which may be a promotion with no QA artifact.
 
 ### Build and dogfood an alpha
 
-After tests and independent review, dispatch with `publish_release=true`. The neutral tag defaults to `v<marketing>-b<B>-<sha8>`. Custom tags match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; avoid `..`, terminal dots or `.lock`, case-insensitive `tip-`, ambiguous refs, branch names and hex IDs. Do not supply the retired prerelease input.
+After tests and independent review, dispatch with `publish_release=true`. The neutral tag defaults to `v<marketing>-b<R>.<A>-<sha8>`. Custom tags match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; avoid `..`, terminal dots or `.lock`, case-insensitive `tip-`, ambiguous refs, branch names and hex IDs. Do not supply the retired prerelease input.
 
 1. The isolated Sparkle signer signs the opaque final ZIP and a one-item RSS feed with numeric `sparkle:version` B and a direct `<sparkle:channel>alpha</sparkle:channel>` child of the item. Qualification verifies both signatures and the exact enclosure before extraction, runs MCP smoke without keys and rechecks the five root files and separate XML afterward.
-2. Publication follows successful qualification automatically. Only the publisher has source contents write. It takes the exact QA and XML artifact IDs, reserves B with the metadata PAT and uses the source workflow token to publish `minibrain Agent <B>-alpha` as an immutable prerelease, never Latest. Its five assets are the ZIP, DMG, manifest, `SHA256SUMS` and signed `appcast.xml`, **not** `receipt.json`.
+2. Publication follows successful qualification automatically. Only the publisher has source contents write. It takes the exact QA and XML artifact IDs, reserves B with the metadata PAT and uses the source workflow token to publish `minibrain Agent <R>-alpha.<A>` as an immutable prerelease, never Latest. Its five assets are the ZIP, DMG, manifest, `SHA256SUMS` and signed `appcast.xml`, **not** `receipt.json`.
 3. After verifying the tag, digests, anonymous downloads and unchanged Latest, the publisher commits the completed `alpha` record and [alpha feed](https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/alpha/appcast.xml) together. The stable feed stays byte-for-byte unchanged. Normal Latest downloads and Homebrew stay on stable; no cask is rendered.
 
-Record the SHA, B, tag, run and artifact IDs, stage/receipt/XML hashes and metadata commits. Dogfood that exact build. **A human decides whether to promote it.** If it fails, leave stable alone and qualify a higher alpha. Publishing another alpha supersedes the earlier candidate.
+Record the SHA, R, A, B, tag, run and artifact IDs, stage/receipt/XML hashes and metadata commits. Dogfood that exact build. **A human decides whether to promote it.** If it fails, leave stable alone and qualify a higher alpha. Publishing another alpha supersedes the earlier candidate.
 
 ### Promote the same release
 
@@ -157,7 +159,7 @@ Set only `promote_alpha` to the exact, case-sensitive tag you tested. It must id
 
 Promotion skips build, Apple signing and qualification. It uses the completed qualification record, not an expiring QA artifact. It rechecks the immutable tag target, asset inventory, sizes, SHA-256 digests, public downloads, manifest, checksums and signed alpha feed and ZIP. The isolated signer reuses the ZIP's enclosure signature and signs only the new default-channel XML, with the same numeric build and no channel element.
 
-After reserving that exact promotion, the publisher patches only the existing release's prerelease flag, Latest designation and title (`minibrain Agent <B>`). Edited notes survive. **The tag, commit and all five release assets stay unchanged, including the alpha `appcast.xml` asset.** After verifying Latest and the downloads, one metadata commit clears `pending`, advances `stable` and writes identical signed default XML to both the [stable feed](https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/stable/appcast.xml) and its alpha sibling. The next alpha replaces only the latter. After both URLs propagate, review the `auto_updates true` cask in the summary or seven-day artifact. CI has no tap credentials.
+After reserving that exact promotion, the publisher patches only the existing release's prerelease flag, Latest designation and title (`minibrain Agent <R>`). Edited notes survive. **The tag, commit and all five release assets stay unchanged, including the alpha `appcast.xml` asset.** After verifying Latest and the downloads, one metadata commit clears `pending`, advances `stable` and writes identical signed default XML to both the [stable feed](https://raw.githubusercontent.com/make-work/agent-updates/minibrain-agent/stable/appcast.xml) and its alpha sibling. The next alpha replaces only the latter. After both URLs propagate, review the `auto_updates true` cask in the summary or seven-day artifact. CI has no tap credentials.
 
 ### Recovery
 
