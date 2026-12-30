@@ -63,10 +63,7 @@ extension APISettingsViewModel {
     }
 
     @discardableResult
-    func refreshClaudeCodeBinaryStatus(
-        timeout: TimeInterval = 10,
-        forceProbe: Bool = false
-    ) async -> Bool {
+    func refreshClaudeCodeBinaryStatus(forceProbe: Bool = false) async -> Bool {
         guard !Task.isCancelled, !hasPreparedForWindowClose else { return false }
         guard isOn(.claudeCode) || OptionalFeature.compatibleConnectors.contains(where: { isOn($0) }) else { return false }
         let previousAvailability = isClaudeFamilyModelProviderAvailable
@@ -82,16 +79,16 @@ extension APISettingsViewModel {
             return true
         }
 
+        let id = UUID()
+        claudeBinaryCheck = (id, previousStatus)
         setClaudeCodeCLIStatus(.probing)
-        defer {
+        let status = await claudeAccountProbe.binaryStatus()
+        guard claudeBinaryCheck?.id == id else { return false }
+        claudeBinaryCheck = nil
+        guard let status, !Task.isCancelled, !hasPreparedForWindowClose else {
             if claudeCodeCLIStatus == .probing { setClaudeCodeCLIStatus(previousStatus) }
+            return false
         }
-        let collector = CLIProcessLogCollector()
-        collector.append("Claude Code binary probe started")
-        await CLIEnvironmentCache.shared.invalidate()
-        guard !Task.isCancelled, !hasPreparedForWindowClose else { return false }
-        let status = await ClaudeCodeCLIDiagnostics.binaryStatus(timeout: timeout, collector: collector)
-        guard !Task.isCancelled, !hasPreparedForWindowClose else { return false }
         setClaudeCodeCLIStatus(status)
         notifyClaudeCompatibleBackendRuntimeAvailabilityIfNeeded(previousStatus: previousStatus)
         await refreshClaudeFamilyModelAvailabilityIfNeeded(previousAvailability: previousAvailability)

@@ -407,12 +407,21 @@ public class APISettingsViewModel: ObservableObject {
     }
 
     var settingsCLIStatusRefresh: Task<Void, Never>?
+    var claudeBinaryCheck: (id: UUID, previous: ClaudeCodeCLIStatus)?
+
+    func cancelClaudeCLIStatusRefresh() {
+        settingsCLIStatusRefresh?.cancel()
+        settingsCLIStatusRefresh = nil
+        if let claudeBinaryCheck, claudeCodeCLIStatus == .probing { setClaudeCodeCLIStatus(claudeBinaryCheck.previous) }
+        claudeBinaryCheck = nil
+        claudeAccountProbe.invalidate()
+    }
 
     func refreshSettingsCLIStatus() {
         guard !hasPreparedForWindowClose, settingsCLIStatusRefresh == nil else { return }
         settingsCLIStatusRefresh = Task { [weak self] in
             guard let self else { return }
-            defer { settingsCLIStatusRefresh = nil }
+            defer { if !Task.isCancelled { settingsCLIStatusRefresh = nil } }
             await loadCompatibleBackendState()
             guard !Task.isCancelled else { return }
             await refreshClaudeCodeBinaryStatus()

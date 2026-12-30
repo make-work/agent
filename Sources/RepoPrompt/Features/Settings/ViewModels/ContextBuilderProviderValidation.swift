@@ -7,42 +7,66 @@ import RepoPromptDomainRuntime
 final class ClaudeAccountProbe: Sendable {
     typealias Status = ClaudeCodeCLIDiagnostics.AccountStatus
 
-    private let current = OSAllocatedUnfairLock<Task<Status, Never>?>(initialState: nil)
+    private let account = Flight<Status>()
+    private let binary = Flight<ClaudeCodeCLIStatus>()
+    private let binaryOperation: @Sendable () async -> ClaudeCodeCLIStatus
     private let operation: @Sendable () async -> Status
     private let onJoin: @Sendable () -> Void
 
     init(
         onJoin: @escaping @Sendable () -> Void = {},
-        operation: @escaping @Sendable () async -> Status = { await ClaudeCodeCLIDiagnostics.accountStatus() }
+        binaryOperation: @escaping @Sendable () async -> ClaudeCodeCLIStatus = { await ClaudeCodeCLIDiagnostics.binaryStatus() },
+        operation: (@Sendable () async -> Status)? = nil
     ) {
         self.onJoin = onJoin
-        self.operation = operation
+        self.binaryOperation = binaryOperation
+        let sharedBinary = binary
+        self.operation = operation ?? {
+            await ClaudeCodeCLIDiagnostics.accountStatus { await sharedBinary.run(binaryOperation, onJoin: onJoin) }
+        }
     }
 
     func status() async -> Status {
-        let (task, joined) = current.withLock { slot -> (Task<Status, Never>?, Bool) in
-            guard !Task.isCancelled else { return (nil, false) }
-            if let slot { return (slot, true) }
-            let task = Task<Status, Never> { [operation] in
-                guard !Task.isCancelled else { return .unverified }
-                return await operation()
-            }
-            slot = task
-            return (task, false)
-        }
-        guard let task else { return .unverified }
-        if joined { onJoin() }
-        let result = await task.value
-        current.withLock { if $0 == task { $0 = nil } }
-        return task.isCancelled ? .unverified : result
+        await account.run(operation, onJoin: onJoin) ?? .unverified
+    }
+
+    func binaryStatus() async -> ClaudeCodeCLIStatus? {
+        await binary.run(binaryOperation, onJoin: onJoin)
     }
 
     func invalidate() {
-        let old = current.withLock { slot in
-            defer { slot = nil }
-            return slot
+        account.cancel()
+        binary.cancel()
+    }
+
+    private struct Flight<Value: Sendable> {
+        private let current = OSAllocatedUnfairLock<Task<Value?, Never>?>(initialState: nil)
+
+        func run(_ operation: @escaping @Sendable () async -> Value, onJoin: @Sendable () -> Void) async -> Value? {
+            let (task, joined) = current.withLock { slot -> (Task<Value?, Never>?, Bool) in
+                guard !Task.isCancelled else { return (nil, false) }
+                if let slot { return (slot, true) }
+                let task = Task<Value?, Never> {
+                    guard !Task.isCancelled else { return nil }
+                    return await operation()
+                }
+                slot = task
+                return (task, false)
+            }
+            guard let task else { return nil }
+            if joined { onJoin() }
+            let result = await task.value
+            current.withLock { if $0 == task { $0 = nil } }
+            return task.isCancelled ? nil : result
         }
-        old?.cancel()
+
+        func cancel() {
+            let old = current.withLock { slot in
+                defer { slot = nil }
+                return slot
+            }
+            old?.cancel()
+        }
     }
 }
 

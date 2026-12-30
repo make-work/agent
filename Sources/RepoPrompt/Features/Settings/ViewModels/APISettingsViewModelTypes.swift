@@ -179,9 +179,13 @@ enum ClaudeCodeCLIDiagnostics {
         }
     }
 
-    static func binaryStatus(timeout: TimeInterval, collector: CLIProcessLogCollector) async -> ClaudeCodeCLIStatus {
+    static func binaryStatus() async -> ClaudeCodeCLIStatus {
+        await CLIEnvironmentCache.shared.invalidate()
+        guard !Task.isCancelled else { return .unknown }
+        let collector = CLIProcessLogCollector()
+        collector.append("Claude Code binary probe started")
         do {
-            let result = try await probe(["--version"], timeout: timeout, tail: 16 * 1024, collector: collector)
+            let result = try await probe(["--version"], timeout: 10, tail: 16 * 1024, collector: collector)
             collector.append("Claude Code binary probe exited with status \(result.status)")
             return result.status == 0 ? .binaryPresent : .binaryMissing(message: binaryUnavailableMessage(from: result))
         } catch {
@@ -190,7 +194,7 @@ enum ClaudeCodeCLIDiagnostics {
         }
     }
 
-    static func accountStatus() async -> AccountStatus {
+    static func accountStatus(binaryStatus: @Sendable () async -> ClaudeCodeCLIStatus?) async -> AccountStatus {
         let unsupported: Bool
         do {
             let result = try await probe(["auth", "status", "--json"], timeout: 10, tail: 8 * 1024)
@@ -207,10 +211,7 @@ enum ClaudeCodeCLIDiagnostics {
             unsupported = false
         }
         // Share the fallback process too. Only older CLIs without auth status can verify by version alone.
-        guard !Task.isCancelled else { return .unverified }
-        await CLIEnvironmentCache.shared.invalidate()
-        guard !Task.isCancelled else { return .unverified }
-        let binary = await binaryStatus(timeout: 10, collector: CLIProcessLogCollector())
+        guard !Task.isCancelled, let binary = await binaryStatus() else { return .unverified }
         return .checked(binary: binary, ready: unsupported && binary.binaryPresent)
     }
 

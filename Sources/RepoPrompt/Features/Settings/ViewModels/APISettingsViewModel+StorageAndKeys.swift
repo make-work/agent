@@ -105,10 +105,7 @@ extension APISettingsViewModel {
     func contextBuilderSwitchesChanged(from old: OptionalFeatureSnapshot, to new: OptionalFeatureSnapshot) {
         let changed = ContextBuilderProviderValidation.changedProviders(from: old, to: new)
         guard !changed.isEmpty, !hasPreparedForWindowClose else { return }
-        defer {
-            if changed.contains(.codexExec) { codexManagedAuthRecovery.invalidateAccountRefresh() }
-            if changed.contains(.claudeCode), !new.isOn(.claudeCode) { claudeAccountProbe.invalidate() }
-        }
+        defer { if changed.contains(.codexExec) { codexManagedAuthRecovery.invalidateAccountRefresh() } }
         let active = contextBuilderProviderValidationTask
         let connected = changed.filter { contextBuilderProviderIsConnected($0) }
         for provider in changed.subtracting(connected) {
@@ -164,7 +161,7 @@ extension APISettingsViewModel {
         let ifNeeded = ifNeeded && contextBuilderProviderIsConnected(.claudeCode)
         guard ifNeeded || verifyBinaryForCompatibleBackends else { return false }
         guard ifNeeded else {
-            _ = await refreshClaudeCodeBinaryStatus(timeout: 10, forceProbe: true)
+            _ = await refreshClaudeCodeBinaryStatus(forceProbe: true)
             return false
         }
 
