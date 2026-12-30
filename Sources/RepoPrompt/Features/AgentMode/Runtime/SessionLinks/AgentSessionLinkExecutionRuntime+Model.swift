@@ -154,8 +154,9 @@ extension AgentSessionLinkExecutionRuntime {
         do {
             let selection = try AgentModelCatalogRuntime.shared.selection(admittedModelID, availability: admittedAvailability)
             guard activation == session.pendingCodexComputerUseActivation,
-                  command.writer.scope.executableHost?.modelDestinationPolicy(for: session)
-                  .permits(selection.agent, inputModalities: selection.option.inputModalities) ?? !session.computerUseBlocksProviderSwitch
+                  command.writer.scope.executableHost?.permitsModelSelection(
+                      session, agent: selection.agent, raw: selection.option.rawValue
+                  ) ?? !session.computerUseBlocksProviderSwitch
             else { return .blocked(.targetNotIdle) }
             return .accepted(agentSessionLinkCommitModel(selection, command: command))
         } catch let error as AgentModelCatalogRuntime.AdmissionError { return invalid(error.message, code: error.diagnosticCode) }

@@ -237,7 +237,7 @@ final class AgentSessionHandoffRuntime {
         command: AgentSessionRuntimeStore.Command, request: ProviderSwitchSummaryRequest,
         links: AgentSessionLinkExecutionRuntime
     ) -> Bool {
-        guard command.writer.scope === scope, command.isCurrent,
+        guard command.writer.scope === scope, command.isCurrent, command.writer.session.codexComputerUseArmingRequestID == nil,
               providerSwitchTransitionAdmission(command.writer.session, ownsComposerClaim: true).isAdmissible(forcing: false)
         else { return false }
         let session = command.writer.session
@@ -251,6 +251,12 @@ final class AgentSessionHandoffRuntime {
             rowID: request.rowID, destination: request.destination, model: request.model
         )
         return true
+    }
+
+    func hasPendingProviderSwitch(for session: AgentTabSession) -> Bool {
+        if session.pendingHandoff != .init() || providerSwitchMutation?.tabID == session.tabID { return true }
+        guard let summary = providerSwitchSummary(for: session) else { return false }
+        return summary.outcome == nil
     }
 
     func providerSwitchSummary(for session: AgentTabSession) -> ProviderSwitchSummary? {
@@ -511,19 +517,23 @@ final class AgentSessionHandoffRuntime {
         }
     }
 
-    /// Item 3's transition admission reads existing owners, ignoring only its own exact
-    /// claim/slot. Every integrity guard evaluates before any source live-state classification;
-    /// `.forceable` means the local sheet may offer the confirmed stop-and-switch gesture.
-    /// No saved idle bit, waiting worker, binding transition or provider action is introduced here.
     func providerSwitchTransitionAdmission(
         _ session: AgentTabSession, ownsComposerClaim: Bool = false, resolvingHandoff: AgentPendingHandoffState? = nil
+    ) -> ProviderSwitchAdmission {
+        guard let host = scope?.executableHost else { return .hard(AgentSessionLinkSendFailure.endpointInvalidated.message) }
+        guard host.computerUseAllowsProviderDetach(session) else { return .hard("computer_use_armed") }
+        return providerTransitionReadiness(session, ownsComposerClaim: ownsComposerClaim, resolvingHandoff: resolvingHandoff)
+    }
+
+    /// Shared by switching and reconnecting the same provider. Only a switch can force a stop.
+    func providerTransitionReadiness(
+        _ session: AgentTabSession, ownsComposerClaim: Bool, resolvingHandoff: AgentPendingHandoffState? = nil
     ) -> ProviderSwitchAdmission {
         guard let scope, scope.sessions[session.tabID] === session,
               let host = scope.executableHost, let execution = scope.execution
         else {
             return .hard(AgentSessionLinkSendFailure.endpointInvalidated.message)
         }
-        guard host.modelDestinationPolicy(for: session) == .unrestricted else { return .hard("computer_use_armed") }
         // Every integrity guard is evaluated before any source-liveness classification, so a
         // force can never run its quiesce while a protected state holds.
         // A worktree relocation mutates bindings, not provider state; it stays uninterruptible.

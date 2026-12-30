@@ -35,6 +35,7 @@ package final class AgentCodexModelRegistry {
     private let lock = NSLock()
     private var liveModels: [CodexAppServerClient.RemoteModel] = []
     private var liveModelSignature: [CodexDynamicModelRecord] = []
+    private var liveRecordsByKey: [String: CodexDynamicModelRecord] = [:]
     private var lastPreferred: (models: [CodexAppServerClient.RemoteModel], locale: Locale, records: [CodexDynamicModelRecord])?
     private struct OptionsCacheEntry {
         let records: [CodexDynamicModelRecord]
@@ -63,6 +64,7 @@ package final class AgentCodexModelRegistry {
         if didChange {
             liveModels = normalized
             liveModelSignature = signature
+            liveRecordsByKey = Dictionary(signature.lazy.map { (CodexModelIdentity.key($0.id), $0) }, uniquingKeysWith: { first, _ in first })
         }
         lock.unlock()
 
@@ -86,15 +88,12 @@ package final class AgentCodexModelRegistry {
         return records
     }
 
-    private func discoveryRecords(preferred: [CodexAppServerClient.RemoteModel]?, locale: Locale) -> [CodexDynamicModelRecord] {
-        let live = liveRecords(preferred: preferred, locale: locale)
-        return live.isEmpty ? dependencies.load() : live
-    }
-
-    /// A saved effort may be absent from the current picker. Resolve its execution identity
-    /// against the same snapshot as its capabilities, including exact IDs that look like efforts.
-    package func inputModalities(for raw: String) -> [String]? {
-        let records = discoveryRecords(preferred: nil, locale: dependencies.currentLocale())
+    /// The picker and Map projection use only live discovery. A write can additionally
+    /// consult persisted discovery when there is no live catalog.
+    package func inputModalities(for raw: String, cachedOnly: Bool = false) -> [String]? {
+        let live = lock.withLock { liveRecordsByKey }
+        if cachedOnly || !live.isEmpty { return CodexModelSpecifier.inputModalities(for: raw, recordsByKey: live) }
+        let records = dependencies.load()
         guard let base = CodexModelSpecifier(raw: raw, catalogRecords: { records }).baseModel else { return nil }
         let key = CodexModelIdentity.key(base)
         return records.first { CodexModelIdentity.key($0.id) == key }?.inputModalities
@@ -108,7 +107,8 @@ package final class AgentCodexModelRegistry {
         // labels, sorting, and variant generation must not consult persistence
         // again or mix this window's catalog with a different persisted catalog.
         let locale = dependencies.currentLocale()
-        let records = discoveryRecords(preferred: preferredLiveModels, locale: locale)
+        let live = liveRecords(preferred: preferredLiveModels, locale: locale)
+        let records = live.isEmpty ? dependencies.load() : live
         let cached = lock.withLock { cachedOptions.first { $0.records == records && $0.locale == locale } }
         if let cached, cached.staticOptions == staticOptions { return cached.resolved }
 

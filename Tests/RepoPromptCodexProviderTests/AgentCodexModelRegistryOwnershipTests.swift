@@ -33,8 +33,12 @@ final class AgentCodexModelRegistryOwnershipTests: XCTestCase {
                 inputModalities: inputs
             )
         }
+        XCTAssertNil(registry.inputModalities(for: "future-low", cachedOnly: true))
         XCTAssertTrue(registry.updateLiveModels([model(["text", "image"])]))
+        XCTAssertEqual(registry.inputModalities(for: "future-low", cachedOnly: true), ["text", "image"])
         XCTAssertTrue(registry.updateLiveModels([model(["text"])]))
+        XCTAssertEqual(registry.inputModalities(for: "future-low", cachedOnly: true), ["text"])
+        XCTAssertEqual(ports.loadCount, 0)
         XCTAssertEqual(registry.currentLiveModels().first?.inputModalities, ["text"])
         XCTAssertEqual(ports.invalidationCount, 2)
     }

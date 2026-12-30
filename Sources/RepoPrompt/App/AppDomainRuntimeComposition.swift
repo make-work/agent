@@ -52,8 +52,13 @@ final class AppDomainRuntimeComposition: Sendable {
                   CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
             return number.boolValue
         }, write: { value in
-            if let value { UserDefaults.standard.set(value, forKey: key) }
-            else { UserDefaults.standard.removeObject(forKey: key) }
+            let defaults = UserDefaults.standard
+            guard let value else { return defaults.removeObject(forKey: key) }
+            // Defaults treats numeric 0/1 as equal to false/true and can skip the type change.
+            if let number = defaults.object(forKey: key) as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+                defaults.removeObject(forKey: key)
+            }
+            defaults.set(value, forKey: key)
         })
     }
 

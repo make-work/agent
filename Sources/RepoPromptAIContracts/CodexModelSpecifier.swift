@@ -35,10 +35,25 @@ package struct CodexModelSpecifier: Equatable {
             return (nil, nil, nil)
         }
 
+        let records = catalogRecords()
+        return resolve(raw) { key in records.first { CodexModelIdentity.key($0.id) == key } }
+    }
+
+    /// Projection uses an index so a list of choices does not scan discovery once per row.
+    package static func inputModalities(for raw: String, recordsByKey: [String: CodexDynamicModelRecord]) -> [String]? {
+        guard !recordsByKey.isEmpty else { return nil }
+        let key = CodexModelIdentity.key(raw)
+        guard !key.isEmpty, key != "default" else { return nil }
+        let resolved = resolve(key) { recordsByKey[$0] }
+        return resolved.baseModel.flatMap { recordsByKey[$0]?.inputModalities }
+    }
+
+    private static func resolve(
+        _ raw: String, recordForKey: (String) -> CodexDynamicModelRecord?
+    ) -> (baseModel: String?, reasoningEffort: ReasoningEffort?, serviceTier: String?) {
         // A provider-advertised exact ID is a model, even when its name ends in a
         // familiar effort token. Only synthesized variants may be decomposed.
-        let records = catalogRecords()
-        if records.contains(where: { CodexModelIdentity.key($0.id) == CodexModelIdentity.key(raw) }) {
+        if recordForKey(CodexModelIdentity.key(raw)) != nil {
             return (raw, nil, nil)
         }
 
@@ -68,8 +83,7 @@ package struct CodexModelSpecifier: Equatable {
             if !candidateEffort.requiresKnownFamilySupport || Self.supportsExtendedEffort(
                 candidateEffort,
                 forBaseCandidate: candidate,
-                rawModel: raw,
-                records: records
+                recordForKey: recordForKey
             ) {
                 base = candidate
                 effort = candidateEffort
@@ -100,16 +114,10 @@ package struct CodexModelSpecifier: Equatable {
     private static func supportsExtendedEffort(
         _ effort: ReasoningEffort,
         forBaseCandidate candidate: String,
-        rawModel: String,
-        records: [CodexDynamicModelRecord]
+        recordForKey: (String) -> CodexDynamicModelRecord?
     ) -> Bool {
-        // Exact advertised identities take precedence over synthetic effort suffixes.
-        let rawKey = CodexModelIdentity.key(rawModel)
-        if records.contains(where: { CodexModelIdentity.key($0.id) == rawKey }) {
-            return false
-        }
         let supportBase = CodexModelIdentity.key(serviceTierStrippedBase(candidate))
-        if let record = records.first(where: { CodexModelIdentity.key($0.id) == supportBase }) {
+        if let record = recordForKey(supportBase) {
             let advertisedEfforts = record.supportedReasoningEfforts.map(\.reasoningEffort)
                 + [record.defaultReasoningEffort].compactMap(\.self)
             if advertisedEfforts.compactMap(ReasoningEffort.parse).contains(effort) {
