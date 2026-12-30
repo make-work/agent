@@ -216,7 +216,7 @@ tooling	Scripts/install_local_production.sh	1	CERTIFICATE_PEM=	repoprompt-ce-loc
 tooling	Scripts/install_local_production.sh	1	LOCAL_SIGNING_IDENTITY_REGISTRY_PATH=	Application Support/RepoPrompt CE/local-signing-identity-v1.json
 tooling	Scripts/install_local_production.sh	1	security	repoprompt-ce-local-signing.p12
 tooling	Scripts/main_tip_release.sh	1	if	RepoPrompt CE.app
-tooling	Scripts/package_app.sh	4	if	repoprompt-ce
+tooling	Scripts/package_app.sh	3	if	repoprompt-ce
 tooling	Scripts/smoke_packaged_mcp_roundtrip.sh	1	if	repoprompt-ce
 tooling	Scripts/publish_public_update_test.sh	1	SPARKLE_KEY_ACCOUNT=	repoprompt-ce
 tooling	Scripts/smoke_macos_compatibility.py	1	app=	RepoPrompt CE.app

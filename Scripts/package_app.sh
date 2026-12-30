@@ -374,8 +374,8 @@ run chmod +x "$APP_BUNDLE/Contents/MacOS/$PACKAGED_APP_EXECUTABLE"
 [[ -x "$BUILD_DIR/repoprompt-mcp" ]] || fail "Missing built executable: $BUILD_DIR/repoprompt-mcp"
 run cp "$BUILD_DIR/repoprompt-mcp" "$APP_BUNDLE/Contents/MacOS/$IDENTITY_HELPER"
 run chmod +x "$APP_BUNDLE/Contents/MacOS/$IDENTITY_HELPER"
-if [[ "$IDENTITY_PRODUCT" != repoprompt-ce ]]; then
-    run ln -s "$IDENTITY_HELPER" "$APP_BUNDLE/Contents/MacOS/repoprompt-mcp"
+if [[ "$IDENTITY_HELPER" != repoprompt-mcp ]]; then
+    run ln -sf "$IDENTITY_HELPER" "$APP_BUNDLE/Contents/MacOS/repoprompt-mcp"
 fi
 run ln -sf "../MacOS/$IDENTITY_HELPER" "$APP_BUNDLE/Contents/Resources/repoprompt-mcp"
 run ln -sf "../../MacOS/$IDENTITY_HELPER" "$APP_BUNDLE/Contents/Resources/bin/repoprompt-mcp"
