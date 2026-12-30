@@ -563,7 +563,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     package var runState: AgentSessionRunState = .idle {
         didSet {
             guard runState != oldValue else { return }
-            controlGeneration &+= 1
+            runStateGeneration &+= 1
             occupancyChangedAt = oversight.snoozeClock.now()
             syncLiveProjectionMirror()
             if runState == .waitingForApproval || runState == .waitingForQuestion {
@@ -663,6 +663,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             if oldValue.explicitStopGeneration != stopState.explicitStopGeneration || oldValue.cancellationGeneration != stopState.cancellationGeneration
                 || oldValue.activeManagedStopID != stopState.activeManagedStopID
             {
+                if nextModel != nil { nextModel = nil }
                 noteMonitorObservationInputsChanged()
             }
         }
@@ -1164,7 +1165,9 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         didSet { syncLiveProjectionMirror() }
     }
 
-    package var codexComputerUseRevocationDepth = 0
+    package var codexComputerUseRevocationDepth = 0 {
+        didSet { if codexComputerUseRevocationDepth > 0, nextModel != nil { nextModel = nil } }
+    }
 
     /// The domain registration can change before MCP control or its next epoch becomes visible.
     /// Keep that preparation busy for cleanup only while this exact binding owns it.
@@ -1233,7 +1236,10 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     /// when MCP control is active, `.userConfigured` otherwise.
     package var permissionProfileStorage: AnyHashable? {
         didSet {
-            if permissionProfileStorage != oldValue { permissionProfileDidChange?() }
+            if permissionProfileStorage != oldValue {
+                modelConfigurationGeneration &+= 1
+                permissionProfileDidChange?()
+            }
         }
     }
 
@@ -1869,12 +1875,39 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     // Settings (per-tab)
 
     /// Process-local fence for configuration reviews, including changes away and back.
-    package private(set) var controlGeneration: UInt64 = 0
+    private var runStateGeneration: UInt64 = 0
+    package private(set) var modelConfigurationGeneration: UInt64 = 0
+    package var controlGeneration: UInt64 {
+        runStateGeneration &+ modelConfigurationGeneration
+    }
+
+    /// One ephemeral choice for this attempt. Never part of dispatch input or persistence.
+    package struct NextModel {
+        package let owner: AgentRunOwnership
+        package let modelID: String
+        package let configuration: String
+        package let promote: @AgentSessionActor (AgentTabSession) async -> Void
+
+        package init(
+            owner: AgentRunOwnership, modelID: String, configuration: String,
+            promote: @escaping @AgentSessionActor (AgentTabSession) async -> Void
+        ) {
+            self.owner = owner
+            self.modelID = modelID
+            self.configuration = configuration
+            self.promote = promote
+        }
+    }
+
+    package private(set) var nextModelGeneration: UInt64 = 0
+    package var nextModel: NextModel? {
+        didSet { nextModelGeneration &+= 1 }
+    }
 
     package var selectedAgent: AgentProviderKind = .claudeCode {
         didSet {
             if selectedAgent != oldValue {
-                controlGeneration &+= 1
+                modelConfigurationGeneration &+= 1
                 syncLiveProjectionMirror()
                 if let owner = activeRunOwnership, quietLedger.provider(owner: owner) == .antigravity {
                     quietLedger.noteOccurrence(owner: owner, reason: .provider)
@@ -1896,7 +1929,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         didSet {
             // A different model can have a different window; wait for its own report.
             if selectedModelRaw != oldValue {
-                controlGeneration &+= 1
+                modelConfigurationGeneration &+= 1
                 syncLiveProjectionMirror()
                 if selectedAgent.usesClaudeTooling,
                    let effort = ClaudeModelSpecifier(raw: selectedModelRaw).explicitEffortLevel
@@ -1918,7 +1951,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     package var selectedReasoningEffortRaw: String? {
         didSet {
             if oldValue != selectedReasoningEffortRaw {
-                controlGeneration &+= 1
+                modelConfigurationGeneration &+= 1
                 syncLiveProjectionMirror()
             }
         }
@@ -1928,7 +1961,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     package var selectedClaudeEffortRaw: String? {
         didSet {
             if oldValue != selectedClaudeEffortRaw {
-                controlGeneration &+= 1
+                modelConfigurationGeneration &+= 1
             }
         }
     }
@@ -2013,7 +2046,10 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     package var providerCleanupHandle: ProviderConversationCleanupHandle?
     package var subscriptionAccountBinding: AgentSessionSubscriptionBinding = .legacy {
         didSet {
-            if subscriptionAccountBinding != oldValue { syncLiveProjectionMirror() }
+            if subscriptionAccountBinding != oldValue {
+                modelConfigurationGeneration &+= 1
+                syncLiveProjectionMirror()
+            }
         }
     }
 
@@ -2304,6 +2340,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     /// presence edges, not request replacement or unrelated controller negotiation.
     package var codexComputerUseArmingRequestID: UUID? {
         didSet {
+            if codexComputerUseArmingRequestID != nil, nextModel != nil { nextModel = nil }
             syncLiveProjectionMirror()
             if (oldValue == nil) != (codexComputerUseArmingRequestID == nil) {
                 AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID)
@@ -2314,7 +2351,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     package var pendingCodexComputerUseActivation: CodexComputerUseActivation? {
         didSet {
             if oldValue != pendingCodexComputerUseActivation {
-                controlGeneration &+= 1
+                modelConfigurationGeneration &+= 1
             }
             syncLiveProjectionMirror()
             if (oldValue == nil) != (pendingCodexComputerUseActivation == nil) {
@@ -2642,7 +2679,11 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         codexTurnState.onMonitorObservationInputsChanged = { [weak self] in
             self?.noteMonitorObservationInputsChanged()
         }
-        runLifecycle.onIdentityChange = { [weak self] in self?.withdrawStartupCatalog?() }
+        runLifecycle.onIdentityChange = { [weak self] in
+            guard let self else { return }
+            if nextModel != nil, !terminalCommitInProgress, activeRunOwnership == nil { nextModel = nil }
+            withdrawStartupCatalog?()
+        }
         runLifecycle.onTerminalCommitPhaseChange = { [weak self] in
             guard let self else { return }
             noteMonitorObservationInputsChanged()

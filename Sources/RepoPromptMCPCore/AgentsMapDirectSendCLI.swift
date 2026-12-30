@@ -62,6 +62,7 @@ package enum AgentsMapDirectSendCLI {
         case lookup
         case pending
         case controls
+        case controlsV2
         case receipt
     }
 
@@ -73,6 +74,7 @@ package enum AgentsMapDirectSendCLI {
             case pending
             case presence
             case controls(AgentsMapDirectSend.Target)
+            case controlsV2(AgentsMapDirectSend.Target)
             case setControl(AgentsMapDirectSend.Target)
             case receiptShaped(connectedReceipt: Bool = false)
         }
@@ -88,6 +90,7 @@ package enum AgentsMapDirectSendCLI {
             case .resolve, .revoke, .presence: .lookup
             case .pending: .pending
             case .controls: .controls
+            case .controlsV2: .controlsV2
             case .setControl, .receiptShaped: .receipt
             }
         }
@@ -104,14 +107,16 @@ package enum AgentsMapDirectSendCLI {
                 true
             case (.pending, .pending):
                 true
-            case let (.controls(expected), .controls(.controls, target, _?, nil)):
+            case let (.controls(expected), .controls(.controls, target, _?, nil)),
+                 let (.controlsV2(expected), .controlsV2(.controls, target, _?, nil)):
                 target == expected
-            case let (.controls, .controls(status, nil, nil, _?)):
-                [AgentsMapDirectSend.Status.error, .busy, .closedOrMissing, .needsApproval].contains(status)
+            case let (.controls, .controls(status, nil, nil, _?)),
+                 let (.controlsV2, .controlsV2(status, nil, nil, _?)):
+                status.isControlFailure
             case let (.setControl(expected), .receipt(replyID, .accepted, true, false, false, nil, target, nil)):
                 replyID == id && target == expected
             case let (.setControl, .receipt(replyID, status, false, false, false, nil, nil, _?)):
-                replyID == id && [AgentsMapDirectSend.Status.error, .busy, .closedOrMissing, .needsApproval].contains(status)
+                replyID == id && status.isControlFailure
             case let (.receiptShaped(connectedReceipt), .receipt(replyID, status, _, _, _, _, _, _)):
                 replyID == id && (status != .accepted || connectedReceipt)
             default:
@@ -167,6 +172,8 @@ package enum AgentsMapDirectSendCLI {
                 .connect
             } else if !externalClient, op == "controls" {
                 .controls
+            } else if !externalClient, op == "controls_v2" {
+                .controlsV2
             } else if !externalClient, op == "pending" {
                 .pending
             } else {
@@ -247,6 +254,8 @@ package enum AgentsMapDirectSendCLI {
             OperationShape(id: nil, kind: .presence, unknownBeforeSend: false, unknownOnUncertainOutcome: false)
         case let .controls(target):
             OperationShape(id: nil, kind: .controls(target), unknownBeforeSend: false, unknownOnUncertainOutcome: false)
+        case let .controlsV2(target):
+            OperationShape(id: nil, kind: .controlsV2(target), unknownBeforeSend: false, unknownOnUncertainOutcome: false)
         case let .setControl(id, target, _, _):
             OperationShape(id: id, kind: .setControl(target), unknownBeforeSend: false, unknownOnUncertainOutcome: true)
         case .resolve:
@@ -272,6 +281,8 @@ package enum AgentsMapDirectSendCLI {
             return .resolve(status: .error, target: nil, reason: reason)
         case .controls:
             return .controls(status: .error, target: nil, controls: nil, reason: reason)
+        case .controlsV2:
+            return .controlsV2(status: .error, target: nil, controls: nil, reason: reason)
         case .pending:
             return .pending(status: .error, target: nil, interaction: nil, reason: reason)
         case .receipt:

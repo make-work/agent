@@ -46,11 +46,12 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         .agentsMapLiveState: .init(start: { [unowned self] in
             guard !AppLaunchConfiguration.current.suppressesNonessentialLaunchSideEffects else { return }
             let manager = WindowStatesManager.shared
-            let seed = Task { _ = await AgentsMapConnection.shared.state() }
+            let connection = AppDomainRuntimeComposition.agentsMapConnection
+            let seed = Task { _ = await connection.state() }
             let writer = agentsMapLiveStateProjection ?? AgentsMapLiveStateProjection { [weak manager] in
                 await seed.value
                 var content = await manager?.captureAgentsMapLiveStateContent(observedOnly: true)
-                content?.connectionTokenID = await AgentsMapConnection.shared.cachedTokenID
+                content?.connectionTokenID = await connection.cachedTokenID
                 return content
             }
             agentsMapLiveStateProjection = writer

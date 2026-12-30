@@ -4,11 +4,25 @@ import MCP
 import RepoPromptShared
 import XCTest
 
+enum AgentsMapControlV2Fixtures {
+    static let controlsRequest = #"{"version":2,"op":"controls_v2","bearer_token":"fixture","target":{"window_id":1,"workspace_id":"00000000-0000-4000-8000-000000000001","tab_id":"00000000-0000-4000-8000-000000000002","session_id":"00000000-0000-4000-8000-000000000003","app_epoch":"00000000-0000-4000-8000-000000000004","persistent_binding_generation":"00000000-0000-4000-8000-000000000005","binding_transition_generation":"1"}}"#
+    static let controlsResponse = #"{"version":2,"status":"controls","target":{"window_id":1,"workspace_id":"00000000-0000-4000-8000-000000000001","tab_id":"00000000-0000-4000-8000-000000000002","session_id":"00000000-0000-4000-8000-000000000003","app_epoch":"00000000-0000-4000-8000-000000000004","persistent_binding_generation":"00000000-0000-4000-8000-000000000005","binding_transition_generation":"1"},"controls":{"revision":"r1","model_id":"codexExec:alpha-low","model_ids":[],"can_set_model":false,"computer_use_enabled":false,"can_set_computer_use":false,"turn_id":"00000000-0000-4000-8000-000000000006","can_set_next_model":true,"next_model_ids":["codexExec:alpha-low","codexExec:alpha-high"],"model_change_confirmation":"required"}}"#
+    static let setNextModelRequest = #"{"version":2,"op":"set_next_model","request_id":"00000000-0000-4000-8000-000000000007","bearer_token":"fixture","target":{"window_id":1,"workspace_id":"00000000-0000-4000-8000-000000000001","tab_id":"00000000-0000-4000-8000-000000000002","session_id":"00000000-0000-4000-8000-000000000003","app_epoch":"00000000-0000-4000-8000-000000000004","persistent_binding_generation":"00000000-0000-4000-8000-000000000005","binding_transition_generation":"1"},"expected_revision":"r1","turn_id":"00000000-0000-4000-8000-000000000006","model_id":"codexExec:alpha-high"}"#
+    static let acceptedReceipt = #"{"version":1,"status":"accepted","request_id":"00000000-0000-4000-8000-000000000007","accepted":true,"persisted":false,"dispatched":false,"transcript_item_id":null,"target":{"window_id":1,"workspace_id":"00000000-0000-4000-8000-000000000001","tab_id":"00000000-0000-4000-8000-000000000002","session_id":"00000000-0000-4000-8000-000000000003","app_epoch":"00000000-0000-4000-8000-000000000004","persistent_binding_generation":"00000000-0000-4000-8000-000000000005","binding_transition_generation":"1"},"reason":null}"#
+    static let legacyUnsupportedVersion = #"{"version":1,"status":"error","request_id":null,"accepted":false,"persisted":false,"dispatched":false,"transcript_item_id":null,"target":null,"reason":{"code":"unsupported_version","acceptance_unknown":false}}"#
+
+    static let idleControlsResponse = #"{"version":2,"status":"controls","target":{"window_id":1,"workspace_id":"00000000-0000-4000-8000-000000000001","tab_id":"00000000-0000-4000-8000-000000000002","session_id":"00000000-0000-4000-8000-000000000003","app_epoch":"00000000-0000-4000-8000-000000000004","persistent_binding_generation":"00000000-0000-4000-8000-000000000005","binding_transition_generation":"1"},"controls":{"revision":"v2.r3","model_id":"codexExec:alpha-low","model_ids":["codexExec:alpha-low","codexExec:alpha-high"],"can_set_model":true,"computer_use_enabled":false,"can_set_computer_use":true,"can_set_next_model":false,"next_model_ids":[],"model_change_confirmation":"routine_allowed"}}"#
+    static let setModelRequest = #"{"version":1,"op":"set_model","request_id":"00000000-0000-4000-8000-000000000008","bearer_token":"fixture","target":{"window_id":1,"workspace_id":"00000000-0000-4000-8000-000000000001","tab_id":"00000000-0000-4000-8000-000000000002","session_id":"00000000-0000-4000-8000-000000000003","app_epoch":"00000000-0000-4000-8000-000000000004","persistent_binding_generation":"00000000-0000-4000-8000-000000000005","binding_transition_generation":"1"},"expected_revision":"v2.r3","model_id":"codexExec:alpha-high"}"#
+    static let setModelReceipt = #"{"version":1,"status":"accepted","request_id":"00000000-0000-4000-8000-000000000008","accepted":true,"persisted":false,"dispatched":false,"transcript_item_id":null,"target":{"window_id":1,"workspace_id":"00000000-0000-4000-8000-000000000001","tab_id":"00000000-0000-4000-8000-000000000002","session_id":"00000000-0000-4000-8000-000000000003","app_epoch":"00000000-0000-4000-8000-000000000004","persistent_binding_generation":"00000000-0000-4000-8000-000000000005","binding_transition_generation":"1"},"reason":null}"#
+    static let setComputerUseRequest = #"{"version":1,"op":"set_computer_use","request_id":"00000000-0000-4000-8000-000000000009","bearer_token":"fixture","target":{"window_id":1,"workspace_id":"00000000-0000-4000-8000-000000000001","tab_id":"00000000-0000-4000-8000-000000000002","session_id":"00000000-0000-4000-8000-000000000003","app_epoch":"00000000-0000-4000-8000-000000000004","persistent_binding_generation":"00000000-0000-4000-8000-000000000005","binding_transition_generation":"1"},"expected_revision":"v2.r3","enabled":true}"#
+    static let setComputerUseReceipt = #"{"version":1,"status":"accepted","request_id":"00000000-0000-4000-8000-000000000009","accepted":true,"persisted":false,"dispatched":false,"transcript_item_id":null,"target":{"window_id":1,"workspace_id":"00000000-0000-4000-8000-000000000001","tab_id":"00000000-0000-4000-8000-000000000002","session_id":"00000000-0000-4000-8000-000000000003","app_epoch":"00000000-0000-4000-8000-000000000004","persistent_binding_generation":"00000000-0000-4000-8000-000000000005","binding_transition_generation":"1"},"reason":null}"#
+}
+
 final class AgentsMapDirectSendWireTests: XCTestCase {
+    private typealias Fixtures = AgentsMapControlV2Fixtures
     private let id = "01234567-89ab-cdef-0123-456789abcdef"
 
     func testMapControlV1LiteralFixtures() async throws {
-        typealias Wire = AgentsMapDirectSend
         let target = #"{"window_id":3,"workspace_id":"00000000-0000-0000-0000-000000000001","tab_id":"00000000-0000-0000-0000-000000000002","session_id":"00000000-0000-0000-0000-000000000003","app_epoch":"00000000-0000-0000-0000-000000000004","persistent_binding_generation":"00000000-0000-0000-0000-000000000005","binding_transition_generation":"12"}"#
         let mutation = #""request_id":"00000000-0000-0000-0000-000000000006","expected_revision":"r:1""#
         let accepted = #"{"version":1,"status":"accepted","request_id":"00000000-0000-0000-0000-000000000006","accepted":true,"dispatched":false,"persisted":false,"target":\#(target),"transcript_item_id":null,"reason":null}"#
@@ -23,6 +37,38 @@ final class AgentsMapDirectSendWireTests: XCTestCase {
             (#"{"version":1,"op":"set_computer_use","target":\#(target),\#(mutation),"enabled":true,"bearer_token":"fake"}"#, accepted),
             (#"{"version":1,"op":"receipt","app_epoch":"00000000-0000-0000-0000-000000000004","request_id":"00000000-0000-0000-0000-000000000006","bearer_token":"fake"}"#, accepted)
         ]
+        try await assertMapFixtures(fixtures)
+    }
+
+    func testMapControlV2LiteralFixtures() async throws {
+        typealias Wire = AgentsMapDirectSend
+        let read = try Wire.Document.decodeDocument(Data(Fixtures.controlsRequest.utf8))
+        let write = try Wire.Document.decodeDocument(Data(Fixtures.setNextModelRequest.utf8))
+        let reply = try JSONDecoder().decode(Wire.Response.self, from: Data(Fixtures.controlsResponse.utf8))
+        guard case let .request(.controlsV2(target), token) = read, token == "fixture",
+              case let .controlsV2(.controls, replyTarget, controls?, nil) = reply
+        else { return XCTFail("Expected v2 controls") }
+        XCTAssertEqual(replyTarget, target)
+        XCTAssertEqual(controls.base.modelID, "codexExec:alpha-low")
+        XCTAssertEqual(controls.modelChangeConfirmation, .required)
+        XCTAssertEqual(controls.turnID, UUID(uuidString: "00000000-0000-4000-8000-000000000006"))
+        let requestID = try XCTUnwrap(UUID(uuidString: "00000000-0000-4000-8000-000000000007"))
+        let change = try Wire.ControlChange.nextModel(turnID: XCTUnwrap(controls.turnID), modelID: "codexExec:alpha-high")
+        XCTAssertEqual(write, .request(.setControl(id: requestID, target: target, expectedRevision: "r1", change: change), bearerToken: "fixture"))
+        XCTAssertEqual(read.replySeconds, 35)
+        XCTAssertEqual(write.replySeconds, 150)
+        try await assertMapFixtures([
+            (Fixtures.controlsRequest, Fixtures.controlsResponse),
+            (Fixtures.setNextModelRequest, Fixtures.acceptedReceipt),
+            (Fixtures.controlsRequest, Fixtures.idleControlsResponse),
+            (Fixtures.setModelRequest, Fixtures.setModelReceipt),
+            (Fixtures.setComputerUseRequest, Fixtures.setComputerUseReceipt),
+            (Fixtures.controlsRequest, #"{"version":2,"status":"error","reason":{"code":"unauthorized","acceptance_unknown":false}}"#)
+        ])
+    }
+
+    private func assertMapFixtures(_ fixtures: [(String, String)]) async throws {
+        typealias Wire = AgentsMapDirectSend
         for (request, response) in fixtures {
             let input = Data(request.utf8)
             let output = Data(response.utf8)
@@ -39,6 +85,164 @@ final class AgentsMapDirectSendWireTests: XCTestCase {
                 try JSONSerialization.jsonObject(with: JSONEncoder().encode(reply)) as? NSDictionary,
                 try JSONSerialization.jsonObject(with: output) as? NSDictionary
             )
+        }
+    }
+
+    func testMapControlV2RejectsMalformedRequestsAndVersionMixing() async throws {
+        typealias Wire = AgentsMapDirectSend
+        for fixture in [Fixtures.controlsRequest, Fixtures.setNextModelRequest] {
+            let input = Data(fixture.utf8)
+            XCTAssertThrowsError(try ExternalClientSend.Request.decodeDocument(input))
+            let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: input) as? [String: Any])
+            for key in fields.keys {
+                var missing = fields
+                missing[key] = nil
+                XCTAssertThrowsError(try Wire.Document.decodeDocument(JSONSerialization.data(withJSONObject: missing)), key)
+            }
+            for extra: [String: Any] in [
+                ["version": 1], ["version": 3], ["bearer_token": NSNull()], ["enabled": true], ["extra": true],
+                ["target": ["session_id": id]], ["request_id": "bad"], ["turn_id": NSNull()], ["turn_id": "bad"],
+                ["model_id": "pair"], ["expected_revision": " "]
+            ] {
+                let bad = fields.merging(extra) { _, value in value }
+                XCTAssertThrowsError(try Wire.Document.decodeDocument(JSONSerialization.data(withJSONObject: bad)))
+            }
+        }
+        let legacy = Fixtures.setNextModelRequest.replacingOccurrences(of: "set_next_model", with: "set_model")
+        XCTAssertThrowsError(try Wire.Document.decodeDocument(Data(legacy.replacingOccurrences(of: "\"version\":2", with: "\"version\":1").utf8)))
+        for raw in [
+            Fixtures.controlsRequest.replacingOccurrences(of: "controls_v2", with: "controls"),
+            legacy.replacingOccurrences(of: #""turn_id":"00000000-0000-4000-8000-000000000006","#, with: ""),
+            #"{"version":2,"op":"presence","bearer_token":"fixture"}"#
+        ] {
+            XCTAssertThrowsError(try Wire.Document.decodeDocument(Data(raw.utf8))) { error in
+                guard case Wire.ValidationError.unsupportedVersion = error else { return XCTFail("Expected unsupported version") }
+            }
+        }
+        let malformed = Data(#"{"version":2,"op":"controls_v2"}"#.utf8)
+        let failure = await AgentsMapDirectSendCLI.exchange(malformed, externalClient: false) { _ in
+            XCTFail("Malformed read reached transport")
+            throw AgentsMapDirectSendCLI.CallFailure.notSent
+        }
+        XCTAssertEqual(failure, .controlsV2(status: .error, target: nil, controls: nil, reason: .init(.invalidRequest)))
+    }
+
+    func testMapControlV2StrictResponseShapes() throws {
+        typealias Wire = AgentsMapDirectSend
+        let snapshot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(Fixtures.controlsResponse.utf8)) as? [String: Any])
+        let controls = try XCTUnwrap(snapshot["controls"] as? [String: Any])
+        let decoder = JSONDecoder()
+        for extra: [String: Any] in [
+            ["presence": NSNull()], ["turn_id": NSNull()], ["next_model_id": NSNull()], ["next_model_id": "pair"],
+            ["next_model_ids": ["agent-selection:pair"]], ["can_set_next_model": 1], ["model_change_confirmation": "never"],
+            ["can_set_model": true], ["model_ids": ["codexExec:alpha-low"]],
+            ["base": controls], ["extra": true], ["revision": " "]
+        ] {
+            let bad = controls.merging(extra) { _, value in value }
+            XCTAssertThrowsError(try decoder.decode(Wire.ControlsV2.self, from: JSONSerialization.data(withJSONObject: bad)))
+        }
+        for key in ["turn_id", "next_model_ids", "can_set_next_model", "model_change_confirmation"] {
+            var missing = controls
+            missing[key] = nil
+            XCTAssertThrowsError(try decoder.decode(Wire.ControlsV2.self, from: JSONSerialization.data(withJSONObject: missing)), key)
+        }
+        var queued = controls
+        queued["next_model_id"] = "codexExec:alpha-high"
+        queued["presence"] = "here"
+        let pending = try decoder.decode(Wire.ControlsV2.self, from: JSONSerialization.data(withJSONObject: queued))
+        XCTAssertEqual(pending.nextModelID, "codexExec:alpha-high")
+        XCTAssertEqual(pending.base.presence, .here)
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: JSONEncoder().encode(pending)) as? NSDictionary, queued as NSDictionary)
+
+        var idle = controls
+        idle["turn_id"] = nil
+        idle["can_set_next_model"] = false
+        idle["next_model_ids"] = [String]()
+        idle["model_change_confirmation"] = "routine_allowed"
+        let value = try decoder.decode(Wire.ControlsV2.self, from: JSONSerialization.data(withJSONObject: idle))
+        XCTAssertEqual(value.modelChangeConfirmation, .routineAllowed)
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) as? NSDictionary, idle as NSDictionary)
+        var missingModel = idle
+        missingModel["model_id"] = nil
+        XCTAssertThrowsError(try decoder.decode(Wire.ControlsV2.self, from: JSONSerialization.data(withJSONObject: missingModel)))
+        for extra: [String: Any] in [
+            ["next_model_id": "codexExec:alpha-high"], ["next_model_ids": ["codexExec:alpha-high"]], ["can_set_next_model": true]
+        ] {
+            let bad = idle.merging(extra) { _, value in value }
+            XCTAssertThrowsError(try decoder.decode(Wire.ControlsV2.self, from: JSONSerialization.data(withJSONObject: bad)))
+        }
+
+        for extra: [String: Any] in [["version": 1, "reason": NSNull()], ["reason": NSNull()], ["target": NSNull()], ["status": "busy"], ["grant": true]] {
+            let bad = snapshot.merging(extra) { _, value in value }
+            XCTAssertThrowsError(try decoder.decode(Wire.Response.self, from: JSONSerialization.data(withJSONObject: bad)))
+        }
+        for raw in [
+            Fixtures.acceptedReceipt.replacingOccurrences(of: "\"version\":1", with: "\"version\":2"),
+            #"{"version":2,"status":"error","reason":null}"#,
+            #"{"version":2,"status":"error","target":null,"controls":null,"reason":{"code":"unauthorized","acceptance_unknown":false}}"#,
+            #"{"version":2,"status":"sent","reason":{"code":"unauthorized","acceptance_unknown":false}}"#
+        ] {
+            XCTAssertThrowsError(try decoder.decode(Wire.Response.self, from: Data(raw.utf8)))
+        }
+    }
+
+    func testMapControlV2CLIRejectsMismatchesWithoutFallback() async throws {
+        typealias Wire = AgentsMapDirectSend
+        let decoder = JSONDecoder()
+        let read = Data(Fixtures.controlsRequest.utf8)
+        let write = Data(Fixtures.setNextModelRequest.utf8)
+        let success = try decoder.decode(Wire.Response.self, from: Data(Fixtures.controlsResponse.utf8))
+        let accepted = try decoder.decode(Wire.Response.self, from: Data(Fixtures.acceptedReceipt.utf8))
+        let legacyError = try decoder.decode(Wire.Response.self, from: Data(Fixtures.legacyUnsupportedVersion.utf8))
+        guard case let .controlsV2(_, target?, controls?, _) = success,
+              case let .receipt(requestID?, _, _, _, _, _, _, _) = accepted else { return XCTFail() }
+        let other = try Wire.Target(
+            windowID: 2, workspaceID: target.workspaceID, tabID: target.tabID, sessionID: target.sessionID,
+            appEpoch: target.appEpoch, persistentBindingGeneration: target.persistentBindingGeneration, bindingTransitionGeneration: 1
+        )
+        for wrong: Wire.Response in [
+            .controlsV2(status: .controls, target: other, controls: controls, reason: nil),
+            .controlsV2(status: .ready, target: target, controls: controls, reason: nil),
+            .controls(status: .controls, target: target, controls: controls.base, reason: nil), legacyError, accepted
+        ] {
+            let reply = await AgentsMapDirectSendCLI.exchange(read, externalClient: false) { outbound in
+                guard case .agentsMap(.request(.controlsV2, _)) = outbound else {
+                    XCTFail("Unexpected fallback")
+                    throw AgentsMapDirectSendCLI.CallFailure.notSent
+                }
+                return wrong
+            }
+            XCTAssertEqual(reply, .controlsV2(status: .error, target: nil, controls: nil, reason: .init(.outcomeUnknown)))
+        }
+        for wrong: Wire.Response in [
+            .receipt(id: requestID, status: .accepted, accepted: true, persisted: false, dispatched: false, transcriptItemID: nil, target: other, reason: nil),
+            .receipt(id: UUID(), status: .accepted, accepted: true, persisted: false, dispatched: false, transcriptItemID: nil, target: target, reason: nil),
+            success, legacyError
+        ] {
+            let reply = await AgentsMapDirectSendCLI.exchange(write, externalClient: false) { outbound in
+                guard case .agentsMap(.request(.setControl(_, _, _, .nextModel), _)) = outbound else {
+                    XCTFail("Unexpected fallback")
+                    throw AgentsMapDirectSendCLI.CallFailure.notSent
+                }
+                return wrong
+            }
+            guard case let .receipt(id, .error, false, false, false, nil, nil, reason) = reply else { return XCTFail() }
+            XCTAssertEqual(id, requestID)
+            XCTAssertEqual(reason, .init(.outcomeUnknown, acceptanceUnknown: true))
+        }
+    }
+
+    func testMapControlV2CLIUncertainOutcomes() async {
+        typealias CLI = AgentsMapDirectSendCLI
+        let read = await CLI.exchange(Data(Fixtures.controlsRequest.utf8), externalClient: false) { _ in
+            throw CLI.CallFailure.outcomeUnknown
+        }
+        XCTAssertEqual(read, .controlsV2(status: .error, target: nil, controls: nil, reason: .init(.outcomeUnknown)))
+        for failure in [CLI.CallFailure.notSent, .outcomeUnknown] {
+            let reply = await CLI.exchange(Data(Fixtures.setNextModelRequest.utf8), externalClient: false) { _ in throw failure }
+            guard case let .receipt(id, .error, false, false, false, nil, nil, reason) = reply else { return XCTFail() }
+            XCTAssertEqual(id, UUID(uuidString: "00000000-0000-4000-8000-000000000007"))
+            XCTAssertEqual(reason, failure == .notSent ? .init(.transportNotSent) : .init(.outcomeUnknown, acceptanceUnknown: true))
         }
     }
 

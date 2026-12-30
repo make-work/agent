@@ -16,36 +16,79 @@ struct AgentsMapLiveControls: AgentsMapControlBackend {
         OperatorPresenceCoordinator.sharedMapPresence().flatMap { Wire.Presence(rawValue: $0.rawValue) }
     }
 
-    func controls(for target: Wire.Target) async -> Result<Wire.Controls, AgentsMapControlFailure> {
-        await AgentsMapDirectSendRouting.controls(for: target)
+    func controls(for target: Wire.Target, v2: Bool, authorization: Authorization) async -> Result<Wire.ControlsV2, AgentsMapControlFailure> {
+        await AgentsMapDirectSendRouting.controls(for: target, v2: v2, authorization: authorization)
     }
 
-    func prepare(_ change: Wire.ControlChange, target: Wire.Target, current: Wire.Controls) async -> AgentsMapPreparedControl? {
-        await AgentsMapDirectSendRouting.prepareControl(change, target: target, current: current)
+    func prepare(
+        _ change: Wire.ControlChange, target: Wire.Target, current: Wire.Controls, authorization: Authorization
+    ) async -> Result<AgentsMapPreparedControl, AgentsMapControlFailure> {
+        await AgentsMapDirectSendRouting.prepareControl(change, target: target, current: current, authorization: authorization)
     }
 }
 
 extension AgentsMapDirectSendRouting {
     private typealias Failure = AgentsMapControlFailure
+    typealias Authorization = AgentsMapConnection.ControlAuthorization
+
+    private static func availability(_ capture: HostCapture) -> AgentModelCatalog.AvailabilityContext? {
+        capture.executor.commands.modelAvailability()?.masked(by: GlobalSettingsStore.sharedOptionalFeatures())
+    }
+
+    private static func digest(_ fields: [String]) -> String {
+        Data(SHA256.hash(data: Data(fields.joined(separator: ":").utf8))).base64EncodedString()
+    }
 
     /// Bind a review to the writer incarnation and its actual configuration, not a cached Map
     /// projection. Do not include transient claims made by the native switch/arming operations.
-    private static func revision(_ capture: HostCapture) -> String {
+    private static func configuration(_ capture: HostCapture, authorization: Authorization?) -> String {
         let session = capture.session
-        let presentation = capture.controlPresentation
-        let fields = [
-            capture.writer.identity.incarnationID.uuidString, String(capture.workspaceRevision),
-            String(session.controlGeneration), String(session.sourceItemsRevision), String(session.isProviderSelectionLocked),
+        var fields = [
+            capture.writer.identity.incarnationID.uuidString, String(session.isProviderSelectionLocked),
             String(session.mcpControlActivationGeneration), session.stopState.cancellationGeneration.uuidString,
-            capture.host.scope.presentation.admissionAttachment(for: session)?.generation.uuidString ?? "-",
-            presentation?.attachment?.generation.uuidString ?? "-", presentation?.focusGeneration.map { String($0) } ?? "-",
+            session.stopState.explicitStopGeneration.uuidString,
             String(GlobalSettingsStore.sharedOptionalFeatures().revision), String(CodexComputerUseActivation.switchOffCount),
             String(CodexComputerUseWorkflow.isEnabled)
         ]
-        return Data(SHA256.hash(data: Data(fields.joined(separator: ":").utf8))).base64EncodedString()
+        if let authorization {
+            fields += [
+                authorization.connectionID.uuidString, authorization.generation.uuidString,
+                String(session.modelConfigurationGeneration), String(session.pendingHandoffRevision),
+                session.selectedAgent.rawValue, String(AgentModelCatalogRuntime.shared.contentsRevision(for: session.selectedAgent))
+            ]
+        }
+        return digest(fields)
     }
 
-    private static func current(_ capture: HostCapture, revision expected: String) -> Bool {
+    private static func revision(_ capture: HostCapture, authorization: Authorization?) -> String {
+        let session = capture.session
+        let config = configuration(capture, authorization: authorization)
+        if authorization != nil, session.runState.isActive {
+            return runningRevision(session, configuration: config)
+        }
+        let presentation = capture.controlPresentation
+        let idle = digest([
+            config, String(session.controlGeneration), String(session.sourceItemsRevision), String(capture.workspaceRevision),
+            capture.host.scope.presentation.admissionAttachment(for: session)?.generation.uuidString ?? "-",
+            presentation?.attachment?.generation.uuidString ?? "-", presentation?.focusGeneration.map { String($0) } ?? "-"
+        ])
+        return authorization == nil ? idle : "v2." + idle
+    }
+
+    static func runningRevision(_ session: AgentTabSession, configuration: String) -> String {
+        let owner = session.activeRunOwnership
+        return "v2." + digest([
+            configuration, String(session.nextModelGeneration), owner?.attemptID.uuidString ?? "-",
+            owner?.binding.generation.uuidString ?? "-", currentTurnRequestID(for: session)?.uuidString ?? "-"
+        ])
+    }
+
+    private static func current(_ capture: HostCapture, revision expected: String, authorization: Authorization) -> Bool {
+        hostIsCurrent(capture) && revision(capture, authorization: expected.hasPrefix("v2.") ? authorization : nil) == expected
+            && authorization.isCurrent
+    }
+
+    private static func hostIsCurrent(_ capture: HostCapture) -> Bool {
         let target = capture.target
         guard !Task.isCancelled, GlobalSettingsStore.sharedOptionalFeatures().isOn(.agentsMapLiveState),
               capture.writer.isCurrent, capture.host.workspaceActivation?.isCurrent == true,
@@ -56,8 +99,7 @@ extension AgentsMapDirectSendRouting {
                   session: capture.session,
                   host: capture.host,
                   workspaceRevision: capture.workspaceRevision
-              ),
-              revision(capture) == expected else { return false }
+              ) else { return false }
         if let presentation = capture.controlPresentation {
             guard let window = MCPRoutingInventory.shared.snapshot.agentWindow(withID: target.windowID),
                   window.windowIdentity == presentation.window, window.workspaceID == target.workspaceID,
@@ -146,7 +188,58 @@ extension AgentsMapDirectSendRouting {
         return permitted(candidates).flatMap { choices[$0]?.map(\.id.rawValue) ?? [] }
     }
 
-    static func controls(for target: Wire.Target) async -> Result<Wire.Controls, AgentsMapControlFailure> {
+    enum ModelRoute { case routine, review, changed }
+
+    /// Use native execution IDs, never display groups or model prices.
+    static func modelRoute(
+        from current: AgentModelCatalogRuntime.Selection?, to destination: AgentModelCatalogRuntime.Selection
+    ) -> ModelRoute {
+        guard let current, current.agent == destination.agent else { return .changed }
+        let source = current.storedModelRaw
+        let raw = destination.storedModelRaw
+        switch current.agent {
+        case .codexExec:
+            guard current.codexServiceTier == destination.codexServiceTier else { return .changed }
+            return current.option.isPlaceholderDefault || destination.option.isPlaceholderDefault ? .review : .routine
+        case .openCode:
+            guard let before = AgentModelCatalog.openCodeRawProviderComponents(from: source),
+                  let after = AgentModelCatalog.openCodeRawProviderComponents(from: raw) else { return .review }
+            guard before.providerID.utf8.elementsEqual(after.providerID.utf8) else { return .changed }
+            /// The grouping parser intentionally trims and folds empty path segments. Consent cannot.
+            func simple(_ value: String, _ parts: (providerID: String, modelID: String)) -> Bool {
+                guard !parts.modelID.contains("/"), !value.contains(where: \.isWhitespace),
+                      ![".", ".."].contains(parts.modelID), ![".", ".."].contains(parts.providerID) else { return false }
+                let path = parts.providerID + "/" + parts.modelID
+                return value == path || value == "opencode/" + path
+            }
+            guard simple(source, before), simple(raw, after), source.hasPrefix("opencode/") == raw.hasPrefix("opencode/") else { return .review }
+            return .routine
+        case .claudeCode, .grokBuild, .kimiCode, .claudeCodeGLM:
+            return current.option.isPlaceholderDefault || destination.option.isPlaceholderDefault ? .review : .routine
+        case .customClaudeCompatible, .cursor, .antigravity, .devin:
+            return .review
+        }
+    }
+
+    static func nextModelReady(_ session: AgentTabSession) -> Bool {
+        !session.isCodexComputerUseArmed && session.codexComputerUseArmingRequestID == nil
+            && session.codexComputerUseRevocationDepth == 0 && session.codexComputerUseOwnershipTransitionHolds.isEmpty
+            && session.codexControllerFeatureState?.computerUseEnabled != true
+            && session.stopState.activeManagedStopID == nil && !session.subscriptionAccountBinding.blocksProviderOperations
+            && session.pendingHandoff == .init() && !session.isAwaitingWorkspaceAdoption
+            && session.selectedAgent.optionalFeature.map(GlobalSettingsStore.sharedOptionalFeatures().isOn) != false
+    }
+
+    private static func nextModelReady(_ capture: HostCapture) -> Bool {
+        let session = capture.session
+        guard nextModelReady(session) else { return false }
+        if let summary = capture.host.scope.handoff.providerSwitchSummary(for: session), summary.outcome == nil { return false }
+        return true
+    }
+
+    static func controls(
+        for target: Wire.Target, v2: Bool, authorization: Authorization
+    ) async -> Result<Wire.ControlsV2, AgentsMapControlFailure> {
         let capture: HostCapture
         switch await resolveExactHost(expected: target, forControls: true) {
         case let .failure(error): return .failure(.init(status: .closedOrMissing, code: error.code))
@@ -155,7 +248,7 @@ extension AgentsMapDirectSendRouting {
         let session = capture.session
         let features = GlobalSettingsStore.sharedOptionalFeatures()
         let available = capture.executor.commands.modelAvailability()?.masked(by: features)
-        let stamp = revision(capture)
+        let stamp = revision(capture, authorization: v2 ? authorization : nil)
         let own = available.map {
             AgentModelCatalogRuntime.shared.advertisedSelections(for: session.selectedAgent, availability: $0)
         } ?? []
@@ -169,12 +262,30 @@ extension AgentsMapDirectSendRouting {
                 capture.host.scope.handoff.automaticSwitchDestinations(for: session, among: $0)
             }
         }
+        let turn = v2 ? activeTurn(session) : nil
+        var nextIDs: [String] = []
+        var pendingID: String?
+        if turn != nil, nextModelReady(capture) {
+            let source = own.first { $0.id.rawValue.utf8.elementsEqual(modelID.utf8) }
+            nextIDs = own.filter { modelRoute(from: source, to: $0) != .changed }.map(\.id.rawValue)
+            if let pending = session.nextModel, pending.owner == session.activeRunOwnership,
+               pending.configuration == configuration(capture, authorization: authorization), nextIDs.contains(pending.modelID)
+            {
+                pendingID = pending.modelID
+            }
+        }
         let presence = OperatorPresenceCoordinator.sharedMapPresence(endpoint: capture.endpoint).flatMap { Wire.Presence(rawValue: $0.rawValue) }
-        guard current(capture, revision: stamp) else { return .failure(.init(status: .closedOrMissing, code: .targetChanged)) }
+        guard current(capture, revision: stamp, authorization: authorization) else {
+            return .failure(.init(status: .closedOrMissing, code: .targetChanged))
+        }
         do {
-            return try .success(Wire.Controls(
+            let base = try Wire.Controls(
                 revision: stamp, modelID: modelID, modelIDs: ids, canSetModel: !ids.isEmpty,
                 computerUseEnabled: armed, canSetComputerUse: armed ? canDisarm(session) : canArm(capture), presence: presence
+            )
+            return try .success(Wire.ControlsV2(
+                base: base, turnID: turn, canSetNextModel: !nextIDs.isEmpty, nextModelIDs: nextIDs, nextModelID: pendingID,
+                modelChangeConfirmation: v2 && authorization.routineAllowed ? .routineAllowed : .required
             ))
         } catch {
             return .failure(.init(status: .error, code: .notSendable))
@@ -204,39 +315,70 @@ extension AgentsMapDirectSendRouting {
         func isCurrent(availability: AgentModelCatalog.AvailabilityContext) -> Bool {
             guard let live = try? catalog.selection(selection.id.rawValue, availability: availability) else { return false }
             return live.option == selection.option && live.reasoningEffortRaw == selection.reasoningEffortRaw
+                && live.codexServiceTier == selection.codexServiceTier
                 && catalog.productionGeneration(for: selection.agent) == generation
         }
     }
 
     private enum PreparedChange {
-        case model(ReviewedModel)
+        case model(ReviewedModel, routine: Bool)
+        case next(UUID, ReviewedModel, clear: Bool)
         case computerUse(Bool)
     }
 
-    static func prepareControl(_ change: Wire.ControlChange, target: Wire.Target, current snapshot: Wire.Controls) async -> AgentsMapPreparedControl? {
+    private static func activeTurn(_ session: AgentTabSession) -> UUID? {
+        guard session.runState.isActive, !session.terminalCommitInProgress, let owner = session.activeRunOwnership,
+              session.isCurrentRunAttemptForCurrentBinding(owner) else { return nil }
+        return currentTurnRequestID(for: session)
+    }
+
+    static func prepareControl(
+        _ change: Wire.ControlChange, target: Wire.Target, current snapshot: Wire.Controls, authorization: Authorization
+    ) async -> Result<AgentsMapPreparedControl, AgentsMapControlFailure> {
         let revision = snapshot.revision
-        func prepared(_ change: PreparedChange, review: AgentsMapConfirmation.Review?) -> AgentsMapPreparedControl {
-            AgentsMapPreparedControl(confirm: {
+        let stale = Failure(status: .closedOrMissing, code: .targetChanged)
+        func prepared(
+            _ change: PreparedChange, routine: Bool = false, review: AgentsMapConfirmation.Review?
+        ) -> Result<AgentsMapPreparedControl, AgentsMapControlFailure> {
+            .success(AgentsMapPreparedControl(routineModel: routine, confirm: {
                 guard let review else { return .refused(.unauthorized) }
                 return await AgentsMapConfirmation.present(replacing: false, review: review)
             }, commit: { reauthorize in
-                await commitControl(change, target: target, revision: revision, reauthorize: reauthorize)
-            })
+                await commitControl(change, target: target, revision: revision, authorization: authorization, reauthorize: reauthorize)
+            }))
         }
         if change == .computerUse(false) { return prepared(.computerUse(false), review: nil) }
-        guard case let .success(capture) = await resolveExactHost(expected: target, forControls: true),
-              current(capture, revision: snapshot.revision) else { return nil }
+        guard case let .success(capture) = await resolveExactHost(expected: target, forControls: true) else { return .failure(stale) }
+        let session = capture.session
+        if case let .nextModel(turn, _) = change, activeTurn(session) != turn {
+            return .failure(.init(status: .closedOrMissing, code: .turnChanged))
+        }
+        guard current(capture, revision: revision, authorization: authorization) else { return .failure(stale) }
         let title = capture.host.workspaceActivation?.oversightTitle(for: capture.endpoint) ?? "Agent chat"
         let chat = String(title.prefix(120))
         switch change {
-        case let .model(model):
-            guard snapshot.modelIDs.contains(model), let available = capture.executor.commands.modelAvailability(),
-                  let destination = ReviewedModel(model, availability: available.masked(by: GlobalSettingsStore.sharedOptionalFeatures()), catalog: .shared)
-            else { return nil }
-            let switching = destination.selection.agent != capture.session.selectedAgent
-            let effect = "Change from \(snapshot.modelID) to \(model) for future turns."
+        case let .model(model), let .nextModel(_, model):
+            guard let available = availability(capture), let destination = ReviewedModel(model, availability: available, catalog: .shared)
+            else { return .failure(stale) }
+            let source = try? AgentModelCatalogRuntime.shared.selection(snapshot.modelID, availability: available)
+            let scope = modelRoute(from: source, to: destination.selection)
+            let routine = scope == .routine && nextModelReady(capture)
+            if case let .nextModel(turn, _) = change {
+                guard scope != .changed, nextModelReady(capture) else { return .failure(stale) }
+                let clear = snapshot.modelID.utf8.elementsEqual(model.utf8)
+                let effect = clear ? "Keep \(model) for future turns, including queued messages."
+                    : "After this turn succeeds, use \(model) for future turns, including queued messages. This turn stays on \(snapshot.modelID)."
+                return prepared(.next(turn, destination, clear: clear), routine: routine, review: .init(
+                    title: clear ? "Allow Map to clear the next model?" : "Allow Map to set the next model?",
+                    action: clear ? "Clear Next Model" : "Set Next Model", chat: chat, sessionID: target.sessionID, effect: effect
+                ))
+            }
+            guard snapshot.modelIDs.contains(model) else { return .failure(stale) }
+            let switching = destination.selection.agent != session.selectedAgent
+            let effect = "Change from \(snapshot.modelID) to \(model) for future turns, including queued messages."
                 + (switching ? " This retires the current provider and prepares a handover. Chat history or a summary may be sent to the new provider on the next turn." : "")
-            return prepared(.model(destination), review: .init(
+            let bypass = routine && revision.hasPrefix("v2.") && authorization.routineAllowed
+            return prepared(.model(destination, routine: bypass), routine: routine, review: .init(
                 title: switching ? "Allow Map to switch providers?" : "Allow Map to change the model?",
                 action: switching ? "Switch Provider" : "Change Model",
                 chat: chat,
@@ -244,7 +386,7 @@ extension AgentsMapDirectSendRouting {
                 effect: effect
             ))
         case .computerUse(true):
-            guard canArm(capture) else { return nil }
+            guard canArm(capture) else { return .failure(stale) }
             return prepared(.computerUse(true), review: .init(
                 title: "Allow Map to turn on Computer Use?",
                 action: "Turn On",
@@ -252,7 +394,7 @@ extension AgentsMapDirectSendRouting {
                 sessionID: target.sessionID,
                 effect: "Codex can see your screen and control apps on this Mac in this chat, including on future turns started from Map. No macOS permissions are granted by this confirmation."
             ))
-        case .computerUse(false): return nil
+        case .computerUse(false): return .failure(stale)
         }
     }
 
@@ -268,7 +410,7 @@ extension AgentsMapDirectSendRouting {
     }
 
     private static func commitControl(
-        _ change: PreparedChange, target: Wire.Target, revision expected: String,
+        _ change: PreparedChange, target: Wire.Target, revision expected: String, authorization: Authorization,
         reauthorize: @escaping @Sendable () async -> Wire.Reason.Code?
     ) async -> AgentsMapControlFailure? {
         let stale = Failure(status: .closedOrMissing, code: .targetChanged)
@@ -278,27 +420,49 @@ extension AgentsMapDirectSendRouting {
         if let code = await reauthorize() {
             return .init(status: .error, code: code)
         }
-        guard current(capture, revision: expected) else { return stale }
+        if case let .next(turn, _, _) = change, activeTurn(session) != turn {
+            return .init(status: .closedOrMissing, code: .turnChanged)
+        }
+        guard current(capture, revision: expected, authorization: authorization) else { return stale }
         @AgentSessionActor func authorize() async -> Bool {
             guard await reauthorize() == nil else { return false }
-            return current(capture, revision: expected)
+            return current(capture, revision: expected, authorization: authorization)
         }
         switch change {
-        case let .model(destination):
+        case let .next(_, destination, clear):
+            guard let owner = session.activeRunOwnership, nextModelReady(capture),
+                  destination.selection.agent == session.selectedAgent, let available = availability(capture),
+                  destination.isCurrent(availability: available) else { return stale }
+            let config = configuration(capture, authorization: authorization)
+            guard runningRevision(session, configuration: config) == expected, authorization.isCurrent else { return stale }
+            session.nextModel = clear ? nil : .init(owner: owner, modelID: destination.selection.id.rawValue, configuration: config) { session in
+                // Capture only value fences, the reviewed selection and a revocable grant. Never retain the host or CLI.
+                guard authorization.isCurrent, GlobalSettingsStore.sharedOptionalFeatures().isOn(.agentsMapLiveState),
+                      case let .success(live) = await resolveExactHost(expected: target, forControls: true),
+                      await authorization.revalidate(), live.session === session, session.terminalCommitInProgress,
+                      session.lastTerminalCommitRevision?.ownership == owner, session.activeRunOwnership == nil,
+                      !session.runState.isActive, hostIsCurrent(live), nextModelReady(live),
+                      configuration(live, authorization: authorization) == config,
+                      let fresh = availability(live), destination.isCurrent(availability: fresh),
+                      destination.selection.agent == session.selectedAgent, authorization.isCurrent else { return }
+                _ = live.executor.agentSessionLinkCommitModel(destination.selection, command: live.writer)
+            }
+            return nil
+        case let .model(destination, routine):
             let agent = destination.selection.agent
             let model = destination.selection.id.rawValue
             guard idle(session), let candidate = capture.executor.agentSessionLinkModelCandidate(for: capture.endpoint),
                   agent.optionalFeature.map(GlobalSettingsStore.sharedOptionalFeatures().isOn) != false,
-                  let availability = capture.executor.commands.modelAvailability(),
-                  destination.isCurrent(availability: availability) else { return stale }
+                  let available = availability(capture), destination.isCurrent(availability: available) else { return stale }
             let switching = agent != session.selectedAgent
             let outcome = await capture.executor.agentSessionLinkPerformSetModel(
                 to: candidate, modelID: model,
                 liveness: {
-                    guard destination.isCurrent(availability: availability) else { return .unavailable }
-                    return modelLiveness(session, switching: switching, isCurrent: current(capture, revision: expected))
+                    guard !routine || nextModelReady(capture), let fresh = availability(capture),
+                          destination.isCurrent(availability: fresh) else { return .unavailable }
+                    return modelLiveness(session, switching: switching, isCurrent: current(capture, revision: expected, authorization: authorization))
                 },
-                availability: capture.executor.commands.modelAvailability,
+                availability: { availability(capture) },
                 reauthorize: { await authorize() ? .committed : .linkRevoked }
             )
             switch outcome {
@@ -334,7 +498,7 @@ extension AgentsMapDirectSendRouting {
                 }
                 return nil
             } catch {
-                return current(capture, revision: expected) ? .init(status: .error, code: .notSendable) : stale
+                return current(capture, revision: expected, authorization: authorization) ? .init(status: .error, code: .notSendable) : stale
             }
         }
     }

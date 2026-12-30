@@ -4551,6 +4551,8 @@ final class AgentsMapDirectSendTests: XCTestCase {
         let enabled = OSAllocatedUnfairLock(initialState: true)
         let calls = OSAllocatedUnfairLock(initialState: [Call]())
         let snapshot: AgentsMapDirectSend.Controls
+        var turnID: UUID?
+        var routineModel = false
         var decision: AgentsMapDirectSendService.Confirmation = .refused(.declined)
         var onConfirm: @Sendable () async -> Void = {}
         var beforeCommit: @Sendable () async -> Void = {}
@@ -4564,14 +4566,31 @@ final class AgentsMapDirectSendTests: XCTestCase {
             return .away
         }
 
-        func controls(for _: Wire.Target) async -> Result<Wire.Controls, AgentsMapControlFailure> {
+        func controls(for _: Wire.Target, v2: Bool, authorization: Authorization) async -> Result<Wire.ControlsV2, AgentsMapControlFailure> {
             calls.withLock { $0.append(.read) }
-            return .success(snapshot)
+            let turn = v2 ? turnID : nil
+            do {
+                let base = try Wire.Controls(
+                    revision: v2 ? "v2." + snapshot.revision : snapshot.revision, modelID: snapshot.modelID,
+                    modelIDs: turn == nil ? snapshot.modelIDs : [], canSetModel: turn == nil && snapshot.canSetModel,
+                    computerUseEnabled: snapshot.computerUseEnabled, canSetComputerUse: turn == nil, presence: snapshot.presence
+                )
+                return try .success(.init(
+                    base: base, turnID: turn, canSetNextModel: turn != nil,
+                    nextModelIDs: turn == nil ? [] : [snapshot.modelID, snapshot.modelIDs[0]], nextModelID: nil,
+                    modelChangeConfirmation: authorization.routineAllowed ? .routineAllowed : .required
+                ))
+            } catch {
+                XCTFail("Invalid fake controls: \(error)")
+                return .failure(.init(status: .error, code: .notSendable))
+            }
         }
 
-        func prepare(_ change: Wire.ControlChange, target _: Wire.Target, current: Wire.Controls) async -> AgentsMapPreparedControl? {
-            XCTAssertEqual(current, snapshot)
-            return .init(confirm: { [self] in
+        func prepare(
+            _ change: Wire.ControlChange, target _: Wire.Target, current: Wire.Controls, authorization _: Authorization
+        ) async -> Result<AgentsMapPreparedControl, AgentsMapControlFailure> {
+            XCTAssertEqual(current.modelID, snapshot.modelID)
+            return .success(.init(routineModel: routineModel, confirm: { [self] in
                 calls.withLock { $0.append(.confirm(change)) }
                 await onConfirm()
                 return decision
@@ -4580,10 +4599,9 @@ final class AgentsMapDirectSendTests: XCTestCase {
                 if let code = await reauthorize() {
                     return .init(status: .error, code: code)
                 }
-                guard current.revision == snapshot.revision else { return .init(status: .closedOrMissing, code: .targetChanged) }
                 calls.withLock { $0.append(.commit(change)) }
                 return nil
-            })
+            }))
         }
     }
 
@@ -4675,7 +4693,10 @@ final class AgentsMapDirectSendTests: XCTestCase {
         func send(_ request: Wire.Request, _ bearer: String?) async -> Wire.Response {
             await service.handle(.request(request, bearerToken: bearer), controlPeer: peer)
         }
-        for op in [Wire.Request.presence, .controls(target), request] {
+        let next = Wire.Request.setControl(
+            id: UUID(), target: target, expectedRevision: "v2.r1", change: .nextModel(turnID: UUID(), modelID: backend.snapshot.modelID)
+        )
+        for op in [Wire.Request.presence, .controls(target), .controlsV2(target), request, next] {
             for bearer in [nil, "wrong"] as [String?] {
                 let reply = await send(op, bearer)
                 XCTAssertEqual(reply, AgentsMapDirectSendService.refusal(op, status: .error, code: .invalidBearerToken))
@@ -4716,6 +4737,116 @@ final class AgentsMapDirectSendTests: XCTestCase {
             XCTAssertEqual(reason(reply), .init(.keyConflict))
         }
         XCTAssertEqual(backend.calls.withLock { $0 }, [.presence, .read, .read, .confirm(change), .commit(change)])
+    }
+
+    func testNextModelBindsTurnConsentAndReplay() async throws {
+        let connection = makeTestConnection()
+        let token = try await connectToken(connection)
+        let turn = UUID()
+        let backend = try FakeControls(snapshot: controlSnapshot(), turnID: turn, routineModel: true)
+        let service = AgentsMapDirectSendService(connection: connection, controlBackend: backend)
+        let target = try target(epoch: service.epoch)
+        let model = backend.snapshot.modelIDs[0]
+        let change = Wire.ControlChange.nextModel(turnID: turn, modelID: model)
+        func send(_ request: Wire.Request) async -> Wire.Response {
+            await service.handle(.request(request, bearerToken: token), controlPeer: .init(isCurrent: { true }, whileConnected: { await $0() }))
+        }
+        func write(_ change: Wire.ControlChange, id: UUID = UUID(), revision: String = "v2.r1") -> Wire.Request {
+            .setControl(id: id, target: target, expectedRevision: revision, change: change)
+        }
+        let denied = await send(write(change))
+        XCTAssertEqual(reason(denied), .init(.declined))
+        try await connection.setRoutineAllowed(true, ifUnchanged: connection.snapshot())
+        guard case let .controlsV2(.controls, actual, snapshot?, nil) = await send(.controlsV2(target)) else { return XCTFail() }
+        XCTAssertEqual(actual, target)
+        XCTAssertEqual(snapshot.modelChangeConfirmation, .routineAllowed)
+        XCTAssertEqual(snapshot.turnID, turn)
+        XCTAssertEqual(snapshot.base.modelID, backend.snapshot.modelID)
+        XCTAssertFalse(snapshot.base.canSetModel)
+        XCTAssertTrue(snapshot.base.modelIDs.isEmpty)
+        let stale = await send(write(change, revision: "v2.old"))
+        XCTAssertEqual(reason(stale), .init(.targetChanged))
+        let changed = await send(write(.nextModel(turnID: UUID(), modelID: model)))
+        guard case .receipt(_, .closedOrMissing, false, false, false, nil, nil, .some) = changed else { return XCTFail() }
+        XCTAssertEqual(reason(changed), .init(.turnChanged))
+        let switchAttempt = await send(write(.nextModel(turnID: turn, modelID: "other:example")))
+        XCTAssertEqual(reason(switchAttempt), .init(.notSendable))
+        let id = UUID()
+        let request = write(change, id: id, revision: snapshot.base.revision)
+        let accepted = await send(request)
+        XCTAssertEqual(accepted, .receipt(
+            id: id, status: .accepted, accepted: true, persisted: false, dispatched: false,
+            transcriptItemID: nil, target: target, reason: nil
+        ))
+        let replay = await send(request)
+        XCTAssertEqual(replay, accepted)
+        let receipt = await send(.receipt(id: id, appEpoch: service.epoch))
+        XCTAssertEqual(receipt, accepted)
+        let conflict = await send(write(.nextModel(turnID: UUID(), modelID: model), id: id))
+        XCTAssertEqual(reason(conflict), .init(.keyConflict))
+        let replacement = try await connectToken(connection)
+        for op in [request, .receipt(id: id, appEpoch: service.epoch)] {
+            let reply = await service.handle(
+                .request(op, bearerToken: replacement), controlPeer: .init(isCurrent: { true }, whileConnected: { await $0() })
+            )
+            XCTAssertEqual(reason(reply), .init(op.isReceipt ? .receiptUnavailable : .keyConflict, acceptanceUnknown: op.isReceipt))
+        }
+        XCTAssertEqual(backend.calls.withLock { $0.filter { $0 != .read } }, [.confirm(change), .commit(change)])
+    }
+
+    func testRoutineGrantNeverBypassesLegacyReviewOrComputerUse() async throws {
+        let connection = makeTestConnection()
+        let token = try await connectToken(connection)
+        try await connection.setRoutineAllowed(true, ifUnchanged: connection.snapshot())
+        let backend = try FakeControls(snapshot: controlSnapshot(), routineModel: true)
+        let service = AgentsMapDirectSendService(connection: connection, controlBackend: backend)
+        let target = try target(epoch: service.epoch)
+        let model = Wire.ControlChange.model(backend.snapshot.modelIDs[0])
+        func send(_ change: Wire.ControlChange, revision: String) async -> Wire.Response {
+            let request = Wire.Request.setControl(id: UUID(), target: target, expectedRevision: revision, change: change)
+            return await service.handle(.request(request, bearerToken: token), controlPeer: .init(isCurrent: { true }, whileConnected: { await $0() }))
+        }
+        let read = await service.handle(
+            .request(.controlsV2(target), bearerToken: token), controlPeer: .init(isCurrent: { true }, whileConnected: { await $0() })
+        )
+        guard case let .controlsV2(.controls, _, idle?, nil) = read else { return XCTFail() }
+        XCTAssertEqual(idle.modelChangeConfirmation, .routineAllowed)
+        XCTAssertNil(idle.turnID)
+        XCTAssertNil(idle.nextModelID)
+        XCTAssertFalse(idle.canSetNextModel)
+        XCTAssertTrue(idle.nextModelIDs.isEmpty)
+        let ended = await send(.nextModel(turnID: UUID(), modelID: backend.snapshot.modelIDs[0]), revision: "v2.old")
+        XCTAssertEqual(reason(ended), .init(.turnChanged))
+        let legacy = await send(model, revision: "r1")
+        XCTAssertEqual(reason(legacy), .init(.declined))
+        let computer = await send(.computerUse(true), revision: idle.base.revision)
+        XCTAssertEqual(reason(computer), .init(.declined))
+        let write = await send(model, revision: idle.base.revision)
+        guard case .receipt(_, .accepted, true, false, false, nil, target, nil) = write else { return XCTFail() }
+        XCTAssertEqual(backend.calls.withLock { $0.filter { $0 != .read } }, [.confirm(model), .confirm(.computerUse(true)), .commit(model)])
+    }
+
+    func testNextModelRevokedAtCommitDoesNotMisreportConsentAsInvalidBearer() async throws {
+        for replace in [false, true] {
+            let connection = makeTestConnection()
+            let token = try await connectToken(connection)
+            try await connection.setRoutineAllowed(true, ifUnchanged: connection.snapshot())
+            let turn = UUID()
+            let backend = try FakeControls(snapshot: controlSnapshot(), turnID: turn, routineModel: true, beforeCommit: {
+                do {
+                    if replace { _ = try await connection.connect(ifUnchanged: connection.snapshot()) }
+                    else { try await connection.setRoutineAllowed(false, ifUnchanged: connection.snapshot()) }
+                } catch { XCTFail("Failed changing test grant: \(error)") }
+            })
+            let service = AgentsMapDirectSendService(connection: connection, controlBackend: backend)
+            let request = try Wire.Request.setControl(
+                id: UUID(), target: target(epoch: service.epoch), expectedRevision: "v2.r1",
+                change: .nextModel(turnID: turn, modelID: backend.snapshot.modelIDs[0])
+            )
+            let response = await service.handle(.request(request, bearerToken: token), controlPeer: .init(isCurrent: { true }, whileConnected: { await $0() }))
+            XCTAssertEqual(reason(response), .init(replace ? .invalidBearerToken : .unauthorized))
+            XCTAssertEqual(backend.calls.withLock { $0 }, [.read])
+        }
     }
 
     func testControlConsentAndRevisionBeforeCommit() async throws {
@@ -5024,7 +5155,9 @@ final class AgentsMapDirectSendTests: XCTestCase {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("AgentsMapDirectSendConn-\(UUID().uuidString)", isDirectory: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
-        return AgentsMapConnection(recordURL: dir.appendingPathComponent(AgentsMapConnection.recordFileName))
+        return AgentsMapConnection(recordURL: dir.appendingPathComponent(AgentsMapConnection.recordFileName), features: {
+            .init(stored: [.agentsMapLiveState: true])
+        })
     }
 
     private func connectToken(_ connection: AgentsMapConnection) async throws -> String {

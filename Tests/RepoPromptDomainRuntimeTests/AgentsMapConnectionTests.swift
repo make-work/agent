@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 @testable import RepoPromptDomainRuntime
 import XCTest
 
@@ -122,8 +123,9 @@ final class AgentsMapConnectionTests: XCTestCase {
 
     func testManualActionsCompareMoreThanTheDisplayedTokenID() async throws {
         let connection = AgentsMapConnection(recordURL: recordURL)
-        _ = try await connectToken(connection)
+        let token = try await connectToken(connection)
         let displayed = await connection.snapshot()
+        let original = try await authorization(connection, token)
         var record = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: recordURL)) as? [String: Any])
         let hash = try XCTUnwrap(record["token_sha256"] as? String)
         var digest = try XCTUnwrap(Data(base64Encoded: hash))
@@ -133,6 +135,10 @@ final class AgentsMapConnectionTests: XCTestCase {
         try changed.write(to: recordURL, options: .atomic)
         let current = await connection.state()
         XCTAssertEqual(displayed.state, current)
+        XCTAssertFalse(original.isCurrent)
+        let rejected = await connection.controlAuthorization(token)
+        XCTAssertNil(rejected)
+        try await assertRejected(true, on: connection, using: displayed)
         do {
             _ = try await connection.connect(ifUnchanged: displayed)
             XCTFail("Stale replacement succeeded")
@@ -221,6 +227,170 @@ final class AgentsMapConnectionTests: XCTestCase {
 
         let stillAccepted = await connection.accepts(originalToken)
         XCTAssertTrue(stillAccepted)
+    }
+
+    func testControlPermissionIsBearerBoundNotifiedAndNeverPersisted() async throws {
+        let connection = AgentsMapConnection(recordURL: recordURL)
+        try await assertRejected(true, on: connection, using: connection.snapshot())
+        let token = try await connectToken(connection)
+        let bytes = try Data(contentsOf: recordURL)
+        let original = try await authorization(connection, token)
+        XCTAssertFalse(original.routineAllowed)
+        XCTAssertTrue(original.isCurrent)
+
+        let changes = OSAllocatedUnfairLock(initialState: 0)
+        let observer = NotificationCenter.default.addObserver(forName: AgentsMapConnection.didChange, object: connection, queue: nil) { _ in
+            changes.withLock { $0 += 1 }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        try await connection.setRoutineAllowed(true, ifUnchanged: connection.snapshot())
+        XCTAssertFalse(original.isCurrent)
+        let granted = try await authorization(connection, token)
+        XCTAssertEqual(granted.connectionID, original.connectionID)
+        XCTAssertNotEqual(granted.generation, original.generation)
+        XCTAssertTrue(granted.routineAllowed)
+        let invalid = await connection.controlAuthorization(token + " ")
+        XCTAssertNil(invalid)
+        try await connection.setRoutineAllowed(true, ifUnchanged: connection.snapshot())
+        let valid = await granted.revalidate()
+        XCTAssertTrue(valid)
+        XCTAssertEqual(changes.withLock { $0 }, 1)
+        XCTAssertEqual(try Data(contentsOf: recordURL), bytes)
+        let restarted = try await authorization(AgentsMapConnection(recordURL: recordURL), token)
+        XCTAssertFalse(restarted.routineAllowed)
+
+        try await connection.setRoutineAllowed(false, ifUnchanged: connection.snapshot())
+        XCTAssertEqual(changes.withLock { $0 }, 2)
+        XCTAssertFalse(granted.isCurrent)
+        XCTAssertEqual(try Data(contentsOf: recordURL), bytes)
+    }
+
+    func testCompetingGrantsAndStalePermissionChangesLoseSnapshotRace() async throws {
+        let connection = AgentsMapConnection(recordURL: recordURL)
+        let token = try await connectToken(connection)
+        let off = await connection.snapshot()
+        @Sendable func grant() async throws -> Bool {
+            do {
+                try await connection.setRoutineAllowed(true, ifUnchanged: off)
+                return true
+            } catch AgentsMapConnection.ConnectionError.connectionChanged { return false }
+        }
+        async let first = grant()
+        async let second = grant()
+        let results = try await [first, second]
+        XCTAssertEqual(results.count(where: { $0 }), 1)
+
+        let on = await connection.snapshot()
+        let original = try await authorization(connection, token)
+        try await connection.setRoutineAllowed(false, ifUnchanged: on)
+        try await assertRejected(true, on: connection, using: off)
+        try await connection.setRoutineAllowed(true, ifUnchanged: connection.snapshot())
+        try await assertRejected(false, on: connection, using: on)
+        let fresh = try await authorization(connection, token)
+        XCTAssertTrue(fresh.routineAllowed)
+        XCTAssertEqual(original.connectionID, fresh.connectionID)
+        XCTAssertNotEqual(original.generation, fresh.generation)
+        XCTAssertFalse(original.isCurrent)
+        let stillValid = await original.revalidate()
+        XCTAssertFalse(stillValid)
+    }
+
+    func testReconnectDisconnectAndRevokeInvalidateControlEvenAfterRestore() async throws {
+        let connection = AgentsMapConnection(recordURL: recordURL)
+        let original = try await connectToken(connection)
+        try await connection.setRoutineAllowed(true, ifUnchanged: connection.snapshot())
+        let first = try await authorization(connection, original)
+        let token = try await connectToken(connection)
+        XCTAssertFalse(first.isCurrent)
+        let replacement = try await authorization(connection, token)
+        XCTAssertFalse(replacement.routineAllowed)
+        XCTAssertNotEqual(first.connectionID, replacement.connectionID)
+
+        let saved = try Data(contentsOf: recordURL)
+        for revoke in [false, true] {
+            try await connection.setRoutineAllowed(true, ifUnchanged: connection.snapshot())
+            let grant = try await authorization(connection, token)
+            if revoke {
+                let revoked = try await connection.revoke(token)
+                XCTAssertTrue(revoked)
+            } else {
+                try await connection.disconnect(ifUnchanged: connection.snapshot())
+            }
+            XCTAssertFalse(grant.isCurrent)
+            try saved.write(to: recordURL, options: .atomic)
+            let restored = try await authorization(connection, token)
+            XCTAssertFalse(restored.routineAllowed)
+            XCTAssertNotEqual(grant.connectionID, restored.connectionID)
+            XCTAssertNotEqual(grant.generation, restored.generation)
+        }
+    }
+
+    func testRevalidationDropsConsentForMissingInvalidOrIdenticallyReplacedRecord() async throws {
+        let connection = AgentsMapConnection(recordURL: recordURL)
+        let token = try await connectToken(connection)
+        let saved = try Data(contentsOf: recordURL)
+        for replacement in [nil, Data("{".utf8), saved] as [Data?] {
+            try await connection.setRoutineAllowed(true, ifUnchanged: connection.snapshot())
+            let grant = try await authorization(connection, token)
+            if let replacement {
+                try replacement.write(to: recordURL, options: .atomic)
+            } else {
+                try FileManager.default.removeItem(at: recordURL)
+            }
+            XCTAssertTrue(grant.isCurrent, "The synchronous check must not read the file")
+            let valid = await grant.revalidate()
+            XCTAssertFalse(valid)
+            XCTAssertFalse(grant.isCurrent)
+            if replacement != saved {
+                let invalid = await connection.snapshot()
+                try await assertRejected(true, on: connection, using: invalid)
+                try saved.write(to: recordURL, options: .atomic)
+            }
+            let restored = try await authorization(connection, token)
+            XCTAssertNotEqual(grant.connectionID, restored.connectionID)
+            XCTAssertFalse(restored.routineAllowed)
+        }
+    }
+
+    func testMapDisableReenableWithoutIntermediateReadRevokesOnlyControlGeneration() async throws {
+        let features = OSAllocatedUnfairLock(initialState: OptionalFeatureSnapshot())
+        let connection = AgentsMapConnection(recordURL: recordURL, features: { features.withLock { $0 } })
+        let token = try await connectToken(connection)
+        try await connection.setRoutineAllowed(true, ifUnchanged: connection.snapshot())
+        let granted = try await authorization(connection, token)
+        features.withLock { $0 = $0.updated(stored: [.history: true]) }
+        XCTAssertTrue(granted.isCurrent)
+        let valid = await granted.revalidate()
+        XCTAssertTrue(valid)
+        let displayed = await connection.snapshot()
+        features.withLock {
+            $0 = $0.updated(stored: [.agentsMapLiveState: false, .history: true])
+            $0 = $0.updated(stored: [.history: true])
+        }
+        XCTAssertFalse(granted.isCurrent)
+        XCTAssertFalse(displayed.matchesMap(features.withLock { $0 }))
+        let current = try await authorization(connection, token)
+        XCTAssertEqual(current.connectionID, granted.connectionID)
+        XCTAssertNotEqual(current.generation, granted.generation)
+        XCTAssertFalse(current.routineAllowed)
+        let off = await connection.snapshot()
+        features.withLock { $0 = $0.updated(stored: [.agentsMapLiveState: false]) }
+        XCTAssertFalse(current.isCurrent)
+        try await assertRejected(true, on: connection, using: connection.snapshot())
+        features.withLock { $0 = $0.updated(stored: [:]) }
+        try await assertRejected(true, on: connection, using: off)
+    }
+
+    private func authorization(_ connection: AgentsMapConnection, _ token: String) async throws -> AgentsMapConnection.ControlAuthorization {
+        let result = await connection.controlAuthorization(token)
+        return try XCTUnwrap(result)
+    }
+
+    private func assertRejected(_ allowed: Bool, on connection: AgentsMapConnection, using snapshot: AgentsMapConnection.Snapshot) async throws {
+        do {
+            try await connection.setRoutineAllowed(allowed, ifUnchanged: snapshot)
+            XCTFail("Applied a stale or unavailable permission")
+        } catch AgentsMapConnection.ConnectionError.connectionChanged {}
     }
 
     private func connectToken(_ connection: AgentsMapConnection) async throws -> String {

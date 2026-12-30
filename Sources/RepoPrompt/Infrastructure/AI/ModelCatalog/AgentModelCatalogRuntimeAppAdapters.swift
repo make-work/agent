@@ -28,10 +28,9 @@ extension ModelCatalogRuntime where ACPRegistry == AgentACPModelRegistry,
                 makeACPRegistry: { AgentACPModelRegistry(dependencies: .app(invalidate: $0)) },
                 makeCodexRegistry: { AgentCodexModelRegistry(invalidate: $0) },
                 isAgentAvailable: { AgentModelCatalog.isAgentAvailable($0, availability: $1) },
+                codexRecords: { CodexDynamicModelStore.load() },
                 reasoningEffortRaw: { agent, option in
-                    if agent == .codexExec {
-                        CodexModelSpecifier(raw: option.rawValue).reasoningEffort?.rawValue
-                    } else if agent.usesClaudeTooling {
+                    if agent.usesClaudeTooling {
                         ClaudeModelSpecifier(raw: option.rawValue).explicitEffortLevel?.rawValue
                     } else { nil }
                 }
