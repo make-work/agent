@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
-"""Opens one profile with build 73, a newer version, build 73 and the newer version again.
+"""Opens one profile with the old and new builds in turn, twice.
 
 Each version opens the folder through its own stores, makes a few edits, and summarizes what it saved
 (`UpgradeAndBackTests`). This compares the summaries and lists what disappeared or changed without an edit.
 
-Build the tests of both versions first; this only runs what is built. Build 73 needs three files from the
-newer version, the last in place of `UpgradeAndBackStores.swift`:
+Before building the frozen 87 verifier, check both clean checkouts against the signed 87 source and
+candidate commit pins. Overlay just the test in the disposable old checkout, keeping 87's stores:
+
+    test "$(git -C OLD rev-parse HEAD)" = "$OLD_SHA" && test -z "$(git -C OLD status --porcelain)" &&
+    test "$(git -C NEW rev-parse HEAD)" = "$NEW_SHA" && test -z "$(git -C NEW status --porcelain)" &&
+    file=Tests/RepoPromptTests/App/UpgradeAndBackTests.swift &&
+    test "$(git -C OLD rev-parse HEAD:$file)" = efd86b205d661984632b25538664e346874f7949 &&
+    cp "NEW/$file" "OLD/$file" && cmp "OLD/$file" "NEW/$file"
+
+For historical build 73 only, use these three files instead:
 
     cp NEW/Tests/RepoPromptTests/Helpers/FullSizeProfile.swift OLD/Tests/RepoPromptTests/Helpers/
     cp NEW/Tests/RepoPromptTests/App/UpgradeAndBackTests.swift OLD/Tests/RepoPromptTests/App/
@@ -180,6 +188,9 @@ def compare(before, after, edits, ignored):
             continue
         what = "disappeared" if key not in after else "appeared" if key not in before else "changed"
         edit = edit_for(key)
+        if edit and '/turn/' in key and (key != edit['key'] or what != 'appeared'):
+            unexplained.append((key, what, 'only an exact new turn may be appended'))
+            continue
         if edit:
             shown.add(edit["key"])
             reason = edit["why"]
@@ -206,7 +217,7 @@ def readable(key, names):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--old", required=True, help="build 73's worktree")
+    parser.add_argument("--old", required=True, help="the older version's worktree")
     parser.add_argument("--new", required=True, help="the newer version's worktree")
     parser.add_argument("--output", required=True, help="a new folder for the generated profile and the report")
     parser.add_argument("--profile", help="a copy of a real profile; it is changed")
@@ -217,21 +228,25 @@ def main():
 
     output = admit(options.output)
     folder = admit(options.profile) if options.profile else output / "profile"
-    bundles = {"73": test_bundle(options.old), "new": test_bundle(options.new)}
+    bundles = {"old": test_bundle(options.old), "new": test_bundle(options.new)}
     output.mkdir(parents=True)
     if options.profile:
         relocate(folder, options.copied_from)
     else:
         folder.mkdir()
-        print("Writing the profile with build 73", flush=True)
-        run_step(0, bundles["73"], folder, output)
+        print("Writing the profile with the old build", flush=True)
+        run_step(0, bundles["old"], folder, output)
 
     def load(name):
         return json.loads((output / f"{name}.json").read_text())
 
     names = known_names(options.new)
     previous = None if options.profile else load("0-after")
-    previous_version = "73"
+    if previous is not None:
+        turns = collections.Counter(k.split('/')[1] for k in previous['items'] if k.startswith('chat/') and '/turn/' in k)
+        if len(turns) != 4000 or set(turns.values()) != {3}:
+            fail('the generated profile must start with three turns in each of 4,000 chats')
+    previous_version = "old"
     unsent = {}
     problems, report = 0, []
     files = other_files(folder)
@@ -253,7 +268,7 @@ def main():
             say(f"  {count} × {reason}")
 
     counts = []
-    for step, version in enumerate(["73", "new", "73", "new"], start=1):
+    for step, version in enumerate(["old", "new", "old", "new"], start=1):
         print(f"Step {step}: opening and editing with {version}", flush=True)
         run_step(step, bundles[version], folder, output)
         before, after = load(f"{step}-before"), load(f"{step}-after")
@@ -267,6 +282,13 @@ def main():
             saved = {k: v for k, v in before["items"].items() if k.startswith("unsent/")}
             add_section(f"Step {step}: unsent text since {version} last ran", unsent, saved, ignored=())
             unsent = {k: v for k, v in after["items"].items() if k.startswith("unsent/")}
+        appended = [edit['key'] for edit in after['edits'] if '/turn/' in edit['key']]
+        if len(appended) != 1 or not re.fullmatch(r'chat/[^/]+/turn/[^/]+', appended[0]):
+            fail(f'step {step} must declare one exact new turn. Check the test overlay on both builds')
+        turn = appended[0]
+        messages = turn.split('/turn/')[0] + '/messages'
+        if turn in before['items'] or turn not in after['items'] or int(after['items'][messages]) != int(before['items'][messages]) + 1:
+            fail(f'step {step} must append one turn and one message to the same chat')
         add_section(f"Step {step}: edited by {version}", before["items"], after["items"], after["edits"], ignored)
         now = other_files(folder)
         add_section(f"Step {step}: other files", files, now)

@@ -7,8 +7,8 @@ import RepoPromptShared
 import XCTest
 
 #if DEBUG
-    /// One step of `Scripts/upgrade_and_back.py`, which opens the same profile folder with build 73 and a newer
-    /// version in turn. Skipped unless the environment names a folder.
+    /// One step of `Scripts/upgrade_and_back.py`, which alternates two builds on the same profile.
+    /// Skipped unless the environment names a folder.
     ///
     /// Everything goes through the app's own stores, without a window or a provider. The folder may be a copy of
     /// a real profile, so only IDs, counts and digests are written, never text, names or paths.
@@ -275,7 +275,8 @@ import XCTest
                     if var transcript = fields.removeValue(forKey: "transcript") as? [String: Any] {
                         for turn in transcript.removeValue(forKey: "turns") as? [[String: Any]] ?? [] {
                             let turnID = try XCTUnwrap(turn["id"] as? String)
-                            items["chat/\(id)/turn/\(turnID)"] = Self.digest(json: turn)
+                            let key = "chat/\(id)/turn/\(turnID)"
+                            XCTAssertNil(items.updateValue(Self.digest(json: turn), forKey: key), "Duplicate turn \(key)")
                         }
                         Self.add(transcript, at: "chat/\(id)/transcript", depth: 1, to: &items)
                     }
@@ -374,10 +375,11 @@ import XCTest
                 let loaded = try await stores.chats.loadAgentSession(id: item.chat, for: item.workspace)
                 var chat = try XCTUnwrap(loaded)
                 if item.chat == answered.chat {
-                    addMessage("Message added in step \(step)", to: &chat)
+                    let turn = try addMessage("Message added in step \(step)", to: &chat)
+                    edits.append(Edit(key: "\(key)/turn/\(turn)", why: "A turn was appended"))
                     edits.append(Edit(key: "\(key)/messages", why: "A message was added"))
                     let fields = ["itemCount", "transcriptProjectionCounts", "lastUserMessageAt"].map(Self.name)
-                    edits += (["turn/", "transcript/"] + fields).map {
+                    edits += (["transcript/\(Self.name("nextSequenceIndex"))"] + fields).map {
                         Edit(key: "\(key)/\($0)", why: "A message was added", mustShow: false)
                     }
                 }
@@ -446,16 +448,19 @@ import XCTest
             return edits
         }
 
-        private func addMessage(_ text: String, to chat: inout AgentSession) {
+        private func addMessage(_ text: String, to chat: inout AgentSession) throws -> UUID {
             let transcript = chat.transcript ?? .empty
             let items = AgentTranscriptIO.workingSourceItems(from: transcript)
             let sequence = max(transcript.nextSequenceIndex, (items.map(\.sequenceIndex).max() ?? -1) + 1)
-            chat.transcript = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
+            let updated = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
                 existingTranscript: transcript,
                 workingItems: items + [.user(text, sequenceIndex: sequence)],
                 terminalState: .completed,
                 nextSequenceIndex: sequence + 1
             )
+            XCTAssertEqual(updated.turns.count, transcript.turns.count + 1)
+            chat.transcript = updated
+            return try XCTUnwrap(updated.turns.last?.id)
         }
 
         // MARK: Profile
@@ -472,12 +477,33 @@ import XCTest
                 .write(to: Stores.preferencesFile(in: folder))
             var stores = try await Stores(folder: folder)
 
+            // Live completion replaces the call in place. Keep the paired rows in the shared stress fixture.
+            let fixture = AgentTranscriptProjectionTimingDiagnostics.makeDeterministicFixture(turnCount: 3)
+            var rows: [AgentChatItem] = []
+            for item in fixture.items {
+                guard item.kind == .toolResult else {
+                    rows.append(item)
+                    continue
+                }
+                var call = try XCTUnwrap(rows.popLast())
+                XCTAssertEqual(call.kind, .toolCall)
+                XCTAssertEqual(call.toolInvocationID, item.toolInvocationID)
+                call.kind = .toolResult
+                call.toolResultJSON = item.toolResultJSON
+                call.toolIsError = item.toolIsError
+                call.text = item.text
+                rows.append(call)
+            }
+            let resolved = AgentTranscriptIO.buildTranscript(
+                from: rows, terminalState: .completed, nextSequenceIndex: fixture.nextSequenceIndex, compact: true
+            )
             let windows = try await FullSizeProfile.write(
                 to: stores.workspaces,
                 chats: stores.chats,
                 root: { "/Users/developer/projects/example-\($0)" },
                 fileURL: { WorkspaceManagerViewModel.documentURL(for: $0, baseRoot: stores.workspaceRoot) },
                 prepare: { chat, number in
+                    chat.transcript = resolved
                     chat.agentKind = number % 2 == 0 ? "claudeCode" : "codexExec"
                     chat.agentModel = number % 2 == 0 ? "opus" : "gpt-5.2"
                     chat.agentReasoningEffort = "high"

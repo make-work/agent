@@ -117,12 +117,14 @@ if [[ $* == *--deep* ]]; then [[ ! -e bad-deep ]]; exit; fi
         try:
             if '--apply' in args:
                 os.write(master, (reply + '\n').encode())
-            result = subprocess.run(['/bin/bash', '-p', self.script, *args], cwd=self.root,
-                                    env={'HOME': str(self.root / 'home'), 'TMPDIR': str(self.root)},
-                                    stdin=slave, stdout=slave, stderr=slave)
+            # Drain while running. Long recovery paths can fill the terminal before the script exits.
             output = bytearray()
-            while select.select([master], [], [], 0)[0]:
-                output.extend(os.read(master, 4096))
+            with subprocess.Popen(['/bin/bash', '-p', self.script, *args], cwd=self.root,
+                                  env={'HOME': str(self.root / 'home'), 'TMPDIR': str(self.root)},
+                                  stdin=slave, stdout=slave, stderr=slave) as result:
+                while result.poll() is None or select.select([master], [], [], 0)[0]:
+                    if select.select([master], [], [], 0.1)[0]:
+                        output.extend(os.read(master, 4096))
         finally:
             os.close(slave)
             os.close(master)
@@ -155,6 +157,61 @@ if [[ $* == *--deep* ]]; then [[ ! -e bad-deep ]]; exit; fi
         self.assertNotEqual(self.target.stat().st_ino, source_id)
         self.assertEqual((self.target / 'Contents/MacOS/MinibrainAgent').read_text(), '86')
         self.assertEqual(files, {p: p.read_bytes() for p in files})
+
+    def test_adjacent_backups_and_typed_pair(self):
+        staged = self.script.parent / '.rollback-87.noindex' / NAME
+        make_app(staged, '87')
+        self.assertIn(str(self.source), self.invoke())
+        make_app(self.target, '88')
+        self.assertIn(str(staged), self.invoke())
+        self.invoke('--apply', error='Not confirmed')  # The old pair's confirmation cannot authorize this one.
+        self.invoke('--apply', str(self.source), reply='ROLLBACK 88 TO 87', error='Expected signed')
+        self.assertFalse((self.root / 'moves').exists())
+        files = {p: p.read_bytes() for p in (self.receipt, self.settings)}
+        sources = {p: p.stat().st_ino for p in (self.source, staged)}
+        flow = self.invoke('--apply', reply='ROLLBACK 88 TO 87')
+        for warning in ('even if switched off', 'all off', 'revoked consent', 'grants no permissions', 'Map permission'):
+            self.assertLess(flow.index(warning), flow.index('Type ROLLBACK 88 TO 87'))
+        self.assertIn('Build 87 installed', flow)
+        backup, = self.target.parent.glob('.rollback-88-*.noindex')
+        self.assertEqual((backup / NAME).stat().st_ino, self.old)
+        self.assertEqual((self.target / 'Contents/MacOS/MinibrainAgent').read_text(), '87')
+        self.assertNotIn(self.target.stat().st_ino, sources.values())
+        self.assertEqual(sources, {p: p.stat().st_ino for p in sources})
+        self.assertEqual(files, {p: p.read_bytes() for p in files})
+
+    def test_88_refuses_wrong_or_missing_sibling_and_restores_original(self):
+        make_app(self.target, '88')
+        self.invoke(error='exactly one')
+        staged = self.script.parent / '.rollback-87.noindex' / NAME
+        make_app(staged, '86')
+        self.invoke(error='Expected signed')
+        make_app(staged, '87')
+        make_app(self.source, '87')
+        self.invoke(error='exactly one')
+        make_app(self.source, '86')
+        (self.root / 'fail-install').touch()
+        flow = self.invoke('--apply', reply='ROLLBACK 88 TO 87', error='Move or final verification failed')
+        self.assertIn('Build 88 is in place', flow)
+        self.assertEqual((self.target / 'Contents/MacOS/MinibrainAgent').read_text(), '88')
+
+    def test_only_87_accepts_settled_opt_in_and_schema_16(self):
+        make_app(self.target, '88')
+        make_app(self.script.parent / '.rollback-87.noindex' / NAME, '87')
+        fresh = dict(RECEIPT, kind='fresh', requiresOverseerOptIn=True)
+        self.receipt.write_text(json.dumps(fresh))
+        self.settings.write_text(json.dumps(dict(SETTINGS, schemaVersion=16)))
+        self.invoke()
+        for change in (dict(setupPending=True), dict(kind='imported'), dict(requiresOverseerOptIn=False),
+                       dict(requiresOverseerOptIn='true'), dict(future=True)):
+            with self.subTest(change=change):
+                self.receipt.write_text(json.dumps({**fresh, **change}))
+                self.invoke(error='production profile/settings')
+        self.receipt.write_text(json.dumps(fresh))
+        for version in (6, 17, '16'):
+            with self.subTest(version=version):
+                self.settings.write_text(json.dumps(dict(SETTINGS, schemaVersion=version)))
+                self.invoke(error='production profile/settings')
 
     def test_second_move_failure_restores_87(self):
         (self.root / 'fail-install').touch()
@@ -204,7 +261,7 @@ if [[ $* == *--deep* ]]; then [[ ! -e bad-deep ]]; exit; fi
                 flag.touch()
                 self.invoke(error='Expected signed')
                 flag.unlink()
-        for app, version, changes in [(self.target, '88', {}), (self.source, '85', {}),
+        for app, version, changes in [(self.target, '89', {}), (self.source, '85', {}),
                                       (self.source, '86', {'CFBundleIdentifier': DOMAIN + '.debug'})]:
             make_app(app, version, **changes)
             self.invoke(error='Expected signed')
