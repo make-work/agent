@@ -44,14 +44,9 @@ extension AgentSessionRuntimeHost {
         let policy = modelDestinationPolicy(for: session)
         guard policy == .armedCodex, agent == .codexExec else { return policy.permits(agent, inputModalities: nil) }
         let catalog = AgentModelCatalogRuntime.shared
-        if let inputs = catalog.codexInputModalities(for: raw) {
-            return policy.permits(agent, inputModalities: inputs)
-        }
-        // A native write can precede advertisement after discovery invalidates the index.
-        // Only this write path may resolve the registry. Map projection stays memory-only.
-        let options = catalog.codexRegistry.resolvedOptions(staticOptions: [])
-        let option = options.first { $0.rawValue == raw } ?? options.first { $0.effortVariant?.baseModelRaw == raw }
-        return policy.permits(agent, inputModalities: option?.inputModalities)
+        // MCP and native writes can precede re-advertisement after a discovery refresh.
+        let inputs = catalog.codexInputModalities(for: raw) ?? catalog.codexRegistry.inputModalities(for: raw)
+        return policy.permits(agent, inputModalities: inputs)
     }
 
     /// Configure the exact admitted session without a presenter. The caller supplies its

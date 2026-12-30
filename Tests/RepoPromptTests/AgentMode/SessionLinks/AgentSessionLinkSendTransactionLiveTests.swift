@@ -1,8 +1,10 @@
 import Foundation
+import MCP
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
+import RepoPromptCodexProvider
 import RepoPromptPersistence
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
@@ -368,6 +370,69 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         XCTAssertEqual(SwitchState(fixture), before)
         XCTAssertEqual(session.pendingCodexComputerUseActivation, activation)
         XCTAssertFalse(fixture.events.contains(.save))
+    }
+
+    func testArmedMCPResumeRejectsTextOnlyFallbackAfterCatalogInvalidation() async throws {
+        let fixture = try await makeFixture()
+        seedSwitchSource(fixture, agent: .codexExec)
+        let session = fixture.session
+        let host = fixture.viewModel.test_runtimeHost
+        let catalog = AgentModelCatalogRuntime.shared
+        let registry = catalog.codexRegistry
+        let previous = registry.currentLiveModels()
+        let key = "CodexDynamicModelRecords"
+        let saved = UserDefaults.standard.object(forKey: key)
+        CodexComputerUseWorkflow.setEnabledForTesting(true)
+        defer {
+            CodexComputerUseWorkflow.setEnabledForTesting(nil)
+            registry.updateLiveModels(previous)
+            UserDefaults.standard.set(saved, forKey: key)
+            catalog.invalidate(.codexExec)
+        }
+        session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
+        let activation = session.pendingCodexComputerUseActivation
+        let before = SwitchState(fixture)
+        let base = "gpt-6.1-sol"
+        let low = base + "-low"
+        registry.updateLiveModels([
+            .init(
+                id: base,
+                model: base,
+                displayName: base,
+                description: "",
+                isDefault: true,
+                supportedReasoningEfforts: [.init(reasoningEffort: "medium", description: "")],
+                defaultReasoningEffort: "medium",
+                inputModalities: ["text"]
+            ),
+            .init(
+                id: base + "-high",
+                model: base + "-high",
+                displayName: "Separate model",
+                description: "",
+                isDefault: false,
+                supportedReasoningEfforts: [],
+                defaultReasoningEffort: nil,
+                inputModalities: ["image"]
+            )
+        ])
+        _ = AgentModelCatalog.options(for: .codexExec, availability: .init())
+        XCTAssertEqual(catalog.codexInputModalities(for: low), ["text"])
+        catalog.invalidate(.codexExec)
+        XCTAssertNil(catalog.codexInputModalities(for: low))
+        XCTAssertTrue(host.permitsModelSelection(session, agent: .codexExec, raw: base + "-high"))
+        do {
+            try await host.configureMCPModel(
+                for: session, selection: .init(agent: .codexExec, modelRaw: low),
+                reasoningEffortRaw: nil, parameters: [], requireAdmission: {}
+            )
+            XCTFail("An invalidated catalog must not turn a text-only fallback into an unknown model")
+        } catch let MCPError.invalidParams(message) {
+            XCTAssertEqual(message, AgentSessionLinkSendFailure.targetBusy.message)
+        }
+        XCTAssertEqual(SwitchState(fixture), before)
+        XCTAssertEqual(session.pendingCodexComputerUseActivation, activation)
+        XCTAssertNil(catalog.codexInputModalities(for: low))
     }
 
     func testArmedCodexAdmitsImageEffortAndFencesTransitionsAndActivationReplacement() async throws {
