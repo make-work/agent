@@ -6995,7 +6995,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                         payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count
                     )
                     let id = payload.id
-                    guard let host, !existing.contains(id), !payload.items.isEmpty == savingPrompt else { return file }
+                    guard let host, !existing.contains(id), (count > 0) == savingPrompt else { return file }
                     // The writer is still awaiting its saver. Change the effective effort before returning the write receipt.
                     try await AgentSessionActor.run {
                         let session = try XCTUnwrap(host.scope.sessions.values.first { $0.activeAgentSessionID == id })

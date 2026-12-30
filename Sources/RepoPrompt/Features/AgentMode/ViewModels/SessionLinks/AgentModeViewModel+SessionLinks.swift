@@ -1185,7 +1185,6 @@ extension AgentModeViewModel {
                 routineWakeDeferredUntil: answer?.routineWakeDeferredUntil
             )
             if let mirror = (w25_cachedSessionsByTabID[tabID] ?? runtimeHost.w25_liveSession(for: tabID))?.liveProjectionMirror(),
-               mirror.createdByOverseerSessionID == nil,
                AgentSessionLinkEndpointEligibility.addDisabledReason(
                    eligibility,
                    roleAllowsOutboundMonitoring: snapshot.roleAllowsOutboundMonitoring

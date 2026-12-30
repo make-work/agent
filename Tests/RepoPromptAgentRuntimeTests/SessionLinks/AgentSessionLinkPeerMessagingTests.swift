@@ -357,7 +357,7 @@ final class AgentSessionLinkPeerMessagingTests: XCTestCase {
         XCTAssertFalse(sendEnvelope.contains("There is no general reply channel"))
         XCTAssertFalse(sendEnvelope.contains("The linked session may read user-visible transcript text"))
 
-        // Steer management framing stays revision 2.
+        // Steer management framing is versioned separately from coordination framing.
         let steerEnvelope = AgentSessionLinkMessageEnvelope.render(
             sourceSessionID: sourceID,
             sourceName: "Manager",
@@ -367,7 +367,7 @@ final class AgentSessionLinkPeerMessagingTests: XCTestCase {
             framing: .management
         )
         XCTAssertTrue(steerEnvelope.contains("delegation=\"user_delegated_management\""))
-        XCTAssertTrue(steerEnvelope.contains("framing_revision=\"2\""))
+        XCTAssertTrue(steerEnvelope.contains("framing_revision=\"3\""))
     }
 
     // MARK: - Dual revision lifecycle & quiet veto

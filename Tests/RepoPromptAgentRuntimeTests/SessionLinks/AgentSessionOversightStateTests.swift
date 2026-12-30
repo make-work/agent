@@ -43,8 +43,7 @@ final class AgentSessionOversightStateTests: XCTestCase {
         XCTAssertNil(state.routineWakeIntervalDeadline(observerEndpoint: endpoint))
     }
 
-    func testOverseerBootstrapRefusalClassifiesPermanentAndTransientStates() {
-        XCTAssertTrue(AgentSessionOverseerBootstrapRefusal.classify(candidate: nil, isOverseerLane: true).isPermanent)
-        XCTAssertFalse(AgentSessionOverseerBootstrapRefusal.classify(candidate: nil, isOverseerLane: false).isPermanent)
+    func testUnloadedSessionBootstrapRefusalIsTransient() {
+        XCTAssertFalse(AgentSessionOverseerBootstrapRefusal.classify(candidate: nil).isPermanent)
     }
 }

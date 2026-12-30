@@ -35,7 +35,7 @@ package struct AgentSessionOverseerBootstrapState: Equatable {
 
 /// Why `become_overseer` cannot activate this session right now.
 ///
-/// `isPermanent` separates sessions that can never oversee (lanes, children, MCP-created or
+/// `isPermanent` separates sessions that can never oversee (children, MCP-created or
 /// MCP-controlled sessions, explore role, closing) from transient states (thread still loading,
 /// binding settling). Only permanent refusals hide the bootstrap tool; a transient refusal keeps
 /// it listed so the agent can call it and relay an actionable reason instead of silently lacking it.
@@ -52,17 +52,9 @@ package struct AgentSessionOverseerBootstrapRefusal: Equatable {
         reason: "This session isn't routed to a loaded Agent Mode tab right now, or its binding is still settling. Retry become_overseer once after this turn; if it still fails, ask the user to start oversight from the session's own tab.",
         isPermanent: false
     )
-    package static let overseerLane = Self(
-        reason: "This session is a lane created by an overseer, and lanes can't become overseers. Ask the user to start oversight from a top-level session they opened.",
-        isPermanent: true
-    )
     package static let terminating = Self(reason: "The app is quitting, so oversight can't start.", isPermanent: true)
 
-    package static func classify(
-        candidate: AgentSessionLinkEndpointCandidate?,
-        isOverseerLane: Bool
-    ) -> Self {
-        if isOverseerLane { return .overseerLane }
+    package static func classify(candidate: AgentSessionLinkEndpointCandidate?) -> Self {
         guard let candidate else { return .notLoaded }
         let input = candidate.eligibilityInput
         if input.isChildSession || input.isMCPControlled || input.isMCPOriginated

@@ -278,7 +278,7 @@ final class AgentSessionLinkPresentationProjectionTests: XCTestCase {
                 AgentSessionLinkInvalidationSink.overseerActivationRetired = previousSink
             }
         }
-        for mutation in ["mcp-origin", "parent", "creator", "mcp-control", "transition", "binding"] {
+        for mutation in ["mcp-origin", "parent", "mcp-control", "transition", "binding"] {
             let fixture = try await makeFixture()
             let expected = AgentSessionOverseerBootstrapState(
                 sessionIdentity: ObjectIdentifier(fixture.session), provider: .claudeCode, activation: nil
@@ -301,9 +301,10 @@ final class AgentSessionLinkPresentationProjectionTests: XCTestCase {
             ).sink { _ in projectionNotifications += 1 }
             await AgentSessionActor.run {
                 fixture.session.oversight.autoWakeOnUpdates.toggle()
+                fixture.session.createdByOverseerSessionID = UUID()
             }
             await fulfillment(of: [unrelated], timeout: 0.1)
-            XCTAssertTrue(retiredSessionIDs.withLock { $0 }.isEmpty, "unrelated oversight writes must not emit retirement")
+            XCTAssertTrue(retiredSessionIDs.withLock { $0 }.isEmpty, "unrelated oversight writes and the lane creator stamp must not emit retirement")
             await AgentSessionActor.run {
                 AgentSessionLinkInvalidationSink.overseerActivationRetired = { sessionID in
                     retiredSessionIDs.withLock { $0.append(sessionID) }
@@ -315,8 +316,6 @@ final class AgentSessionLinkPresentationProjectionTests: XCTestCase {
                 await AgentSessionActor.run { fixture.session.isMCPOriginated = true }
             case "parent":
                 await AgentSessionActor.run { fixture.session.parentSessionID = UUID() }
-            case "creator":
-                await AgentSessionActor.run { fixture.session.createdByOverseerSessionID = UUID() }
             case "mcp-control":
                 let registration = await AgentRunSessionStore.register(sessionID: fixture.endpoint.sessionID)
                 try await AgentSessionActor.run {
