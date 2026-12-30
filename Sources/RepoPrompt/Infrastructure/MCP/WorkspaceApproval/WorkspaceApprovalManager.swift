@@ -58,12 +58,13 @@ public final class WorkspaceApprovalManager: ObservableObject {
             outstandingRequestIDs.remove(request.id)
         }
 
+        let toolName = allowsStandingApproval ? "manage_workspaces" : "session_admin"
         let result = await broker.request(DomainMutationApprovalRequest(
             id: request.id,
             principalSummary: request.clientID,
-            toolName: allowsStandingApproval ? "manage_workspaces" : "session_admin",
+            toolName: request.externalSession == nil ? toolName : "external_client",
             action: request.operation.rawValue,
-            risk: request.operation.riskLevel.domainRisk,
+            risk: request.riskLevel.domainRisk,
             summary: request.summary,
             windowID: request.windowID,
             deadline: (allowsStandingApproval ? Date() : request.timestamp)
@@ -205,10 +206,22 @@ public final class WorkspaceApprovalManager: ObservableObject {
         if !appRequest.operation.allowsStandingApproval {
             guard let target, target == appRequest.windowID else { return false }
         }
+        let backgroundPresenter: NSWindow?
+        if appRequest.externalSession != nil {
+            guard let target, let state = WindowStatesManager.shared.window(withID: target),
+                  !state.isClosing, let window = state.nsWindow else { return false }
+            backgroundPresenter = window
+        } else {
+            backgroundPresenter = nil
+        }
         pendingRequest = appRequest
         presentedTargetWindowID = target
         isApprovalOverlayVisible = true
-        bringWindowToFront(windowID: appRequest.windowID)
+        if let backgroundPresenter {
+            MCPBackgroundModeCoordinator.present(backgroundPresenter, activate: false)
+        } else {
+            bringWindowToFront(windowID: appRequest.windowID)
+        }
         if !NSApp.isActive {
             NSApp.requestUserAttention(.criticalRequest)
         }

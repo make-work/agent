@@ -729,7 +729,7 @@ extension AgentSessionLinkExecutionRuntime {
         // Asked only before the row is appended, because the row itself can change the answer.
         appendIsCurrent: (@AgentSessionActor () -> Bool)? = nil,
         // Asked before the row is appended and again until the provider has the input.
-        prePersistIsCurrent: (@AgentSessionActor () -> Bool)? = nil,
+        externalInputFence: AgentProviderLaunchInput.DispatchFence? = nil,
         noteAppended: (@AgentSessionActor (UUID) -> Void)? = nil,
         startupIsCurrent: @escaping @AgentSessionActor () -> Bool = { true },
         dispatchIsCurrent: @AgentSessionActor () -> Bool
@@ -795,7 +795,7 @@ extension AgentSessionLinkExecutionRuntime {
             releaseComposerSubmitClaim(claim)
             return .blocked(.providerHandoverNeedsReview)
         }
-        guard command.isCurrent, appendIsCurrent?() != false, prePersistIsCurrent?() != false else {
+        guard command.isCurrent, appendIsCurrent?() != false, externalInputFence?.isCurrent() != false else {
             releaseComposerSubmitClaim(claim)
             return .blocked(.endpointPostSession)
         }
@@ -895,7 +895,7 @@ extension AgentSessionLinkExecutionRuntime {
             attachments: attachments, providerSwitchPreparation: switchPreparation,
             undo: undo, managedStart: managedStart, directStartOptions: directStartOptions,
             revalidateBeforeDispatch: revalidateBeforeDispatch,
-            externalInputFence: prePersistIsCurrent.map { AgentProviderLaunchInput.DispatchFence($0, revalidate: revalidateBeforeDispatch.map { check in { await (try? check()) != nil } }) },
+            externalInputFence: externalInputFence,
             acpInitialProvenance: initialProvenance,
             startupIsCurrent: startupIsCurrent,
             dispatchIsCurrent: dispatchIsCurrent

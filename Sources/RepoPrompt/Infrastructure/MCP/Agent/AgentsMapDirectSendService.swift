@@ -5,6 +5,7 @@ import RepoPromptDomainRuntime
 import RepoPromptShared
 
 protocol AgentsMapDirectSendBackend: Sendable {
+    func resolveCreation(_ lookup: AgentsMapDirectSend.Lookup, epoch: UUID) async -> AgentsMapDirectSend.Response
     func resolve(_ lookup: AgentsMapDirectSend.Lookup, epoch: UUID) async -> AgentsMapDirectSend.Response
     func pending(_ target: AgentsMapDirectSend.PendingTarget, epoch: UUID) async -> AgentsMapDirectSend.Response
     func submit(
@@ -28,6 +29,12 @@ protocol AgentsMapDirectSendBackend: Sendable {
         metadata: AgentExternalInputMetadata,
         epoch: UUID
     ) async -> AgentsMapDirectSend.Response
+}
+
+extension AgentsMapDirectSendBackend {
+    func resolveCreation(_ lookup: AgentsMapDirectSend.Lookup, epoch: UUID) async -> AgentsMapDirectSend.Response {
+        await resolve(lookup, epoch: epoch)
+    }
 }
 
 struct AgentsMapControlFailure: Error {
@@ -98,7 +105,7 @@ actor AgentsMapDirectSendService {
     private static let capacity = 512
     private static let ttl: Duration = .seconds(15 * 60)
 
-    private enum Channel: String { case agentsMap, mapControls, externalClient }
+    private enum Channel: String { case agentsMap, mapControls, externalClient, externalCreation }
 
     struct ControlPeer {
         let isCurrent: @Sendable () async -> Bool
@@ -466,7 +473,7 @@ actor AgentsMapDirectSendService {
         }
         let routine = v2 && access.authorization.routineAllowed && prepared.routineModel
         let needsConfirmation = switch change {
-        case let .computerUse(enabled): enabled
+        case let .computerUse(enabled): enabled && !access.authorization.computerUse.allowed
         case .model, .nextModel: !routine
         }
         if needsConfirmation {
@@ -484,10 +491,60 @@ actor AgentsMapDirectSendService {
                 return Self.refusal(request, status: .error, code: code)
             }
         }
-        if let failure = await prepared.commit(access.reauthorize) {
+        let reauthorize: AgentsMapPreparedControl.Reauthorize = {
+            if let code = await access.reauthorize() { return code }
+            if change == .computerUse(true), !access.authorization.computerUseIsCurrent { return .unauthorized }
+            return nil
+        }
+        if let failure = await prepared.commit(reauthorize) {
             return Self.refusal(request, status: failure.status, code: failure.code)
         }
         return accepted
+    }
+
+    /// Only the admitted creation route supplies the mutation. Retry never runs it on a cache miss.
+    func createExternalSession(
+        _ input: ExternalSessionCreation.Request,
+        perform: @escaping @Sendable () async -> ExternalSessionCreation.Result
+    ) async -> Wire.Response {
+        let digest = Self.digest(
+            channel: .externalCreation, operation: "create_session", target: nil,
+            fields: [input.workspaceID?.uuidString, input.folder, String(input.openWorkspace), input.name, input.modelID, input.effort, input.message],
+            metadata: .init(origin: .externalClient)
+        )
+        let replaying = retainedEntry(input.key) != nil
+        let reply = await executeIdempotent(
+            id: input.key, channel: .externalCreation, target: nil, digest: digest,
+            request: .receipt(id: input.key, appEpoch: epoch), replayOnly: input.retry
+        ) {
+            await .creation(perform())
+        }
+        if case let .receipt(_, _, _, _, _, _, _, reason?) = reply {
+            return .creation(.init(key: input.key, status: .refused, reason: reason))
+        }
+        // The creation identity is stable. A window or binding may have changed since delivery.
+        guard replaying, case let .creation(saved) = reply, let sessionID = saved.sessionID else { return reply }
+        let lookup = Wire.Lookup(sessionID: sessionID, workspaceID: saved.workspaceID, tabID: saved.target?.tabID)
+        let resolution = await backend.resolveCreation(lookup, epoch: epoch)
+        var readiness = Wire.Status.error
+        var target: Wire.Target?
+        var reason = saved.reason
+        if case let .resolve(status, current, failure) = resolution {
+            if ExternalSessionCreation.Result.isResident(status), let current {
+                readiness = status
+                target = current
+            } else {
+                if status == .closedOrMissing { readiness = status }
+                reason = reason ?? failure ?? .init(.targetUnavailable)
+            }
+        } else {
+            reason = reason ?? .init(.targetUnavailable)
+        }
+        return .creation(.init(
+            key: input.key, status: reason == nil ? .created : .partial, workspaceID: saved.workspaceID,
+            sessionID: sessionID, deepLink: saved.deepLink, readiness: readiness, target: target,
+            delivery: saved.delivery, reason: reason
+        ))
     }
 
     private func executeIdempotent(
@@ -497,6 +554,7 @@ actor AgentsMapDirectSendService {
         target: Wire.Target?,
         digest: SHA256.Digest,
         request: Wire.Request,
+        replayOnly: Bool = false,
         operation: @escaping @Sendable () async -> Wire.Response
     ) async -> Wire.Response {
         if let entry = retainedEntry(id) {
@@ -504,6 +562,9 @@ actor AgentsMapDirectSendService {
                 return Self.refusal(request, status: .error, code: .keyConflict)
             }
             return replay(entry, request: request)
+        }
+        guard !replayOnly else {
+            return Self.refusal(request, status: .error, code: .outcomeUnknown, unknown: true)
         }
         let instant = now()
         entries = entries.filter { _, entry in

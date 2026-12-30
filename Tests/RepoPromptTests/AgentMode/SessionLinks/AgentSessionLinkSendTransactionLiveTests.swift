@@ -1,8 +1,10 @@
 import Foundation
+import MCP
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
+import RepoPromptCodexProvider
 import RepoPromptPersistence
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
@@ -329,6 +331,207 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         }
     }
 
+    func testPendingProviderSummaryPreventsComputerUseArmingBeforePreflight() async throws {
+        let fixture = try await makeFixture()
+        seedSwitchSource(fixture, agent: .codexExec)
+        let host = fixture.viewModel.test_runtimeHost
+        let session = fixture.session
+        let command = try host.scope.admit(session: session)
+        XCTAssertFalse(host.scope.handoff.hasPendingProviderSwitch(for: session))
+        let result = await host.scope.handoff.generateProviderSwitchSummary(
+            .init(
+                rowID: UUID(),
+                destination: .openCode,
+                model: "other",
+                wordLimit: 100,
+                stopFence: AgentRunStartStopFence(session: session),
+                context: nil
+            ),
+            command: command, testGenerate: { source, _, _ in
+                XCTAssertTrue(host.scope.handoff.hasPendingProviderSwitch(for: source))
+                let prep = await host.w25_prepareComputerUseArming(
+                    tabID: source.tabID, expectedSessionIdentity: ObjectIdentifier(source),
+                    expectedAttachment: host.scope.presentation.admissionAttachment(for: source)
+                )
+                guard case .busy = prep.outcome else { return XCTFail("Arming crossed an unsettled provider summary") }
+                XCTAssertNil(source.codexComputerUseArmingRequestID)
+            }
+        )
+        guard case .started = result else { return XCTFail("Summary did not enter the generation callback") }
+    }
+
+    func testArmedCodexRefusesPreSendProviderWritesBeforeTeardown() async throws {
+        let fixture = try await makeFixture()
+        seedSwitchSource(fixture, agent: .codexExec, turns: [])
+        let session = fixture.session
+        let host = fixture.viewModel.test_runtimeHost
+        session.hasSentFirstMessage = false
+        let activation = CodexComputerUseActivation(id: UUID(), createdAt: Date())
+        session.pendingCodexComputerUseActivation = activation
+        let before = SwitchState(fixture)
+        XCTAssertTrue(session.isProviderSelectionLocked)
+        XCTAssertFalse(session.permitsMCPProviderSelection(.openCode))
+        XCTAssertTrue(session.permitsMCPProviderSelection(.codexExec))
+        let owner = AgentModeViewModel.ModelSelectionOwner(
+            host: ObjectIdentifier(host), session: ObjectIdentifier(session), tabID: session.tabID,
+            binding: session.persistentSessionBindingIdentity, generation: session.bindingTransitionGeneration
+        )
+        let native = host.w25_applyModelSelection(owner: owner, agent: .openCode, model: "other", changingProvider: true)
+        XCTAssertEqual(native?.applied, false)
+        XCTAssertEqual(SwitchState(fixture), before)
+        host.scope.administration.applyProviderAvailabilityNormalization(
+            tabID: session.tabID, agent: .openCode, modelRaw: "other", codexCoordinator: host.codexCoordinator
+        )
+        XCTAssertEqual(SwitchState(fixture), before)
+        do {
+            try await host.configureMCPModel(
+                for: session, selection: .init(agent: .openCode, modelRaw: "other"),
+                reasoningEffortRaw: nil, parameters: [], requireAdmission: {}
+            )
+            XCTFail("MCP changed an armed provider")
+        } catch {
+            XCTAssertEqual(SwitchState(fixture), before)
+        }
+        let model = try advertisedClaudeModel()
+        defer { AgentModelCatalogRuntime.shared.invalidate(.claudeCode) }
+        let result = await setModel(fixture, modelID: model)
+        XCTAssertEqual(switchCode(result), "provider_switch_blocked")
+        XCTAssertEqual(SwitchState(fixture), before)
+        XCTAssertEqual(session.pendingCodexComputerUseActivation, activation)
+        XCTAssertFalse(fixture.events.contains(.save))
+    }
+
+    func testArmedMCPMapAndLinkRejectTextOnlyFallbackAcrossCatalogInvalidation() async throws {
+        let fixture = try await makeFixture()
+        seedSwitchSource(fixture, agent: .codexExec)
+        let session = fixture.session
+        let host = fixture.viewModel.test_runtimeHost
+        let catalog = AgentModelCatalogRuntime.shared
+        let registry = catalog.codexRegistry
+        let previous = registry.currentLiveModels()
+        let key = "CodexDynamicModelRecords"
+        let saved = UserDefaults.standard.object(forKey: key)
+        CodexComputerUseWorkflow.setEnabledForTesting(true)
+        defer {
+            CodexComputerUseWorkflow.setEnabledForTesting(nil)
+            registry.updateLiveModels(previous)
+            UserDefaults.standard.set(saved, forKey: key)
+            catalog.invalidate(.codexExec)
+        }
+        session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
+        let activation = session.pendingCodexComputerUseActivation
+        let before = SwitchState(fixture)
+        let base = "gpt-6.1-sol"
+        let low = base + "-low"
+        registry.updateLiveModels([
+            .init(
+                id: base,
+                model: base,
+                displayName: base,
+                description: "",
+                isDefault: true,
+                supportedReasoningEfforts: [.init(reasoningEffort: "medium", description: "")],
+                defaultReasoningEffort: "medium",
+                inputModalities: ["text"]
+            ),
+            .init(
+                id: base + "-high",
+                model: base + "-high",
+                displayName: "Separate model",
+                description: "",
+                isDefault: false,
+                supportedReasoningEfforts: [],
+                defaultReasoningEffort: nil,
+                inputModalities: ["image"]
+            )
+        ])
+        _ = AgentModelCatalog.options(for: .codexExec, availability: .init())
+        XCTAssertEqual(catalog.codexInputModalities(for: low), ["text"])
+        catalog.invalidate(.codexExec)
+        XCTAssertNil(catalog.codexInputModalities(for: low))
+        XCTAssertTrue(host.permitsModelSelection(session, agent: .codexExec, raw: base + "-high"))
+        do {
+            try await host.configureMCPModel(
+                for: session, selection: .init(agent: .codexExec, modelRaw: low),
+                reasoningEffortRaw: nil, parameters: [], requireAdmission: {}
+            )
+            XCTFail("An invalidated catalog must not turn a text-only fallback into an unknown model")
+        } catch let MCPError.invalidParams(message) {
+            XCTAssertEqual(message, AgentSessionLinkSendFailure.targetBusy.message)
+        }
+        XCTAssertEqual(SwitchState(fixture), before)
+        XCTAssertEqual(session.pendingCodexComputerUseActivation, activation)
+        XCTAssertNil(catalog.codexInputModalities(for: low))
+
+        // A retained choice can be advertised without capabilities before the full refresh.
+        let modelID = advertiseModel(low, agent: .codexExec)
+        let choices = catalog.advertisedSelections(for: .codexExec, availability: .init())
+        XCTAssertEqual(choices.map(\.id.rawValue), [modelID])
+        XCTAssertNil(choices.first?.option.inputModalities)
+        for current in [nil, modelID] {
+            XCTAssertTrue(AgentsMapDirectSendRouting.modelIDs(choices, policy: .armedCodex, v2: true, after: current).isEmpty)
+        }
+        host.w25_refreshSnapshotCache(for: session)
+        let snapshot = try XCTUnwrap(host.w25_tabSessionSnapshotSync(forTabID: session.tabID))
+        let viewModel = fixture.viewModel
+        await MainActor.run {
+            XCTAssertFalse(viewModel.w25_canSelectModel(low, snapshot: snapshot))
+            XCTAssertTrue(viewModel.w25_canSelectModel(base + "-high", snapshot: snapshot))
+        }
+        let result = await setModel(fixture, modelID: modelID)
+        XCTAssertEqual(result, .blocked(.targetNotIdle))
+        XCTAssertEqual(SwitchState(fixture), before)
+        XCTAssertEqual(session.pendingCodexComputerUseActivation, activation)
+    }
+
+    func testArmedCodexAdmitsImageEffortAndFencesTransitionsAndActivationReplacement() async throws {
+        CodexComputerUseWorkflow.setEnabledForTesting(true)
+        defer {
+            CodexComputerUseWorkflow.setEnabledForTesting(nil)
+            AgentModelCatalogRuntime.shared.invalidate(.codexExec)
+        }
+        let fixture = try await makeFixture()
+        let host = fixture.viewModel.test_runtimeHost
+        let session = fixture.session
+        defer { session.saveDebounceTask?.cancel() }
+        seedSwitchSource(fixture, agent: .codexExec)
+        session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
+        let original = session.pendingCodexComputerUseActivation
+        let policy = host.modelDestinationPolicy(for: session)
+        XCTAssertTrue(policy.permits(.codexExec, inputModalities: nil))
+        XCTAssertTrue(policy.permits(.codexExec, inputModalities: ["text", "image"]))
+        XCTAssertFalse(policy.permits(.codexExec, inputModalities: ["text"]))
+        XCTAssertFalse(policy.permits(.openCode, inputModalities: ["image"]))
+        host.codexCoordinator.codexControllerRetirementTaskByTabID[session.tabID] = (UUID(), Task<Void, Never> {}, true)
+        XCTAssertEqual(host.modelDestinationPolicy(for: session), .blocked)
+        host.codexCoordinator.codexControllerRetirementTaskByTabID[session.tabID] = nil
+        let release = session.holdCodexComputerUseAdmission()
+        XCTAssertEqual(host.modelDestinationPolicy(for: session), .blocked)
+        release()
+        let model = advertiseModel("example-high", agent: .codexExec)
+        let result = await setModel(fixture, modelID: model, liveness: {
+            AgentsMapDirectSendRouting.modelLiveness(session, switching: false, isCurrent: true)
+        })
+        guard case .accepted = result else { return XCTFail("Armed model refused: \(result)") }
+        XCTAssertEqual(session.selectedModelRaw, "example-high")
+        XCTAssertEqual(session.pendingCodexComputerUseActivation, original)
+        let next = advertiseModel("example-low", agent: .codexExec)
+        let stale = await setModel(fixture, modelID: next, fence: {
+            session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
+            return .committed
+        })
+        XCTAssertEqual(stale, .blocked(.targetNotIdle))
+        XCTAssertEqual(session.selectedModelRaw, "example-high")
+        session.pendingHandoff.payload = "handover"
+        XCTAssertEqual(host.modelDestinationPolicy(for: session), .blocked)
+        session.pendingHandoff = .init()
+        CodexComputerUseWorkflow.setEnabledForTesting(false)
+        XCTAssertEqual(host.modelDestinationPolicy(for: session), .blocked)
+        session.pendingCodexComputerUseActivation = nil
+        session.codexControllerFeatureState = .init(computerUseEnabled: true, goalSupportEnabled: false, reasoningSummariesEnabled: false, memoriesEnabled: false)
+        XCTAssertEqual(host.modelDestinationPolicy(for: session), .blocked)
+    }
+
     func testMapSwitchAcceptsOwnClaimButFencesRetirement() async throws {
         for revoked in [false, true] {
             let fixture = try await makeFixture()
@@ -472,6 +675,29 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         }
     }
 
+    func testSetModelRefusesArmedOrStrayComputerUseBeforeDetaching() async throws {
+        for source in [AgentProviderKind.codexExec, .claudeCode] {
+            let fixture = try await makeFixture()
+            seedSwitchSource(fixture, agent: source)
+            let destination: AgentProviderKind = source == .codexExec ? .claudeCode : .codexExec
+            let modelID = try destination == .claudeCode ? advertisedClaudeModel() : advertiseModel(agent: destination)
+            defer { AgentModelCatalogRuntime.shared.invalidate(destination) }
+            let activation = CodexComputerUseActivation(id: UUID(), createdAt: Date())
+            fixture.session.pendingCodexComputerUseActivation = activation
+            let before = SwitchState(fixture)
+            let result = await setModel(fixture, modelID: modelID, fence: {
+                XCTFail("An activation must block switching before authorization")
+                return .committed
+            })
+            guard case let .switchRefused(code, detail, _) = result else { return XCTFail("\(source): \(result)") }
+            XCTAssertEqual(code, "provider_switch_blocked")
+            XCTAssertTrue(detail.contains("computer_use_armed"))
+            XCTAssertEqual(fixture.session.pendingCodexComputerUseActivation, activation)
+            XCTAssertEqual(SwitchState(fixture), before)
+            XCTAssertFalse(fixture.events.contains(.save))
+        }
+    }
+
     func testSetModelProviderSwitchNeverWidensAccess() async throws {
         // A Codex override does not apply to Claude, which then falls back to its own restricted
         // level. Full Access on the destination comes from the user's settings for that provider.
@@ -490,8 +716,6 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             defer { restore() }
             // The current profile never mentions Claude: only recomputing it reveals Full Access.
             fixture.session.permissionProfile = .providerOverride(.codex(codexLevel))
-            // Set only here: a nil value could not show that the switch dropped it.
-            fixture.session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
             try installControlContext(fixture)
             let modelID = try advertisedClaudeModel()
             defer { AgentModelCatalogRuntime.shared.invalidate(.claudeCode) }
@@ -500,12 +724,11 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             if allowed {
                 guard case .accepted = result else { return XCTFail("\(label): \(result)") }
                 XCTAssertEqual(fixture.session.permissionProfile, .providerOverride(.claude(claudeLevel)), label)
-                XCTAssertNil(fixture.session.pendingCodexComputerUseActivation, label)
             } else {
                 XCTAssertEqual(switchCode(result), "provider_switch_blocked", "\(label): \(result)")
                 XCTAssertEqual(SwitchState(fixture), before, label)
-                XCTAssertNotNil(fixture.session.pendingCodexComputerUseActivation, label)
             }
+            XCTAssertNil(fixture.session.pendingCodexComputerUseActivation, label)
         }
     }
 
@@ -748,8 +971,6 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             let modelID = advertiseModel(agent: .codexExec)
             defer { AgentModelCatalogRuntime.shared.invalidate(.codexExec) }
             fixture.session.permissionProfile = .providerOverride(.claude(.requireApproval))
-            let computerUse = CodexComputerUseActivation(id: UUID(), createdAt: Date())
-            fixture.session.pendingCodexComputerUseActivation = computerUse
             let before = SwitchState(fixture)
             var fences = 0
             let result = await setModel(fixture, modelID: modelID, fence: {
@@ -760,15 +981,14 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             if beforeWrite {
                 XCTAssertEqual(switchCode(result), "persistence_failed", "\(result)")
                 XCTAssertEqual(SwitchState(fixture), before, "Includes the permission profile and no error row")
-                XCTAssertEqual(fixture.session.pendingCodexComputerUseActivation, computerUse)
             } else {
                 guard case let .accepted(receipt) = result else { return XCTFail("\(result)") }
                 XCTAssertEqual(receipt.providerSwitch, .init(handover: "history", isSaved: false))
                 XCTAssertEqual(fixture.session.selectedAgent, .codexExec)
                 XCTAssertNil(fixture.session.providerSessionID)
-                XCTAssertNil(fixture.session.pendingCodexComputerUseActivation)
                 XCTAssertFalse(fixture.session.items.contains { $0.kind == .error })
             }
+            XCTAssertNil(fixture.session.pendingCodexComputerUseActivation)
             XCTAssertNil(fixture.session.activeComposerSubmitAttempt)
         }
     }

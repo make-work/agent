@@ -39,7 +39,8 @@ REQUIREMENT = requirement(BUNDLE)
 AGENT = product_identity.IDENTITIES[product_identity.MINIBRAIN_AGENT, 'release']
 STAGE = 'RepoPrompt'
 EXECUTABLE = AGENT.executable
-HELPER = 'repoprompt-mcp'
+HELPER = AGENT.helper
+HELPER_IDENTIFIER = 'repoprompt-mcp'
 BUILD = Path('.build/release')
 DEBUG_SYMBOLS = Path('.build/debug-symbols/release')
 APP = BUILD / f'{STAGE}.app'
@@ -98,9 +99,24 @@ def render_info_plist(template, fields, product=product_identity.REPOPROMPT_CE, 
 
 
 def build_number():
-    number = os.environ.get('GITHUB_RUN_NUMBER', '')
-    require(re.fullmatch('[1-9][0-9]{0,3}', number) and int(number) <= 9999 - FLOOR, 'workflow build number')
-    return str(FLOOR + int(number))
+    number = os.environ.get('MAKEWORK_BUILD', '')
+    require(re.fullmatch('[1-9][0-9]{0,3}', number) and int(number) > 88, 'workflow build number')
+    return number
+
+
+def release_numbers():
+    build = int(build_number())
+    release, attempt = (os.environ.get(key, '') for key in ('MAKEWORK_RELEASE', 'MAKEWORK_ATTEMPT'))
+    require(all(re.fullmatch('[1-9][0-9]{0,3}', s) for s in (release, attempt))
+            and 89 <= int(release) <= build - int(attempt) + 1, 'workflow release numbers')
+    return dict(build=build, release=int(release), attempt=int(attempt))
+
+
+def signed_numbers():
+    fields = dict(CFBundleVersion=build_number())
+    if os.environ.get('MAKEWORK_RELEASE') or os.environ.get('MAKEWORK_ATTEMPT'):
+        fields['MakeWorkRelease'] = str(release_numbers()['release'])
+    return fields
 
 
 def canonical(value, size):
@@ -194,7 +210,15 @@ def check_architectures(app):
 
 def product_metadata(app, info, bundle):
     """The package is this product throughout, and nothing else registers or runs from it."""
-    require({path.name for path in (app / 'Contents/MacOS').iterdir()} == {EXECUTABLE, HELPER}, 'executable inventory')
+    binaries = app / 'Contents/MacOS'
+    links = product_identity.helper_links(app / 'Contents', HELPER)
+    expected_names = {EXECUTABLE, HELPER} | {path.name for path in links if path.parent == binaries}
+    require({path.name for path in binaries.iterdir()} == expected_names, 'executable inventory')
+    for name in (EXECUTABLE, HELPER):
+        path = binaries / name
+        require(path.is_file() and not path.is_symlink() and os.access(path, os.X_OK), 'invalid executable')
+    for link, target in links.items():
+        require(link.is_symlink() and os.readlink(link) == target, 'invalid helper link')
     expected = dict(CFBundleIdentifier=bundle, CFBundleExecutable=EXECUTABLE, CFBundleName=PRODUCT, CFBundleDisplayName=PRODUCT)
     require(all(info.get(key) == value for key, value in expected.items()), 'product names')
     require([scheme for entry in info['CFBundleURLTypes'] for scheme in entry['CFBundleURLSchemes']] == [AGENT.url_scheme]
@@ -254,11 +278,12 @@ def signed(app, selected=None):
     helper = app / 'Contents/MacOS' / HELPER
     require(helper.is_file() and not helper.is_symlink(), 'invalid MCP helper')
     check_architectures(app)
-    run('codesign', '--verify', '--strict', '--all-architectures', '-R=' + requirement('repoprompt-mcp'), helper)
+    run('codesign', '--verify', '--strict', '--all-architectures', '-R=' + requirement(HELPER_IDENTIFIER), helper)
     info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
     policy(info)
     if os.environ.get('GITHUB_ACTIONS') == 'true':
-        require(info['CFBundleVersion'] == build_number(), 'signed build number')
+        require({k: info[k] for k in ('CFBundleVersion', 'MakeWorkRelease') if k in info} == signed_numbers(),
+                'signed build or release number')
     product_metadata(app, info, BUNDLE)
     require(info['RepoPromptSigningMode'] == 'makework-developer-id'
             and info['RepoPromptIdentityMigrationPhase'] == 'disabled'
@@ -302,9 +327,9 @@ def archive_dsyms(destination, commit):
     reviewed(commit)
     require(not destination.exists(), 'existing debug symbols archive')
     run('bash', '-ec',
-        'source "$1"; configure_release_dsym_mappings "$2"; '
+        'source "$1"; configure_release_dsym_mappings "$2" "$5"; '
         'verify_release_dsym_uuids_before_signing "$3" "$4" "${RELEASE_DSYM_MAPPINGS[@]}"',
-        'makework-dsyms', SCRIPTS / 'release_debug_symbols.sh', EXECUTABLE, ROOT / DEBUG_SYMBOLS, ROOT / APP)
+        'makework-dsyms', SCRIPTS / 'release_debug_symbols.sh', EXECUTABLE, ROOT / DEBUG_SYMBOLS, ROOT / APP, HELPER)
     run('ditto', '-c', '-k', '--norsrc', ROOT / DEBUG_SYMBOLS, destination)
     print(digest(destination))
 
@@ -321,7 +346,7 @@ def process(archive, commit, checksum, destination=None):
         require(digest(local) == checksum, 'stage digest')
         # Keep the outer temporary directory private. App directories inside it
         # must be traversable after installation even with a private caller umask.
-        run('python3', SCRIPTS / 'extract_staged_release.py', local, base, STAGE, umask=0o022)
+        run('python3', SCRIPTS / 'extract_staged_release.py', local, base, STAGE, '--makework', umask=0o022)
         env = dict(child_env(), REPOPROMPT_APPROVED_SOURCE_ROOT=str(ROOT), REPOPROMPT_RELEASE_SOURCE_ROOT=str(base),
                    RELEASE_COMMIT=commit)
         if destination is None:
@@ -329,9 +354,10 @@ def process(archive, commit, checksum, destination=None):
             candidate(base / APP)
             return
         before = plistlib.loads((base / APP / 'Contents/Info.plist').read_bytes())
-        run(SCRIPTS / 'sign_staged_release.sh', '--makework', env=env, umask=0o022)
         if os.environ.get('GITHUB_ACTIONS') == 'true':
-            before['CFBundleVersion'] = build_number()
+            require('MakeWorkRelease' not in before, 'unexpected candidate release number')
+            before.update(signed_numbers())
+        run(SCRIPTS / 'sign_staged_release.sh', '--makework', env=env, umask=0o022)
         before.update(CFBundleIdentifier=BUNDLE, RepoPromptSigningMode='makework-developer-id',
                       RepoPromptDebugSecureStorageBackend='keychain')
         require(before == plistlib.loads((base / APP / 'Contents/Info.plist').read_bytes()), 'unexpected plist changes')
@@ -458,10 +484,17 @@ def marketing():
     return output('bash', '-ec', 'source Scripts/load_release_metadata.sh; load_release_metadata .; echo "$MARKETING_VERSION"').decode().strip()
 
 
-def release_tag(directory, requested):
+def alpha_tag(version, commit, numbers, requested):
+    return validate_tag(requested or f"v{version}-b{numbers['release']}.{numbers['attempt']}-{commit[:8]}")
+
+
+def release_tag(directory, requested, numbers=None):
     if not requested:
         bundle = json.loads((directory / MANIFEST).read_bytes())['bundle']
         commit = json.loads((directory / 'receipt.json').read_bytes())['commit']
+        if numbers is not None:
+            require(bundle['build_number'] == str(numbers['build']), 'release tag build')
+            return alpha_tag(bundle['marketing_version'], commit, numbers, requested)
         requested = f"v{bundle['marketing_version']}-b{bundle['build_number']}-{commit[:8]}"
     return validate_tag(requested)
 

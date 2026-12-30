@@ -159,7 +159,8 @@ extension AgentsMapDirectSendRouting {
 
     private static func canArm(_ capture: HostCapture, requestID: UUID? = nil) -> Bool {
         let session = capture.session
-        guard let presentation = capture.controlPresentation, presentation.focusIsCurrent(),
+        guard !capture.host.scope.handoff.hasPendingProviderSwitch(for: session),
+              let presentation = capture.controlPresentation, presentation.focusIsCurrent(),
               MCPRoutingInventory.shared.snapshot.agentWindow(withID: capture.target.windowID)?.activeWorkspace?.activeComposeTabID == session.tabID,
               armingOriginIsCurrent(
                   session,
@@ -221,10 +222,22 @@ extension AgentsMapDirectSendRouting {
         }
     }
 
+    static func modelIDs(
+        _ choices: [AgentModelCatalogRuntime.Selection], policy: AgentSessionRuntimeHost.ModelDestinationPolicy,
+        v2: Bool, after currentID: String? = nil
+    ) -> [String] {
+        guard policy != .blocked, v2 || policy == .unrestricted else { return [] }
+        let source = currentID.flatMap { id in choices.first { $0.id.rawValue.utf8.elementsEqual(id.utf8) } }
+        return choices.compactMap { choice in
+            guard policy.permitsModel(choice.agent, raw: choice.option.rawValue, inputModalities: choice.option.inputModalities, cachedOnly: true),
+                  currentID == nil || modelRoute(from: source, to: choice) != .changed else { return nil }
+            return choice.id.rawValue
+        }
+    }
+
     static func nextModelReady(_ session: AgentTabSession) -> Bool {
-        !session.isCodexComputerUseArmed && session.codexComputerUseArmingRequestID == nil
-            && session.codexComputerUseRevocationDepth == 0 && session.codexComputerUseOwnershipTransitionHolds.isEmpty
-            && session.codexControllerFeatureState?.computerUseEnabled != true
+        !session.computerUseTransitionInProgress
+            && (session.isCodexComputerUseArmed || session.codexControllerFeatureState?.computerUseEnabled != true)
             && session.stopState.activeManagedStopID == nil && !session.subscriptionAccountBinding.blocksProviderOperations
             && session.pendingHandoff == .init() && !session.isAwaitingWorkspaceAdoption
             && session.selectedAgent.optionalFeature.map(GlobalSettingsStore.sharedOptionalFeatures().isOn) != false
@@ -232,9 +245,8 @@ extension AgentsMapDirectSendRouting {
 
     private static func nextModelReady(_ capture: HostCapture) -> Bool {
         let session = capture.session
-        guard nextModelReady(session) else { return false }
-        if let summary = capture.host.scope.handoff.providerSwitchSummary(for: session), summary.outcome == nil { return false }
-        return true
+        return nextModelReady(session) && capture.host.modelDestinationPolicy(for: session) != .blocked
+            && !capture.host.scope.handoff.hasPendingProviderSwitch(for: session)
     }
 
     static func controls(
@@ -254,20 +266,21 @@ extension AgentsMapDirectSendRouting {
         } ?? []
         let modelID = currentModelID(session, choices: own)
         let armed = session.isCodexComputerUseArmed
-        let ready = session.codexComputerUseArmingRequestID == nil && session.codexComputerUseRevocationDepth == 0
+        let policy = capture.host.modelDestinationPolicy(for: session)
         var ids: [String] = []
-        if let available, ready, !armed, idle(session), session.selectedAgent.optionalFeature.map(features.isOn) != false {
-            ids = own.map(\.id.rawValue)
-            ids += switchModelIDs(from: session.selectedAgent, availability: available, catalog: .shared) {
-                capture.host.scope.handoff.automaticSwitchDestinations(for: session, among: $0)
+        if let available, idle(session), session.selectedAgent.optionalFeature.map(features.isOn) != false {
+            ids = modelIDs(own, policy: policy, v2: v2)
+            if policy == .unrestricted {
+                ids += switchModelIDs(from: session.selectedAgent, availability: available, catalog: .shared) {
+                    capture.host.scope.handoff.automaticSwitchDestinations(for: session, among: $0)
+                }
             }
         }
         let turn = v2 ? activeTurn(session) : nil
         var nextIDs: [String] = []
         var pendingID: String?
         if turn != nil, nextModelReady(capture) {
-            let source = own.first { $0.id.rawValue.utf8.elementsEqual(modelID.utf8) }
-            nextIDs = own.filter { modelRoute(from: source, to: $0) != .changed }.map(\.id.rawValue)
+            nextIDs = modelIDs(own, policy: policy, v2: v2, after: modelID)
             if let pending = pendingNextModel(for: session),
                pending.configuration == configuration(capture, authorization: authorization), nextIDs.contains(pending.modelID)
             {
@@ -310,6 +323,12 @@ extension AgentsMapDirectSendRouting {
             self.selection = selection
             self.catalog = catalog
             self.generation = generation
+        }
+
+        func permitted(in capture: HostCapture, revision: String) -> Bool {
+            let session = capture.session
+            return (!session.isCodexComputerUseArmed || revision.hasPrefix("v2."))
+                && capture.host.permitsModelSelection(session, agent: selection.agent, raw: selection.option.rawValue)
         }
 
         func isCurrent(availability: AgentModelCatalog.AvailabilityContext) -> Bool {
@@ -364,7 +383,8 @@ extension AgentsMapDirectSendRouting {
         let chat = String(title.prefix(120))
         switch change {
         case let .model(model), let .nextModel(_, model):
-            guard let available = availability(capture), let destination = ReviewedModel(model, availability: available, catalog: .shared)
+            guard let available = availability(capture), let destination = ReviewedModel(model, availability: available, catalog: .shared),
+                  destination.permitted(in: capture, revision: revision)
             else { return .failure(stale) }
             let source = try? AgentModelCatalogRuntime.shared.selection(snapshot.modelID, availability: available)
             let scope = modelRoute(from: source, to: destination.selection)
@@ -409,8 +429,8 @@ extension AgentsMapDirectSendRouting {
     static func modelLiveness(
         _ session: AgentTabSession, switching: Bool, isCurrent: Bool
     ) -> AgentSessionLinkSendLiveness {
-        guard isCurrent, switching || idle(session), !session.isCodexComputerUseArmed,
-              session.codexComputerUseArmingRequestID == nil, session.codexComputerUseRevocationDepth == 0
+        guard isCurrent, switching || idle(session), !session.computerUseTransitionInProgress,
+              !switching || !session.computerUseBlocksProviderSwitch
         else { return .unavailable }
         return .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false)
     }
@@ -436,11 +456,12 @@ extension AgentsMapDirectSendRouting {
         }
         switch change {
         case let .next(turn, destination, clear):
-            guard let owner = session.activeRunOwnership, nextModelReady(capture),
+            guard let owner = session.activeRunOwnership, nextModelReady(capture), destination.permitted(in: capture, revision: expected),
                   destination.selection.agent == session.selectedAgent, let available = availability(capture),
                   destination.isCurrent(availability: available) else { return stale }
             let config = configuration(capture, authorization: authorization)
             guard runningRevision(session, configuration: config) == expected, authorization.isCurrent else { return stale }
+            let activation = session.pendingCodexComputerUseActivation
             session.nextModel = clear ? nil : .init(
                 owner: owner, turnID: turn, modelID: destination.selection.id.rawValue, configuration: config
             ) { session in
@@ -450,6 +471,7 @@ extension AgentsMapDirectSendRouting {
                       await authorization.revalidate() else { return nil }
                 return {
                     guard live.session === session, hostIsCurrent(live), nextModelReady(live),
+                          session.pendingCodexComputerUseActivation == activation, destination.permitted(in: live, revision: expected),
                           configuration(live, authorization: authorization) == config,
                           let fresh = availability(live), destination.isCurrent(availability: fresh),
                           destination.selection.agent == session.selectedAgent, authorization.isCurrent else { return false }
@@ -461,14 +483,14 @@ extension AgentsMapDirectSendRouting {
         case let .model(destination, routine):
             let agent = destination.selection.agent
             let model = destination.selection.id.rawValue
-            guard idle(session), let candidate = capture.executor.agentSessionLinkModelCandidate(for: capture.endpoint),
+            guard destination.permitted(in: capture, revision: expected), idle(session), let candidate = capture.executor.agentSessionLinkModelCandidate(for: capture.endpoint),
                   agent.optionalFeature.map(GlobalSettingsStore.sharedOptionalFeatures().isOn) != false,
                   let available = availability(capture), destination.isCurrent(availability: available) else { return stale }
             let switching = agent != session.selectedAgent
             let outcome = await capture.executor.agentSessionLinkPerformSetModel(
                 to: candidate, modelID: model,
                 liveness: {
-                    guard !routine || nextModelReady(capture), let fresh = availability(capture),
+                    guard destination.permitted(in: capture, revision: expected), !routine || nextModelReady(capture), let fresh = availability(capture),
                           destination.isCurrent(availability: fresh) else { return .unavailable }
                     return modelLiveness(session, switching: switching, isCurrent: current(capture, revision: expected, authorization: authorization))
                 },
@@ -502,7 +524,9 @@ extension AgentsMapDirectSendRouting {
                 }
             }
             do {
-                try await host.codexCoordinator.armCodexComputerUse(session: session, requestID: requestID) {
+                try await host.codexCoordinator.armCodexComputerUse(
+                    session: session, requestID: requestID, consentIsCurrent: { authorization.computerUseIsCurrent }
+                ) {
                     guard await authorize() else { return false }
                     return canArm(capture, requestID: requestID)
                 }

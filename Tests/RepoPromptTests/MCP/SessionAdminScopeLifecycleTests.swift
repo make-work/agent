@@ -13,6 +13,7 @@ import RepoPromptShared
 import RepoPromptTestSupport
 import RepoPromptVCS
 import RepoPromptWorkspaceContext
+import struct SwiftUI.KeyboardShortcut
 import XCTest
 
 @AgentSessionActor
@@ -2118,6 +2119,26 @@ final class SessionAdminScopeLifecycleTests: XCTestCase {
         XCTAssertFalse(saved.operation.allowsStandingApproval)
         XCTAssertTrue(folder.summary.contains("/Users/test/project"))
         XCTAssertTrue(folder.detailedDescription.hasPrefix("Create a new saved workspace"))
+    }
+
+    func testOnlyMessageBearingWorkspaceOpenWarnsAboutExecutionAndDefaultsToDeny() {
+        for folder in [nil, "/Users/test/project"] {
+            let run = WorkspaceApprovalRequest(clientID: "Local client", operation: .openWorkspace, folderPath: folder, externalSession: .sendMessage)
+            XCTAssertEqual(run.riskLevel, .medium)
+            XCTAssertTrue(run.warningMessage.contains("immediately"))
+            XCTAssertTrue(run.warningMessage.contains("charges"))
+            XCTAssertFalse(run.warningMessage.contains("low-risk"))
+            XCTAssertFalse(run.warningMessage.contains("easily undone"))
+            XCTAssertEqual(run.denyShortcut, KeyboardShortcut.defaultAction)
+            XCTAssertNil(run.allowShortcut)
+            for session in [nil, WorkspaceApprovalRequest.ExternalSession.idle] {
+                let open = WorkspaceApprovalRequest(clientID: "Local client", operation: .openWorkspace, folderPath: folder, externalSession: session)
+                XCTAssertEqual(open.riskLevel, .low)
+                XCTAssertEqual(open.warningMessage, open.operation.riskLevel.warningMessage)
+                XCTAssertEqual(open.allowShortcut, KeyboardShortcut.defaultAction)
+                XCTAssertNil(open.denyShortcut)
+            }
+        }
     }
 
     func testOneTimeWorkspaceApprovalRejectsInjectedStandingDecision() async {

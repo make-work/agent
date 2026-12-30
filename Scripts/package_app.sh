@@ -331,13 +331,13 @@ generate_debug_symbols(){
     if [[ -n "${APP_BUNDLE:-}" && -f "$APP_BUNDLE/Contents/MacOS/$app_exe" ]]; then
         app_source="$APP_BUNDLE/Contents/MacOS/$app_exe"
     fi
-    if [[ -n "${APP_BUNDLE:-}" && -f "$APP_BUNDLE/Contents/MacOS/repoprompt-mcp" ]]; then
-        helper_source="$APP_BUNDLE/Contents/MacOS/repoprompt-mcp"
+    if [[ -n "${APP_BUNDLE:-}" && -f "$APP_BUNDLE/Contents/MacOS/$IDENTITY_HELPER" ]]; then
+        helper_source="$APP_BUNDLE/Contents/MacOS/$IDENTITY_HELPER"
     fi
     [[ -f "$app_source" ]] || fail "Missing built executable for dSYM generation: $app_source"
     run xcrun dsymutil "$app_source" -o "$DEBUG_SYMBOLS_DIR/$app_exe.dSYM"
     [[ -f "$helper_source" ]] || fail "Missing built executable for dSYM generation: $helper_source"
-    run xcrun dsymutil "$helper_source" -o "$DEBUG_SYMBOLS_DIR/repoprompt-mcp.dSYM"
+    run xcrun dsymutil "$helper_source" -o "$DEBUG_SYMBOLS_DIR/$IDENTITY_HELPER.dSYM"
     if (( PUBLIC_RELEASE )); then
         local sparkle_dsym="$ROOT_DIR/Vendor/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/dSYMs/Sparkle.framework.dSYM"
         [[ -f "$sparkle_dsym/Contents/Resources/DWARF/Sparkle" ]] ||
@@ -352,7 +352,7 @@ strip_release_binaries(){
     phase "Stripping local and debug symbols from release binaries"
     command -v xcrun >/dev/null 2>&1 || fail "xcrun is required to strip release binaries."
     local exe target dsym
-    for exe in "$PACKAGED_APP_EXECUTABLE" repoprompt-mcp; do
+    for exe in "$PACKAGED_APP_EXECUTABLE" "$IDENTITY_HELPER"; do
         target="$APP_BUNDLE/Contents/MacOS/$exe"
         [[ -f "$target" && ! -L "$target" ]] || fail "Missing packaged executable to strip: $target"
         dsym="$DEBUG_SYMBOLS_DIR/$exe.dSYM/Contents/Resources/DWARF/$exe"
@@ -372,10 +372,13 @@ run mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources/bin" "
 run cp "$BUILD_DIR/$APP_NAME" "$APP_BUNDLE/Contents/MacOS/$PACKAGED_APP_EXECUTABLE"
 run chmod +x "$APP_BUNDLE/Contents/MacOS/$PACKAGED_APP_EXECUTABLE"
 [[ -x "$BUILD_DIR/repoprompt-mcp" ]] || fail "Missing built executable: $BUILD_DIR/repoprompt-mcp"
-run cp "$BUILD_DIR/repoprompt-mcp" "$APP_BUNDLE/Contents/MacOS/repoprompt-mcp"
-run chmod +x "$APP_BUNDLE/Contents/MacOS/repoprompt-mcp"
-run ln -sf ../MacOS/repoprompt-mcp "$APP_BUNDLE/Contents/Resources/repoprompt-mcp"
-run ln -sf ../../MacOS/repoprompt-mcp "$APP_BUNDLE/Contents/Resources/bin/repoprompt-mcp"
+run cp "$BUILD_DIR/repoprompt-mcp" "$APP_BUNDLE/Contents/MacOS/$IDENTITY_HELPER"
+run chmod +x "$APP_BUNDLE/Contents/MacOS/$IDENTITY_HELPER"
+if [[ "$IDENTITY_HELPER" != repoprompt-mcp ]]; then
+    run ln -sf "$IDENTITY_HELPER" "$APP_BUNDLE/Contents/MacOS/repoprompt-mcp"
+fi
+run ln -sf "../MacOS/$IDENTITY_HELPER" "$APP_BUNDLE/Contents/Resources/repoprompt-mcp"
+run ln -sf "../../MacOS/$IDENTITY_HELPER" "$APP_BUNDLE/Contents/Resources/bin/repoprompt-mcp"
 run mkdir -p "$APP_BUNDLE/Contents/Resources/Legal"
 run cp "$ROOT_DIR/LICENSE" "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$APP_BUNDLE/Contents/Resources/Legal/"
 run cp -R "$ROOT_DIR/ThirdPartyLicenses" "$APP_BUNDLE/Contents/Resources/Legal/"
@@ -470,7 +473,7 @@ run cp -R "$SPARKLE_FRAMEWORK" "$APP_BUNDLE/Contents/Frameworks/"
 run install_name_tool -add_rpath @executable_path/../Frameworks "$APP_BUNDLE/Contents/MacOS/$PACKAGED_APP_EXECUTABLE" 2>/dev/null || true
 generate_debug_symbols
 strip_release_binaries
-run "$CONTROL_PLANE_SCRIPTS_DIR/validate_app_architectures.sh" "$APP_BUNDLE" "$ARCHITECTURE_POLICY" "Pre-sign packaged app"
+run "$CONTROL_PLANE_SCRIPTS_DIR/validate_app_architectures.sh" "$APP_BUNDLE" "$ARCHITECTURE_POLICY" "Pre-sign packaged app" "$IDENTITY_HELPER"
 run python3 "$CONTROL_PLANE_SCRIPTS_DIR/validate_macos_runtime_symbols.py" "$APP_BUNDLE"
 
 if (( ! IS_RELEASE )); then
@@ -588,7 +591,11 @@ verify_signed_app_identity(){
     fi
 }
 if [[ -d "$APP_BUNDLE/Contents/Frameworks/Sparkle.framework" ]]; then sign_sparkle_framework "$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"; fi
-sign_path "$APP_BUNDLE/Contents/MacOS/repoprompt-mcp"
+if [[ "$IDENTITY_PRODUCT" == repoprompt-ce ]]; then
+    sign_path "$APP_BUNDLE/Contents/MacOS/$IDENTITY_HELPER"
+else
+    sign_path "$APP_BUNDLE/Contents/MacOS/$IDENTITY_HELPER" --identifier repoprompt-mcp
+fi
 sign_path "$APP_BUNDLE/Contents/MacOS/$PACKAGED_APP_EXECUTABLE"
 APP_SIGN_ARGS=()
 if (( IS_RELEASE )) && (( ! USE_ADHOC_SIGNING )); then
@@ -615,15 +622,15 @@ fi
 run python3 "$CODEX_ARTIFACT_TOOL" --manifest "$CODEX_MANIFEST" verify-bundle \
     --arch "$CODEX_BUNDLE_ARCH" --bundle "$CODEX_APP_DIR"
 verify_signed_app_identity
-run "$CONTROL_PLANE_SCRIPTS_DIR/validate_app_architectures.sh" "$APP_BUNDLE" "$ARCHITECTURE_POLICY" "Post-sign packaged app"
+run "$CONTROL_PLANE_SCRIPTS_DIR/validate_app_architectures.sh" "$APP_BUNDLE" "$ARCHITECTURE_POLICY" "Post-sign packaged app" "$IDENTITY_HELPER"
 if (( PUBLIC_RELEASE )); then
     run "$CONTROL_PLANE_SCRIPTS_DIR/write_app_artifact_manifest.py" write \
         --app "$APP_BUNDLE" \
         --output "$ARTIFACT_MANIFEST" \
         --expected-architectures "$ARCHITECTURE_POLICY"
 fi
-run "$CONTROL_PLANE_SCRIPTS_DIR/validate_embedded_mcp_helper_layout.sh" "$APP_BUNDLE" "Packaged app MCP helper layout"
-run "$RUN_WITHOUT_GITHUB_TOKENS" "$CONTROL_PLANE_SCRIPTS_DIR/smoke_embedded_mcp_helper.sh" "$APP_BUNDLE" "Packaged app MCP helper" "$IDENTITY_COMMAND"
+run "$CONTROL_PLANE_SCRIPTS_DIR/validate_embedded_mcp_helper_layout.sh" "$APP_BUNDLE" "Packaged app MCP helper layout" "$IDENTITY_HELPER"
+run "$RUN_WITHOUT_GITHUB_TOKENS" "$CONTROL_PLANE_SCRIPTS_DIR/smoke_embedded_mcp_helper.sh" "$APP_BUNDLE" "Packaged app MCP helper" "$IDENTITY_COMMAND" "$IDENTITY_HELPER"
 if [[ "$APP_BUNDLE_MATCHES_COMPAT" != "1" ]]; then
     phase "Updating compatibility app bundle link"
     run mkdir -p "$(dirname "$COMPAT_APP_BUNDLE")"

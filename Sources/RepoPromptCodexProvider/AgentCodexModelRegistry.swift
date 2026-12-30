@@ -35,6 +35,7 @@ package final class AgentCodexModelRegistry {
     private let lock = NSLock()
     private var liveModels: [CodexAppServerClient.RemoteModel] = []
     private var liveModelSignature: [CodexDynamicModelRecord] = []
+    private var liveRecordsByKey: [String: CodexDynamicModelRecord] = [:]
     private var lastPreferred: (models: [CodexAppServerClient.RemoteModel], locale: Locale, records: [CodexDynamicModelRecord])?
     private struct OptionsCacheEntry {
         let records: [CodexDynamicModelRecord]
@@ -63,6 +64,7 @@ package final class AgentCodexModelRegistry {
         if didChange {
             liveModels = normalized
             liveModelSignature = signature
+            liveRecordsByKey = Dictionary(signature.lazy.map { (CodexModelIdentity.key($0.id), $0) }, uniquingKeysWith: { first, _ in first })
         }
         lock.unlock()
 
@@ -84,6 +86,17 @@ package final class AgentCodexModelRegistry {
         let records = dependencies.canonicalRecords(preferred)
         lock.withLock { lastPreferred = (preferred, locale, records) }
         return records
+    }
+
+    /// The picker and Map projection use only live discovery. A write can additionally
+    /// consult persisted discovery when there is no live catalog.
+    package func inputModalities(for raw: String, cachedOnly: Bool = false) -> [String]? {
+        let live = lock.withLock { liveRecordsByKey }
+        if cachedOnly || !live.isEmpty { return CodexModelSpecifier.inputModalities(for: raw, recordsByKey: live) }
+        let records = dependencies.load()
+        guard let base = CodexModelSpecifier(raw: raw, catalogRecords: { records }).baseModel else { return nil }
+        let key = CodexModelIdentity.key(base)
+        return records.first { CodexModelIdentity.key($0.id) == key }?.inputModalities
     }
 
     package func resolvedOptions(
@@ -134,6 +147,7 @@ package final class AgentCodexModelRegistry {
                     )
                 },
                 defaultReasoningEffort: record.defaultReasoningEffort,
+                inputModalities: record.inputModalities,
                 serviceTiers: record.serviceTiers
             )
         }

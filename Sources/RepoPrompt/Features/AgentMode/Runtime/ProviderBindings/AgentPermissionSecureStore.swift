@@ -1629,7 +1629,7 @@ final class AgentPermissionSecureStore: @unchecked Sendable {
             }
             if !undo {
                 guard stillCurrent() else {
-                    result.skipped.append("Provider availability or Overseer choice")
+                    result.skipped.append("Provider availability or permissions")
                     return result
                 }
                 guard result.failed.isEmpty, result.skipped.isEmpty else { return result }

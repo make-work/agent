@@ -14,6 +14,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import product_identity
+
 
 # These os.Logger members have no member-level SDK availability annotation, but
 # older supported runtimes (including macOS 26.3) do not export them. OSLog's
@@ -35,7 +37,7 @@ def validate_app(app: Path) -> None:
         raise ValidationError("missing or invalid CFBundleExecutable")
 
     failures = []
-    for name in dict.fromkeys((executable, "repoprompt-mcp")):
+    for name in dict.fromkeys((executable, product_identity.helper_for_executable(executable))):
         binary = app / "Contents/MacOS" / name
         if not binary.is_file() or binary.is_symlink():
             raise ValidationError(f"expected non-symlink executable: {binary}")

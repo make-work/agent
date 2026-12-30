@@ -1488,7 +1488,9 @@ extension AgentSessionRuntimeHost {
         if session.isCodexComputerUseArmed {
             return .init(outcome: .alreadyArmed)
         }
-        guard session.codexComputerUseArmingRequestID == nil, !session.runState.isActive else {
+        guard session.codexComputerUseArmingRequestID == nil, !session.runState.isActive,
+              !scope.handoff.hasPendingProviderSwitch(for: session)
+        else {
             return .init(outcome: .busy("Wait for the current Codex operation to finish before enabling Computer Use."))
         }
         guard let expectedAttachment,
@@ -1532,6 +1534,7 @@ extension AgentSessionRuntimeHost {
               !scope.isRetiring,
               workspaceActivation == nil || !isAwaitingWorkspaceAdoption,
               session.codexComputerUseArmingRequestID == requestID,
+              !scope.handoff.hasPendingProviderSwitch(for: session),
               session.persistentSessionBindingIdentity == expectedBinding,
               session.bindingTransitionGeneration == expectedGeneration
         else { return (false, nil) }
@@ -1560,6 +1563,7 @@ extension AgentSessionRuntimeHost {
                 && !session.bindingTransitionInProgress
                 && scope.presentation.admissionAttachment(for: session) == expectedAttachment
                 && session.codexComputerUseArmingRequestID == requestID
+                && !scope.handoff.hasPendingProviderSwitch(for: session)
                 && session.currentRestorationBindingToken == armedBindingToken
                 && session.operationAdmissionFailureMessage == nil
         }

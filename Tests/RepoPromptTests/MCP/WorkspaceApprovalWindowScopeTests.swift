@@ -101,6 +101,18 @@ final class WorkspaceApprovalWindowScopeTests: XCTestCase {
         XCTAssertNil(manager.presentedTargetWindowID)
     }
 
+    func testExternalOpenCannotFallBackToAnotherPresenter() async {
+        let manager = WorkspaceApprovalManager.shared
+        let request = WorkspaceApprovalRequest(
+            clientID: "Local client", operation: .openWorkspace, workspaceID: UUID(),
+            windowID: targetWindowID, externalSession: .sendMessage
+        )
+        let result = await manager.requestApproval(for: request)
+        XCTAssertFalse(result.isApproved)
+        XCTAssertNil(manager.pendingRequest)
+        XCTAssertFalse(manager.isApprovalOverlayVisible)
+    }
+
     private func waitUntilPresented(_ manager: WorkspaceApprovalManager, requestID: UUID) async throws {
         let presented = expectation(description: "Request presented")
         let observation = manager.$pendingRequest

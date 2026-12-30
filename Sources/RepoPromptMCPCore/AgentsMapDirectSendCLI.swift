@@ -14,6 +14,12 @@ enum ExternalClientSendMethod: MCP.Method {
     typealias Result = ExternalClientSend.Response
 }
 
+enum ExternalSessionCreationMethod: MCP.Method {
+    static let name = ExternalSessionCreation.method
+    typealias Parameters = ExternalSessionCreation.Request
+    typealias Result = AgentsMapDirectSend.Response
+}
+
 package enum AgentsMapDirectSendCLI {
     enum CallFailure: Error {
         case notSent
@@ -24,6 +30,7 @@ package enum AgentsMapDirectSendCLI {
     enum OutboundRequest {
         case agentsMap(AgentsMapDirectSend.Document)
         case externalClient(ExternalClientSend.Request)
+        case creation(ExternalSessionCreation.Request)
     }
 
     package static func run(validArguments: Bool, externalClient: Bool = false) async -> Int32 {
@@ -64,6 +71,7 @@ package enum AgentsMapDirectSendCLI {
         case controls
         case controlsV2
         case receipt
+        case creation
     }
 
     private struct OperationShape {
@@ -77,6 +85,7 @@ package enum AgentsMapDirectSendCLI {
             case controlsV2(AgentsMapDirectSend.Target)
             case setControl(AgentsMapDirectSend.Target)
             case receiptShaped(connectedReceipt: Bool = false)
+            case creation(ExternalSessionCreation.Request)
         }
 
         let id: UUID?
@@ -86,6 +95,7 @@ package enum AgentsMapDirectSendCLI {
 
         var replyShape: ReplyShape {
             switch kind {
+            case .creation: .creation
             case .connect: .connect
             case .resolve, .revoke, .presence: .lookup
             case .pending: .pending
@@ -97,6 +107,8 @@ package enum AgentsMapDirectSendCLI {
 
         func accepts(_ reply: AgentsMapDirectSend.Response) -> Bool {
             switch (kind, reply) {
+            case let (.creation(request), .creation(result)):
+                result.matches(request)
             case let (.connect, .connect(replyID, _, _)):
                 replyID == id
             case let (.resolve, .resolve(status, _, _)):
@@ -125,6 +137,8 @@ package enum AgentsMapDirectSendCLI {
         }
     }
 
+    private struct OperationHeader: Decodable { let op: String }
+
     static func exchange(
         _ document: Data,
         externalClient: Bool,
@@ -133,7 +147,14 @@ package enum AgentsMapDirectSendCLI {
         let outbound: OutboundRequest
         let shape: OperationShape
         do {
-            if externalClient {
+            if externalClient, document.count <= AgentsMapDirectSend.maximumRequestBytes,
+               let header = try? JSONDecoder().decode(OperationHeader.self, from: document), header.op == "create_session"
+            {
+                guard String(data: document, encoding: .utf8) != nil else { throw AgentsMapDirectSend.ValidationError.invalidRequest }
+                let request = try JSONDecoder().decode(ExternalSessionCreation.Request.self, from: document)
+                outbound = .creation(request)
+                shape = OperationShape(id: request.key, kind: .creation(request), unknownBeforeSend: request.retry, unknownOnUncertainOutcome: true)
+            } else if externalClient {
                 let decoded = try ExternalClientSend.Request.decodeDocument(document)
                 outbound = .externalClient(decoded)
                 shape = operationShape(for: decoded.legacyIdentity)
@@ -166,6 +187,9 @@ package enum AgentsMapDirectSendCLI {
             else { return failure(code) }
             let id = (object["request_id"] as? String).flatMap(UUID.init(uuidString:))
             let op = object["op"] as? String
+            if externalClient, op == "create_session" {
+                return failure(code, id: (object["idempotency_key"] as? String).flatMap(UUID.init(uuidString:)), shape: .creation)
+            }
             let replyShape: ReplyShape = if op == "resolve" || (!externalClient && (op == "revoke" || op == "presence")) {
                 .lookup
             } else if !externalClient, op == "connect" {
@@ -210,6 +234,8 @@ package enum AgentsMapDirectSendCLI {
             switch request {
             case let .agentsMap(document):
                 try await session.sendAgentsMapRequest(document)
+            case let .creation(request):
+                try await session.createExternalSession(request)
             case let .externalClient(externalRequest):
                 try await session.sendExternalClientRequest(externalRequest)
             }
@@ -275,6 +301,8 @@ package enum AgentsMapDirectSendCLI {
     ) -> AgentsMapDirectSend.Response {
         let reason = AgentsMapDirectSend.Reason(code, acceptanceUnknown: unknown)
         switch shape {
+        case .creation:
+            return .creation(.init(key: id, status: .refused, reason: reason))
         case .connect:
             return .connect(id: id, connection: nil, reason: reason)
         case .lookup:

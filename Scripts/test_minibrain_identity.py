@@ -415,7 +415,7 @@ class OwnerParityTests(unittest.TestCase):
                     return self.owner(name, products[product], flavor)
 
                 for field, name in {
-                    "executable": "appExecutableName", "bundle_id": "launchBundleIdentifier", "url_scheme": "urlScheme",
+                    "helper": "bundledHelperExecutableName", "executable": "appExecutableName", "bundle_id": "launchBundleIdentifier", "url_scheme": "urlScheme",
                     "command": "pathCLICommandName", "client_name": "cliClientNamePrefix", "support_directory": "applicationSupportDirectoryName",
                     "state_directory": "applicationStateDirectoryName", "socket_directory": "socketDirectoryName", "socket_record": "socketOwnershipRecordPrefix",
                 }.items():
@@ -479,6 +479,9 @@ class OwnerParityTests(unittest.TestCase):
         signer = (ROOT / "Scripts/sign_staged_release.sh").read_text(encoding="utf-8")
         self.assertIn(f"BUNDLE_ID='{mw.BUNDLE}'", signer)
         self.assertIn(f"APP_EXECUTABLE={mw.EXECUTABLE}", signer)
+        self.assertIn(f"IDENTITY_HELPER={mw.HELPER}", signer)
+        self.assertIn(f'MacOS/$IDENTITY_HELPER" --identifier {mw.HELPER_IDENTIFIER}', signer)
+        self.assertEqual(mw.HELPER_IDENTIFIER, self.owner("helperLinkName", "minibrainAgent"))
         self.assertEqual((mw.REPOPROMPT_CE_FEED, mw.FEED), tuple(self.owner("updateFeedURL", product) for product in ("repoPromptCE", "minibrainAgent")))
 
     def test_debug_tooling(self):

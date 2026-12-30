@@ -64,6 +64,7 @@ final class ProductFilesystemIdentityTests: XCTestCase {
     func testNamesSharedByBothFlavors() {
         let rows: [(name: KeyPath<MCPFilesystemIdentity, String>, value: String)] = [
             (\.applicationSupportDirectoryName, "RepoPrompt CE"),
+            (\.bundledHelperExecutableName, "repoprompt-mcp"),
             (\.socketDirectoryName, "repoprompt-ce-mcp"),
             (\.userSpaceCLIDirectoryName, "RepoPrompt"),
             (\.productDisplayName, "RepoPrompt CE"),
@@ -147,6 +148,7 @@ final class ProductFilesystemIdentityTests: XCTestCase {
             (\.oracleRetentionDirectoryPrefix, "mba-oracle-retention-", "mba-oracle-retention-"),
             (\.codexStateRelativePath, "Minibrain Agent/Codex", "Minibrain Agent Debug/Codex"),
             (\.codexProjectionManifestFileName, ".minibrain-agents-projection.json", ".minibrain-agents-projection.json"),
+            (\.bundledHelperExecutableName, "minibrain-agent-mcp", "minibrain-agent-mcp"),
             (\.socketDirectoryName, "minibrain-agent-mcp", "minibrain-agent-mcp-d"),
             (\.bootstrapSocketName, "minibrain-agent-7.sock", "minibrain-agent-D-7.sock"),
             (\.socketOwnershipRecordPrefix, "minibrain-agent-socket-identity-v1", "minibrain-agent-debug-socket-identity-v1"),

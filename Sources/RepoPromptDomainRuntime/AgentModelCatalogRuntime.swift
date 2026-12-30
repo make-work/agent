@@ -175,6 +175,13 @@ package final class ModelCatalogRuntime<ACPRegistry: AnyObject, CodexRegistry: A
     }
 
     private var optionsByAgent: [AgentProviderKind: [String: Entry]] = [:]
+    /// The native picker may commit a base ID when only effort variants were advertised.
+    private var codexBaseInputs: [String: [String]] = [:]
+
+    package func codexInputModalities(for raw: String) -> [String]? {
+        lock.withLock { optionsByAgent[.codexExec]?[raw]?.option.inputModalities ?? codexBaseInputs[raw] }
+    }
+
     private var generationsByAgent: [AgentProviderKind: UInt64] = [:]
     private var contentsRevisions: [AgentProviderKind: UInt64] = [:]
 
@@ -211,7 +218,11 @@ package final class ModelCatalogRuntime<ACPRegistry: AnyObject, CodexRegistry: A
         // Decomposition belongs to the producer too: Codex's legacy parser can consult persisted
         // discovery for extended effort suffixes. Never invoke that default parser during admission.
         let records = agent == .codexExec && !options.isEmpty ? dependencies.codexRecords?() : nil
+        var baseInputs: [String: [String]] = [:]
         let index = options.reduce(into: [String: Entry]()) { index, option in
+            if agent == .codexExec, let base = option.effortVariant?.baseModelRaw, let inputs = option.inputModalities {
+                baseInputs[base] = inputs
+            }
             if let records {
                 let specifier = CodexModelSpecifier(raw: option.rawValue, catalogRecords: { records })
                 index[option.rawValue] = Entry(
@@ -227,6 +238,7 @@ package final class ModelCatalogRuntime<ACPRegistry: AnyObject, CodexRegistry: A
         return lock.withLock {
             guard generationsByAgent[agent, default: 0] == generation else { return false }
             if optionsByAgent[agent] != index {
+                if agent == .codexExec { codexBaseInputs = baseInputs }
                 optionsByAgent[agent] = index
                 contentsRevisions[agent, default: 0] &+= 1
             }
@@ -239,6 +251,7 @@ package final class ModelCatalogRuntime<ACPRegistry: AnyObject, CodexRegistry: A
         lock.withLock {
             generationsByAgent[agent, default: 0] &+= 1
             contentsRevisions[agent, default: 0] &+= 1
+            if agent == .codexExec { codexBaseInputs.removeAll() }
             optionsByAgent.removeValue(forKey: agent)
         }
     }

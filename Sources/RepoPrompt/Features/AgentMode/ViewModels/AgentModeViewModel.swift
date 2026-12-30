@@ -571,6 +571,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     private func lockedAgentSelectionMessage(snapshot: W25TabSessionSnapshot) -> String? {
         guard snapshot.isProviderSelectionLocked else { return nil }
+        if snapshot.isCodexComputerUseArmed { return "Turn off Computer Use before switching providers." }
         if snapshot.selectedAgent.usesClaudeNativeRuntime {
             return "Fork (⑂) or start a new chat to switch agent kinds."
         }
@@ -578,7 +579,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     func w25_canSelectModel(_ rawModel: String, snapshot: W25TabSessionSnapshot) -> Bool {
-        !snapshot.hasPendingHandoffProviderSwitch || rawModel == snapshot.selectedModelRaw
+        if snapshot.hasPendingHandoffProviderSwitch { return rawModel == snapshot.selectedModelRaw }
+        guard snapshot.isCodexComputerUseArmed else { return true }
+        return AgentSessionRuntimeHost.ModelDestinationPolicy.armedCodex.permitsModel(snapshot.selectedAgent, raw: rawModel, cachedOnly: true)
     }
 
     func w25_canSelectAgent(_ candidate: AgentProviderKind, snapshot: W25TabSessionSnapshot) -> Bool {

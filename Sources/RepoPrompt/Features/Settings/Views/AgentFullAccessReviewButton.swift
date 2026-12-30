@@ -1,5 +1,6 @@
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
+import RepoPromptDomainRuntime
 import SwiftUI
 
 /// Setup can use its window environment; standalone Settings supplies the same availability owner explicitly.
@@ -60,6 +61,9 @@ struct AgentFullAccessReviewButton: View {
             Text("These app-wide settings can replace earlier opt-outs. Uncheck anything you want to keep. Agents may run commands and change files outside the workspace without asking.")
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
+                    let map = snapshot.computerUse
+                    let previous = map.allowed ? "Allowed" : (map.stored == nil ? "Ask (default)" : "Ask")
+                    option(AgentFullAccessReview.mapName, previous, "Allowed", changes: !map.allowed)
                     ForEach(snapshot.rows, id: \.name) { row in
                         option(row.name, row.previous, row.proposed, changes: row.changesValue)
                     }
@@ -69,9 +73,13 @@ struct AgentFullAccessReviewButton: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Text("Overseers can immediately control and delete any session without approval or confirmation. Subagents that inherit use each provider’s settings, including providers connected later.")
-                .fontWeight(.medium)
-            Text("Only listed provider levels change. This does not answer pending requests or change hooks, subscriptions, remote access, MCP controls or macOS permissions. Undo restores unchanged settings from the last Apply until you quit. It cannot undo work already done.")
+            VStack(alignment: .leading, spacing: 8) {
+                Text(AgentsMapConfirmation.computerUseWarning).bold()
+                Text("Overseers can immediately control and delete any session without approval or confirmation. Subagents that inherit use each provider’s settings, including providers connected later.")
+                    .fontWeight(.medium)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            Text("This does not pair Map, turn on Computer Use, answer pending requests or change hooks, subscriptions, MCP controls or macOS permissions. Undo restores unchanged settings from the last Apply until you quit. It cannot undo work already done.")
                 .foregroundStyle(.secondary)
             HStack {
                 Spacer()
@@ -85,6 +93,7 @@ struct AgentFullAccessReviewButton: View {
                 .disabled(review.busy || (
                     !snapshot.rows.contains { $0.changesValue && !excluded.contains($0.name) }
                         && (snapshot.overseer.enabled || excluded.contains("Overseer"))
+                        && (snapshot.computerUse.allowed || excluded.contains(AgentFullAccessReview.mapName))
                 ))
             }
         }
@@ -108,14 +117,18 @@ struct AgentFullAccessReviewButton: View {
     }
 }
 
-/// One in-memory Undo across Setup and Permissions. Nothing is loaded until a person opens the review.
+/// One in-memory Undo across settings windows. Nothing is loaded until a person opens the review.
 @MainActor
 final class AgentFullAccessReview: ObservableObject {
     typealias Choice = OverseerGlobalAutoApprove.Choice
     typealias Availability = AgentModelCatalog.AvailabilityContext
     typealias Row = AgentPermissionSecureStore.ReviewedChange
 
+    static let mapName = "Map Computer Use"
+    typealias MapChoice = AgentsMapConnection.ComputerUseChoice
+
     struct Preview: Identifiable {
+        let computerUse: MapChoice
         let id = UUID()
         let rows: [Row]
         let overseer: Choice
@@ -125,10 +138,11 @@ final class AgentFullAccessReview: ObservableObject {
     private struct Undo {
         let rows: [Row]
         let overseer: Choice?
+        var computerUse: (prior: MapChoice, applied: MapChoice)?
     }
 
     static let shared = AgentFullAccessReview(
-        store: .shared, choice: { DelegationScopeRuntime.overseerSettingsChoice }, write: { value in
+        store: .shared, connection: AppDomainRuntimeComposition.agentsMapConnection, choice: { DelegationScopeRuntime.overseerSettingsChoice }, write: { value in
             ServerNetworkManager.catalogAdvertisementDidChange()
             let key = DelegationScopeRuntime.autoApproveAllRequestsKey
             if let value {
@@ -146,6 +160,7 @@ final class AgentFullAccessReview: ObservableObject {
         }
     )
 
+    private let connection: AgentsMapConnection
     private let store: AgentPermissionSecureStore
     private let choice: @Sendable () -> Choice
     private let write: (Bool?) -> Void
@@ -156,8 +171,9 @@ final class AgentFullAccessReview: ObservableObject {
         last != nil
     }
 
-    init(store: AgentPermissionSecureStore, choice: @escaping @Sendable () -> Choice, write: @escaping (Bool?) -> Void) {
+    init(store: AgentPermissionSecureStore, connection: AgentsMapConnection, choice: @escaping @Sendable () -> Choice, write: @escaping (Bool?) -> Void) {
         self.store = store
+        self.connection = connection
         self.choice = choice
         self.write = write
     }
@@ -181,7 +197,7 @@ final class AgentFullAccessReview: ObservableObject {
             message = "Could not safely read all permission settings. Nothing was changed."
             return nil
         }
-        return Preview(rows: rows, overseer: choice(), availability: availability)
+        return Preview(computerUse: connection.computerUseChoice, rows: rows, overseer: choice(), availability: availability)
     }
 
     func apply(_ preview: Preview, excluding: Set<String>, availability: @escaping @Sendable () -> Availability) async {
@@ -189,8 +205,8 @@ final class AgentFullAccessReview: ObservableObject {
         busy = true
         defer { busy = false }
         let rows = preview.rows.filter { !excluding.contains($0.name) }
-        let current: @Sendable () -> Bool = { [choice] in
-            choice() == preview.overseer && availability() == preview.availability
+        let current: @Sendable () -> Bool = { [choice, connection] in
+            connection.computerUseChoice == preview.computerUse && choice() == preview.overseer && availability() == preview.availability
         }
         var result = await store.readOffMain { $0.commitReviewed(rows, undo: false, stillCurrent: current) }
         var previous: Choice?
@@ -206,16 +222,43 @@ final class AgentFullAccessReview: ObservableObject {
                 result.skipped.append("Overseer")
             }
         }
-        if !result.completed.isEmpty || previous != nil {
-            last = Undo(rows: result.completed, overseer: previous)
+        var mapChange: (prior: MapChoice, applied: MapChoice)?
+        if result.failed.isEmpty, result.skipped.isEmpty, !preview.computerUse.allowed, !excluding.contains(Self.mapName) {
+            let expected = previous == nil ? preview.overseer : Choice(stored: true, enabled: true)
+            do {
+                let applied = try await connection.setComputerUseAllowed(true, ifUnchanged: preview.computerUse) { [choice] in
+                    choice() == expected && availability() == preview.availability
+                }
+                mapChange = (preview.computerUse, applied)
+            } catch AgentsMapConnection.ConnectionError.connectionChanged {
+                result.skipped.append(Self.mapName)
+            } catch {
+                result.failed.append(Self.mapName)
+            }
         }
-        report(result, overseer: previous != nil, undo: false)
+        if !result.completed.isEmpty || previous != nil || mapChange != nil {
+            last = Undo(rows: result.completed, overseer: previous, computerUse: mapChange)
+        }
+        report(result, overseer: previous != nil, computerUse: mapChange != nil, undo: false)
     }
 
     func undo() async {
         guard !busy, let last else { return }
         busy = true
         defer { busy = false }
+        var mapRetry = last.computerUse
+        var mapRestored = false
+        if let change = last.computerUse {
+            do {
+                try await connection.setComputerUseAllowed(change.prior.stored, ifUnchanged: change.applied)
+                mapRestored = true
+                mapRetry = nil
+            } catch AgentsMapConnection.ConnectionError.connectionChanged {
+                mapRetry = nil
+            } catch {
+                // Retain the failed entry for the next Undo.
+            }
+        }
         var restored = false
         var skipped = false
         if let prior = last.overseer {
@@ -235,12 +278,17 @@ final class AgentFullAccessReview: ObservableObject {
         if retry != nil {
             result.failed.append("Overseer")
         }
-        self.last = failed.isEmpty && retry == nil ? nil : Undo(rows: failed, overseer: retry)
-        report(result, overseer: restored, undo: true)
+        if mapRetry != nil {
+            result.failed.append(Self.mapName)
+        } else if !mapRestored, last.computerUse != nil {
+            result.skipped.append(Self.mapName)
+        }
+        self.last = failed.isEmpty && retry == nil && mapRetry == nil ? nil : Undo(rows: failed, overseer: retry, computerUse: mapRetry)
+        report(result, overseer: restored, computerUse: mapRestored, undo: true)
     }
 
-    private func report(_ result: AgentPermissionSecureStore.ReviewedResult, overseer: Bool, undo: Bool) {
-        let names = result.completed.map(\.name) + (overseer ? ["Overseer"] : [])
+    private func report(_ result: AgentPermissionSecureStore.ReviewedResult, overseer: Bool, computerUse: Bool, undo: Bool) {
+        let names = result.completed.map(\.name) + (overseer ? ["Overseer"] : []) + (computerUse ? [Self.mapName] : [])
         var lines = [names.isEmpty ? "No changes made." : (undo ? "Restored: " : "Applied: ") + names.joined(separator: ", ") + "."]
         if !result.skipped.isEmpty {
             lines.append("Changed since review: " + result.skipped.joined(separator: ", ") + ".")

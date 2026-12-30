@@ -30,6 +30,12 @@ public enum AgentsMapDirectSend {
             case tabID = "tab_id"
         }
 
+        package init(sessionID: UUID, workspaceID: UUID?, tabID: UUID?) {
+            self.sessionID = sessionID
+            self.workspaceID = workspaceID
+            self.tabID = tabID
+        }
+
         public init(from decoder: any Decoder) throws {
             let box = try decoder.strictContainer(CodingKeys.self)
             sessionID = try box.decode(UUID.self, forKey: .sessionID)
@@ -735,6 +741,11 @@ public extension AgentsMapDirectSend {
             case ambiguousTarget = "ambiguous_target"
             case targetNotResident = "target_not_resident"
             case workspaceNotActive = "workspace_not_active"
+            case workspaceAmbiguous = "workspace_ambiguous"
+            case workspaceUnavailable = "workspace_unavailable"
+            case approvalUnavailable = "approval_unavailable"
+            case windowOpenUnconfirmed = "window_open_unconfirmed"
+            case modelUnavailable = "model_unavailable"
             case windowToolsDisabled = "window_tools_disabled"
             case epochMismatch = "epoch_mismatch"
             case notSendable = "not_sendable"
@@ -810,6 +821,7 @@ public extension AgentsMapDirectSend {
 
     enum Response: Codable, Hashable, Sendable {
         case connect(id: UUID?, connection: ConnectPayload?, reason: Reason?)
+        case creation(ExternalSessionCreation.Result)
 
         private static func connectStatus(_ reason: Reason?) -> String {
             switch reason?.code {
@@ -842,6 +854,14 @@ public extension AgentsMapDirectSend {
         ]
 
         public init(from decoder: any Decoder) throws {
+            let raw = try decoder.container(keyedBy: AgentsMapWireKey.self)
+            if raw.contains(AgentsMapWireKey(stringValue: "op")) {
+                _ = try decoder.strictContainer(ExternalSessionCreation.Result.CodingKeys.self)
+                let result = try ExternalSessionCreation.Result(from: decoder)
+                guard result.op == "create_session", result.version == 1 else { throw ValidationError.invalidRequest }
+                self = .creation(result)
+                return
+            }
             let box = try decoder.strictContainer(Key.self)
             let version = try box.decode(Int.self, forKey: .version)
             let keys = Set(box.allKeys)
@@ -933,10 +953,15 @@ public extension AgentsMapDirectSend {
         }
 
         public func encode(to encoder: any Encoder) throws {
+            if case let .creation(result) = self {
+                try result.encode(to: encoder)
+                return
+            }
             var box = encoder.container(keyedBy: Key.self)
             let version = if case .controlsV2 = self { 2 } else { 1 }
             try box.encode(version, forKey: .version)
             switch self {
+            case .creation: return
             case let .controlsV2(status, target, controls, reason):
                 try box.encode(status, forKey: .status)
                 if status == .controls, let target, let controls, reason == nil {

@@ -1058,6 +1058,71 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertTrue(fixture.factory.controllers.isEmpty)
     }
 
+    func testProviderDetachInvalidatesAnArmingRequestSuspendedAtAuthorization() async throws {
+        CodexComputerUseWorkflow.setEnabledForTesting(true)
+        defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
+        let fixture = await makeFixture(restored: true, [], freshSession: true)
+        let host = fixture.viewModel.test_runtimeHost
+        let session = fixture.session
+        let requestID = UUID()
+        session.codexComputerUseArmingRequestID = requestID
+        let gate = TestReleaseFence(name: "Computer Use authorization during provider detach")
+        let arming = Task {
+            try await host.codexCoordinator.armCodexComputerUse(session: session, requestID: requestID) {
+                await gate.enterAndWait()
+                return true
+            }
+        }
+        defer { gate.release() }
+        let waiting = await gate.waitUntilEntered(timeout: 4)
+        XCTAssertTrue(waiting)
+        XCTAssertEqual(host.modelDestinationPolicy(for: session), .blocked)
+        XCTAssertTrue(host.scope.handoff.automaticSwitchDestinations(for: session, among: [.openCode]).isEmpty)
+        let release = session.holdCodexComputerUseAdmission()
+        XCTAssertFalse(host.computerUseAllowsProviderDetach(session))
+        release()
+        session.codexComputerUseRevocationDepth = 1
+        XCTAssertFalse(host.computerUseAllowsProviderDetach(session))
+        session.codexComputerUseRevocationDepth = 0
+        host.codexCoordinator.codexControllerRetirementTaskByTabID[session.tabID] = (UUID(), Task<Void, Never> {}, true)
+        XCTAssertFalse(host.computerUseAllowsProviderDetach(session))
+        host.codexCoordinator.codexControllerRetirementTaskByTabID[session.tabID] = nil
+        XCTAssertEqual(host.scope.handoff.providerSwitchTransitionAdmission(session), .clear)
+        let retire = host.detachProviderResourcesForRetirement(session)
+        XCTAssertNil(session.codexComputerUseArmingRequestID)
+        XCTAssertNil(host.codexCoordinator.computerUseAdmissionMessage(session: session))
+        gate.release()
+        do {
+            try await arming.value
+            XCTFail("A detached request armed its former session")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, CodexComputerUseWorkflow.ineligibleMessage)
+        }
+        await retire()
+        XCTAssertNil(session.pendingCodexComputerUseActivation)
+    }
+
+    func testArmedCodexCanReconnectButCannotSwitchProviders() async throws {
+        CodexComputerUseWorkflow.setEnabledForTesting(true)
+        defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
+        let fixture = await makeFixture(restored: true, [], freshSession: true)
+        let host = fixture.viewModel.test_runtimeHost
+        let session = fixture.session
+        let command = try host.scope.admit(session: session)
+        let execution = try XCTUnwrap(host.scope.execution)
+        session.codexController = WedgeFakeCodexController(runID: AgentModeProcessRunIdentity.startFreshProcessRun(for: session), responses: [])
+        session.codexControllerFeatureState = .init(computerUseEnabled: true, goalSupportEnabled: false, reasoningSummariesEnabled: false, memoriesEnabled: false)
+        let target = try XCTUnwrap(AgentModeRunService.ReconnectTarget(command))
+        XCTAssertEqual(host.scope.handoff.providerSwitchTransitionAdmission(session), .hard("computer_use_armed"))
+        XCTAssertFalse(execution.canReconnect(target, command: command))
+        let activation = CodexComputerUseActivation(id: UUID(), createdAt: Date())
+        session.pendingCodexComputerUseActivation = activation
+        XCTAssertTrue(execution.canReconnect(target, command: command))
+        XCTAssertEqual(host.scope.handoff.providerSwitchTransitionAdmission(session), .hard("computer_use_armed"))
+        XCTAssertEqual(session.pendingCodexComputerUseActivation, activation)
+        await fixture.coordinator.shutdownCodexSession(session)
+    }
+
     func testProviderSwitchRollbackDoesNotResurrectCompletedComputerUseArming() async throws {
         let release = LockedBox<CheckedContinuation<String?, Never>?>(nil)
         let fixture = await makeFixture([], runtimePreflight: {
@@ -2039,6 +2104,58 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         let linkedProps = await props()
         XCTAssertTrue(linkedProps.isVisible)
         XCTAssertEqual(discoveries.value, 0, "Painting must never discover or provision the companion")
+    }
+
+    func testDisabledCodexRefusesRetainedChatBeforePreflightAndAfterHeldAuthorization() async throws {
+        CodexComputerUseWorkflow.setEnabledForTesting(true)
+        defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
+        let fixture = await makeFixture(restored: true, [], freshSession: true)
+        let session = fixture.session
+        let coordinator = fixture.coordinator
+        let disabled = OptionalFeatureSnapshot(stored: [.codex: false])
+        let refusal = try XCTUnwrap(disabled.refusal(for: .codex))
+        var probes = 0
+        coordinator.test_computerUseProbes = .init(preflight: {
+            probes += 1
+            return nil
+        }, companionReady: true, reservedEntryExists: false, features: disabled)
+        let requestID = UUID()
+        session.codexComputerUseArmingRequestID = requestID
+        defer { session.codexComputerUseArmingRequestID = nil }
+        XCTAssertEqual(coordinator.computerUseAdmissionMessage(session: session), refusal)
+        do {
+            try await coordinator.armCodexComputerUse(session: session, requestID: requestID) { true }
+            XCTFail("Disabled Codex acquired Computer Use")
+        } catch { XCTAssertEqual(error.localizedDescription, refusal) }
+        XCTAssertEqual(probes, 0)
+        XCTAssertNil(session.pendingCodexComputerUseActivation)
+
+        coordinator.test_computerUseProbes?.features = .init(stored: [.codex: true])
+        XCTAssertNil(coordinator.computerUseAdmissionMessage(session: session))
+        let gate = TestReleaseFence(name: "Computer Use authorization")
+        let held = Task {
+            try await coordinator.armCodexComputerUse(session: session, requestID: requestID) {
+                await gate.enterAndWait()
+                return true
+            }
+        }
+        defer { gate.release() }
+        let entered = await gate.waitUntilEntered(timeout: 4)
+        XCTAssertTrue(entered)
+        coordinator.test_computerUseProbes?.features = disabled
+        gate.release()
+        do {
+            try await held.value
+            XCTFail("A suspended approval survived disabling Codex")
+        } catch { XCTAssertEqual(error.localizedDescription, refusal) }
+        XCTAssertEqual(probes, 1)
+        XCTAssertNil(session.pendingCodexComputerUseActivation)
+        session.codexComputerUseArmingRequestID = nil
+        session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
+        let admitted = await coordinator.test_computerUseForNextTurn(session: session)
+        XCTAssertFalse(admitted)
+        XCTAssertNil(session.pendingCodexComputerUseActivation)
+        XCTAssertTrue(fixture.factory.controllers.isEmpty)
     }
 
     func testComputerUseMCPTopLevelCanArmButChildAndDeliveredCommandsCannot() async {

@@ -17,7 +17,7 @@ load_release_metadata "$ROOT_DIR"
 identity_assignments="$(python3 -B "$CONTROL_PLANE_SCRIPTS_DIR/product_identity.py" release)" || exit
 eval "$identity_assignments"
 configure_release_architectures
-configure_release_dsym_mappings "$IDENTITY_EXECUTABLE"
+configure_release_dsym_mappings "$IDENTITY_EXECUTABLE" "$IDENTITY_HELPER"
 
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
 APP_BUNDLE="$ROOT_DIR/.build/release/$APP_NAME.app"
@@ -206,8 +206,8 @@ validate_public_app() {
     local manifest="$2"
     local label="$3"
     local signed_team_identifier="${4:-}"
-    "$CONTROL_PLANE_SCRIPTS_DIR/validate_embedded_mcp_helper_layout.sh" "$app_bundle" "$label MCP helper layout"
-    "$CONTROL_PLANE_SCRIPTS_DIR/validate_app_architectures.sh" "$app_bundle" "$RELEASE_ARCHS" "$label architectures"
+    "$CONTROL_PLANE_SCRIPTS_DIR/validate_embedded_mcp_helper_layout.sh" "$app_bundle" "$label MCP helper layout" "$IDENTITY_HELPER"
+    "$CONTROL_PLANE_SCRIPTS_DIR/validate_app_architectures.sh" "$app_bundle" "$RELEASE_ARCHS" "$label architectures" "$IDENTITY_HELPER"
     python3 "$CONTROL_PLANE_SCRIPTS_DIR/validate_macos_runtime_symbols.py" "$app_bundle"
     local codex_verification_args=(
         --manifest "$CODEX_MANIFEST" verify-bundle

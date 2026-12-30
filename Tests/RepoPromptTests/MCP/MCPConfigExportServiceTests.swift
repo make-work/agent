@@ -548,6 +548,7 @@ final class MinibrainAppIsolationTests: XCTestCase {
         let fallback = OverseerGlobalAutoApprove.fallback(for: receipt, identity: identity)
         let review = AgentFullAccessReview(
             store: AgentPermissionSecureStore(secureStrings: FakeSecurePlainStringStore(), notificationCenter: NotificationCenter()),
+            connection: AgentsMapConnection(recordURL: AgentsMapConnection.recordURL(in: release)),
             choice: { OverseerGlobalAutoApprove.choice(in: defaults, identity: identity, fallback: fallback) },
             write: { defaults.values[build86OverseerKey] = $0 }
         )

@@ -11,7 +11,8 @@ fail() {
 
 [[ -n "$APP_BUNDLE" ]] || fail "Usage: $0 <app-bundle> [label]"
 
-python3 - "$APP_BUNDLE" "$LAYOUT_LABEL" <<'PYTHON'
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+python3 -B - "$APP_BUNDLE" "$LAYOUT_LABEL" "${3:-repoprompt-mcp}" "$SCRIPT_DIR" <<'PYTHON'
 import os
 import stat
 import sys
@@ -19,11 +20,10 @@ from pathlib import Path
 
 app = Path(sys.argv[1])
 label = sys.argv[2]
-helper = app / "Contents" / "MacOS" / "repoprompt-mcp"
-links = {
-    app / "Contents" / "Resources" / "repoprompt-mcp": "../MacOS/repoprompt-mcp",
-    app / "Contents" / "Resources" / "bin" / "repoprompt-mcp": "../../MacOS/repoprompt-mcp",
-}
+sys.path.insert(0, sys.argv[4])
+import product_identity
+helper = app / "Contents" / "MacOS" / sys.argv[3]
+links = product_identity.helper_links(app / "Contents", helper.name)
 
 
 def fail(message: str) -> None:

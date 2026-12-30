@@ -13,6 +13,17 @@ enum CLISymlinkManagerUserSpace {
 
     static let identity = MCPFilesystemIdentity.current
 
+    static var bundledLinkTarget: URL? {
+        guard let helper = Bundle.main.url(forAuxiliaryExecutable: identity.bundledHelperExecutableName) else { return nil }
+        switch identity.product {
+        case .repoPromptCE: return helper
+        case .minibrainAgent:
+            let link = helper.deletingLastPathComponent().appendingPathComponent(identity.helperLinkName)
+            guard (try? FileManager.default.destinationOfSymbolicLink(atPath: link.path)) == helper.lastPathComponent else { return nil }
+            return link
+        }
+    }
+
     static var userSymlinkPath: String {
         identity.userSpaceCLIURL().path
     }
@@ -51,7 +62,7 @@ enum CLISymlinkManagerUserSpace {
         case .repoPromptCE:
             return repairedOrBundledCLIPath
         case .minibrainAgent:
-            guard let helper = Bundle.main.url(forAuxiliaryExecutable: "repoprompt-mcp") else { throw LinkFailure.helperMissing }
+            guard let helper = bundledLinkTarget else { throw LinkFailure.helperMissing }
             return try requireLink(at: URL(fileURLWithPath: userSymlinkPath), helper: helper, repairsMovedApp: repairsMovedApp)
         }
     }
@@ -72,7 +83,7 @@ enum CLISymlinkManagerUserSpace {
     }
 
     private static var repairedOrBundledCLIPath: String {
-        guard let cliURL = Bundle.main.url(forAuxiliaryExecutable: "repoprompt-mcp") else {
+        guard let cliURL = bundledLinkTarget else {
             logger.error("Bundled CLI not found")
             return userSymlinkPath
         }
@@ -85,12 +96,12 @@ enum CLISymlinkManagerUserSpace {
     }
 
     static func validateSymlink() -> Bool {
-        guard let cliURL = Bundle.main.url(forAuxiliaryExecutable: "repoprompt-mcp") else { return false }
+        guard let cliURL = bundledLinkTarget else { return false }
         return validateSymlink(userSymlinkURL: URL(fileURLWithPath: userSymlinkPath), bundledCLIURL: cliURL)
     }
 
     static func ensureLocalSymlink() {
-        guard let cliURL = Bundle.main.url(forAuxiliaryExecutable: "repoprompt-mcp") else {
+        guard let cliURL = bundledLinkTarget else {
             logger.error("Bundled CLI not found")
             return
         }

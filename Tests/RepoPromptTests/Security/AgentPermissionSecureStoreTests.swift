@@ -4,6 +4,7 @@ import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptCodexProvider
+import RepoPromptDomainRuntime
 import RepoPromptSecureStorage
 import RepoPromptShared
 import XCTest
@@ -865,10 +866,66 @@ final class AgentFullAccessReviewTests: XCTestCase {
     private let center = NotificationCenter()
     private let choice = OSAllocatedUnfairLock(initialState: Choice(stored: nil, enabled: false))
     private lazy var store = AgentPermissionSecureStore(secureStrings: storage, notificationCenter: center)
+    private let connection = AgentsMapConnection(recordURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
     private lazy var review = AgentFullAccessReview(
-        store: store, choice: { [choice] in choice.withLock { $0 } },
+        store: store, connection: connection, choice: { [choice] in choice.withLock { $0 } },
         write: { [choice] value in choice.withLock { $0 = Choice(stored: value, enabled: value ?? false) } }
     )
+
+    func testMapChoiceRejectsNonBooleanDefaultsAndRoundTripsRemoval() {
+        let key = "test.map.cu.\(UUID())"
+        defer { UserDefaults.standard.removeObject(forKey: key) }
+        let preference = AppDomainRuntimeComposition.mapComputerUsePreference(key: key)
+        UserDefaults.standard.set("true", forKey: key)
+        XCTAssertNil(preference.read())
+        for value in [true, false] {
+            UserDefaults.standard.set(value ? 1 : 0, forKey: key)
+            XCTAssertNil(preference.read())
+            preference.write(value)
+            XCTAssertEqual(AppDomainRuntimeComposition.mapComputerUsePreference(key: key).read(), value)
+        }
+        preference.write(nil)
+        XCTAssertNil(UserDefaults.standard.object(forKey: key))
+    }
+
+    func testComputerUseOnlyReviewExclusionAndUndoPreserveExactChoice() async throws {
+        let original = try await preview(all)
+        let other = Set(original.rows.map(\.name)).union(["Overseer"])
+        XCTAssertNil(original.computerUse.stored)
+        await review.apply(original, excluding: other.union([AgentFullAccessReview.mapName]), availability: { [all] in all })
+        XCTAssertEqual(connection.computerUseChoice, original.computerUse)
+        XCTAssertFalse(review.canUndo)
+        await review.apply(original, excluding: other, availability: { [all] in all })
+        XCTAssertTrue(connection.computerUseChoice.allowed)
+        XCTAssertTrue(storage.plainValues.isEmpty)
+        XCTAssertNil(choice.withLock { $0.stored })
+        XCTAssertTrue(review.canUndo)
+        await review.undo()
+        XCTAssertNil(connection.computerUseChoice.stored)
+        try await connection.setComputerUseAllowed(false, ifUnchanged: connection.computerUseChoice)
+        let explicit = try await preview(all)
+        await review.apply(explicit, excluding: other, availability: { [all] in all })
+        XCTAssertTrue(connection.computerUseChoice.allowed)
+        await review.undo()
+        XCTAssertEqual(connection.computerUseChoice.stored, false)
+    }
+
+    func testComputerUseEditRejectsStalePreviewAndUndoSkipsANewerGrant() async throws {
+        let stale = try await preview(all)
+        try await connection.setComputerUseAllowed(false, ifUnchanged: stale.computerUse)
+        await review.apply(stale, excluding: [], availability: { [all] in all })
+        XCTAssertTrue(storage.plainValues.isEmpty)
+        XCTAssertFalse(review.canUndo)
+        let plan = try await preview(all)
+        await review.apply(plan, excluding: [], availability: { [all] in all })
+        XCTAssertTrue(connection.computerUseChoice.allowed)
+        let off = try await connection.setComputerUseAllowed(false, ifUnchanged: connection.computerUseChoice)
+        let renewed = try await connection.setComputerUseAllowed(true, ifUnchanged: off)
+        await review.undo()
+        XCTAssertEqual(connection.computerUseChoice, renewed)
+        XCTAssertTrue(review.message?.contains(AgentFullAccessReview.mapName) == true)
+        XCTAssertFalse(review.canUndo)
+    }
 
     func testEntryActionTitleReflectsCurrentFullAccessState() {
         XCTAssertEqual(AgentFullAccessReviewButton.entryActionTitle(fullAccessEnabled: false), "Enable Full Access…")
@@ -1006,6 +1063,7 @@ final class AgentFullAccessReviewTests: XCTestCase {
         XCTAssertEqual(Set(storage.plainValues.keys), [AgentPermissionSecureDomain.codex.storageKey])
         XCTAssertFalse(choice.withLock { $0.enabled })
         XCTAssertTrue(review.message?.contains("Claude Code") == true)
+        XCTAssertNil(connection.computerUseChoice.stored)
         XCTAssertTrue(review.canUndo)
         await review.undo()
         XCTAssertTrue(storage.plainValues.isEmpty)

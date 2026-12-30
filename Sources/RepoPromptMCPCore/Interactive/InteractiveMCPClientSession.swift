@@ -857,6 +857,13 @@ actor InteractiveMCPClientSession {
         try await sendDirectClientRequest(replySeconds: params.replySeconds) { try await $0.send(AgentsMapSendMethod.request(params)) }
     }
 
+    func createExternalSession(_ params: ExternalSessionCreation.Request) async throws -> AgentsMapDirectSend.Response {
+        // Allow one workspace review (300s) and window settlement (30s) before the ordinary send budget.
+        try await sendDirectClientRequest(replySeconds: params.openWorkspace && !params.retry ? 365 : 35) {
+            try await $0.send(ExternalSessionCreationMethod.request(params))
+        }
+    }
+
     func sendExternalClientRequest(_ params: ExternalClientSend.Request) async throws -> ExternalClientSend.Response {
         try await sendDirectClientRequest { try await $0.send(ExternalClientSendMethod.request(params)) }
     }

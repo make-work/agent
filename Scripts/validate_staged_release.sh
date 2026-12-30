@@ -116,7 +116,7 @@ fi
 
 APP_BUNDLE="$ROOT_DIR/.build/release/$APP_NAME.app"
 
-python3 - "$ROOT_DIR" "$APP_BUNDLE" "$TIP_ROLLOUT_DECLARATION_NAME" "$IDENTITY_EXECUTABLE" <<'PYTHON'
+python3 - "$ROOT_DIR" "$APP_BUNDLE" "$TIP_ROLLOUT_DECLARATION_NAME" "$IDENTITY_EXECUTABLE" "$IDENTITY_HELPER" "$SCRIPT_DIR" <<'PYTHON'
 import os
 import stat
 import sys
@@ -126,6 +126,10 @@ root = Path(sys.argv[1])
 app = Path(sys.argv[2])
 tip_rollout_declaration_name = sys.argv[3]
 executable = sys.argv[4]
+helper = sys.argv[5]
+sys.path.insert(0, sys.argv[6])
+import product_identity
+cli_links = product_identity.helper_links(app / "Contents", helper)
 
 def fail(message: str) -> None:
     raise SystemExit(f"ERROR: {message}")
@@ -168,14 +172,15 @@ for path in [
     app / "Contents" / "Info.plist",
     root / ".build" / "release" / "RepoPrompt-artifact-manifest.json",
     app / "Contents" / "MacOS" / executable,
-    app / "Contents" / "MacOS" / "repoprompt-mcp",
+    app / "Contents" / "MacOS" / helper,
 ]:
     require_regular_file(path)
 if tip_rollout_declaration_name:
     require_regular_file(root / tip_rollout_declaration_name)
 executables = {path.name for path in (app / "Contents" / "MacOS").iterdir()}
-if executables != {executable, "repoprompt-mcp"}:
-    fail(f"unexpected staged executables: {sorted(executables ^ {executable, 'repoprompt-mcp'})}")
+expected = {executable, helper} | {path.name for path in cli_links if path.parent == app / "Contents/MacOS"}
+if executables != expected:
+    fail(f"unexpected staged executables: {sorted(executables ^ expected)}")
 
 top_level = {path.name for path in root.iterdir()}
 expected_top_level = {".build", "LICENSE", "RELEASE_COMMIT", "THIRD_PARTY_NOTICES.md", "ThirdPartyLicenses", "version.env"}
@@ -184,10 +189,6 @@ if tip_rollout_declaration_name:
 if top_level != expected_top_level:
     fail(f"unexpected staged top-level entries: {sorted(top_level ^ expected_top_level)}")
 
-cli_links = {
-    app / "Contents" / "Resources" / "repoprompt-mcp": "../MacOS/repoprompt-mcp",
-    app / "Contents" / "Resources" / "bin" / "repoprompt-mcp": "../../MacOS/repoprompt-mcp",
-}
 sparkle = app / "Contents" / "Frameworks" / "Sparkle.framework"
 resolved_sparkle = sparkle.resolve(strict=False)
 for path in root.rglob("*"):
@@ -213,8 +214,8 @@ if [[ -n "$TIP_ROLLOUT_DECLARATION_NAME" ]]; then
 fi
 
 "$SCRIPT_DIR/validate_required_swiftpm_resource_bundles.sh" "$APP_BUNDLE" "Staged app SwiftPM resource bundle layout" "$IDENTITY_EXECUTABLE"
-"$SCRIPT_DIR/validate_embedded_mcp_helper_layout.sh" "$APP_BUNDLE" "Staged app MCP helper layout"
-"$SCRIPT_DIR/validate_app_architectures.sh" "$APP_BUNDLE" "$RELEASE_ARCHS" "Staged public app"
+"$SCRIPT_DIR/validate_embedded_mcp_helper_layout.sh" "$APP_BUNDLE" "Staged app MCP helper layout" "$IDENTITY_HELPER"
+"$SCRIPT_DIR/validate_app_architectures.sh" "$APP_BUNDLE" "$RELEASE_ARCHS" "Staged public app" "$IDENTITY_HELPER"
 python3 "$SCRIPT_DIR/codex_runtime_artifact.py" \
     --manifest "$APPROVED_SOURCE_ROOT/Vendor/Codex/manifest.json" verify-bundle \
     --arch "$CODEX_BUNDLE_ARCH" \

@@ -25,6 +25,18 @@ class MacOSRuntimeSymbolTests(unittest.TestCase):
         for name in ("RepoPromptDebug", "repoprompt-mcp"):
             (macos / name).write_bytes(b"fixture")
 
+    def test_agent_inspects_canonical_binary_instead_of_legacy_link(self):
+        macos = self.app / "Contents/MacOS"
+        (macos / "RepoPromptDebug").rename(macos / "MinibrainAgentDebug")
+        self.info.write_bytes(plistlib.dumps({"CFBundleExecutable": "MinibrainAgentDebug"}))
+        legacy = macos / "repoprompt-mcp"
+        legacy.rename(macos / "minibrain-agent-mcp")
+        legacy.symlink_to("minibrain-agent-mcp")
+        self.inspect()
+        (macos / "minibrain-agent-mcp").unlink()
+        with self.assertRaisesRegex(validator.ValidationError, "minibrain-agent-mcp"):
+            self.inspect()
+
     def inspect(self, app_output: str = "", helper_output: str = "") -> None:
         def nm(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
             self.assertEqual(command[:7], ["xcrun", "nm", "-arch", "all", "-u", "-j", command[-1]])

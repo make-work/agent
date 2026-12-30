@@ -133,7 +133,8 @@ extension AgentSessionHandoffRuntime {
     /// Offer only automatic switches that pass the same transition and permission gates.
     /// The actual handoff still rechecks both, including after provider retirement.
     func automaticSwitchDestinations(for session: AgentTabSession, among agents: [AgentProviderKind]) -> [AgentProviderKind] {
-        guard !agents.isEmpty, providerSwitchMutation == nil, let host = scope?.executableHost,
+        guard !agents.isEmpty, providerSwitchMutation == nil, session.codexComputerUseArmingRequestID == nil,
+              let host = scope?.executableHost,
               case .clear = providerSwitchTransitionAdmission(session) else { return [] }
         return agents.filter { accessRefusal(session, to: $0, host: host) == nil }
     }
@@ -141,6 +142,8 @@ extension AgentSessionHandoffRuntime {
     private func switchRefusal(
         _ session: AgentTabSession, to agent: AgentProviderKind, ownsClaim: Bool
     ) -> AgentSessionLinkModelOutcome? {
+        // Only an explicit user switch may supersede an in-flight arming request.
+        guard session.codexComputerUseArmingRequestID == nil else { return .blocked(.targetNotIdle) }
         switch providerSwitchTransitionAdmission(session, ownsComposerClaim: ownsClaim) {
         case .clear: break
         case let .forceable(cause):

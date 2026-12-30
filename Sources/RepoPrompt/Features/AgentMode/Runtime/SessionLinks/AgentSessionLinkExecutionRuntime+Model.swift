@@ -99,6 +99,7 @@ extension AgentSessionLinkExecutionRuntime {
               liveness().permitsDelivery, !Task.isCancelled else { return .blocked(.endpointInvalidated) }
         let command = verified.command
         let session = verified.session
+        let activation = session.pendingCodexComputerUseActivation
         if Self.otherAgent(in: modelID, than: session) != nil {
             return await agentSessionLinkSwitchProvider(
                 to: modelID, candidate: candidate, command: command,
@@ -152,6 +153,11 @@ extension AgentSessionLinkExecutionRuntime {
         }
         do {
             let selection = try AgentModelCatalogRuntime.shared.selection(admittedModelID, availability: admittedAvailability)
+            guard activation == session.pendingCodexComputerUseActivation,
+                  command.writer.scope.executableHost?.permitsModelSelection(
+                      session, agent: selection.agent, raw: selection.option.rawValue
+                  ) ?? !session.computerUseBlocksProviderSwitch
+            else { return .blocked(.targetNotIdle) }
             return .accepted(agentSessionLinkCommitModel(selection, command: command))
         } catch let error as AgentModelCatalogRuntime.AdmissionError { return invalid(error.message, code: error.diagnosticCode) }
         catch { return invalid("Model catalogue admission failed.") }
@@ -258,6 +264,11 @@ extension AgentSessionLinkExecutionRuntime {
         }
         guard isStillAuthorized(), command.isCurrent else {
             return .blocked("Delegated authority or the runtime writer ended before the change.")
+        }
+        guard command.writer.scope.executableHost?.permitsModelSelection(
+            session, agent: session.selectedAgent, raw: session.selectedModelRaw
+        ) ?? !session.computerUseBlocksProviderSwitch else {
+            return .blocked(AgentSessionLinkSendFailure.targetBusy.message)
         }
         let usesClaude = session.selectedAgent.usesClaudeTooling
         let changed = usesClaude ? session.selectedClaudeEffortRaw != effort : session.selectedReasoningEffortRaw != effort

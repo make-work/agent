@@ -77,7 +77,7 @@ class RollbackTests(unittest.TestCase):
         self.assertNotRegex(text, r'/Applications|/Users/|\bpgrep\b|\$HOME|\bHOME=|~/')
         self.assertEqual(set(re.findall(r'(?:/usr)?/bin/[\w-]+', text)), {
             '/bin/bash', '/bin/cat', '/bin/date', '/bin/mkdir', '/usr/bin/awk', '/usr/bin/dirname',
-            '/usr/bin/ditto', '/usr/bin/plutil', '/usr/bin/sort', '/usr/bin/stat', '/usr/bin/uuidgen'})
+            '/usr/bin/ditto', '/usr/bin/plutil', '/usr/bin/readlink', '/usr/bin/sort', '/usr/bin/stat', '/usr/bin/uuidgen'})
         self.script.write_text(text)
         self.fake('listing', '''
 [[ "$*" == '-A -ww -o pid=,comm=' ]] || exit 2
@@ -93,7 +93,7 @@ exec /bin/mv "$@"
 ''')
         self.fake('signature', r'''
 id=dev.minibrain.agent
-[[ ${!#} != */repoprompt-mcp ]] || id=repoprompt-mcp
+[[ ${!#} != */repoprompt-mcp && ${!#} != */minibrain-agent-mcp ]] || id=repoprompt-mcp
 if [[ $1 == -d ]]; then
     team=USTGZADT6L
     [[ ! -e wrong-team ]] || team=OTHER
@@ -195,7 +195,33 @@ if [[ $* == *--deep* ]]; then [[ ! -e bad-deep ]]; exit; fi
         self.assertIn('Build 88 is in place', flow)
         self.assertEqual((self.target / 'Contents/MacOS/MinibrainAgent').read_text(), '88')
 
-    def test_only_87_accepts_settled_opt_in_and_schema_16(self):
+    def test_release_89_uses_signed_release_instead_of_previous_wire_build(self):
+        staged = self.script.parent / '.rollback-88.noindex' / NAME
+        make_app(staged, '88')
+        make_app(self.script.parent / '.rollback-87.noindex' / NAME, '87')
+        self.receipt.write_text(json.dumps(dict(RECEIPT, kind='fresh', requiresOverseerOptIn=True)))
+        self.settings.write_text(json.dumps(dict(SETTINGS, schemaVersion=16)))
+        for build in ('89', '90', '100'):
+            make_app(self.target, build, MakeWorkRelease='89')
+            self.assertIn(str(staged), self.invoke())
+        make_app(self.target, '90', MakeWorkRelease='90')
+        self.invoke(error='Expected signed Make Work release 89 (build 90) installed.')
+        for build, release in [('90', '089'), ('89', 89), ('89', '89\n'), ('89.1', '89'), ('10000', '89')]:
+            make_app(self.target, build, MakeWorkRelease=release)
+            self.invoke(error='Expected signed')
+        make_app(self.target, '90', MakeWorkRelease='89')
+        legacy = self.target / 'Contents/MacOS/repoprompt-mcp'
+        canonical = legacy.with_name('minibrain-agent-mcp')
+        legacy.rename(canonical)
+        self.invoke(error='Expected signed')
+        legacy.symlink_to(canonical.name)
+        self.settings.write_text(json.dumps(dict(SETTINGS, schemaVersion=17)))
+        self.invoke(error='production profile/settings')
+        self.settings.write_text(json.dumps(dict(SETTINGS, schemaVersion=16)))
+        self.invoke('--apply', reply='ROLLBACK 90 TO 89', error='Not confirmed')
+        self.assertIn('Build 88 installed', self.invoke('--apply', reply='ROLLBACK 90 TO 88'))
+
+    def test_87_accepts_settled_opt_in_and_schema_16(self):
         make_app(self.target, '88')
         make_app(self.script.parent / '.rollback-87.noindex' / NAME, '87')
         fresh = dict(RECEIPT, kind='fresh', requiresOverseerOptIn=True)
@@ -232,7 +258,7 @@ if [[ $* == *--deep* ]]; then [[ ! -e bad-deep ]]; exit; fi
     def test_process_paths_and_unknown_state(self):
         idle = self.rows.read_text()
         self.invoke()  # CE and debug helpers are not the installed production executables.
-        running = [idle + f'  99 {self.target}/Contents/MacOS/{exe}\n' for exe in ('MinibrainAgent', 'repoprompt-mcp')]
+        running = [idle + f'  99 {self.target}/Contents/MacOS/{exe}\n' for exe in ('MinibrainAgent', 'repoprompt-mcp', 'minibrain-agent-mcp')]
         running += [idle + f'  99 {self.source}/Contents/MacOS/MinibrainAgent\n',
                     idle + f'  99 {self.root}/Renamed Copy.app/contents/MacOS/MINIBRAINagent\n',
                     idle + f'  99 {self.root}/MINIBRAIN agent.APP/Contents/MacOS/repoprompt-mcp\n']
@@ -252,6 +278,21 @@ if [[ $* == *--deep* ]]; then [[ ! -e bad-deep ]]; exit; fi
         link = self.root / NAME
         link.symlink_to(self.source)
         self.invoke(str(link), error='non-symlinked')
+
+    def test_helper_layout_preserves_signing_identifier(self):
+        old = self.target / 'Contents/MacOS/repoprompt-mcp'
+        canonical = old.with_name('minibrain-agent-mcp')
+        old.rename(canonical)
+        self.invoke(error='Expected signed')
+        old.symlink_to(canonical.name)
+        self.invoke()
+        old.unlink()
+        old.symlink_to(canonical)
+        self.invoke(error='Expected signed')
+        old.unlink()
+        old.write_bytes(canonical.read_bytes())
+        old.chmod(0o755)
+        self.invoke(error='Expected signed')
 
     def test_pins_and_signatures(self):
         self.invoke()
