@@ -210,6 +210,15 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     }
                     let fixture = try await makeFixture(pickerProviderConstruction: { providerConstructions += 1 })
                     fixtures.append(fixture)
+                    if additionalWindow {
+                        // Opening the second workspace triggers a disk reload in the first.
+                        // Both windows must still have a coherent workspace and session owner.
+                        let first = fixtures[0]
+                        let manager = first.window.workspaceManager
+                        await manager.awaitWorkspaceReloadForTesting()
+                        XCTAssertEqual(manager.activeWorkspace?.id, first.workspace.id)
+                        XCTAssertEqual(manager.activeAgentSessionID(forTabID: first.sourceTabID), first.workspace.composeTabs.first?.activeAgentSessionID)
+                    }
                     let vm = fixture.viewModel
                     let session = fixture.sourceSession
                     let (sourceModel, binding) = await AgentSessionActor.run {
@@ -337,7 +346,9 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     XCTAssertNil(window.attachedSheet)
                     XCTAssertEqual(fixture.window.workspaceManager.activeWorkspaceID, workspaceID)
                     XCTAssertEqual(providerConstructions, 0)
+                    let owner = try XCTUnwrap(vm.providerSwitchExactOwnerProbe)
                     await AgentSessionActor.run {
+                        XCTAssertTrue(owner(session), "Missing source writer before switching, additionalWindow=\(additionalWindow)")
                         XCTAssertEqual(session.selectedAgent, .claudeCode)
                         XCTAssertEqual(session.selectedModelRaw, sourceModel)
                         XCTAssertEqual(session.currentRestorationBindingToken, binding)
@@ -350,7 +361,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     gate.open()
                     try await AsyncTestWait.waitUntil("mounted picker finished") { vm.providerSwitchPreparation == nil }
                     XCTAssertNil(window.attachedSheet)
-                    XCTAssertNil(vm.providerSwitchBackgroundOutcome)
+                    XCTAssertNil(vm.providerSwitchBackgroundOutcome, "additionalWindow=\(additionalWindow) admission=\(vm.providerSwitchTransitionAdmission(session))")
                     XCTAssertTrue(vm.sessions[session.tabID] === session)
                     XCTAssertEqual(fixture.window.workspaceManager.activeWorkspaceID, workspaceID)
                     await AgentSessionActor.run {
