@@ -300,7 +300,7 @@ wire	Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkPrompts.swift	1
 wire	Sources/RepoPromptAgentRuntime/Transcript/AgentProviderHandover.swift	1	return	/repoprompt_handover_request
 wire	Sources/RepoPromptAgentRuntime/Transcript/AgentProviderHandover.swift	1	return	repoprompt_handover_request
 wire	Sources/RepoPromptAgentRuntime/Transcript/AgentProviderHandover.swift	1	writer.append(	/repoprompt_provider_handover
-wire	Sources/RepoPromptAgentRuntime/Transcript/AgentProviderHandover.swift	1	writer.append(	repoprompt_provider_handover
+wire	Sources/RepoPromptAgentRuntime/Transcript/AgentProviderHandover.swift	1		repoprompt_provider_handover
 wire	Sources/RepoPromptCodexProvider/CodexAppServerClient.swift	1	let clientInfo: ] =	RepoPrompt
 wire	Sources/RepoPromptCodexProvider/CodexAppServerClient.swift	1	let clientInfo: ] =	repoprompt
 wire	Sources/RepoPromptDomainRuntime/MCPDomainCanonicalToolDefinitions.swift	1	static let description =	repoprompt_session_oversight
