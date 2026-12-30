@@ -496,9 +496,10 @@ import XCTest
                 call.text = item.text
                 rows.append(call)
             }
-            let resolved = AgentTranscriptIO.buildTranscript(
+            let built = AgentTranscriptIO.buildTranscript(
                 from: rows, terminalState: .completed, nextSequenceIndex: fixture.nextSequenceIndex, compact: true
             )
+            let resolved = AgentTranscriptPolicyPipeline.runtimeTranscript(built).transcript
             let windows = try await FullSizeProfile.write(
                 to: stores.workspaces,
                 chats: stores.chats,
