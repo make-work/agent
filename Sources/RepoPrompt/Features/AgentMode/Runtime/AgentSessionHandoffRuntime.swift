@@ -523,6 +523,7 @@ final class AgentSessionHandoffRuntime {
         else {
             return .hard(AgentSessionLinkSendFailure.endpointInvalidated.message)
         }
+        guard host.modelDestinationPolicy(for: session) == .unrestricted else { return .hard("computer_use_armed") }
         // Every integrity guard is evaluated before any source-liveness classification, so a
         // force can never run its quiesce while a protected state holds.
         // A worktree relocation mutates bindings, not provider state; it stays uninterruptible.

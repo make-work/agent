@@ -20,6 +20,8 @@ package struct AgentModelOption: Identifiable, Hashable {
     package let isPlaceholderDefault: Bool
     package let isProviderDefault: Bool
     package let supportedReasoningEfforts: [CodexReasoningEffort]
+    /// Backfilled effort and tier choices inherit the provider's base input capabilities.
+    package var inputModalities: [String]?
     /// Exact provider-advertised values, including values this app cannot yet execute.
     package let supportedReasoningEffortRawValues: [String]
     package let defaultReasoningEffort: CodexReasoningEffort?
@@ -35,6 +37,7 @@ package struct AgentModelOption: Identifiable, Hashable {
         isPlaceholderDefault: Bool,
         isProviderDefault: Bool,
         supportedReasoningEfforts: [CodexReasoningEffort] = [],
+        inputModalities: [String]? = nil,
         supportedReasoningEffortRawValues: [String] = [],
         defaultReasoningEffort: CodexReasoningEffort? = nil,
         defaultReasoningEffortRawValue: String? = nil,
@@ -47,6 +50,7 @@ package struct AgentModelOption: Identifiable, Hashable {
         self.isPlaceholderDefault = isPlaceholderDefault
         self.isProviderDefault = isProviderDefault
         self.supportedReasoningEfforts = supportedReasoningEfforts
+        self.inputModalities = inputModalities
         self.supportedReasoningEffortRawValues = supportedReasoningEffortRawValues
         self.defaultReasoningEffort = defaultReasoningEffort
         self.defaultReasoningEffortRawValue = defaultReasoningEffortRawValue

@@ -71,7 +71,7 @@ package actor CodexAppServerClient {
     }
 
     package struct RemoteModel: Hashable {
-        package init(id: String, model: String, displayName: String, description: String, isDefault: Bool, supportedReasoningEfforts: [RemoteReasoningEffort], defaultReasoningEffort: String?, serviceTiers: [CodexModelServiceTier] = []) {
+        package init(id: String, model: String, displayName: String, description: String, isDefault: Bool, supportedReasoningEfforts: [RemoteReasoningEffort], defaultReasoningEffort: String?, inputModalities: [String]? = nil, serviceTiers: [CodexModelServiceTier] = []) {
             self.id = id
             self.model = model
             self.displayName = displayName
@@ -79,6 +79,7 @@ package actor CodexAppServerClient {
             self.isDefault = isDefault
             self.supportedReasoningEfforts = supportedReasoningEfforts
             self.defaultReasoningEffort = defaultReasoningEffort
+            self.inputModalities = inputModalities
             self.serviceTiers = serviceTiers
         }
 
@@ -88,6 +89,7 @@ package actor CodexAppServerClient {
         package let description: String
         package let isDefault: Bool
         package let supportedReasoningEfforts: [RemoteReasoningEffort]
+        package let inputModalities: [String]?
         package let defaultReasoningEffort: String?
         package var serviceTiers: [CodexModelServiceTier] = []
     }
@@ -1544,6 +1546,7 @@ package actor CodexAppServerClient {
                         isDefault: isDefault,
                         supportedReasoningEfforts: supportedReasoningEfforts,
                         defaultReasoningEffort: defaultReasoningEffort,
+                        inputModalities: entry["inputModalities"] as? [String],
                         serviceTiers: serviceTiers
                     )
                 )

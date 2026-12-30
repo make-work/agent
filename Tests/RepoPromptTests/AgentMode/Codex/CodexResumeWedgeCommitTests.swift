@@ -2041,6 +2041,58 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertEqual(discoveries.value, 0, "Painting must never discover or provision the companion")
     }
 
+    func testDisabledCodexRefusesRetainedChatBeforePreflightAndAfterHeldAuthorization() async throws {
+        CodexComputerUseWorkflow.setEnabledForTesting(true)
+        defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
+        let fixture = await makeFixture(restored: true, [], freshSession: true)
+        let session = fixture.session
+        let coordinator = fixture.coordinator
+        let disabled = OptionalFeatureSnapshot(stored: [.codex: false])
+        let refusal = try XCTUnwrap(disabled.refusal(for: .codex))
+        var probes = 0
+        coordinator.test_computerUseProbes = .init(preflight: {
+            probes += 1
+            return nil
+        }, companionReady: true, reservedEntryExists: false, features: disabled)
+        let requestID = UUID()
+        session.codexComputerUseArmingRequestID = requestID
+        defer { session.codexComputerUseArmingRequestID = nil }
+        XCTAssertEqual(coordinator.computerUseAdmissionMessage(session: session), refusal)
+        do {
+            try await coordinator.armCodexComputerUse(session: session, requestID: requestID) { true }
+            XCTFail("Disabled Codex acquired Computer Use")
+        } catch { XCTAssertEqual(error.localizedDescription, refusal) }
+        XCTAssertEqual(probes, 0)
+        XCTAssertNil(session.pendingCodexComputerUseActivation)
+
+        coordinator.test_computerUseProbes?.features = .init(stored: [.codex: true])
+        XCTAssertNil(coordinator.computerUseAdmissionMessage(session: session))
+        let gate = TestReleaseFence(name: "Computer Use authorization")
+        let held = Task {
+            try await coordinator.armCodexComputerUse(session: session, requestID: requestID) {
+                await gate.enterAndWait()
+                return true
+            }
+        }
+        defer { gate.release() }
+        let entered = await gate.waitUntilEntered(timeout: 4)
+        XCTAssertTrue(entered)
+        coordinator.test_computerUseProbes?.features = disabled
+        gate.release()
+        do {
+            try await held.value
+            XCTFail("A suspended approval survived disabling Codex")
+        } catch { XCTAssertEqual(error.localizedDescription, refusal) }
+        XCTAssertEqual(probes, 1)
+        XCTAssertNil(session.pendingCodexComputerUseActivation)
+        session.codexComputerUseArmingRequestID = nil
+        session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
+        let admitted = await coordinator.test_computerUseForNextTurn(session: session)
+        XCTAssertFalse(admitted)
+        XCTAssertNil(session.pendingCodexComputerUseActivation)
+        XCTAssertTrue(fixture.factory.controllers.isEmpty)
+    }
+
     func testComputerUseMCPTopLevelCanArmButChildAndDeliveredCommandsCannot() async {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }

@@ -40,12 +40,14 @@ final class CodexDiscoveredEffortTests: XCTestCase {
             let with = CodexDynamicModelRecord(
                 id: id, model: id, displayName: id, description: "", isDefault: true,
                 supportedReasoningEfforts: without.supportedReasoningEfforts,
-                defaultReasoningEffort: "max", serviceTiers: [tier]
+                defaultReasoningEffort: "max", inputModalities: ["text"], serviceTiers: [tier]
             )
             XCTAssertFalse(CodexDynamicModelMapper.options(from: [without]).contains { $0.id.contains("ultrafast") })
             let options = CodexDynamicModelMapper.options(from: [with])
             let option = try XCTUnwrap(options.first { $0.id == "\(id)-ultrafast-max" })
             XCTAssertFalse(option.isDefault)
+            XCTAssertEqual(option.inputModalities, ["text"])
+            XCTAssertNil(without.inputModalities)
             let selection = CodexModelSpecifier(raw: option.id, discoveredRecords: [with])
             XCTAssertEqual(selection.appServerModelParam, id)
             XCTAssertEqual(selection.appServerEffortParam, "max")
@@ -212,11 +214,13 @@ final class CodexDiscoveredEffortTests: XCTestCase {
             CodexDynamicModelStore.save([
                 .init(
                     id: "gpt-future", model: "gpt-future", displayName: "Future", description: "", isDefault: false,
-                    supportedReasoningEfforts: [.init(reasoningEffort: effort, description: "")], defaultReasoningEffort: effort
+                    supportedReasoningEfforts: [.init(reasoningEffort: effort, description: "")], defaultReasoningEffort: effort,
+                    inputModalities: ["text", "image"]
                 )
             ], defaults: defaults)
             let records = CodexDynamicModelStore.load(defaults: defaults)
             let options = CodexDynamicModelMapper.options(from: records)
+            XCTAssertEqual(options.first?.inputModalities, ["text", "image"])
             XCTAssertEqual(options.map(\.id), ["gpt-future-\(effort)"])
             let selection = CodexModelSpecifier(raw: options.first?.id, discoveredRecords: records)
             XCTAssertEqual(selection.appServerModelParam, "gpt-future")

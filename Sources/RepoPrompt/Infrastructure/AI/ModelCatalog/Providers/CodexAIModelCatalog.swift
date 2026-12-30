@@ -199,6 +199,7 @@ enum CodexDynamicModelStore {
             isDefault: model.isDefault,
             supportedReasoningEfforts: reasoningEfforts,
             defaultReasoningEffort: defaultReasoningEffort,
+            inputModalities: model.inputModalities,
             serviceTiers: model.serviceTiers.sorted {
                 if $0.id != $1.id { return $0.id < $1.id }
                 if $0.name != $1.name { return $0.name < $1.name }

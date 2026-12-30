@@ -209,7 +209,7 @@ final class AgentSessionAdministrationRuntime {
 
     func canNormalizeProviderAvailability(forTabID tabID: UUID?) -> Bool {
         guard let tabID, let session = scope?.sessions[tabID] else { return true }
-        return !session.runState.isActive && !session.isProviderSelectionLocked
+        return !session.runState.isActive && !session.isProviderSelectionLocked && !session.computerUseBlocksProviderSwitch
     }
 
     func applyProviderAvailabilityNormalization(
@@ -219,6 +219,8 @@ final class AgentSessionAdministrationRuntime {
         codexCoordinator: CodexAgentModeCoordinator
     ) {
         guard let tabID, let session = scope?.sessions[tabID] else { return }
+        guard !session.computerUseBlocksProviderSwitch,
+              codexCoordinator.codexControllerRetirementTaskByTabID[session.tabID]?.includesComputerUse != true else { return }
         session.selectedAgent = agent
         session.selectedModelRaw = modelRaw
         codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: false)

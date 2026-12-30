@@ -169,6 +169,7 @@ extension CodexDynamicModelMapper {
                     CodexDynamicReasoningRecord(reasoningEffort: $0.reasoningEffort, description: $0.description)
                 },
                 defaultReasoningEffort: model.defaultReasoningEffort,
+                inputModalities: model.inputModalities,
                 serviceTiers: model.serviceTiers
             )
         }

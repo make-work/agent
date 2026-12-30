@@ -4283,6 +4283,29 @@ final class AgentsMapDirectSendTests: XCTestCase {
         XCTAssertEqual(state, .notConnected)
     }
 
+    func testPairingRefusesComputerUseChangesWhileConfirmationIsOpen() async throws {
+        for restore in [false, true] {
+            let connection = makeTestConnection()
+            let service = AgentsMapDirectSendService(connection: connection)
+            let gate = Gate()
+            let id = UUID()
+            let pending = Task {
+                await service.handle(.connect(id: id)) { _ in
+                    await gate.hold()
+                    return .approved
+                }
+            }
+            await gate.waitForAdmission()
+            let allowed = try await connection.setComputerUseAllowed(true, ifUnchanged: connection.computerUseChoice)
+            if restore { try await connection.setComputerUseAllowed(nil, ifUnchanged: allowed) }
+            await gate.release()
+            let reply = await pending.value
+            XCTAssertEqual(reply, .connect(id: id, connection: nil, reason: .init(.connectionDenied)))
+            let state = await connection.state()
+            XCTAssertEqual(state, .notConnected)
+        }
+    }
+
     func testAgentsMapUnreadableRecordBlocksConsentAndIssuance() async throws {
         let connection = makeTestConnection()
         let service = AgentsMapDirectSendService(connection: connection)
@@ -4907,6 +4930,42 @@ final class AgentsMapDirectSendTests: XCTestCase {
         let write = await send(model, revision: idle.base.revision)
         guard case .receipt(_, .accepted, true, false, false, nil, target, nil) = write else { return XCTFail() }
         XCTAssertEqual(backend.calls.withLock { $0.filter { $0 != .read } }, [.confirm(model), .confirm(.computerUse(true)), .commit(model)])
+    }
+
+    func testMapComputerUseOptInOnlySkipsArmingReview() async throws {
+        let connection = makeTestConnection()
+        let token = try await connectToken(connection)
+        let grant = try await connection.setComputerUseAllowed(true, ifUnchanged: connection.computerUseChoice)
+        let backend = try FakeControls(snapshot: controlSnapshot(), routineModel: true)
+        let service = AgentsMapDirectSendService(connection: connection, controlBackend: backend)
+        let target = try target(epoch: service.epoch)
+        func send(_ change: Wire.ControlChange, revision: String) async -> Wire.Response {
+            let request = Wire.Request.setControl(id: UUID(), target: target, expectedRevision: revision, change: change)
+            return await service.handle(.request(request, bearerToken: token), controlPeer: .init(isCurrent: { true }, whileConnected: { await $0() }))
+        }
+        let arm = await send(.computerUse(true), revision: backend.snapshot.revision)
+        guard case .receipt(_, .accepted, true, false, false, nil, target, nil) = arm else { return XCTFail() }
+        let read = await service.handle(
+            .request(.controlsV2(target), bearerToken: token), controlPeer: .init(isCurrent: { true }, whileConnected: { await $0() })
+        )
+        guard case let .controlsV2(.controls, _, idle?, nil) = read else { return XCTFail() }
+        XCTAssertEqual(idle.modelChangeConfirmation, .required)
+        let model = Wire.ControlChange.model(backend.snapshot.modelIDs[0])
+        let result = await send(model, revision: idle.base.revision)
+        XCTAssertEqual(reason(result), .init(.declined))
+        var racing = backend
+        racing.beforeCommit = {
+            do {
+                try await connection.setComputerUseAllowed(false, ifUnchanged: grant)
+            } catch { XCTFail("Failed to revoke CU at commit: \(error)") }
+        }
+        let other = AgentsMapDirectSendService(connection: connection, controlBackend: racing)
+        let request = try Wire.Request.setControl(id: UUID(), target: self.target(epoch: other.epoch), expectedRevision: backend.snapshot.revision, change: .computerUse(true))
+        let revoked = await other.handle(.request(request, bearerToken: token), controlPeer: .init(isCurrent: { true }, whileConnected: { await $0() }))
+        XCTAssertEqual(reason(revoked), .init(.unauthorized))
+        let denied = await send(.computerUse(true), revision: backend.snapshot.revision)
+        XCTAssertEqual(reason(denied), .init(.declined))
+        XCTAssertEqual(backend.calls.withLock { $0.filter { $0 != .read } }, [.commit(.computerUse(true)), .confirm(model), .confirm(.computerUse(true))])
     }
 
     func testNextModelRevokedAtCommitDoesNotMisreportConsentAsInvalidBearer() async throws {

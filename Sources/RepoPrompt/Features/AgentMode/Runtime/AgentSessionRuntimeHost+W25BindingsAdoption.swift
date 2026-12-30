@@ -1488,7 +1488,9 @@ extension AgentSessionRuntimeHost {
         if session.isCodexComputerUseArmed {
             return .init(outcome: .alreadyArmed)
         }
-        guard session.codexComputerUseArmingRequestID == nil, !session.runState.isActive else {
+        guard session.codexComputerUseArmingRequestID == nil, !session.runState.isActive,
+              scope.handoff.providerSwitchMutation?.tabID != session.tabID, session.pendingHandoff == .init()
+        else {
             return .init(outcome: .busy("Wait for the current Codex operation to finish before enabling Computer Use."))
         }
         guard let expectedAttachment,
