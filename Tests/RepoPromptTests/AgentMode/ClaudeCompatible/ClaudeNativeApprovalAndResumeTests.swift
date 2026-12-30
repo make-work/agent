@@ -2432,6 +2432,29 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         }
     }
 
+    func testSwitchOffDuringEpochPreparationRefusesProviderAdoption() async throws {
+        let f = try await fixture(mcp: true)
+        let gate = Gate()
+        f.harness.host.test_mcp.test_afterEpochBegan = { await gate.wait() }
+        defer {
+            gate.open()
+            f.harness.host.test_mcp.test_afterEpochBegan = nil
+        }
+        try await feed(assistant("held before adoption"), f.controller)
+        await until("epoch held before switch") { gate.isWaiting }
+        let adoption = try XCTUnwrap(f.listener.adoptionTask)
+        await MainActor.run { _ = GlobalSettingsStore.shared.setFeatures([.claudeCode: false]) }
+        gate.open()
+        await adoption.value
+        await MainActor.run { _ = GlobalSettingsStore.shared.setFeatures([.claudeCode: true]) }
+        XCTAssertNil(f.listener.subscription)
+        XCTAssertNil(f.session.activeRunOwnership)
+        XCTAssertNil(f.session.agentTask)
+        XCTAssertFalse(f.session.mcpFollowUpRunPending)
+        XCTAssertEqual(f.session.runState, .failed)
+        await cleanup(f)
+    }
+
     func testProviderAdoptionCannotCrossWriterIncarnationsDuringEpochPreparation() async throws {
         for change in ["reacquire", "replaceController", "retire"] {
             let retires = change == "retire"

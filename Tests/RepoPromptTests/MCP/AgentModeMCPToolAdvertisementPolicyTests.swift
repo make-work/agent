@@ -249,7 +249,7 @@ final class AgentSessionLinkToolSchemaCacheTests: XCTestCase {
                 let manager = ServerNetworkManager.shared
                 // The call has passed the arrival check and is about to wait for its turn.
                 await manager.debugSetAfterConnectionCallLimiterResolutionForTesting { _ in
-                    await MainActor.run { GlobalSettingsStore.shared.setFeatures([.history: false]) }
+                    await MainActor.run { _ = GlobalSettingsStore.shared.setFeatures([.history: false]) }
                 }
                 let response: Result<String, Error>
                 do {

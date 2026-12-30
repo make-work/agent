@@ -5,6 +5,7 @@ import RepoPromptAIContracts
 import RepoPromptDesignSystem
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
+import RepoPromptShared
 import SwiftUI
 import XCTest
 
@@ -119,6 +120,157 @@ final class AgentModelsPickerStatePreservationTests: XCTestCase {
         }
     }
 
+    func testMinibrainAgentModelsPageOmitsBuiltInChatGroupForBothSyncStates() throws {
+        XCTAssertFalse(SettingsTab.showsBuiltInChatModelSettings(for: .minibrainAgent))
+        XCTAssertTrue(SettingsTab.showsBuiltInChatModelSettings(for: .repoPromptCE))
+        for query in ["chat", "chat m", "chat model"] {
+            XCTAssertFalse(SettingsTab.searchResults(for: query, product: .minibrainAgent).contains(.agentModels), query)
+            XCTAssertTrue(SettingsTab.searchResults(for: query, product: .repoPromptCE).contains(.agentModels), query)
+        }
+        XCTAssertTrue(SettingsTab.searchResults(for: "chat", product: .minibrainAgent).contains(.workflowPresets))
+        XCTAssertTrue(SettingsTab.searchResults(for: "model", product: .minibrainAgent).contains(.agentModels))
+
+        let store = try makeStore()
+        let id = UUID()
+        let fixture = makeWindow(store: store, workspaceID: id)
+        let oracle = AIModel.gpt54Pro.rawValue
+        let chat = AIModel.claude4Sonnet.rawValue
+        let nextOracle = AIModel.gpt54ProXHigh.rawValue
+        let base = ProcessInfo.processInfo.environment["RUNNER_TEMP"].map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.temporaryDirectory
+        let directory = base.appendingPathComponent("agent-models-previews", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let renders: [(sync: Bool, product: MCPFilesystemIdentity.Product, name: String, width: CGFloat, scheme: ColorScheme)] = [
+            (false, .minibrainAgent, "agent-off-narrow-dark", 599, .dark),
+            (true, .minibrainAgent, "agent-on-wide-light", 744, .light),
+            (false, .repoPromptCE, "ce-off-narrow-light", 599, .light),
+            (true, .repoPromptCE, "ce-on-wide-dark", 744, .dark)
+        ]
+
+        for sync in [false, true] {
+            let profile = AgentModelsSettingsProfile(
+                planningModelRaw: oracle,
+                preferredComposeModelRaw: sync ? oracle : chat,
+                syncChatModelWithOracle: sync
+            )
+            store.setGlobalAgentModelsProfile(profile, contextBuilderWriteIntent: .preserveExistingOwnership)
+            XCTAssertEqual(store.globalAgentModelsProfile(), profile)
+
+            for render in renders where render.sync == sync {
+                let page = AgentModelsSettingsView(
+                    promptVM: fixture.prompt, apiSettingsVM: fixture.api, windowID: -574,
+                    workspaceID: id,
+                    workspaceName: "Design system — shared components and accessibility for desktop and mobile applications",
+                    settingsManager: fixture.settings,
+                    product: render.product
+                )
+                _ = try captureModelsPage(page, name: render.name, width: render.width, scheme: render.scheme, directory: directory) { elements in
+                    let texts = elements.flatMap(self.accessibleText)
+                    XCTAssertTrue(texts.contains { $0.contains("Oracle Models") }, render.name)
+                    XCTAssertTrue(texts.contains { $0.contains("Add Oracle") }, render.name)
+                    XCTAssertTrue(texts.contains { $0.contains("Reconciliation guidance") }, render.name)
+                    if render.product == .minibrainAgent {
+                        XCTAssertFalse(texts.contains { $0.lowercased().contains("built-in chat") }, render.name)
+                        XCTAssertFalse(texts.contains { $0.contains("Using: Select a Built-in Chat model") }, render.name)
+                    } else {
+                        XCTAssertTrue(texts.contains { $0.contains("Keep Built-in Chat Model synced with Oracle Model") }, render.name)
+                        if sync {
+                            XCTAssertFalse(texts.contains { $0.contains("Used by RepoPrompt's built-in chat UI") }, render.name)
+                        } else {
+                            XCTAssertTrue(texts.contains { $0.contains("Used by RepoPrompt's built-in chat UI") }, render.name)
+                            let chatName = AIModel.fromModelName(chat)?.displayName ?? chat
+                            XCTAssertTrue(texts.contains { $0.contains("Using: \(chatName)") }, render.name)
+                        }
+                    }
+                }
+            }
+            XCTAssertEqual(store.globalAgentModelsProfile(), profile, "Rendering must preserve legacy model and sync values")
+
+            let editor = AgentModelsSettingsViewModel(apiSettingsVM: fixture.api, settingsStore: store, notificationCenter: NotificationCenter())
+            editor.oracleModelDestination.apply(nextOracle)
+            let updated = store.globalAgentModelsProfile()
+            XCTAssertEqual(updated.planningModelRaw, nextOracle)
+            XCTAssertEqual(updated.preferredComposeModelRaw, sync ? nextOracle : chat)
+            XCTAssertEqual(updated.syncChatModelWithOracle, sync, "Choosing Oracle must not rewrite the legacy sync flag.")
+        }
+    }
+
+    func testAgentModelsOracleStatesUseHonestPlaceholderAndNoDuplicateCaption() throws {
+        let store = try makeStore()
+        let id = UUID()
+        let fixture = makeWindow(store: store, workspaceID: id)
+        let fake = AIModel.codexCustom(name: "fake-oracle-choice")
+        fixture.prompt.setAvailableModels([fake])
+        let available: [AIModel] = [fake]
+        let missingProfile = AgentModelsSettingsProfile(
+            planningModelRaw: nil,
+            preferredComposeModelRaw: nil,
+            syncChatModelWithOracle: false
+        )
+        store.setGlobalAgentModelsProfile(missingProfile, contextBuilderWriteIntent: .preserveExistingOwnership)
+        let editor = AgentModelsSettingsViewModel(
+            apiSettingsVM: fixture.api,
+            workspaceID: id,
+            settingsManager: fixture.settings,
+            settingsStore: store,
+            notificationCenter: NotificationCenter()
+        )
+        let destinations = [editor.oracleModelDestination, editor.additionalOracleModelDestination(at: 0)]
+        for destination in destinations {
+            func displayName(_ raw: String) -> String {
+                AIModelDropdown.displayName(
+                    forRawValue: raw,
+                    destinationID: destination.id,
+                    availableModels: available,
+                    customOpenRouterModels: []
+                )
+            }
+            XCTAssertEqual(displayName(""), "Choose a model…", destination.id)
+            XCTAssertEqual(displayName("  "), "Choose a model…", destination.id)
+            XCTAssertEqual(displayName("legacy-oracle-model"), "Invalid Oracle model", destination.id)
+            XCTAssertEqual(displayName(fake.rawValue), fake.displayName, destination.id)
+            let parsed = AIModel.claude4Sonnet
+            XCTAssertEqual(displayName(parsed.rawValue), parsed.displayName, destination.id)
+        }
+
+        let base = ProcessInfo.processInfo.environment["RUNNER_TEMP"].map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.temporaryDirectory
+        let directory = base.appendingPathComponent("agent-models-previews", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let missingPage = AgentModelsSettingsView(
+            promptVM: fixture.prompt, apiSettingsVM: fixture.api, windowID: -574,
+            workspaceID: id, workspaceName: "Workspace", settingsManager: fixture.settings,
+            product: .minibrainAgent
+        )
+        _ = try captureModelsPage(missingPage, name: "agent-oracle-missing-narrow-dark", width: 599, scheme: .dark, directory: directory) { elements in
+            let texts = elements.flatMap(self.accessibleText)
+            XCTAssertTrue(texts.contains { $0.contains("Choose a model…") })
+            XCTAssertFalse(texts.contains { $0.contains("Using:") })
+            XCTAssertFalse(texts.contains { $0.contains(fake.displayName) })
+        }
+        XCTAssertEqual(store.globalAgentModelsProfile(), missingProfile)
+
+        let invalidProfile = AgentModelsSettingsProfile(
+            planningModelRaw: "legacy-oracle-model",
+            preferredComposeModelRaw: nil,
+            syncChatModelWithOracle: false
+        )
+        store.setGlobalAgentModelsProfile(invalidProfile, contextBuilderWriteIntent: .preserveExistingOwnership)
+        let invalidPage = AgentModelsSettingsView(
+            promptVM: fixture.prompt, apiSettingsVM: fixture.api, windowID: -574,
+            workspaceID: id, workspaceName: "Workspace", settingsManager: fixture.settings,
+            product: .minibrainAgent
+        )
+        _ = try captureModelsPage(invalidPage, name: "agent-oracle-invalid-wide-light", width: 744, scheme: .light, directory: directory) { elements in
+            let texts = elements.flatMap(self.accessibleText)
+            XCTAssertTrue(texts.contains { $0.contains("Invalid Oracle model") })
+            XCTAssertTrue(texts.contains { $0.contains("MCP Oracle model raw value 'legacy-oracle-model' is invalid.") })
+            XCTAssertFalse(texts.contains { $0.contains("Using:") })
+            XCTAssertFalse(texts.contains { $0.contains(fake.displayName) })
+        }
+        XCTAssertEqual(store.globalAgentModelsProfile(), invalidProfile)
+    }
+
     func testExternalScopedUpdatesReachApplicableWindowsWithoutDiscardingOverlays() async throws {
         let store = try makeStore()
         store.setGlobalAgentModelsProfile(profile(.gpt56SolLow), contextBuilderWriteIntent: .userInitiated)
@@ -186,6 +338,68 @@ final class AgentModelsPickerStatePreservationTests: XCTestCase {
             XCTAssertEqual(window.prompt.fileTreeOption, .none)
         }
         try assertOverlays(unrelated, workspaceID: unrelatedID, equal: unrelatedDirty)
+    }
+
+    private func accessibleText(_ element: AnyObject) -> [String] {
+        let valueGetter: (() -> Any?)? = element.accessibilityValue
+        let value = valueGetter?() as? String
+        return [element.accessibilityLabel?(), element.accessibilityTitle?(), value]
+            .compactMap(\.self).filter { !$0.isEmpty }
+    }
+
+    private func descendants(_ parent: AnyObject) -> [AnyObject] {
+        (parent.accessibilityChildren?() ?? []).map { $0 as AnyObject }.flatMap { [$0] + descendants($0) }
+    }
+
+    private final class PreviewWindow: NSWindow {
+        override var isKeyWindow: Bool {
+            true
+        }
+
+        override var isMainWindow: Bool {
+            true
+        }
+    }
+
+    private func captureModelsPage(
+        _ page: AgentModelsSettingsView, name: String, width: CGFloat, height: CGFloat = 1400,
+        scheme: ColorScheme, directory: URL,
+        inspect: (([AnyObject]) throws -> Void)? = nil
+    ) throws -> Data {
+        let app = NSApplication.shared
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previous = app.accessibilityAttributeValue(enhanced) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { app.accessibilitySetValue(previous, forAttribute: enhanced) }
+
+        let root = page.frame(width: width, height: height)
+            .background(Color(nsColor: .windowBackgroundColor))
+            .environment(\.colorScheme, scheme)
+            .environment(\.controlActiveState, .key)
+            .tint(.blue)
+        let controller = NSHostingController(rootView: root)
+        let host = controller.view
+        let window = PreviewWindow(contentViewController: controller)
+        window.appearance = NSAppearance(named: scheme == .light ? .aqua : .darkAqua)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.colorSpace = .sRGB
+        window.setContentSize(NSSize(width: width, height: height))
+        window.setFrameOrigin(NSPoint(x: -20000, y: -20000))
+        window.displayIfNeeded()
+        _ = host.accessibilityHitTest(window.convertPoint(toScreen: NSPoint(x: 16, y: 16)))
+        let deadline = Date(timeIntervalSinceNow: 1)
+        while inspect != nil, host.accessibilityChildren()?.isEmpty != false, Date() < deadline {
+            _ = RunLoop.main.run(mode: .default, before: deadline)
+        }
+        host.layoutSubtreeIfNeeded()
+        host.display()
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        try png.write(to: directory.appendingPathComponent(name + ".png"))
+        try inspect?(descendants(host))
+        return png
     }
 
     private struct Window {

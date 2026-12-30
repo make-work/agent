@@ -273,7 +273,12 @@ final class ExperimentalSettingsNavigationTests: XCTestCase {
     func testProviderNamesRouteToOwningSettingsTabs() {
         let expected: [(OptionalFeature, SettingsTab)] = [
             (.openCode, .cliProviders), (.cursor, .cliProviders), (.devin, .cliProviders),
-            (.grokBuild, .cliProviders), (.compatibleBackends, .cliProviders),
+            (.grokBuild, .cliProviders), (.codex, .cliProviders),
+            (.claudeCode, .cliProviders),
+            (.antigravity, .cliProviders),
+            (.glmZAI, .cliProviders),
+            (.kimiCode, .cliProviders),
+            (.customClaudeCompatible, .cliProviders),
             (.openRouter, .openRouter), (.customEndpoint, .customProvider),
             (.azure, .apiGeneral), (.otherHTTP, .apiGeneral)
         ]

@@ -7,10 +7,10 @@ umask 077
 
 usage() {
     printf '%s\n' 'Usage: rollback-agent.sh [--apply] ["/absolute/path/Minibrain Agent.app"]' \
-        'Preview by default. Omit the path for one .rollback-<digits>.noindex/Minibrain Agent.app beside this script.' \
+        'Preview by default. Omit the path to use .rollback-<previous build>.noindex/Minibrain Agent.app beside this script.' \
         'Quit the app and helpers first. Run without sudo. Nothing will be launched.' \
-        'Requires a settled production receipt and compatible settings. Refuses fresh 87 profiles and schema 16.' \
-        '--apply asks before replacing /Applications/Minibrain Agent.app (87) with a copy of 86.' \
+        'Requires completed setup and compatible settings. Build 86 cannot use fresh 87 profiles or schema 16.' \
+        '--apply asks before replacing /Applications/Minibrain Agent.app (88 to 87 or 87 to 86).' \
         'Both originals are kept. Existing grants and changes persist.'
 }
 die() { printf 'Rollback stopped: %s\n' "$1" >&2; exit 1; }
@@ -53,8 +53,11 @@ resolve() {
             [[ ${dir##*/} =~ ^\.rollback-[0-9]+\.noindex$ ]] || continue
             [[ -d $dir && ! -L $dir && -x $dir ]] || return 1
             absent "$dir/$name" && continue
-            [[ -z $candidate ]] || return 1
-            candidate=$dir/$name
+            case ${dir##*/} in
+                ".rollback-$to.noindex") candidate=$dir/$name ;;
+                ".rollback-$other.noindex") verify "$dir/$name" "$other" >/dev/null || return 1 ;;
+                *) return 1 ;;
+            esac
         done
     fi
     [[ ${candidate##*/} == "$name" && $candidate != *.[aA][pP][pP]/* ]] && plain "$candidate" &&
@@ -92,7 +95,9 @@ settled_keys() {
     keys=$({ printf '{"receipt":'; /bin/cat "$receipt" && printf '}'; } |
         /usr/bin/plutil -extract receipt raw -expect dictionary -o - - | /usr/bin/sort) || return 1
     [[ $keys == "$expected" ]] ||
-        [[ $1 == imported && $keys == $'chooserPending\n'"$expected" && $(field "$receipt" chooserPending bool) == false ]]
+        [[ $1 == imported && $keys == $'chooserPending\n'"$expected" && $(field "$receipt" chooserPending bool) == false ]] ||
+        [[ $to == 87 && $1 == fresh && $keys == $'createdAt\ndomain\nkind\nphase\nrequiresOverseerOptIn\ntransactionID\nversion' &&
+           $(field "$receipt" requiresOverseerOptIn bool) == true ]]
 }
 
 compatible() {
@@ -117,7 +122,7 @@ compatible() {
     uuid=$(field "$receipt" transactionID) && [[ $uuid =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]] || return 1
     stamp=$(field "$receipt" createdAt) && [[ $stamp =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] &&
         [[ $(/bin/date -ju -f '%Y-%m-%dT%H:%M:%SZ' "$stamp" '+%Y-%m-%dT%H:%M:%SZ') == "$stamp" ]] || return 1
-    v=$(field "$settings" schemaVersion integer) && [[ $v =~ ^([1-5]|[7-9]|1[0-5])$ ]] &&
+    v=$(field "$settings" schemaVersion integer) && [[ $v =~ ^([1-5]|[7-9]|1[0-5])$ || ( $to == 87 && $v == 16 ) ]] &&
         [[ $(field "$settings" schemaLineage) == repoprompt-ce.global-settings ]] || return 1
     [[ $(header_ids) == "$before" ]] && printf '%s' "$before"
 }
@@ -147,34 +152,49 @@ verify() {
 }
 
 plain "$apps" && [[ -d $apps && -w $apps && -x $apps && -r $apps ]] || die 'Applications is unsafe or not writable.'
-source_app=$(resolve) || die 'Supply exactly one distinct, non-symlinked staged app.'
-apps_id=$(identity "$apps") && old_id=$(identity "$target") && source_id=$(identity "$source_app") || die 'Missing app.'
-[[ ${old_id%%:*} == "${apps_id%%:*}" ]] || die 'Installed app is not on the Applications volume.'
 idle || die 'App/helper running or process state unknown.'
-headers=$(compatible 2>/dev/null) || die 'Missing, unsafe, pending or incompatible production profile/settings (including fresh 87 or schema 16).'
-old_sig=$(verify "$target" 87) && new_sig=$(verify "$source_app" 86) || die 'Expected signed Make Work builds 87 installed and 86 staged.'
-printf 'Replace %s (87) with a verified copy of %s (86).\n' "$target" "$source_app"
+apps_id=$(identity "$apps") && old_id=$(identity "$target") || die 'Missing app.'
+[[ ${old_id%%:*} == "${apps_id%%:*}" ]] || die 'Installed app is not on the Applications volume.'
+info=$target/Contents/Info.plist
+plain "$info" && [[ -f $info ]] && from=$(field "$info" CFBundleVersion) || die 'Cannot read installed build.'
+case $from in
+    88) to=87; other=86 ;;
+    87) to=86; other=87 ;;
+    *) die 'Expected signed Make Work build 88 or 87 installed.' ;;
+esac
+old_sig=$(verify "$target" "$from") || die "Expected signed Make Work build $from installed."
+source_app=$(resolve) || die "Supply exactly one distinct, non-symlinked staged app for build $to."
+source_id=$(identity "$source_app") && new_sig=$(verify "$source_app" "$to") || die "Expected signed Make Work build $to staged."
+headers=$(compatible 2>/dev/null) || die "Missing, unsafe, pending or incompatible production profile/settings for build $to."
+printf 'Replace %s (%s) with a verified copy of %s (%s).\n' "$target" "$from" "$source_app" "$to"
+if [[ $to == 87 ]]; then
+    printf '%s\n' 'Build 87 can resume Codex, Claude Code and Antigravity even if switched off.' \
+        'Mixed GLM, Kimi and custom choices become all off. Saving settings in 87 can reset the split.' \
+        'In 87, use one editor for custom HTTP credentials. A stale editor can restore revoked consent.' \
+        'Rollback grants no permissions. Map permission for routine model changes ends when the app quits.'
+fi
 printf '%s\n' 'Both originals are kept. Existing grants (including Full Access) and changes persist.' \
     'Keep the app and helpers closed. Nothing will be launched.'
 [[ $apply == yes ]] || { printf 'Preview only. Use --apply to proceed.\n'; exit 0; }
 [[ -t 0 && -t 1 ]] || die 'Interactive terminal required.'
-printf 'Type ROLLBACK 87 TO 86 to confirm: '
-IFS= read -r reply && [[ $reply == 'ROLLBACK 87 TO 86' ]] || die 'Not confirmed.'
+confirmation="ROLLBACK $from TO $to"
+printf 'Type %s to confirm: ' "$confirmation"
+IFS= read -r reply && [[ $reply == "$confirmation" ]] || die 'Not confirmed.'
 
 same() { local id; plain "$1" && id=$(identity "$1") && [[ $id == "$2" ]]; }
 valid() { local sig; same "$1" "$2" && sig=$(verify "$1" "$3") && [[ $sig == "$4" ]] && same "$1" "$2"; }
 ready() {
     local check
     same "$apps" "$apps_id" && [[ $(resolve) == "$source_app" ]] &&
-        valid "$source_app" "$source_id" 86 "$new_sig" && valid "$target" "$old_id" 87 "$old_sig" &&
+        valid "$source_app" "$source_id" "$to" "$new_sig" && valid "$target" "$old_id" "$from" "$old_sig" &&
         check=$(compatible 2>/dev/null) && [[ $check == "$headers" ]] && idle
 }
 ready || die 'State changed since preview.'
 token=$(/usr/bin/uuidgen) || die 'Cannot allocate backup name.'
-backup=$apps/.rollback-87-$token.noindex
+backup=$apps/.rollback-$from-$token.noindex
 stage=$backup/new
 /bin/mkdir -m 700 "$backup" || die 'Cannot reserve private backup.'
-printf 'Recovery directory: %s (87 at its root, working copy under new/).\n' "$backup"
+printf 'Recovery directory: %s (%s at its root, working copy under new/).\n' "$backup" "$from"
 /bin/mkdir -m 700 "$stage" && backup_id=$(identity "$backup") && stage_id=$(identity "$stage") || die 'Cannot reserve staging directory.'
 private_dirs() {
     [[ ${backup_id%%:*} == "${apps_id%%:*}" && ${stage_id%%:*} == "${apps_id%%:*}" ]] &&
@@ -182,12 +202,12 @@ private_dirs() {
 }
 private_dirs && absent "$stage/$name" && /usr/bin/ditto "$source_app" "$stage/$name" || die 'Copy failed. Installed app untouched.'
 ready && private_dirs && copy_id=$(identity "$stage/$name") && [[ $copy_id != "$source_id" && ${copy_id%%:*} == "${apps_id%%:*}" ]] &&
-    valid "$stage/$name" "$copy_id" 86 "$new_sig" || die 'Copy verification failed or state changed.'
+    valid "$stage/$name" "$copy_id" "$to" "$new_sig" || die 'Copy verification failed or state changed.'
 
 # Give mv the parent, NEVER the final .app: a racing directory must not turn
 # the destination into App.app/App.app. -n can skip with success; prove the move.
 move_app() {
-    # Only restore's verified 87 can fill an empty slot without a working ps.
+    # Only the verified original can fill an empty slot without a working ps.
     [[ $1 == "$backup" && $2 == "$apps" && $3 == "$old_id" ]] || idle || return 1
     private_dirs && same "$1/$name" "$3" && absent "$2/$name" &&
         /bin/mv -n "$1/$name" "$2/" && absent "$1/$name" && same "$2/$name" "$3"
@@ -195,16 +215,16 @@ move_app() {
 restore() {
     private_dirs || return 1
     same "$target" "$old_id" && return 0
-    valid "$backup/$name" "$old_id" 87 "$old_sig" || return 1
+    valid "$backup/$name" "$old_id" "$from" "$old_sig" || return 1
     if ! absent "$target"; then
         same "$target" "$copy_id" && move_app "$apps" "$stage" "$copy_id" || return 1
     fi
-    move_app "$backup" "$apps" "$old_id" && valid "$target" "$old_id" 87 "$old_sig"
+    move_app "$backup" "$apps" "$old_id" && valid "$target" "$old_id" "$from" "$old_sig"
 }
 on_failure() {
     trap - EXIT
     trap '' HUP INT TERM
-    if restore; then printf 'Build 87 is in place.\n' >&2
+    if restore; then printf 'Build %s is in place.\n' "$from" >&2
     else printf 'Automatic recovery unsafe or incomplete. Do not launch. Inspect %s and %s.\n' "$target" "$backup" >&2; fi
     exit 1
 }
@@ -212,7 +232,7 @@ trap on_failure EXIT
 trap 'exit 1' HUP INT TERM
 [[ $(header_ids 2>/dev/null) == "$headers" ]] && same "$source_app" "$source_id" &&
     move_app "$apps" "$backup" "$old_id" && move_app "$stage" "$apps" "$copy_id" &&
-    valid "$target" "$copy_id" 86 "$new_sig" && valid "$backup/$name" "$old_id" 87 "$old_sig" &&
+    valid "$target" "$copy_id" "$to" "$new_sig" && valid "$backup/$name" "$old_id" "$from" "$old_sig" &&
     same "$source_app" "$source_id" && [[ $(compatible 2>/dev/null) == "$headers" ]] && idle || die 'Move or final verification failed.'
 trap - EXIT HUP INT TERM
-printf 'Build 86 installed, not launched. Build 87 retained at %s/%s.\n' "$backup" "$name"
+printf 'Build %s installed, not launched. Build %s retained at %s/%s.\n' "$to" "$from" "$backup" "$name"

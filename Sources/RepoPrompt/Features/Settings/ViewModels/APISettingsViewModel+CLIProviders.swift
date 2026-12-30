@@ -21,30 +21,37 @@ extension APISettingsViewModel {
 
     /// Loads every Claude Code-compatible backend config + secret presence from the store into
     /// the published dictionaries. Safe to call from any context; publishes on the main actor.
-    @MainActor
     func loadCompatibleBackendState(
-        accessMode: KeychainAccessMode = .nonInteractive(reason: .backgroundAvailabilityCheck)
+        accessMode: KeychainAccessMode = .nonInteractive(reason: .backgroundAvailabilityCheck),
+        readSecret: ((ClaudeCodeCompatibleBackendID) async -> Bool)? = nil
     ) async {
         guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
-        let previousAvailability = isClaudeFamilyModelProviderAvailable
         let store = compatibleBackendStore
-        var configs: [ClaudeCodeCompatibleBackendID: ClaudeCodeCompatibleBackendConfig] = [:]
-        var presence: [ClaudeCodeCompatibleBackendID: Bool] = [:]
         for id in ClaudeCodeCompatibleBackendID.allCases {
-            configs[id] = store.config(for: id)
-            if id == .glmZAI {
-                presence[id] = hasStoredZAIKey
-            } else if isOn(.compatibleBackends) {
-                presence[id] = await store.hasSecret(for: id, accessMode: accessMode)
-            } else {
-                presence[id] = false
+            guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
+            // Custom consent can also be revoked while Off. Only GLM has a config migration.
+            if id == .custom || isOn(id.connectorFeature) {
+                compatibleBackendConfigs[id] = store.config(for: id)
             }
+            guard isOn(id.connectorFeature) else { continue }
+            if id == .glmZAI {
+                compatibleBackendSecretPresence[id] = hasStoredZAIKey
+                continue
+            }
+            var revoked = false
+            let observation = featureSettings.optionalFeatureChanges.first { !$0.isOn(id.connectorFeature) }.sink { _ in revoked = true }
+            let present = if let readSecret {
+                await readSecret(id)
+            } else {
+                await store.hasSecret(for: id, accessMode: accessMode)
+            }
+            observation.cancel()
+            guard !revoked, !Task.isCancelled, !hasPreparedForWindowClose else { continue }
+            compatibleBackendSecretPresence[id] = present
         }
         guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
-        compatibleBackendConfigs = configs
-        compatibleBackendSecretPresence = presence
         refreshAgentAvailability()
-        await refreshClaudeFamilyModelAvailabilityIfNeeded(previousAvailability: previousAvailability)
+        rebuildAvailableModels()
     }
 
     /// Returns the cached config if loaded, otherwise falls back to the store snapshot. Never nil.
@@ -55,12 +62,11 @@ extension APISettingsViewModel {
         return compatibleBackendStore.config(for: id)
     }
 
+    /// A cancelled or superseded check has no result. Only a completed check can report a missing CLI.
     @discardableResult
-    func refreshClaudeCodeBinaryStatus(
-        timeout: TimeInterval = 10,
-        forceProbe: Bool = false
-    ) async -> Bool {
-        guard !Task.isCancelled, !hasPreparedForWindowClose else { return false }
+    func refreshClaudeCodeBinaryStatus(forceProbe: Bool = false) async -> Bool? {
+        guard !Task.isCancelled, !hasPreparedForWindowClose else { return nil }
+        guard isOn(.claudeCode) || OptionalFeature.compatibleConnectors.contains(where: { isOn($0) }) else { return nil }
         let previousAvailability = isClaudeFamilyModelProviderAvailable
         let previousStatus = claudeCodeCLIStatus
         if case .probing = claudeCodeCLIStatus {
@@ -74,53 +80,20 @@ extension APISettingsViewModel {
             return true
         }
 
+        let id = UUID()
+        claudeBinaryCheck = (id, previousStatus)
         setClaudeCodeCLIStatus(.probing)
-        defer {
+        let status = await claudeAccountProbe.binaryStatus()
+        guard claudeBinaryCheck?.id == id else { return nil }
+        claudeBinaryCheck = nil
+        guard let status, !Task.isCancelled, !hasPreparedForWindowClose else {
             if claudeCodeCLIStatus == .probing { setClaudeCodeCLIStatus(previousStatus) }
+            return nil
         }
-        let collector = CLIProcessLogCollector()
-        collector.append("Claude Code binary probe started")
-        await CLIEnvironmentCache.shared.invalidate()
-        guard !Task.isCancelled, !hasPreparedForWindowClose else { return false }
-        var config = CLIProcessConfiguration(
-            shellLookupMode: .fallbackOnly,
-            captureStdoutTailBytes: 16 * 1024,
-            captureStderrTailBytes: 16 * 1024
-        )
-        config.logCollector = collector
-        config.ensureAdditionalPaths(CLILaunchProfiles.claudeCodeProviderSpecificPaths)
-        let runner = CLIProcessRunner(config: config)
-
-        do {
-            let result = try await runner.run(
-                args: ["--version"],
-                stdin: nil,
-                outputMode: .none,
-                timeout: timeout,
-                cancelChildOnTaskCancellation: true
-            )
-            collector.append("Claude Code binary probe exited with status \(result.status)")
-            await runner.cancelAll()
-            guard !Task.isCancelled, !hasPreparedForWindowClose else { return false }
-            guard result.status == 0 else {
-                setClaudeCodeCLIStatus(.binaryMissing(message: ClaudeCodeCLIDiagnostics.binaryUnavailableMessage(from: result)))
-                notifyClaudeCompatibleBackendRuntimeAvailabilityIfNeeded(previousStatus: previousStatus)
-                await refreshClaudeFamilyModelAvailabilityIfNeeded(previousAvailability: previousAvailability)
-                return false
-            }
-            setClaudeCodeCLIStatus(.binaryPresent)
-            notifyClaudeCompatibleBackendRuntimeAvailabilityIfNeeded(previousStatus: previousStatus)
-            await refreshClaudeFamilyModelAvailabilityIfNeeded(previousAvailability: previousAvailability)
-            return true
-        } catch {
-            collector.append("Claude Code binary probe failed: \(error.localizedDescription)")
-            await runner.cancelAll()
-            guard !Task.isCancelled, !hasPreparedForWindowClose else { return false }
-            setClaudeCodeCLIStatus(.binaryMissing(message: ClaudeCodeCLIDiagnostics.binaryUnavailableMessage(from: error)))
-            notifyClaudeCompatibleBackendRuntimeAvailabilityIfNeeded(previousStatus: previousStatus)
-            await refreshClaudeFamilyModelAvailabilityIfNeeded(previousAvailability: previousAvailability)
-            return false
-        }
+        setClaudeCodeCLIStatus(status)
+        notifyClaudeCompatibleBackendRuntimeAvailabilityIfNeeded(previousStatus: previousStatus)
+        await refreshClaudeFamilyModelAvailabilityIfNeeded(previousAvailability: previousAvailability)
+        return status.binaryPresent
     }
 
     func compatibleBackendStatusLabel(for id: ClaudeCodeCompatibleBackendID) -> String {
@@ -139,7 +112,7 @@ extension APISettingsViewModel {
 
     func canTestCompatibleBackend(_ id: ClaudeCodeCompatibleBackendID) -> Bool {
         let config = compatibleBackendConfig(for: id)
-        return isOn(.compatibleBackends) && config.isEnabled && config.isValid && compatibleBackendHasSecret(id)
+        return isOn(id.connectorFeature) && config.isEnabled && config.isValid && compatibleBackendHasSecret(id)
     }
 
     @discardableResult
@@ -159,11 +132,11 @@ extension APISettingsViewModel {
 
     func testCompatibleBackendConnection(
         _ id: ClaudeCodeCompatibleBackendID,
-        binaryStatus: () async -> Bool,
+        binaryStatus: () async -> Bool?,
         probe: (@escaping @Sendable () throws -> Void) async throws -> Bool
     ) async -> ClaudeCompatibleBackendTestResult {
         let cancelled = ClaudeCompatibleBackendTestResult.failed(message: CancellationError().localizedDescription)
-        guard !Task.isCancelled, !windowCloseRequested, isOn(.compatibleBackends) else { return cancelled }
+        guard !Task.isCancelled, !windowCloseRequested, isOn(id.connectorFeature) else { return cancelled }
         guard canTestCompatibleBackend(id) else {
             let result: ClaudeCompatibleBackendTestResult = if claudeCodeCLIStatus.isKnownMissing {
                 .binaryMissing(message: currentClaudeCodeBinaryUnavailableMessage)
@@ -181,17 +154,16 @@ extension APISettingsViewModel {
         let config = compatibleBackendConfig(for: id)
         let key = SecureKeysService.changes(in: id.secureStorageAccount)
         let revoked = OSAllocatedUnfairLock(initialState: false)
-        let observation = featureSettings.optionalFeatureChanges.first { !$0.isOn(.compatibleBackends) }
+        let observation = featureSettings.optionalFeatureChanges.first { !$0.isOn(id.connectorFeature) }
             .sink { _ in revoked.withLock { $0 = true } }
         defer { observation.cancel() }
         let current: @Sendable () -> Bool = { [weak self, featureSettings, compatibleBackendStore] in
             !Task.isCancelled && self?.windowCloseRequested == false && !revoked.withLock { $0 }
-                && featureSettings.optionalFeatures().isOn(.compatibleBackends)
+                && featureSettings.optionalFeatures().isOn(id.connectorFeature)
                 && compatibleBackendStore.config(for: id) == config
                 && SecureKeysService.changes(in: id.secureStorageAccount) == key
         }
-        let binaryPresent = await binaryStatus()
-        guard current(), canTestCompatibleBackend(id) else { return cancelled }
+        guard let binaryPresent = await binaryStatus(), current(), canTestCompatibleBackend(id) else { return cancelled }
         guard binaryPresent else {
             let result = ClaudeCompatibleBackendTestResult.binaryMissing(message: currentClaudeCodeBinaryUnavailableMessage)
             setCompatibleBackendLastTestResult(result, for: id)
@@ -240,11 +212,19 @@ extension APISettingsViewModel {
     /// model refresh on every keystroke.
     ///
     /// - Parameter config: The new config to persist (display name, base URL, auth, model behavior).
-    @MainActor
     func saveCompatibleBackendConfig(_ config: ClaudeCodeCompatibleBackendConfig) {
-        let previousAvailability = isClaudeFamilyModelProviderAvailable
         invalidateCompatibleBackendTestResult(for: config.id)
         let previous = compatibleBackendConfig(for: config.id)
+        if config.id == .custom {
+            // A stale editor must never restore consent revoked in another window.
+            let persisted = compatibleBackendStore.config(for: .custom)
+            guard persisted == previous else {
+                compatibleBackendConfigs[.custom] = persisted
+                refreshAgentAvailability()
+                rebuildAvailableModels()
+                return
+            }
+        }
         let wasActive = compatibleBackendIsActive(config.id)
         compatibleBackendStore.saveConfig(config)
         let latest = compatibleBackendStore.config(for: config.id)
@@ -258,7 +238,7 @@ extension APISettingsViewModel {
             || modelBehaviorKind(previous.modelBehavior) != modelBehaviorKind(latest.modelBehavior)
         if materialStateChanged {
             refreshAgentAvailability()
-            queueClaudeFamilyModelAvailabilityRefreshIfNeeded(previousAvailability: previousAvailability)
+            rebuildAvailableModels()
         }
     }
 
@@ -340,9 +320,8 @@ extension APISettingsViewModel {
     ///
     /// Active = enabled, valid config, secret present (or shared Z.ai key), and configured mirror flag set.
     func compatibleBackendIsActive(_ id: ClaudeCodeCompatibleBackendID) -> Bool {
-        guard isOn(.compatibleBackends), !claudeCodeCLIStatus.isKnownMissing else { return false }
-        let config = compatibleBackendConfig(for: id)
-        guard config.isEnabled, config.isValid else { return false }
+        guard isOn(id.connectorFeature), !claudeCodeCLIStatus.isKnownMissing else { return false }
+        guard let config = compatibleBackendConfigs[id], config.isEnabled, config.isValid else { return false }
         guard compatibleBackendHasSecret(id) else { return false }
         // .glmZAI uses the legacy `ClaudeCodeGLMZAIConfigured` mirror through ZAI flow.
         return compatibleBackendStore.isConfigured(id)
@@ -364,26 +343,40 @@ extension APISettingsViewModel {
 
     // MARK: - Claude Code
 
+    /// A short Off/On pair must still revoke an in-flight check in every window.
+    private func runConnectorCheck(_ feature: OptionalFeature, operation: @escaping @MainActor () async throws -> Bool) async throws -> Bool {
+        let check = Task { try await operation() }
+        let observation = featureSettings.optionalFeatureChanges.first { !$0.isOn(feature) }.sink { _ in check.cancel() }
+        defer { observation.cancel() }
+        return try await withTaskCancellationHandler { try await check.value } onCancel: { check.cancel() }
+    }
+
     func testClaudeCodeConnection(
-        probe: @MainActor (ClaudeCodeProvider) async throws -> Bool = { try await $0.testConnection(timeout: 30) }
+        probe: @escaping @MainActor (ClaudeCodeProvider) async throws -> Bool = { try await $0.testConnection(timeout: 30) }
     ) async throws -> Bool {
+        guard isOn(.claudeCode), !Task.isCancelled else { return false }
+        return try await runConnectorCheck(.claudeCode) { try await self.performClaudeCheck(probe) }
+    }
+
+    private func performClaudeCheck(_ probe: @MainActor (ClaudeCodeProvider) async throws -> Bool) async throws -> Bool {
+        func current() -> Bool {
+            !Task.isCancelled && !windowCloseRequested && isOn(.claudeCode)
+        }
+        guard current() else { return false }
         let previousStatus = claudeCodeCLIStatus
         let collector = CLIProcessLogCollector()
-        collector.append("Claude Code connection test started")
         claudeCodeLogCollector = collector
-
-        collector.append("Refreshing login-shell environment cache")
+        collector.append("Claude Code connection test started")
         await CLIEnvironmentCache.shared.invalidate()
 
+        guard current() else { return false }
         let provider = ClaudeCodeProvider(logCollector: collector)
-        collector.append("Created Claude Code provider for health check")
 
         do {
             let ok = try await probe(provider)
             collector.append("Health check completed with status: \(ok ? "success" : "empty response")")
-            collector.append("Disposing Claude Code provider resources")
             await provider.dispose()
-            collector.append("Claude Code provider disposed")
+            guard current() else { return false }
             guard ok else {
                 claudeCodeError = "Claude Code CLI returned no text during the connection check. Try again."
                 return false
@@ -395,37 +388,25 @@ extension APISettingsViewModel {
             claudeCodeError = nil
             UserDefaults.standard.set(isClaudeCodeConnected, forKey: "ClaudeCodeConnected")
             await updateAvailableModels()
+            guard current() else { return false }
             NotificationCenter.default.post(
                 name: .claudeCodeConnectionChanged,
                 object: nil,
                 userInfo: ["windowID": 0]
             )
-            collector.append("Claude Code marked as connected")
             claudeCodeLogCollector = nil
             return true
         } catch {
             collector.append("Connection test threw error: \(error.localizedDescription)")
-            collector.append("Disposing Claude Code provider resources after failure")
             await provider.dispose()
-            collector.append("Claude Code provider disposed")
+            guard current() else { return false }
             setClaudeCodeCLIStatus(
                 ClaudeCodeCLIDiagnostics.looksLikeMissingBinary(error)
                     ? .binaryMissing(message: "Claude Code CLI isn't installed or isn't on PATH.")
                     : .binaryPresent
             )
             notifyClaudeCompatibleBackendRuntimeAvailabilityIfNeeded(previousStatus: previousStatus)
-            var friendlyMessage: String = if let providerError = error as? AIProviderError {
-                switch providerError {
-                case let .invalidConfiguration(detail):
-                    detail
-                case let .apiError(source):
-                    source?.localizedDescription ?? "Unknown API error"
-                default:
-                    error.localizedDescription
-                }
-            } else {
-                error.localizedDescription
-            }
+            let friendlyMessage = ClaudeCodeCLIDiagnostics.friendlyErrorMessage(error)
             claudeCodeError = friendlyMessage
             if claudeCodeError?.contains("not installed") == true {
                 claudeCodeError = "Claude Code CLI is not installed. Please install it first."
@@ -476,7 +457,7 @@ extension APISettingsViewModel {
         if updateModels {
             await updateAvailableModels()
         }
-        guard publicationToken.map({ codexSessionFence.allowsAuthenticationPublication($0) }) ?? true else { return }
+        guard !Task.isCancelled, publicationToken.map({ codexSessionFence.allowsAuthenticationPublication($0) }) ?? true else { return }
         NotificationCenter.default.post(
             name: .codexConnectionChanged,
             object: nil,
@@ -570,7 +551,7 @@ extension APISettingsViewModel {
     func requestSettingsLogin(
         _ flow: CodexManagedLoginFlow, openURL: @escaping CodexLoginURLHandler, onSuccess: (() -> Void)? = nil
     ) -> UUID? {
-        guard !windowCloseRequested, !codexSessionFence.isLogoutInProgress, codexManagedLoginFlow != flow,
+        guard isOn(.codex), !windowCloseRequested, !codexSessionFence.isLogoutInProgress, codexManagedLoginFlow != flow,
               canAttemptCodexManagedLogin || setupSignInTask != nil else { return nil }
         let id = beginCodexManagedLogin(flow: flow)
         setupSignInTask = Task { [self] in
@@ -592,8 +573,8 @@ extension APISettingsViewModel {
     }
 
     func cancelSettingsLogin() {
-        guard let task = setupSignInTask, let id = codexManagedLoginOperationID else { return }
-        task.cancel()
+        guard let id = codexManagedLoginOperationID else { return }
+        setupSignInTask?.cancel()
         if codexConnectionPhase == .loggingIn || codexConnectionPhase == .resolvingExecutable {
             applyCodexConnectionPhase(.idle)
         }
@@ -601,13 +582,14 @@ extension APISettingsViewModel {
     }
 
     private func isCurrentManagedLogin(_ id: UUID, _ generation: CodexManagedSessionFence.Token) -> Bool {
-        !Task.isCancelled && !windowCloseRequested && codexManagedLoginOperationID == id && setupSignInTask?.isCancelled != true
+        isOn(.codex) && !Task.isCancelled && !windowCloseRequested && codexManagedLoginOperationID == id && setupSignInTask?.isCancelled != true
             && codexSessionFence.allowsAuthenticationPublication(generation)
     }
 
     private func runManagedLogin(
         _ flow: CodexManagedLoginFlow, reserved: UUID?, perform: (UUID, CodexManagedSessionFence.Token) async -> CodexManagedChatgptLoginResult
     ) async throws -> Bool {
+        guard isOn(.codex) else { return false }
         guard let authenticationGeneration = codexSessionFence.beginAuthenticationAttempt() else {
             throw AIProviderError.invalidConfiguration(detail: "Wait for Codex sign out to finish before signing in again.")
         }
@@ -734,23 +716,35 @@ extension APISettingsViewModel {
     }
 
     func testCodexConnection() async throws -> Bool {
+        guard isOn(.codex) else { return false }
         guard let authenticationGeneration = codexSessionFence.beginAuthenticationAttempt() else {
             throw AIProviderError.invalidConfiguration(detail: "Wait for Codex sign out to finish before testing the connection.")
         }
         guard !codexAccountBusy, !windowCloseRequested, !Task.isCancelled else { return false }
-        // Publish before the first suspension so a newly mounted pane cannot start a login mid-test.
+        let previous = (codexConnectionPhase, codexError)
         applyCodexConnectionPhase(.resolvingExecutable)
+        return try await runConnectorCheck(.codex) { [self] in
+            defer {
+                if Task.isCancelled, codexAccountBusy, codexSessionFence.isCurrent(authenticationGeneration) {
+                    applyCodexConnectionPhase(previous.0, error: previous.1)
+                }
+            }
+            return try await performCodexCheck(authenticationGeneration)
+        }
+    }
+
+    private func performCodexCheck(_ authenticationGeneration: CodexManagedSessionFence.Token) async throws -> Bool {
+        func current() -> Bool {
+            !Task.isCancelled && !windowCloseRequested && isOn(.codex) && codexSessionFence.allowsAuthenticationPublication(authenticationGeneration)
+        }
+        guard current() else { return false }
         let collector = CLIProcessLogCollector()
-        collector.append("Codex CLI connection test started")
         codexLogCollector = collector
-
-        collector.append("Refreshing login-shell environment cache")
         await CLIEnvironmentCache.shared.invalidate()
-        guard codexSessionFence.allowsAuthenticationPublication(authenticationGeneration) else { return false }
+        guard current() else { return false }
 
-        collector.append("Resolving Codex CLI executable before authentication checks")
         let resolution = await codexExecutablePreflight(collector)
-        guard codexSessionFence.allowsAuthenticationPublication(authenticationGeneration) else { return false }
+        guard current() else { return false }
         guard resolution.status == .available else {
             collector.append("Codex executable unavailable before managed authentication refresh")
             applyCodexConnectionPhase(.executableUnavailable(message: resolution.userMessage), error: resolution.userMessage)
@@ -760,14 +754,11 @@ extension APISettingsViewModel {
         collector.append("Codex executable resolved: \(resolution.displayDescription ?? resolution.debugMessage)")
 
         applyCodexConnectionPhase(.refreshingAuth)
-        collector.append("Checking Codex managed authentication state before health check")
         let refreshResult = await codexManagedAuthRecovery.refreshManagedAccount()
-        guard codexSessionFence.allowsAuthenticationPublication(authenticationGeneration) else { return false }
+        guard current() else { return false }
         switch refreshResult {
-        case let .recovered(account):
+        case .recovered:
             guard codexSessionFence.finishAuthentication(token: authenticationGeneration) else { return false }
-            setManagedCodexAccount(account)
-            collector.append("Codex managed authentication preflight succeeded")
         case let .requiresUserLogin(message):
             setManagedCodexAccount(nil)
             collector.append("Codex managed authentication preflight requires user login")
@@ -778,15 +769,13 @@ extension APISettingsViewModel {
                 updateModels: true,
                 publicationToken: authenticationGeneration
             )
-            collector.append("User guidance: \(message)")
+            guard current() else { return false }
             throw AIProviderError.invalidConfiguration(detail: message)
         case let .executableUnavailable(message):
             applyCodexConnectionPhase(.executableUnavailable(message: message), error: message)
-            collector.append("User guidance: \(message)")
             throw AIProviderError.invalidConfiguration(detail: message)
         case let .temporarilyUnavailable(message):
             applyCodexConnectionPhase(.failed(message: message), error: message)
-            collector.append("User guidance: \(message)")
             throw AIProviderError.invalidConfiguration(detail: message)
         }
 
@@ -794,15 +783,11 @@ extension APISettingsViewModel {
 
         // Use an owned non-agent Codex client so health-check failures cannot poison chat or polling.
         let provider = CodexCLIProvider(logCollector: collector, perfRecorder: AIProviderFactory.perfRecorder)
-        collector.append("Created Codex CLI provider for health check")
-
         do {
             let ok = try await provider.testConnection(timeout: 30)
             collector.append("Health check completed with status: \(ok ? "success" : "empty response")")
-            collector.append("Disposing Codex CLI provider resources")
             await provider.dispose()
-            guard codexSessionFence.allowsAuthenticationPublication(authenticationGeneration) else { return false }
-            collector.append("Codex CLI provider disposed")
+            guard current() else { return false }
             guard ok else {
                 let message = "Codex CLI health check returned an empty response."
                 applyCodexConnectionPhase(.failed(message: message), error: message)
@@ -813,20 +798,20 @@ extension APISettingsViewModel {
                 error: nil,
                 phase: .connected(resolvedExecutable: resolution.displayDescription),
                 updateModels: true,
-                publicationToken: authenticationGeneration
+                publicationToken: authenticationGeneration,
+                commitLogin: {
+                    guard current(), case let .recovered(account) = refreshResult else { return false }
+                    self.setManagedCodexAccount(account)
+                    return true
+                }
             )
-            guard codexSessionFence.allowsAuthenticationPublication(authenticationGeneration) else { return false }
-            if ok {
-                collector.append("Codex CLI marked as connected")
-                codexLogCollector = nil
-            }
-            return ok
+            guard current() else { return false }
+            codexLogCollector = nil
+            return true
         } catch {
             collector.append("Connection test threw error: \(error.localizedDescription)")
-            collector.append("Disposing Codex CLI provider resources after failure")
             await provider.dispose()
-            guard codexSessionFence.allowsAuthenticationPublication(authenticationGeneration) else { return false }
-            collector.append("Codex CLI provider disposed")
+            guard current() else { return false }
             let finalMessage = friendlyCodexMessage(for: error)
             applyCodexConnectionPhase(codexFailurePhase(for: finalMessage), error: finalMessage)
             collector.append("User guidance: \(finalMessage)")
@@ -926,7 +911,7 @@ extension APISettingsViewModel {
     private static var connectingCLIs: Set<OptionalFeature> = []
 
     func turnOffCLI(_ feature: OptionalFeature) {
-        featureSettings.setFeatures([feature: false])
+        guard saveProviderSwitch(feature, enabled: false) else { return }
         applyProviderSwitches()
     }
 
@@ -938,6 +923,7 @@ extension APISettingsViewModel {
         defer { Self.connectingCLIs.remove(feature) }
         let wasOff = !isOn(feature)
         if wasOff { turnOn(feature) }
+        guard isOn(feature) else { throw CancellationError() }
         // Even a quick off/on in another window supersedes this attempt.
         var superseded = false
         let observation = featureSettings.optionalFeatureChanges.first { !$0.isOn(feature) }.sink { _ in superseded = true }

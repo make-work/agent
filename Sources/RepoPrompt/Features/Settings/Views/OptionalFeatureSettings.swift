@@ -56,7 +56,7 @@ private extension OptionalFeature {
         case .history: "When off, agents cannot search or read past chats."
         case .branchSwitcher: "When off, the sidebar shows the current branch but cannot change it."
         case .openCode, .cursor, .devin, .grokBuild: "When off, its agents and models are unavailable."
-        case .compatibleBackends: "When off, GLM, Kimi and custom Claude-compatible agents are unavailable."
+        case .codex, .claudeCode, .antigravity, .glmZAI, .kimiCode, .customClaudeCompatible: "When off, this connector cannot start new runs."
         case .openRouter, .customEndpoint, .azure: "When off, its models are unavailable."
         case .otherHTTP: "When off, Ollama, DeepSeek, Fireworks, Grok, Groq and Z.AI models are unavailable."
         }

@@ -3,6 +3,26 @@ import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
+import RepoPromptDomainRuntime
+
+extension ClaudeCodeCompatibleBackendID {
+    var connectorFeature: OptionalFeature {
+        switch self {
+        case .glmZAI: .glmZAI
+        case .kimi: .kimiCode
+        case .custom: .customClaudeCompatible
+        }
+    }
+}
+
+extension AIModel {
+    var connectorFeature: OptionalFeature? {
+        if providerType == .claudeCode, let id = ClaudeCodeAIModelCatalog.compatibleBackendID(for: self) {
+            return id.connectorFeature
+        }
+        return providerType.optionalFeature
+    }
+}
 
 enum ClaudeCodeAIModelCatalog {
     static let rawPrefix = "claude_code__"
@@ -192,7 +212,9 @@ enum ClaudeCodeAIModelCatalog {
     }
 
     static func compatibleBackendID(for model: AIModel) -> ClaudeCodeCompatibleBackendID? {
-        compatibleBackendDescriptor(for: model)?.backendID
+        // Identity must survive a changed slot mapping and must not load or migrate configuration.
+        guard case let .claudeCodeModel(specifier) = model else { return nil }
+        return compatibleBackendParts(specifier)?.id
     }
 
     static func menu(for models: [AIModel]) -> AIModel.ClaudeCodePickerMenu {
@@ -350,14 +372,18 @@ enum ClaudeCodeAIModelCatalog {
         return "\(compatibleBackendSpecifierPrefix)\(alias):\(normalizedSpecifier(requestedModelRaw))"
     }
 
-    private static func compatibleBackendDescriptor(specifier rawSpecifier: String) -> CompatibleBackendModelDescriptor? {
+    private static func compatibleBackendParts(_ rawSpecifier: String) -> (id: ClaudeCodeCompatibleBackendID, model: String?)? {
         let normalized = normalizedSpecifier(rawSpecifier)
         guard normalized.hasPrefix(compatibleBackendSpecifierPrefix) else { return nil }
         let rest = normalized.dropFirst(compatibleBackendSpecifierPrefix.count)
         let parts = rest.split(separator: ":", maxSplits: 1).map(String.init)
         guard let alias = parts.first,
               let backendID = compatibleBackendID(forAlias: alias) else { return nil }
-        let requestedModelRaw = parts.count > 1 ? parts[1] : nil
+        return (backendID, parts.count > 1 ? parts[1] : nil)
+    }
+
+    private static func compatibleBackendDescriptor(specifier rawSpecifier: String) -> CompatibleBackendModelDescriptor? {
+        guard let (backendID, requestedModelRaw) = compatibleBackendParts(rawSpecifier) else { return nil }
         let config = ClaudeCodeCompatibleBackendStore.shared.config(for: backendID).normalized
 
         switch config.modelBehavior {

@@ -1,3 +1,4 @@
+import Accessibility
 import AppKit
 import RepoPromptACPProviders
 import RepoPromptAgentRuntime
@@ -5,6 +6,7 @@ import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptCodexProvider
 import RepoPromptDesignSystem
+import RepoPromptDomainRuntime
 import RepoPromptProcess
 import RepoPromptSettingsUI
 import SwiftUI
@@ -137,6 +139,8 @@ struct CLIProvidersSettingsView: View {
     // Progressive disclosure state stays user-controlled. Async provider refreshes must not
     // expand or collapse cards after the user starts interacting with this view.
     @State private var expandedCards: Set<CLIProviderCard> = []
+    @FocusState private var focusedCard: CLIProviderCard?
+    @State private var editedCard: CLIProviderCard?
     @State var confirmsCodexMCPImport = false
     @State var isImportingCodexMCP = false
     @State var codexMCPImportStatus: String?
@@ -184,14 +188,10 @@ struct CLIProvidersSettingsView: View {
 
     private func revealCard(in proxy: ScrollViewProxy) {
         guard let card = CLIProviderCard.matching(revealProvider?.query) else { return }
-        // Hidden backend cards only become scroll targets after an explicit opt-in.
-        if case .backend = card, !viewModel.isOn(.compatibleBackends) {
-            proxy.scrollTo(CLIProviderCard.compatible, anchor: .top)
-            return
-        }
         if card != .compatible {
             expandedCards.insert(card)
         }
+        focusedCard = card == .compatible ? .backend(.glmZAI) : card
         let query = revealProvider?.query.lowercased() ?? ""
         if card == .codex, query.contains("executable") {
             isCodexRuntimeAdvancedExpanded = true
@@ -209,9 +209,9 @@ struct CLIProvidersSettingsView: View {
                 .onAppear {
                     if activeCodexManagedLoginFlow == .deviceCode { expandedCards.insert(.codex) }
                 }
-                .onChange(of: viewModel.isOn(.compatibleBackends)) {
-                    if case .backend? = CLIProviderCard.matching(revealProvider?.query) {
-                        revealCard(in: proxy)
+                .onChange(of: viewModel.connectorSaveError) { _, error in
+                    if let error {
+                        AccessibilityNotification.Announcement(error).post()
                     }
                 }
         }
@@ -227,6 +227,10 @@ struct CLIProvidersSettingsView: View {
     private var providerCards: some View {
         VStack(alignment: .leading) {
             Text("Agent CLIs").font(.title2.bold())
+            Text(ProviderNotice.runs).fixedSize(horizontal: false, vertical: true)
+            if editedCard == nil, let error = viewModel.connectorSaveError {
+                Text(error).foregroundStyle(.red)
+            }
             AgentPermissionSecureStorageDegradedBanner(diagnostics: providerPermissionsVM.diagnostics)
             codexCard
             Divider()
@@ -311,21 +315,41 @@ struct CLIProvidersSettingsView: View {
 
     func providerCard(
         _ card: CLIProviderCard,
+        feature: OptionalFeature,
         title: String,
-        status: String,
+        status: @autoclosure () -> String,
+        saved: Bool = false,
         notice: String? = nil,
         primary: ProviderAction? = nil,
-        disclosure: String = "Manage",
+        revokeEndpoint: (() -> Void)? = nil,
         infoURL: String?,
         @ViewBuilder detail: @escaping () -> some View
     ) -> some View {
-        ProviderRow(
+        let controls = CLIProviderControls(
+            enabled: Binding(
+                get: { viewModel.isOn(feature) },
+                set: { on in
+                    editedCard = card
+                    if on {
+                        viewModel.turnOn(feature)
+                    } else {
+                        viewModel.turnOffCLI(feature)
+                    }
+                }
+            ),
+            saved: saved,
+            setupNotice: card == .codex && primary != nil ? ProviderNotice.codex : nil,
+            focus: ($focusedCard, card),
+            error: editedCard == card ? viewModel.connectorSaveError : nil,
+            revokeEndpoint: revokeEndpoint
+        )
+        return ProviderRow(
             title: title,
-            status: status,
+            status: controls.enabled.wrappedValue ? status() : "Off",
             notice: notice,
             primary: primary,
-            disclosure: disclosure,
             infoURL: infoURL,
+            cli: controls,
             expanded: Binding(
                 get: { expandedCards.contains(card) },
                 set: {
@@ -385,6 +409,7 @@ struct CLIProvidersSettingsView: View {
         let setup = "https://docs.claude.com/en/docs/claude-code/setup"
         return providerCard(
             .claude,
+            feature: .claudeCode,
             title: "Claude Code",
             status: ProviderStatus.claude(
                 viewModel.claudeCodeCLIStatus,
@@ -392,8 +417,8 @@ struct CLIProvidersSettingsView: View {
                 error: viewModel.claudeCodeError,
                 testing: isLoadingClaudeCode
             ),
+            saved: viewModel.isClaudeCodeConnected,
             primary: missing ? ProviderAction("Install Guide ↗") { openURL(setup) } : nil,
-            disclosure: viewModel.isClaudeCodeConnected ? "Manage" : "Set Up",
             infoURL: missing ? nil : setup
         ) {
             if case let .binaryMissing(message) = viewModel.claudeCodeCLIStatus {
@@ -405,6 +430,7 @@ struct CLIProvidersSettingsView: View {
             if !viewModel.isClaudeCodeConnected {
                 Text("Run `claude login` in Terminal, then test the connection.")
             }
+            Text(ProviderNotice.test).font(.callout)
             ProviderTestButton(provider: "Claude Code", isLoading: isLoadingClaudeCode, action: testClaudeCodeConnection)
             if viewModel.isClaudeCodeConnected {
                 Button("Disconnect", action: signOutFromClaudeCode)

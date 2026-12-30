@@ -166,7 +166,12 @@ enum AgentMCPSelectionResolver {
         roleSelectionProvider: RoleSelectionProvider?,
         surface: AgentModelCatalog.AgentSelectionSurface
     ) throws -> (selection: AgentModelCatalog.NormalizedAgentSelection, modelParameters: [ACPModelParameterSelection])? {
+        let overrides = GlobalSettingsStore.shared.mcpAgentRoleOverrides(workspaceID: workspaceID)
+        if let message = MCPAgentRoleDefaultsService.switchedOffMessage(for: role, overrides: overrides) {
+            throw MCPError.invalidParams(message)
+        }
         if let providerSelection = roleSelectionProvider?(role, availability) {
+            if let message = providerSelection.agent.switchedOffMessage { throw MCPError.invalidParams(message) }
             guard surface.allows(providerSelection.agent) else {
                 throw MCPError.invalidParams(
                     "Agent '\(providerSelection.agent.rawValue)' selected for role '\(role.rawValue)' is available only in interactive Agent Mode and cannot run headlessly. Choose a headless-capable model for this role in Agent Models settings or use interactive Agent Mode."
@@ -175,16 +180,12 @@ enum AgentMCPSelectionResolver {
             return (providerSelection, [])
         }
         // The pin is the user's choice, so the role never moves to another provider by itself.
-        if let message = MCPAgentRoleDefaultsService.switchedOffMessage(
-            for: role, overrides: GlobalSettingsStore.shared.mcpAgentRoleOverrides(workspaceID: workspaceID)
-        ) {
-            throw MCPError.invalidParams(message)
-        }
         if let resolution = MCPAgentRoleDefaultsService.effectiveSelection(
             for: role,
             availability: availability,
             workspaceID: workspaceID
         ) {
+            if let message = resolution.effective.agent.switchedOffMessage { throw MCPError.invalidParams(message) }
             guard surface.allows(resolution.effective.agent) else {
                 throw MCPError.invalidParams(
                     "Agent '\(resolution.effective.agent.rawValue)' selected for role '\(role.rawValue)' is available only in interactive Agent Mode and cannot run headlessly. Choose a headless-capable model for this role in Agent Models settings or use interactive Agent Mode."
@@ -194,7 +195,7 @@ enum AgentMCPSelectionResolver {
         }
         if let stored = MCPAgentRoleDefaultsService.executableStoredSelection(
             for: role,
-            overrides: GlobalSettingsStore.shared.mcpAgentRoleOverrides(workspaceID: workspaceID),
+            overrides: overrides,
             roleModelParameters: GlobalSettingsStore.shared.mcpAgentRoleModelParameters(workspaceID: workspaceID),
             availability: availability
         ), surface.allows(stored.selection.agent) {
@@ -203,6 +204,7 @@ enum AgentMCPSelectionResolver {
         guard let fallback = AgentModelCatalog.resolveTaskLabelKind(role, availability: availability) else {
             return nil
         }
+        if let message = fallback.agent.switchedOffMessage { throw MCPError.invalidParams(message) }
         guard surface.allows(fallback.agent) else {
             throw MCPError.invalidParams(
                 "Agent '\(fallback.agent.rawValue)' selected for role '\(role.rawValue)' is available only in interactive Agent Mode and cannot run headlessly. Choose a headless-capable model for this role in Agent Models settings or use interactive Agent Mode."

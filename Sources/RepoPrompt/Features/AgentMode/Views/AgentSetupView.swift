@@ -1,6 +1,7 @@
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDesignSystem
+import RepoPromptDomainRuntime
 import SwiftUI
 
 struct AgentSetupView: View {
@@ -127,7 +128,22 @@ struct AgentSetupView: View {
             } else {
                 Text(ready.map(\.displayName).formatted(.list(type: .and)))
             }
-        } else if apiSettingsVM.codexManagedLoginFlow != nil {
+        } else if apiSettingsVM.isOn(.codex) {
+            codexSetup
+        }
+        if ready.isEmpty, apiSettingsVM.isOn(.codex), apiSettingsVM.settingsDeviceCode != nil {
+            Button("Show Code in Providers") { onNavigate(.cliProviders) }.buttonStyle(.borderedProminent)
+        } else if ready.isEmpty, !apiSettingsVM.isOn(.codex) || apiSettingsVM.isCodexExecutableUnavailable {
+            Button("Open Providers…") { onNavigate(.cliProviders) }.buttonStyle(.borderedProminent)
+        } else {
+            Button(ready.isEmpty ? "Other Providers…" : "Manage Providers…") { onNavigate(.cliProviders) }
+                .buttonStyle(.link)
+        }
+    }
+
+    @ViewBuilder
+    private var codexSetup: some View {
+        if apiSettingsVM.codexManagedLoginFlow != nil {
             ProgressView("Signing in to Codex…").controlSize(.small)
             if apiSettingsVM.setupSignInTask != nil {
                 Button("Cancel") { apiSettingsVM.cancelSettingsLogin() }
@@ -145,18 +161,10 @@ struct AgentSetupView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
         }
-        if ready.isEmpty, apiSettingsVM.settingsDeviceCode != nil {
-            Button("Show Code in Providers") { onNavigate(.cliProviders) }.buttonStyle(.borderedProminent)
-        } else if ready.isEmpty, apiSettingsVM.isCodexExecutableUnavailable {
-            Button("Open Providers…") { onNavigate(.cliProviders) }.buttonStyle(.borderedProminent)
-        } else {
-            Button(ready.isEmpty ? "Other Providers…" : "Manage Providers…") { onNavigate(.cliProviders) }
-                .buttonStyle(.link)
-        }
     }
 
     func signIn(openURL: @escaping APISettingsViewModel.CodexLoginURLHandler) {
-        guard apiSettingsVM.canAttemptCodexManagedLogin, apiSettingsVM.setupProviders.isEmpty else { return }
+        guard apiSettingsVM.isOn(.codex), apiSettingsVM.canAttemptCodexManagedLogin, apiSettingsVM.setupProviders.isEmpty else { return }
         apiSettingsVM.requestSettingsLogin(.browser, openURL: openURL)
     }
 

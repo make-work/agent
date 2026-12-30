@@ -37,19 +37,18 @@ enum AgentModelCatalog {
 
         /// Reports every provider that is switched off as unavailable.
         func masked(by features: OptionalFeatureSnapshot) -> AvailabilityContext {
-            let compatibleBackends = features.isOn(.compatibleBackends)
-            return AvailabilityContext(
-                claudeCodeAvailable: claudeCodeAvailable,
-                codexAvailable: codexAvailable,
+            AvailabilityContext(
+                claudeCodeAvailable: claudeCodeAvailable && features.isOn(.claudeCode),
+                codexAvailable: codexAvailable && features.isOn(.codex),
                 openCodeAvailable: openCodeAvailable && features.isOn(.openCode),
                 cursorAvailable: cursorAvailable && features.isOn(.cursor),
                 grokBuildAvailable: grokBuildAvailable && features.isOn(.grokBuild),
-                antigravityAvailable: antigravityAvailable,
-                antigravityCLIAvailable: antigravityCLIAvailable,
+                antigravityAvailable: antigravityAvailable && features.isOn(.antigravity),
+                antigravityCLIAvailable: antigravityCLIAvailable && features.isOn(.antigravity),
                 devinAvailable: devinAvailable && features.isOn(.devin),
-                zaiConfigured: zaiConfigured && compatibleBackends,
-                kimiConfigured: kimiConfigured && compatibleBackends,
-                customClaudeCompatibleConfigured: customClaudeCompatibleConfigured && compatibleBackends
+                zaiConfigured: zaiConfigured && features.isOn(.glmZAI),
+                kimiConfigured: kimiConfigured && features.isOn(.kimiCode),
+                customClaudeCompatibleConfigured: customClaudeCompatibleConfigured && features.isOn(.customClaudeCompatible)
             )
         }
 
@@ -60,22 +59,23 @@ enum AgentModelCatalog {
         /// Checks the disk and saved configuration only for providers that are switched on.
         static func detect(
             features: OptionalFeatureSnapshot,
+            isAntigravityInstalled: () -> Bool = { AntigravityCLILocator.isRuntimeInstalled() },
+            isAntigravityCLIInstalled: () -> Bool = { AntigravityCLILocator.installedCommand() != nil },
             isDevinInstalled: () -> Bool = { DevinRuntimeLocator.isInstalledSync() },
             isBackendAvailable: (ClaudeCodeCompatibleBackendID) -> Bool = { AgentModelCatalog.backendIsAvailable($0) }
         ) -> AvailabilityContext {
-            let compatibleBackends = features.isOn(.compatibleBackends)
-            return AvailabilityContext(
-                claudeCodeAvailable: true,
-                codexAvailable: true,
+            AvailabilityContext(
+                claudeCodeAvailable: features.isOn(.claudeCode),
+                codexAvailable: features.isOn(.codex),
                 openCodeAvailable: features.isOn(.openCode),
                 cursorAvailable: false,
                 grokBuildAvailable: false,
-                antigravityAvailable: AntigravityCLILocator.isRuntimeInstalled(),
-                antigravityCLIAvailable: AntigravityCLILocator.installedCommand() != nil,
+                antigravityAvailable: features.isOn(.antigravity) && isAntigravityInstalled(),
+                antigravityCLIAvailable: features.isOn(.antigravity) && isAntigravityCLIInstalled(),
                 devinAvailable: features.isOn(.devin) && isDevinInstalled(),
-                zaiConfigured: compatibleBackends && isBackendAvailable(.glmZAI),
-                kimiConfigured: compatibleBackends && isBackendAvailable(.kimi),
-                customClaudeCompatibleConfigured: compatibleBackends && isBackendAvailable(.custom)
+                zaiConfigured: features.isOn(.glmZAI) && isBackendAvailable(.glmZAI),
+                kimiConfigured: features.isOn(.kimiCode) && isBackendAvailable(.kimi),
+                customClaudeCompatibleConfigured: features.isOn(.customClaudeCompatible) && isBackendAvailable(.custom)
             )
         }
 

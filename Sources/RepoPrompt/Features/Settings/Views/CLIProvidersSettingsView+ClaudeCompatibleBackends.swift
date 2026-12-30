@@ -9,27 +9,14 @@ import SwiftUI
 
 extension CLIProvidersSettingsView {
     var claudeCompatibleBackendsSection: some View {
-        let enabled = viewModel.isOn(.compatibleBackends)
-        return VStack(alignment: .leading) {
-            ProviderSwitch(
-                title: "Z.ai, Kimi Code and Custom",
-                notice: ProviderNotice.compatible(enabled: enabled),
-                enabled: Binding(
-                    get: { viewModel.isOn(.compatibleBackends) },
-                    set: { on in
-                        if on {
-                            viewModel.turnOn(.compatibleBackends)
-                        } else {
-                            viewModel.turnOffCLI(.compatibleBackends)
-                        }
-                    }
-                )
-            )
-            if enabled {
-                claudeCompatibleBackendCard(for: .glmZAI, name: "Z.ai")
-                claudeCompatibleBackendCard(for: .kimi, name: "Kimi Code")
-                claudeCompatibleBackendCard(for: .custom, name: "Custom")
-            }
+        VStack(alignment: .leading) {
+            Text(ProviderNotice.compatible)
+                .font(.callout).fixedSize(horizontal: false, vertical: true)
+            claudeCompatibleBackendCard(for: .glmZAI, name: "Z.ai")
+            Divider()
+            claudeCompatibleBackendCard(for: .kimi, name: "Kimi Code")
+            Divider()
+            claudeCompatibleBackendCard(for: .custom, name: "Custom")
         }
     }
 
@@ -37,32 +24,43 @@ extension CLIProvidersSettingsView {
         // Only the loader should fall back to the store: reading an uncached config can migrate it.
         let config = viewModel.compatibleBackendConfigs[id]
         let title = config.map { $0.normalizedDisplayName == id.defaultDisplayName ? name : "\(name) · \($0.normalizedDisplayName)" } ?? name
-        let active = viewModel.agentAvailability.isCompatibleBackendConfigured(id)
+        let revoke: (() -> Void)? = if id == .custom, let config, config.isEnabled {
+            { setCustomPermission(false, for: config) }
+        } else {
+            nil
+        }
         return providerCard(
             .backend(id),
+            feature: id.connectorFeature,
             title: title,
             status: ProviderStatus.backend(
                 config,
                 cli: viewModel.claudeCodeCLIStatus,
                 hasSecret: viewModel.compatibleBackendSecretPresence[id],
-                active: active,
+                active: viewModel.agentAvailability.isCompatibleBackendConfigured(id),
                 testing: testingCompatibleBackends[id] != nil,
                 passed: viewModel.compatibleBackendLastTestResult[id]?.isSuccess
             ),
-            disclosure: active ? "Manage" : "Set Up",
+            saved: config.map { $0 != id.defaultPreset } ?? false,
+            notice: id == .custom ? ProviderNotice.endpoint : nil,
+            revokeEndpoint: revoke,
             infoURL: claudeCompatibleBackendInfoURL(for: id)
         ) {
             if let config {
                 if config.normalizedDisplayName == id.defaultDisplayName {
                     Text("Agent Mode: \(config.normalizedDisplayName)").foregroundStyle(.secondary)
                 }
-                Text("Only use a trusted endpoint. It receives your key and prompts. Requests may incur charges.")
+                if id != .custom {
+                    Text(ProviderNotice.endpoint).fixedSize(horizontal: false, vertical: true)
+                }
                 claudeCompatibleBackendKeySection(for: id, config: config)
                 claudeCompatibleBackendBehaviorSection(for: id, config: config)
                 if id != .custom {
                     claudeCompatibleAdvancedBlock(backendID: id, isExpanded: id == .glmZAI ? $isGLMAdvancedExpanded : $isKimiAdvancedExpanded)
                 }
                 claudeCompatibleBackendTestSection(for: id, config: config)
+            } else {
+                Text("Waiting for saved settings…").foregroundStyle(.secondary)
             }
         }
     }
@@ -85,8 +83,9 @@ extension CLIProvidersSettingsView {
     ) -> some View {
         let isTesting = testingCompatibleBackends[backendID] != nil
         let result = viewModel.compatibleBackendLastTestResult[backendID]
-        let canAttempt = viewModel.canTestCompatibleBackend(backendID)
+        let canAttempt = config.isEnabled && !viewModel.claudeCodeCLIStatus.isKnownMissing && viewModel.canTestCompatibleBackend(backendID)
         VStack(alignment: .leading, spacing: 8) {
+            Text(ProviderNotice.test).font(.callout)
             HStack(spacing: 8) {
                 ProviderTestButton(provider: config.normalizedDisplayName, isLoading: isTesting) {
                     testCompatibleBackend(backendID)
@@ -128,7 +127,7 @@ extension CLIProvidersSettingsView {
     func compatibleBackendTestDisabledReason(for backendID: ClaudeCodeCompatibleBackendID) -> String {
         let config = viewModel.compatibleBackendConfig(for: backendID)
         if backendID == .custom, !config.isEnabled {
-            return "Enable this backend before testing."
+            return "Allow this endpoint before testing."
         }
         if viewModel.claudeCodeCLIStatus.isKnownMissing {
             return "Install Claude Code CLI before testing this backend."
@@ -189,7 +188,7 @@ extension CLIProvidersSettingsView {
                 }
             }
 
-            Text(ProviderNotice.zai)
+            Text(ProviderNotice.zai).font(.callout).fixedSize(horizontal: false, vertical: true)
             SecureField("Enter Z.ai API key", text: $viewModel.zaiApiKey)
                 .textFieldStyle(RoundedBorderTextFieldStyle())
 
@@ -300,24 +299,19 @@ extension CLIProvidersSettingsView {
         .fixedSize(horizontal: false, vertical: true)
     }
 
+    private func setCustomPermission(_ allowed: Bool, for config: ClaudeCodeCompatibleBackendConfig) {
+        guard var current = viewModel.compatibleBackendConfigs[.custom],
+              current.baseURL == config.baseURL, current.isEnabled != allowed else { return }
+        if allowed {
+            guard viewModel.isOn(.customClaudeCompatible), current.normalizedBaseURL != nil else { return }
+        }
+        current.isEnabled = allowed
+        viewModel.saveCompatibleBackendConfig(current)
+    }
+
     func customKeySection(config: ClaudeCodeCompatibleBackendConfig) -> some View {
         let hasSecret = viewModel.compatibleBackendHasSecret(.custom)
         return VStack(alignment: .leading, spacing: 8) {
-            // Enable toggle
-            Toggle(isOn: Binding(
-                get: { viewModel.compatibleBackendConfig(for: .custom).isEnabled },
-                set: { newValue in
-                    var updated = viewModel.compatibleBackendConfig(for: .custom)
-                    updated.isEnabled = newValue
-                    viewModel.saveCompatibleBackendConfig(updated)
-                }
-            )) {
-                Text("Enable custom backend")
-                    .font(.system(size: 11, weight: .medium))
-            }
-            .toggleStyle(.switch)
-            .controlSize(.small)
-
             // Display name
             VStack(alignment: .leading, spacing: 4) {
                 Text("Display name")
@@ -342,7 +336,9 @@ extension CLIProvidersSettingsView {
                 TextField("https://api.example.com/anthropic", text: Binding(
                     get: { viewModel.compatibleBackendConfig(for: .custom).baseURL },
                     set: { newValue in
-                        var updated = viewModel.compatibleBackendConfig(for: .custom)
+                        guard var updated = viewModel.compatibleBackendConfigs[.custom], updated.baseURL != newValue else { return }
+                        updated.isEnabled = false
+                        updated.httpCredentialConsentEndpoint = nil
                         updated.baseURL = newValue
                         viewModel.saveCompatibleBackendConfig(updated)
                     }
@@ -353,6 +349,8 @@ extension CLIProvidersSettingsView {
             customBackendLimitField("Request timeout (milliseconds)", keyPath: \.requestTimeoutMilliseconds, isTimeout: true)
             customBackendLimitField("Context window (tokens)", keyPath: \.contextWindowTokens)
             compatibleHTTPConsentView(for: .custom)
+            CustomEndpointPermission(config: config) { setCustomPermission($0, for: config) }
+                .id(config.baseURL)
 
             // Auth style picker
             VStack(alignment: .leading) {
@@ -719,6 +717,31 @@ extension CLIProvidersSettingsView {
     }
 }
 
+struct CustomEndpointPermission: View {
+    let config: ClaudeCodeCompatibleBackendConfig
+    let setPermission: (Bool) -> Void
+    @State private var confirming = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if config.isEnabled {
+                Text("Endpoint allowed: \(config.baseURL)")
+                Button("Revoke endpoint permission", role: .destructive) { setPermission(false) }
+            } else {
+                Button("Allow this endpoint…") { confirming = true }
+                    .disabled(config.normalizedBaseURL == nil)
+                    .confirmationDialog("Allow this endpoint?", isPresented: $confirming, titleVisibility: .visible) {
+                        Button("Allow this endpoint") { setPermission(true) }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("\(config.baseURL)\n\n\(ProviderNotice.endpoint)")
+                    }
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 private struct CompatibleBackendLimitField: View {
     let title: String
     let isTimeout: Bool
@@ -759,16 +782,19 @@ private struct CompatibleBackendLimitField: View {
             Text(title)
                 .font(.caption)
                 .foregroundColor(.secondary)
-            TextField(isTimeout ? "600000 ms (10 min)" : "200000 tokens (200K)", text: $input)
-                .textFieldStyle(RoundedBorderTextFieldStyle())
-                .onAppear { input = value.map(String.init) ?? "" }
-                .onChange(of: input) { _, _ in
+            TextField(isTimeout ? "600000 ms (10 min)" : "200000 tokens (200K)", text: Binding(
+                get: { input },
+                set: { newInput in
+                    input = newInput
                     guard isValid else { return }
                     value = Int(trimmedInput)
                 }
-                .onChange(of: value) { _, newValue in
-                    input = newValue.map(String.init) ?? ""
-                }
+            ))
+            .textFieldStyle(RoundedBorderTextFieldStyle())
+            .onAppear { input = value.map(String.init) ?? "" }
+            .onChange(of: value) { _, newValue in
+                input = newValue.map(String.init) ?? ""
+            }
             Text(helpText + " Leave blank to use the default.")
                 .font(.caption)
                 .foregroundColor(isValid ? .secondary : .red)
@@ -793,7 +819,7 @@ extension ProviderStatus {
         passed: Bool?
     ) -> String {
         guard let config else { return "Not checked" }
-        guard config.isEnabled else { return "Disabled" }
+        guard config.isEnabled else { return "Setup needed" }
         if testing {
             return "Testing…"
         }

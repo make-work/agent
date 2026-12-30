@@ -38,6 +38,7 @@ struct AgentsMapControlFailure: Error {
 /// The prompt and writer capture the same request-local decision, even across a long review.
 struct AgentsMapPreparedControl {
     typealias Reauthorize = @Sendable () async -> AgentsMapDirectSend.Reason.Code?
+    var routineModel = false
     let confirm: @Sendable () async -> AgentsMapDirectSendService.Confirmation
     /// Reauthorize after suspensions, then synchronously recheck the exact target and gates.
     let commit: @Sendable (@escaping Reauthorize) async -> AgentsMapControlFailure?
@@ -47,8 +48,11 @@ protocol AgentsMapControlBackend: Sendable {
     typealias Wire = AgentsMapDirectSend
     var controlsEnabled: Bool { get }
     func sharedPresence() async -> Wire.Presence?
-    func controls(for target: Wire.Target) async -> Result<Wire.Controls, AgentsMapControlFailure>
-    func prepare(_ change: Wire.ControlChange, target: Wire.Target, current: Wire.Controls) async -> AgentsMapPreparedControl?
+    typealias Authorization = AgentsMapConnection.ControlAuthorization
+    func controls(for target: Wire.Target, v2: Bool, authorization: Authorization) async -> Result<Wire.ControlsV2, AgentsMapControlFailure>
+    func prepare(
+        _ change: Wire.ControlChange, target: Wire.Target, current: Wire.Controls, authorization: Authorization
+    ) async -> Result<AgentsMapPreparedControl, AgentsMapControlFailure>
 }
 
 actor AgentsMapDirectSendService {
@@ -104,11 +108,13 @@ actor AgentsMapDirectSendService {
     private struct ControlAccess {
         let peer: ControlPeer
         let backend: any AgentsMapControlBackend
-        let reauthorize: @Sendable () async -> Wire.Reason.Code?
+        let authorization: AgentsMapConnection.ControlAuthorization
+        let reauthorize: AgentsMapPreparedControl.Reauthorize
     }
 
     private struct Entry {
         let channel: Channel
+        let connectionID: UUID?
         let target: Wire.Target?
         let digest: SHA256.Digest
         let reservation: UUID
@@ -126,7 +132,6 @@ actor AgentsMapDirectSendService {
     private let connection: AgentsMapConnection
     private let backend: any AgentsMapDirectSendBackend
     private let controlBackend: (any AgentsMapControlBackend)?
-    /// There is exactly one admitted namespace: the local app/user integration principal.
     private var entries: [UUID: Entry] = [:]
 
     init(
@@ -195,22 +200,27 @@ actor AgentsMapDirectSendService {
             return await handle(request)
         case let .request(request, token?):
             let needsControlAccess: Bool = switch request {
-            case .presence, .controls, .setControl: true
+            case .presence, .controls, .controlsV2, .setControl: true
             case let .receipt(id, _): retainedEntry(id)?.channel == .mapControls
             default: false
             }
             let access: ControlAccess?
             if needsControlAccess, let controlBackend, let controlPeer {
-                let controls = ControlAccess(peer: controlPeer, backend: controlBackend) { [connection] in
+                guard !Task.isCancelled, await controlPeer.isCurrent() else {
+                    return Self.refusal(request, status: .error, code: .unauthorized, unknown: request.isReceipt)
+                }
+                guard let authorization = await connection.controlAuthorization(token) else {
+                    return Self.refusal(request, status: .error, code: .invalidBearerToken, unknown: request.isReceipt)
+                }
+                guard !Task.isCancelled, controlBackend.controlsEnabled, authorization.isCurrent else {
+                    return Self.refusal(request, status: .error, code: .unauthorized, unknown: request.isReceipt)
+                }
+                access = ControlAccess(peer: controlPeer, backend: controlBackend, authorization: authorization) { [connection] in
                     guard !Task.isCancelled, await controlPeer.isCurrent() else { return .unauthorized }
                     guard await connection.accepts(token) else { return .invalidBearerToken }
-                    guard !Task.isCancelled, controlBackend.controlsEnabled else { return .unauthorized }
+                    guard !Task.isCancelled, controlBackend.controlsEnabled, authorization.isCurrent else { return .unauthorized }
                     return nil
                 }
-                if let code = await controls.reauthorize() {
-                    return Self.refusal(request, status: .error, code: code, unknown: request.isReceipt)
-                }
-                access = controls
             } else {
                 guard await connection.accepts(token) else {
                     return Self.refusal(request, status: .error, code: .invalidBearerToken, unknown: request.isReceipt)
@@ -264,7 +274,7 @@ actor AgentsMapDirectSendService {
         _ request: Wire.Request, channel: Channel, metadata: AgentExternalInputMetadata, controlAccess: ControlAccess? = nil
     ) async -> Wire.Response {
         switch request {
-        case .presence, .controls, .setControl:
+        case .presence, .controls, .controlsV2, .setControl:
             guard channel == .agentsMap, let controlAccess else {
                 return Self.refusal(request, status: .error, code: .unauthorized)
             }
@@ -281,9 +291,12 @@ actor AgentsMapDirectSendService {
                 return Self.refusal(request, status: .error, code: .epochMismatch, unknown: true)
             }
             if channel == .agentsMap, let entry = retainedEntry(id), entry.channel == .mapControls {
-                guard controlAccess != nil else {
+                guard let controlAccess else {
                     let code: Wire.Reason.Code = metadata.origin == .connectedAgentsMap ? .unauthorized : .invalidBearerToken
                     return Self.refusal(request, status: .error, code: code, unknown: true)
+                }
+                if let connectionID = entry.connectionID, controlAccess.authorization.connectionID != connectionID {
+                    return Self.refusal(request, status: .error, code: .receiptUnavailable, unknown: true)
                 }
                 return replay(entry, request: request)
             }
@@ -357,17 +370,19 @@ actor AgentsMapDirectSendService {
                 return Self.refusal(request, status: .error, code: code)
             }
             return .presence(value)
-        case let .controls(target):
+        case let .controls(target), let .controlsV2(target):
+            let v2 = request == .controlsV2(target)
             guard target.appEpoch == epoch else {
                 return Self.refusal(request, status: .closedOrMissing, code: .epochMismatch)
             }
-            let result = await access.backend.controls(for: target)
+            let result = await access.backend.controls(for: target, v2: v2, authorization: access.authorization)
             if let code = await access.reauthorize() {
                 return Self.refusal(request, status: .error, code: code)
             }
             switch result {
             case let .success(controls):
-                return .controls(status: .controls, target: target, controls: controls, reason: nil)
+                if v2 { return .controlsV2(status: .controls, target: target, controls: controls, reason: nil) }
+                return .controls(status: .controls, target: target, controls: controls.base, reason: nil)
             case let .failure(error):
                 return Self.refusal(request, status: error.status, code: error.code)
             }
@@ -375,14 +390,20 @@ actor AgentsMapDirectSendService {
             guard target.appEpoch == epoch else {
                 return Self.refusal(request, status: .closedOrMissing, code: .epochMismatch)
             }
-            let (operation, value) = switch change {
-            case let .model(model): ("set_model", model)
-            case let .computerUse(enabled): ("set_computer_use", String(enabled))
+            let (operation, fields) = switch change {
+            case let .model(model): ("set_model", [revision, model])
+            case let .nextModel(turn, model): ("set_next_model", [revision, turn.uuidString, model])
+            case let .computerUse(enabled): ("set_computer_use", [revision, String(enabled)])
             }
             let digest = Self.digest(
-                channel: .mapControls, operation: operation, target: target, fields: [revision, value], metadata: metadata
+                channel: .mapControls, operation: operation, target: target, fields: fields, metadata: metadata
             )
-            return await executeIdempotent(id: id, channel: .mapControls, target: target, digest: digest, request: request) {
+            // Legacy controls retain their original app-wide replay namespace across reconnects.
+            let bound = if case .nextModel = change { true } else { revision.hasPrefix("v2.") }
+            return await executeIdempotent(
+                id: id, channel: .mapControls, connectionID: bound ? access.authorization.connectionID : nil,
+                target: target, digest: digest, request: request
+            ) {
                 await self.mutateControl(request, access: access)
             }
         default:
@@ -394,19 +415,28 @@ actor AgentsMapDirectSendService {
         guard case let .setControl(id, target, revision, change) = request else {
             return Self.refusal(request, status: .error, code: .invalidRequest)
         }
+        // Computer Use requires a legacy controls revision, even for a no-op.
+        let v2 = revision.hasPrefix("v2.")
+        if v2, case .computerUse = change {
+            return Self.refusal(request, status: .closedOrMissing, code: .targetChanged)
+        }
         guard mutatingSessions.insert(target.sessionID).inserted else {
             return Self.refusal(request, status: .busy, code: .notSendable)
         }
         defer { mutatingSessions.remove(target.sessionID) }
-        let result = await access.backend.controls(for: target)
+        let result = await access.backend.controls(for: target, v2: v2, authorization: access.authorization)
         if let code = await access.reauthorize() {
             return Self.refusal(request, status: .error, code: code)
         }
-        let current: Wire.Controls
+        let snapshot: Wire.ControlsV2
         switch result {
         case let .failure(error): return Self.refusal(request, status: error.status, code: error.code)
-        case let .success(value): current = value
+        case let .success(value): snapshot = value
         }
+        if case let .nextModel(turn, _) = change, v2, snapshot.turnID != turn {
+            return Self.refusal(request, status: .closedOrMissing, code: .turnChanged)
+        }
+        let current = snapshot.base
         guard current.revision.utf8.elementsEqual(revision.utf8) else {
             return Self.refusal(request, status: .closedOrMissing, code: .targetChanged)
         }
@@ -419,17 +449,27 @@ actor AgentsMapDirectSendService {
             guard current.canSetModel, current.modelIDs.contains(where: { $0.utf8.elementsEqual(id.utf8) }) else {
                 return Self.refusal(request, status: .error, code: .notSendable)
             }
+        case let .nextModel(_, id):
+            guard v2, snapshot.canSetNextModel, snapshot.nextModelIDs.contains(where: { $0.utf8.elementsEqual(id.utf8) }) else {
+                return Self.refusal(request, status: .error, code: .notSendable)
+            }
         case let .computerUse(enabled):
             guard current.canSetComputerUse else { return Self.refusal(request, status: .error, code: .notSendable) }
             if current.computerUseEnabled == enabled {
                 return accepted
             }
         }
-        guard let prepared = await access.backend.prepare(change, target: target, current: current) else {
-            return Self.refusal(request, status: .closedOrMissing, code: .targetChanged)
+        let prepared: AgentsMapPreparedControl
+        switch await access.backend.prepare(change, target: target, current: current, authorization: access.authorization) {
+        case let .failure(error): return Self.refusal(request, status: error.status, code: error.code)
+        case let .success(value): prepared = value
         }
-        // Existing connections never consented to model/provider changes or arming Computer Use.
-        if change != .computerUse(false) {
+        let routine = v2 && access.authorization.routineAllowed && prepared.routineModel
+        let needsConfirmation = switch change {
+        case let .computerUse(enabled): enabled
+        case .model, .nextModel: !routine
+        }
+        if needsConfirmation {
             guard !confirming else { return Self.refusal(request, status: .busy, code: .confirmationOpen) }
             confirming = true
             defer { confirming = false }
@@ -453,13 +493,14 @@ actor AgentsMapDirectSendService {
     private func executeIdempotent(
         id: UUID,
         channel: Channel,
+        connectionID: UUID? = nil,
         target: Wire.Target?,
         digest: SHA256.Digest,
         request: Wire.Request,
         operation: @escaping @Sendable () async -> Wire.Response
     ) async -> Wire.Response {
         if let entry = retainedEntry(id) {
-            guard entry.channel == channel, entry.target == target, entry.digest == digest else {
+            guard entry.channel == channel, entry.connectionID == connectionID, entry.target == target, entry.digest == digest else {
                 return Self.refusal(request, status: .error, code: .keyConflict)
             }
             return replay(entry, request: request)
@@ -482,7 +523,10 @@ actor AgentsMapDirectSendService {
             let reply = await operation()
             await self.finishReservation(id: id, reservation: reservation, reply: reply)
         }
-        entries[id] = Entry(channel: channel, target: target, digest: digest, reservation: reservation, settlement: .inFlight(task))
+        entries[id] = Entry(
+            channel: channel, connectionID: connectionID, target: target, digest: digest,
+            reservation: reservation, settlement: .inFlight(task)
+        )
         let pending = Self.refusal(request, status: .error, code: .inProgress, unknown: true)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -597,6 +641,8 @@ actor AgentsMapDirectSendService {
         switch request {
         case .resolve, .presence:
             return .resolve(status: status, target: nil, reason: .init(code, acceptanceUnknown: unknown))
+        case .controlsV2:
+            return .controlsV2(status: status, target: nil, controls: nil, reason: .init(code, acceptanceUnknown: unknown))
         case .controls:
             return .controls(status: status, target: nil, controls: nil, reason: .init(code, acceptanceUnknown: unknown))
         case .pending:

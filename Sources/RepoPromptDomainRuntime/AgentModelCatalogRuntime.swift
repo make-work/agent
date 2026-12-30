@@ -10,17 +10,20 @@ package struct AgentModelCatalogSelection {
     package let agent: AgentProviderKind
     package let option: AgentModelOption
     package let reasoningEffortRaw: String?
+    package let codexServiceTier: String?
 
     package init(
         id: AgentModelSelectionID,
         agent: AgentProviderKind,
         option: AgentModelOption,
-        reasoningEffortRaw: String?
+        reasoningEffortRaw: String?,
+        codexServiceTier: String? = nil
     ) {
         self.id = id
         self.agent = agent
         self.option = option
         self.reasoningEffortRaw = reasoningEffortRaw
+        self.codexServiceTier = codexServiceTier
     }
 
     /// Validate the complete encoded ID before decomposing it. Keep native effort encoded so
@@ -39,16 +42,19 @@ package final class ModelCatalogRuntime<ACPRegistry: AnyObject, CodexRegistry: A
         package let isAgentAvailable: (AgentProviderKind, Availability) -> Bool
         /// Producer-time decomposition only; admission never invokes this policy or reads storage.
         package let reasoningEffortRaw: (AgentProviderKind, AgentModelOption) -> String?
+        package let codexRecords: (() -> [CodexDynamicModelRecord])?
 
         package init(
             makeACPRegistry: @escaping (@escaping (AgentProviderKind) -> Void) -> ACPRegistry,
             makeCodexRegistry: @escaping (@escaping () -> Void) -> CodexRegistry,
             isAgentAvailable: @escaping (AgentProviderKind, Availability) -> Bool,
+            codexRecords: (() -> [CodexDynamicModelRecord])? = nil,
             reasoningEffortRaw: @escaping (AgentProviderKind, AgentModelOption) -> String?
         ) {
             self.makeACPRegistry = makeACPRegistry
             self.makeCodexRegistry = makeCodexRegistry
             self.isAgentAvailable = isAgentAvailable
+            self.codexRecords = codexRecords
             self.reasoningEffortRaw = reasoningEffortRaw
         }
     }
@@ -162,13 +168,21 @@ package final class ModelCatalogRuntime<ACPRegistry: AnyObject, CodexRegistry: A
     #endif
 
     private let lock = NSLock()
-    private struct Entry {
+    private struct Entry: Equatable {
         let option: AgentModelOption
         let reasoningEffortRaw: String?
+        let codexServiceTier: String?
     }
 
     private var optionsByAgent: [AgentProviderKind: [String: Entry]] = [:]
     private var generationsByAgent: [AgentProviderKind: UInt64] = [:]
+    private var contentsRevisions: [AgentProviderKind: UInt64] = [:]
+
+    /// Fence a review across same-generation producer updates without enumerating the index.
+    package func contentsRevision(for agent: AgentProviderKind) -> UInt64 {
+        ensureAdvertisedActive()
+        return lock.withLock { contentsRevisions[agent, default: 0] }
+    }
 
     /// Full advertised choices, not the truncated recovery hints. Never warms a registry.
     package func advertisedSelections(for agent: AgentProviderKind, availability: Availability) -> [Selection] {
@@ -178,7 +192,10 @@ package final class ModelCatalogRuntime<ACPRegistry: AnyObject, CodexRegistry: A
         return index.keys.sorted().compactMap { raw in
             guard let entry = index[raw], let id = AgentModelSelectionID.parse("\(agent.rawValue):\(raw)"),
                   id.modelRaw == raw else { return nil }
-            return Selection(id: id, agent: agent, option: entry.option, reasoningEffortRaw: entry.reasoningEffortRaw)
+            return Selection(
+                id: id, agent: agent, option: entry.option, reasoningEffortRaw: entry.reasoningEffortRaw,
+                codexServiceTier: entry.codexServiceTier
+            )
         }
     }
 
@@ -193,13 +210,26 @@ package final class ModelCatalogRuntime<ACPRegistry: AnyObject, CodexRegistry: A
         ensureAdvertisedActive()
         // Decomposition belongs to the producer too: Codex's legacy parser can consult persisted
         // discovery for extended effort suffixes. Never invoke that default parser during admission.
+        let records = agent == .codexExec && !options.isEmpty ? dependencies.codexRecords?() : nil
         let index = options.reduce(into: [String: Entry]()) { index, option in
-            let effort = dependencies.reasoningEffortRaw(agent, option)
-            index[option.rawValue] = Entry(option: option, reasoningEffortRaw: effort)
+            if let records {
+                let specifier = CodexModelSpecifier(raw: option.rawValue, catalogRecords: { records })
+                index[option.rawValue] = Entry(
+                    option: option, reasoningEffortRaw: specifier.reasoningEffort?.rawValue,
+                    codexServiceTier: specifier.appServerServiceTierParam
+                )
+            } else {
+                index[option.rawValue] = Entry(
+                    option: option, reasoningEffortRaw: dependencies.reasoningEffortRaw(agent, option), codexServiceTier: nil
+                )
+            }
         }
         return lock.withLock {
             guard generationsByAgent[agent, default: 0] == generation else { return false }
-            optionsByAgent[agent] = index
+            if optionsByAgent[agent] != index {
+                optionsByAgent[agent] = index
+                contentsRevisions[agent, default: 0] &+= 1
+            }
             return true
         }
     }
@@ -208,6 +238,7 @@ package final class ModelCatalogRuntime<ACPRegistry: AnyObject, CodexRegistry: A
         ensureAdvertisedActive()
         lock.withLock {
             generationsByAgent[agent, default: 0] &+= 1
+            contentsRevisions[agent, default: 0] &+= 1
             optionsByAgent.removeValue(forKey: agent)
         }
     }
@@ -229,7 +260,10 @@ package final class ModelCatalogRuntime<ACPRegistry: AnyObject, CodexRegistry: A
             guard let option = index[id.modelRaw] else { throw AdmissionError.unadvertised }
             return option
         }
-        return Selection(id: id, agent: agent, option: entry.option, reasoningEffortRaw: entry.reasoningEffortRaw)
+        return Selection(
+            id: id, agent: agent, option: entry.option, reasoningEffortRaw: entry.reasoningEffortRaw,
+            codexServiceTier: entry.codexServiceTier
+        )
     }
 
     /// Bounded memory-only recovery hints; never discover or warm a provider catalogue on refusal.

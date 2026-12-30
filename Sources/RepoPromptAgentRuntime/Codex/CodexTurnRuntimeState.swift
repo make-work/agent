@@ -138,9 +138,9 @@ package final class CodexTurnRuntimeState {
         package let providerText: String
         package let attachments: [AgentFileAttachment]
         package let taggedFileAttachments: [AgentTaggedFileAttachment]
-        package let model: String?
-        package let reasoningEffort: String?
-        package let serviceTier: String?
+        package private(set) var model: String?
+        package private(set) var reasoningEffort: String?
+        package private(set) var serviceTier: String?
         package let attachmentReservationID: UUID?
         package let optimisticUserItemID: UUID?
         package let draftText: String
@@ -204,6 +204,10 @@ package final class CodexTurnRuntimeState {
             self.monitoringDispatchContext = monitoringDispatchContext
             self.stopFence = stopFence
             self.externalInputFence = externalInputFence
+        }
+
+        package mutating func applyFollowUpSelection(_ selection: (model: String?, reasoningEffort: String?, serviceTier: String?)) {
+            (model, reasoningEffort, serviceTier) = selection
         }
 
         package func rebindingControllerLineage(

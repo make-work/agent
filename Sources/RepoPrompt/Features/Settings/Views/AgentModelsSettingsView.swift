@@ -1,6 +1,7 @@
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
 import RepoPromptSettingsCore
+import RepoPromptShared
 
 //
 //  AgentModelsSettingsView.swift
@@ -23,14 +24,15 @@ import RepoPromptSettingsCore
 import SwiftUI
 
 /// Single source of truth for agent-mode model configuration: Oracle model,
-/// Context Builder agent, MCP role defaults, and the Built-in Chat model
-/// override.
+/// Context Builder agent, MCP role defaults, and (RepoPrompt CE only) the
+/// Built-in Chat model override.
 struct AgentModelsSettingsView: View {
     @ObservedObject var promptVM: PromptViewModel
     @ObservedObject var apiSettingsVM: APISettingsViewModel
     let windowID: Int
     let workspaceID: UUID?
     let workspaceName: String?
+    let product: MCPFilesystemIdentity.Product
     var onNavigate: ((SettingsTab) -> Void)?
 
     @StateObject private var viewModel: AgentModelsSettingsViewModel
@@ -44,6 +46,7 @@ struct AgentModelsSettingsView: View {
         workspaceID: UUID? = nil,
         workspaceName: String? = nil,
         settingsManager: (any SettingsManaging)? = nil,
+        product: MCPFilesystemIdentity.Product = MCPFilesystemIdentity.current.product,
         onNavigate: ((SettingsTab) -> Void)? = nil,
         viewModel: AgentModelsSettingsViewModel? = nil
     ) {
@@ -52,6 +55,7 @@ struct AgentModelsSettingsView: View {
         self.windowID = windowID
         self.workspaceID = workspaceID
         self.workspaceName = workspaceName
+        self.product = product
         self.onNavigate = onNavigate
         _viewModel = StateObject(wrappedValue: viewModel ?? AgentModelsSettingsViewModel(
             apiSettingsVM: apiSettingsVM,
@@ -70,10 +74,12 @@ struct AgentModelsSettingsView: View {
                     guidanceSection
                     roleDefaultsSection
                     oracleSection
-                    settingsCard {
-                        syncToggleRow
-                        if !viewModel.syncChatWithOracle {
-                            builtinChatRow
+                    if SettingsTab.showsBuiltInChatModelSettings(for: product) {
+                        settingsCard {
+                            syncToggleRow
+                            if !viewModel.syncChatWithOracle {
+                                builtinChatRow
+                            }
                         }
                     }
                     if viewModel.hasWorkspace {
@@ -346,16 +352,6 @@ struct AgentModelsSettingsView: View {
                     .hoverTooltip("Remove \(viewModel.oracleLabel(at: index))")
                 }
             }
-
-            HStack(spacing: 6) {
-                Image(systemName: "cpu")
-                    .foregroundColor(.secondary)
-                    .font(.caption)
-                Text("Using: \(viewModel.oracleModelName(at: index))")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-            .padding(.leading, 124)
 
             let resolution = PromptViewModel.mcpOraclePlanningModelResolution(
                 rawValue: destination.currentRawValue,

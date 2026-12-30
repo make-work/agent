@@ -28,9 +28,13 @@ actor DisposableProviderPool {
     ) async throws -> AIProvider {
         let providerType = model.providerType
         // Checked here as well as in the factory because this pool reads the key first.
-        try GlobalSettingsStore.sharedOptionalFeatures().require(providerType.optionalFeature)
+        try GlobalSettingsStore.sharedOptionalFeatures().require(model.connectorFeature)
 
         switch providerType {
+        case .claudeCode:
+            // The executable is shared; a compatible backend never needs the direct account key.
+            return try await AIProviderFactory.createProvider(for: providerType, key: "", model: model.rawValue)
+
         case .ollama:
             // For Ollama, the "key" is actually the user-typed URL
             return try await createOllamaProvider(for: providerType, ollamaURL: ollamaURL, azureConfiguration: azureConfiguration)

@@ -38,7 +38,12 @@ final class OptionalFeatureTests: XCTestCase {
 
         let destinations: [OptionalFeature: String] = [
             .openCode: "Providers → Agent CLIs", .cursor: "Providers → Agent CLIs", .devin: "Providers → Agent CLIs", .grokBuild: "Providers → Agent CLIs",
-            .compatibleBackends: "Providers → Agent CLIs → Claude Code–Compatible Backends",
+            .codex: "Providers → Agent CLIs",
+            .claudeCode: "Providers → Agent CLIs",
+            .antigravity: "Providers → Agent CLIs",
+            .glmZAI: "Providers → Agent CLIs",
+            .kimiCode: "Providers → Agent CLIs",
+            .customClaudeCompatible: "Providers → Agent CLIs",
             .openRouter: "Providers → OpenRouter", .customEndpoint: "Providers → Custom API", .azure: "Providers → API keys",
             .otherHTTP: "Providers → API keys → Other API providers"
         ]
@@ -64,13 +69,7 @@ final class OptionalFeatureTests: XCTestCase {
         }
         // The Grok HTTP API and the Grok Build agent are separate switches.
         XCTAssertNotEqual(AIProviderType.grok.optionalFeature, AIProviderType.grokBuild.optionalFeature)
-        XCTAssertEqual(
-            AgentProviderKind.allCases.filter { $0.optionalFeature == .compatibleBackends },
-            [.claudeCodeGLM, .kimiCode, .customClaudeCompatible]
-        )
-        XCTAssertEqual(
-            AgentProviderKind.allCases.filter { $0.optionalFeature == nil },
-            [.claudeCode, .codexExec, .antigravity]
-        )
+        let switches = AgentProviderKind.allCases.compactMap(\.optionalFeature)
+        XCTAssertEqual(Set(switches).count, AgentProviderKind.allCases.count)
     }
 }

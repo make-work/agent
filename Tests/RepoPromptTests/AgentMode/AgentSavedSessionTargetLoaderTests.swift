@@ -3112,11 +3112,18 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
 
     @AgentSessionActor
     func testChatOfASwitchedOffProviderLoadsAndSavesItsOwnAgentAndModel() async throws {
+        let agents: [AgentProviderKind] = [
+            .cursor, .devin, .claudeCodeGLM, .kimiCode, .customClaudeCompatible,
+            .codexExec, .claudeCode, .antigravity, .openCode, .grokBuild
+        ]
+        let features = agents.compactMap(\.optionalFeature)
+        let prior = GlobalSettingsStore.sharedOptionalFeatures()
+        let restore = Dictionary(uniqueKeysWithValues: features.map { ($0, prior.isOn($0)) })
         await MainActor.run {
-            GlobalSettingsStore.shared.setFeatures([.cursor: false, .devin: false, .compatibleBackends: false])
+            GlobalSettingsStore.shared.setFeatures(restore.mapValues { _ in false })
         }
         do {
-            for agent in [AgentProviderKind.cursor, .devin, .claudeCodeGLM] {
+            for agent in agents {
                 let f = Fixture()
                 defer { f.cleanUp() }
                 f.selection = { AgentSessionHydrationRuntime.selection(for: $0, availability: .current, codexDynamicModels: nil) }
@@ -3131,11 +3138,11 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                 XCTAssertEqual(saved.agentModel, "retired-model", agent.rawValue)
             }
             await MainActor.run {
-                GlobalSettingsStore.shared.setFeatures([.cursor: true, .devin: true, .compatibleBackends: true])
+                GlobalSettingsStore.shared.setFeatures(restore)
             }
         } catch {
             await MainActor.run {
-                GlobalSettingsStore.shared.setFeatures([.cursor: true, .devin: true, .compatibleBackends: true])
+                GlobalSettingsStore.shared.setFeatures(restore)
             }
             throw error
         }

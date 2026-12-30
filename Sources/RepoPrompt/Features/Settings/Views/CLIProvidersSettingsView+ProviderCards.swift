@@ -270,7 +270,9 @@ extension CLIProvidersSettingsView {
         guard detectedCodexExecutables == nil, !isDetectingCodexExecutables else { return }
         isDetectingCodexExecutables = true
         defer { isDetectingCodexExecutables = false }
+        guard !Task.isCancelled, viewModel.isOn(.codex) else { return }
         let detected = await CodexExecutableDetection.detectOnSystem()
+        guard !Task.isCancelled, viewModel.isOn(.codex) else { return }
         detectedCodexExecutables = detected
     }
 
@@ -340,13 +342,14 @@ extension CLIProvidersSettingsView {
     }
 
     func refreshCodexRuntimePreflight() async {
+        guard !Task.isCancelled, viewModel.isOn(.codex) else { return }
         let pendingSelection = codexRuntimePendingSelection
         isLoadingCodexRuntimePreflight = true
         let preflight = await CodexProviderHelpers.preflightCodexRuntimeSettings(
             activeSelection: codexRuntimeActiveSelection,
             pendingSelection: pendingSelection
         )
-        guard !Task.isCancelled, codexRuntimePendingSelection == pendingSelection else { return }
+        guard !Task.isCancelled, viewModel.isOn(.codex), codexRuntimePendingSelection == pendingSelection else { return }
         codexRuntimePreflight = preflight
         isLoadingCodexRuntimePreflight = false
     }
@@ -385,29 +388,36 @@ extension CLIProvidersSettingsView {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .task {
-            codexMCPPendingImport = await Task.detached(priority: .utility) {
+            guard !Task.isCancelled, viewModel.isOn(.codex) else { return }
+            let summary = await Task.detached(priority: .utility) {
                 do {
                     return try CodexUserMCPImport.pendingSummary(sourceURL: CodexUserMCPImport.sourceConfigURL(), destinationURL: CodexIntegrationConfiguration.configURL())
                 } catch {
                     return "Could not inspect user Codex MCP server names. Use Import to inspect the source configuration."
                 }
             }.value
+            guard !Task.isCancelled, viewModel.isOn(.codex) else { return }
+            codexMCPPendingImport = summary
         }
     }
 
     private var codexTestButton: some View {
-        ProviderTestButton(provider: "Codex", isLoading: isLoadingCodex) { testCodexConnection() }
-            .disabled(codexAccountActionsBlocked)
-            .buttonStyle(.bordered)
+        VStack(alignment: .leading) {
+            Text(ProviderNotice.test).font(.callout)
+            ProviderTestButton(provider: "Codex", isLoading: isLoadingCodex) { testCodexConnection() }
+                .disabled(codexAccountActionsBlocked)
+                .buttonStyle(.bordered)
+        }
     }
 
     var codexCard: some View {
         // A cached hint must not hide manual sign-in while automatic verification is deferred.
-        let unverified = AgentOnboardingGate.isSetupPending && !viewModel.isVerifiedContextBuilderProvider(.codexExec)
+        let enabled = viewModel.isOn(.codex)
+        let unverified = enabled && AgentOnboardingGate.isSetupPending && !viewModel.isVerifiedContextBuilderProvider(.codexExec)
         let signedIn = viewModel.isCodexConnected && !unverified && activeCodexManagedLoginFlow != .deviceCode
         let unavailable = viewModel.isCodexExecutableUnavailable
         let loginElsewhere = viewModel.codexManagedLoginFlow != nil && activeCodexManagedLoginFlow == nil
-        let login = loginElsewhere ? nil : ProviderAction.codexSignIn(
+        let login = !enabled || loginElsewhere ? nil : ProviderAction.codexSignIn(
             signedIn: signedIn,
             unavailable: unavailable,
             loading: isLoadingCodex,
@@ -417,14 +427,14 @@ extension CLIProvidersSettingsView {
         )
         return providerCard(
             .codex,
+            feature: .codex,
             title: "Codex",
             status: ProviderStatus.codex(
                 viewModel.codexConnectionPhase,
                 verified: signedIn && viewModel.isVerifiedContextBuilderProvider(.codexExec)
             ),
-            notice: signedIn || unavailable || loginElsewhere ? nil : ProviderNotice.codex,
+            saved: viewModel.isCodexConnected || viewModel.managedCodexAccount != nil,
             primary: login,
-            disclosure: unavailable ? "Runtime Settings" : "Manage",
             infoURL: "https://developers.openai.com/codex/cli/"
         ) {
             VStack(alignment: .leading, spacing: 12) {
@@ -551,6 +561,8 @@ extension CLIProvidersSettingsView {
     private func discoveryCard(
         _ card: CLIProviderCard,
         provider: AgentProviderKind,
+        feature: OptionalFeature,
+        saved: Bool,
         infoURL: String,
         setup: String,
         error: String?,
@@ -560,7 +572,6 @@ extension CLIProvidersSettingsView {
         disconnect: @escaping () -> Void,
         @ViewBuilder connectedDetails: @escaping () -> some View
     ) -> some View {
-        let feature = provider.optionalFeature
         let enabled = viewModel.isOn(feature)
         let connected = enabled && viewModel.directConnectedCLIProviders.contains(provider)
         let row = ProviderDiscovery(
@@ -573,9 +584,11 @@ extension CLIProvidersSettingsView {
         )
         return providerCard(
             card,
+            feature: feature,
             title: provider.displayName,
             status: row.status,
-            notice: provider == .grokBuild ? ProviderNotice.grok : nil,
+            saved: saved,
+            notice: provider == .grokBuild ? ProviderNotice.grokCLI : nil,
             primary: row.primary,
             infoURL: infoURL
         ) {
@@ -590,9 +603,6 @@ extension CLIProvidersSettingsView {
                 Button("Disconnect", action: disconnect)
             } else {
                 Text(setup)
-                if let feature, enabled, !checking {
-                    Button("Turn Off") { viewModel.turnOffCLI(feature) }
-                }
             }
         }
     }
@@ -601,6 +611,8 @@ extension CLIProvidersSettingsView {
         discoveryCard(
             .openCode,
             provider: .openCode,
+            feature: .openCode,
+            saved: viewModel.isOpenCodeConnected,
             infoURL: "https://opencode.ai/",
             setup: "Run opencode auth login in Terminal.",
             error: viewModel.openCodeError,
@@ -629,6 +641,12 @@ extension CLIProvidersSettingsView {
 
     // MARK: - Antigravity Card
 
+    static func antigravityCLISetupNotice(for product: MCPFilesystemIdentity.Product) -> String {
+        SettingsTab.showsBuiltInChatModelSettings(for: product)
+            ? "Install and sign in with agy to also use Antigravity in Oracle and Built-in Chat."
+            : "Install and sign in with agy to also use Antigravity in Oracle."
+    }
+
     var antigravityCard: some View {
         let installed = viewModel.isAntigravityRuntimeInstalled
         let known = viewModel.isCLIAvailabilityInitialized
@@ -653,9 +671,10 @@ extension CLIProvidersSettingsView {
 
         return providerCard(
             .antigravity,
+            feature: .antigravity,
             title: "Google Antigravity",
             status: status,
-            notice: antigravityNotice,
+            notice: viewModel.isOn(.antigravity) ? antigravityNotice : nil,
             primary: !known || connected ? nil : installed ? check : install,
             infoURL: "https://antigravity.google/docs/cli/acp"
         ) {
@@ -681,7 +700,7 @@ extension CLIProvidersSettingsView {
                 }
 
                 if !viewModel.isAntigravityCLIInstalled, installed {
-                    Text("Install and sign in with agy to also use Antigravity in Oracle and Built-in Chat.")
+                    Text(Self.antigravityCLISetupNotice(for: MCPFilesystemIdentity.current.product))
                 }
             }
         }
@@ -727,9 +746,10 @@ extension CLIProvidersSettingsView {
         } else {
             viewModel.isCLIAvailabilityInitialized ? "CLI not found" : "Not checked"
         }
-        let check = ProviderAction(enabled ? "Check Installation" : "Enable & Check Installation", disabled: isLoadingDevin, action: checkDevin)
+        let check = ProviderAction("Check Installation", disabled: isLoadingDevin, action: checkDevin)
         return providerCard(
             .devin,
+            feature: .devin,
             title: "Devin",
             status: status,
             primary: installed ? nil : check,
@@ -762,9 +782,6 @@ extension CLIProvidersSettingsView {
                 } else {
                     Text("Install and sign in to Devin, then make sure `devin acp` is available.")
                 }
-                if viewModel.isOn(.devin) {
-                    Button("Turn Off") { viewModel.turnOffCLI(.devin) }
-                }
             }
         }
     }
@@ -786,6 +803,8 @@ extension CLIProvidersSettingsView {
         discoveryCard(
             .grokBuild,
             provider: .grokBuild,
+            feature: .grokBuild,
+            saved: viewModel.isGrokBuildConnected,
             infoURL: "https://docs.x.ai/build/overview",
             setup: "Use the xAI installer or npm i -g @xai-official/grok. Run grok login or add a Grok key in API keys.",
             error: viewModel.grokBuildError,
@@ -814,6 +833,8 @@ extension CLIProvidersSettingsView {
         discoveryCard(
             .cursor,
             provider: .cursor,
+            feature: .cursor,
+            saved: viewModel.isCursorConnected,
             infoURL: "https://cursor.com/cli",
             setup: "Complete Cursor login or set CURSOR_API_KEY or CURSOR_AUTH_TOKEN. Agent Mode and chat default to Auto.",
             error: viewModel.cursorError,
@@ -892,17 +913,20 @@ struct ProviderDiscovery {
 
     init(enabled: Bool, verified: Bool, checking: Bool, discovering: Bool, error: String?, check: @escaping () -> Void) {
         let failed = error?.isEmpty == false
+        guard enabled else {
+            status = "Off"
+            primary = nil
+            return
+        }
         if checking {
             status = "Checking…"
-        } else if !enabled {
-            status = failed ? "Disabled · Check failed" : "Disabled"
         } else if failed {
             status = "Check failed"
         } else {
             status = verified ? "Connected" : "Not checked"
         }
-        primary = enabled && verified && !failed ? nil : ProviderAction(
-            enabled ? "Check Connection" : "Enable & Fetch Models",
+        primary = verified && !failed ? nil : ProviderAction(
+            "Check Connection",
             disabled: checking || discovering,
             action: check
         )

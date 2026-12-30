@@ -1,10 +1,10 @@
 import CryptoKit
 import Darwin
 import Foundation
+import os
 import RepoPromptShared
 
 package actor AgentsMapConnection {
-    package static let shared = AgentsMapConnection(recordURL: recordURL(in: .current))
     package static let recordFileName = "agentsMapConnection.json"
 
     package static func recordURL(in locations: AppProfileLocations) -> URL {
@@ -18,10 +18,48 @@ package actor AgentsMapConnection {
     }
 
     package struct Snapshot: Equatable {
-        package let state: State
-        // The displayed token ID is only a prefix. Compare the entire record for consent.
-        fileprivate let digest: Data?
-        fileprivate let revision: UInt64
+        fileprivate let record: LoadResult
+        fileprivate let connectionID: UUID
+        fileprivate let mapGeneration: UInt64
+        package let mapEnabled: Bool
+        fileprivate var generation = UUID()
+        package fileprivate(set) var routineAllowed = false
+
+        package var state: State {
+            switch record {
+            case .missing: .notConnected
+            case .unreadable: .unreadable
+            case let .loaded(digest, date, _): .connected(tokenID: AgentsMapConnection.tokenID(for: digest), at: date)
+            }
+        }
+
+        package func matchesMap(_ features: OptionalFeatureSnapshot) -> Bool {
+            mapGeneration == features.mapGeneration && mapEnabled == features.isOn(.agentsMapLiveState)
+        }
+
+        fileprivate func accepts(_ token: String) -> Bool {
+            guard case let .loaded(digest, _, _) = record else { return false }
+            return SHA256.hash(data: Data(token.utf8)) == digest
+        }
+    }
+
+    // swiftformat:disable:next redundantSendable
+    package struct ControlAuthorization: Sendable {
+        package let connectionID: UUID
+        package let generation: UUID
+        package let routineAllowed: Bool
+        fileprivate let connection: AgentsMapConnection
+
+        /// The final, synchronous check at the point of use. No file access.
+        package var isCurrent: Bool {
+            guard let latest = connection.latest.withLock({ $0 }), latest.generation == generation else { return false }
+            return latest.mapEnabled && latest.matchesMap(connection.features())
+        }
+
+        package func revalidate() async -> Bool {
+            _ = await connection.snapshot()
+            return isCurrent
+        }
     }
 
     package enum ConnectionError: Error, Equatable {
@@ -75,9 +113,16 @@ package actor AgentsMapConnection {
         }
     }
 
-    private enum LoadResult {
+    /// An identical file restored after replacement must not inherit a grant.
+    fileprivate struct FileStamp: Equatable {
+        let inode: ino_t
+        let seconds: time_t
+        let nanoseconds: Int
+    }
+
+    fileprivate enum LoadResult: Equatable {
         case missing
-        case loaded(digest: Data, connectedAt: Date)
+        case loaded(digest: Data, connectedAt: Date, stamp: FileStamp)
         case unreadable
     }
 
@@ -86,37 +131,66 @@ package actor AgentsMapConnection {
 
     package let recordURL: URL
 
-    package init(recordURL: URL) {
+    private nonisolated let features: @Sendable () -> OptionalFeatureSnapshot
+    /// Only the actor writes. A control can check for revocation without an actor hop.
+    private nonisolated let latest = OSAllocatedUnfairLock<Snapshot?>(initialState: nil)
+
+    package init(recordURL: URL, features: @escaping @Sendable () -> OptionalFeatureSnapshot = { .init() }) {
         self.recordURL = recordURL
+        self.features = features
     }
 
     package static let didChange = Notification.Name("AgentsMapConnection.didChange")
-    package private(set) var cachedTokenID: String? {
-        didSet {
-            if cachedTokenID != oldValue { NotificationCenter.default.post(name: Self.didChange, object: self) }
-        }
+    package var cachedTokenID: String? {
+        guard case let .connected(id, _) = latest.withLock({ $0 })?.state else { return nil }
+        return id
     }
-
-    /// A connect followed by a revoke can leave the same empty record during a prompt.
-    private var revision: UInt64 = 0
 
     package func state() -> State {
         snapshot().state
     }
 
     package func snapshot() -> Snapshot {
-        switch loadRecord() {
-        case .missing:
-            cachedTokenID = nil
-            return Snapshot(state: .notConnected, digest: nil, revision: revision)
-        case let .loaded(digest, connectedAt):
-            let id = Self.tokenID(for: digest)
-            cachedTokenID = id
-            return Snapshot(state: .connected(tokenID: id, at: connectedAt), digest: digest, revision: revision)
-        case .unreadable:
-            cachedTokenID = nil
-            return Snapshot(state: .unreadable, digest: nil, revision: revision)
+        let record = loadRecord()
+        let flags = features()
+        let connectionID: UUID
+        if let previous = latest.withLock({ $0 }), previous.record == record {
+            if previous.matchesMap(flags) { return previous }
+            connectionID = previous.connectionID
+        } else {
+            connectionID = UUID()
         }
+        let next = Snapshot(
+            record: record, connectionID: connectionID,
+            mapGeneration: flags.mapGeneration, mapEnabled: flags.isOn(.agentsMapLiveState)
+        )
+        publish(next)
+        return next
+    }
+
+    private func publish(_ snapshot: Snapshot) {
+        latest.withLock { $0 = snapshot }
+        NotificationCenter.default.post(name: Self.didChange, object: self)
+    }
+
+    package func setRoutineAllowed(_ allowed: Bool, ifUnchanged expected: Snapshot) throws {
+        var current = snapshot()
+        guard current == expected, case .connected = current.state, current.mapEnabled else {
+            throw ConnectionError.connectionChanged
+        }
+        guard current.routineAllowed != allowed else { return }
+        current.routineAllowed = allowed
+        current.generation = UUID()
+        publish(current)
+    }
+
+    package func controlAuthorization(_ token: String) -> ControlAuthorization? {
+        let current = snapshot()
+        guard current.accepts(token) else { return nil }
+        return ControlAuthorization(
+            connectionID: current.connectionID, generation: current.generation,
+            routineAllowed: current.routineAllowed, connection: self
+        )
     }
 
     package func connect(ifUnchanged expected: Snapshot, at date: Date = Date()) throws -> Data {
@@ -142,19 +216,12 @@ package actor AgentsMapConnection {
         let bytes = try encoder.encode(payload)
         try Task.checkCancellation()
         try DomainPersistenceLock.atomicWrite(recordBytes, to: recordURL)
-        revision &+= 1
-        cachedTokenID = id
+        guard snapshot().accepts(token) else { throw ConnectionError.connectionChanged }
         return bytes
     }
 
     package func accepts(_ token: String) -> Bool {
-        guard case let .loaded(storedDigest, _) = loadRecord() else {
-            cachedTokenID = nil
-            return false
-        }
-        cachedTokenID = Self.tokenID(for: storedDigest)
-        let candidate = SHA256.hash(data: Data(token.utf8))
-        return candidate == storedDigest
+        snapshot().accepts(token)
     }
 
     package func revoke(_ token: String) throws -> Bool {
@@ -201,14 +268,14 @@ package actor AgentsMapConnection {
               let connectedAt = parseUTCDate(record.connectedAt)
         else { return .unreadable }
 
-        return .loaded(digest: digest, connectedAt: connectedAt)
+        let stamp = FileStamp(inode: status.st_ino, seconds: status.st_ctimespec.tv_sec, nanoseconds: status.st_ctimespec.tv_nsec)
+        return .loaded(digest: digest, connectedAt: connectedAt, stamp: stamp)
     }
 
     private func removeRecordFile() throws -> Bool {
         let removed = unlink(recordURL.path) == 0
         if !removed, errno != ENOENT { throw ConnectionError.removeFailed(errno) }
-        if removed { revision &+= 1 }
-        cachedTokenID = nil
+        _ = snapshot()
         return removed
     }
 

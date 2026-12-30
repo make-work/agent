@@ -1534,7 +1534,7 @@ private enum AppSettingsMCPRegistry {
         let features = GlobalSettingsStore.sharedOptionalFeatures()
         let models = AIModel.allModels()
             .filter(\.isAvailable)
-            .filter { $0.providerType.optionalFeature.map(features.isOn) ?? true }
+            .filter { $0.connectorFeature.map(features.isOn) ?? true }
             .filter { model in
                 guard let filteredProvider else { return true }
                 return model.providerType == filteredProvider

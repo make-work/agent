@@ -1181,6 +1181,34 @@ extension CodexAgentModeCoordinator {
         }
     }
 
+    /// Publication names the exact head. Only queued siblings waiting on the same turn will
+    /// follow it across the next blocker rebind. Never rewrite a steer, retry or in-flight start.
+    func promoteFallbackModel(
+        for session: AgentTabSession, revision: AgentRunTerminalCommitRevision, commit: AgentTabSession.NextModel.Commit
+    ) {
+        guard session.selectedAgent == .codexExec, session.codexFallbackDispatchInFlight == nil,
+              let head = session.codexFallbackQueue.first, head.id == revision.providerSuccessorID,
+              let blocker = head.blockingTurn, head.state == .eligibleForSuccessor(completedTurnID: blocker.turnID),
+              blocker.runAttemptID == revision.ownership.attemptID, blocker.runID == revision.expectedRunID,
+              blocker.runID == session.runID, blocker.threadID == session.codexConversationID,
+              blocker.controllerInstanceID == session.codexController.map(ObjectIdentifier.init),
+              blocker.controllerGeneration == session.codexControllerGeneration,
+              head.stopFence?.permitsStart(of: session) != false, head.externalInputFence?.isCurrent() != false else { return }
+        /// A previous successor may already have rebound the blocker to a newer attempt.
+        /// The original enqueue attempt stays immutable, as it does during claim.
+        func matchesLineage(_ entry: AgentTabSession.CodexFallbackQueueEntry) -> Bool {
+            entry.blockingTurn == blocker && entry.originThreadID == blocker.threadID && entry.originRunID == blocker.runID
+                && entry.originControllerInstanceID == blocker.controllerInstanceID && entry.originControllerGeneration == blocker.controllerGeneration
+        }
+        guard matchesLineage(head), commit() else { return }
+        let selection = effectiveCodexSelection(for: session)
+        var queue = session.codexFallbackQueue
+        for index in queue.indices where matchesLineage(queue[index]) && (queue[index].id == head.id || queue[index].state == .queued) {
+            queue[index].applyFollowUpSelection(selection)
+        }
+        session.codexFallbackQueue = queue
+    }
+
     func codexFallbackSuccessorForCompletion(
         turnID: String?,
         status: CodexNativeSessionController.TurnStatus,

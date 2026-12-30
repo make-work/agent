@@ -755,6 +755,8 @@ extension AgentModeViewModel {
 
     func handleAgentProviderAvailabilityChanged() {
         refreshAvailableAgents()
+        defer { updateDynamicModelPolling() }
+        guard selectedAgent.switchedOffMessage == nil else { return }
         let tabID = currentTabID
         let canNormalize = tabID.flatMap { runtimeHost.w25_cachedTabSnapshot(for: $0)?.canNormalizeProviderAvailability } ?? true
         guard canNormalize else {
@@ -776,12 +778,11 @@ extension AgentModeViewModel {
                 modelRaw: normalized.modelRaw
             )
         }
-        updateDynamicModelPolling()
         syncAllActiveUIState()
     }
 
     func updateDynamicModelPolling(startCursorPolling: Bool = true) {
-        guard usesProductionAgentDefaultsAndModelPolling else { return }
+        guard usesProductionAgentDefaultsAndModelPolling, !hasPreparedForWindowClose, !hasDetachedClosingPresentation else { return }
         updateCodexModelPolling()
         updateOpenCodeModelPolling()
         updateCursorModelPolling(startPolling: startCursorPolling)
@@ -790,7 +791,7 @@ extension AgentModeViewModel {
     }
 
     func updateCodexModelPolling() {
-        guard usesProductionAgentDefaultsAndModelPolling, selectedAgent == .codexExec,
+        guard usesProductionAgentDefaultsAndModelPolling, selectedAgent == .codexExec, selectedAgent.switchedOffMessage == nil,
               !hasPreparedForWindowClose, !hasDetachedClosingPresentation
         else {
             stopCodexModelsSubscription()
@@ -798,6 +799,7 @@ extension AgentModeViewModel {
         }
         guard codexModelsSubscriptionTask == nil else { return }
         codexModelsSubscriptionTask = Task { [weak self] in
+            guard !Task.isCancelled, AgentProviderKind.codexExec.switchedOffMessage == nil else { return }
             let stream = await CodexModelPollingService.shared.subscribe()
             for await snapshot in stream {
                 guard !Task.isCancelled, let self else { return }
@@ -808,7 +810,7 @@ extension AgentModeViewModel {
                        tabID: tabID,
                        preservingExplicitEffort: true
                    ),
-                   currentTabID == tabID
+                   !Task.isCancelled, snapshot.isAuthorizedForPublication, currentTabID == tabID
                 {
                     applyCodexSelectionToBindings(
                         modelRaw: selection.modelRaw,
@@ -825,7 +827,7 @@ extension AgentModeViewModel {
     }
 
     private func updateOpenCodeModelPolling() {
-        if selectedAgent == .openCode {
+        if selectedAgent == .openCode, selectedAgent.switchedOffMessage == nil {
             startOpenCodeModelsSubscriptionIfNeeded()
         } else {
             stopOpenCodeModelsSubscription()
@@ -837,10 +839,11 @@ extension AgentModeViewModel {
         subscribe: @escaping @Sendable (String?) async -> AsyncStream<some Sendable>
     ) -> Task<Void, Never> {
         AgentOnboardingGate.discoveryTask { [weak self] in
-            guard let workspace = self?.workspacePathProvider else { return }
+            guard agent.switchedOffMessage == nil, let workspace = self?.workspacePathProvider else { return }
             let stream = await subscribe(workspace())
             for await _ in stream {
                 guard !Task.isCancelled, let self else { return }
+                guard agent.switchedOffMessage == nil else { continue }
                 acpDynamicModelRevision &+= 1
                 await syncSelectedACPModelFromRegistryIfNeeded(for: agent)
                 syncComposerUIState()
@@ -975,7 +978,7 @@ extension AgentModeViewModel {
     #endif
 
     private func updateCursorModelPolling(startPolling: Bool = true) {
-        guard selectedAgent == .cursor else {
+        guard selectedAgent == .cursor, selectedAgent.switchedOffMessage == nil else {
             stopCursorModelsSubscription()
             return
         }
@@ -1000,7 +1003,7 @@ extension AgentModeViewModel {
     }
 
     private func updateGrokBuildModelPolling(startPolling: Bool = true) {
-        guard selectedAgent == .grokBuild else {
+        guard selectedAgent == .grokBuild, selectedAgent.switchedOffMessage == nil else {
             stopGrokBuildModelsSubscription()
             return
         }
@@ -1025,7 +1028,8 @@ extension AgentModeViewModel {
     }
 
     private func updateAntigravityModelPolling(startPolling: Bool = true) {
-        guard selectedAgent == .antigravity else { antigravityModelsSubscriptionTask?.cancel()
+        guard selectedAgent == .antigravity, selectedAgent.switchedOffMessage == nil else {
+            antigravityModelsSubscriptionTask?.cancel()
             antigravityModelsSubscriptionTask = nil
             return
         }

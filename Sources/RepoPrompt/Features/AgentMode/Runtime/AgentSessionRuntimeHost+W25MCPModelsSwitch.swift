@@ -1483,6 +1483,7 @@ extension AgentSessionRuntimeHost {
         let discard: Bool
         let forcing: Bool
         let requiresPresentedPreview: Bool
+        let pickerSource: AgentSessionHandoffRuntime.ProviderSwitchSessionSnapshot?
         let source: AgentProviderHandover.Source?
         let budget: AgentProviderHandover.Budget?
         let historyReference: AgentProviderHandover.HistoryReference?
@@ -1536,6 +1537,14 @@ extension AgentSessionRuntimeHost {
             dispatcher.enqueue { callbacks.notifyObjectWillChange() }
         }
 
+        // Only an explicit review can resolve an uncertain handover. The picker also
+        // needs the original composition to survive retirement, including draft edits.
+        let resolvingHandoff = request.pickerSource == nil ? identity.originalHandoff : nil
+        func pickerSourceIsCurrent() -> Bool {
+            guard let source = request.pickerSource else { return true }
+            return handoff.captureProviderSwitchSessionSnapshot(for: session) == source && !session.isCodexComputerUseArmed
+        }
+
         func current() async -> Bool {
             let previewCurrent = request.forcing
                 ? await callbacks.isPreviewCurrent(false, mutation.id)
@@ -1544,6 +1553,10 @@ extension AgentSessionRuntimeHost {
                 await callbacks.isPreviewStillPresented()
             } else {
                 true
+            }
+            if !request.discard, let failure = identity.destination.switchedOffMessage {
+                _ = await callbacks.presentFailure(failure, mutation.id)
+                return false
             }
             let admissionCurrent: Bool = if request.discard {
                 identity.isReview
@@ -1557,7 +1570,7 @@ extension AgentSessionRuntimeHost {
                 handoff.providerSwitchTransitionAdmission(
                     session,
                     ownsComposerClaim: true,
-                    resolvingHandoff: identity.originalHandoff
+                    resolvingHandoff: resolvingHandoff
                 ).isAdmissible(forcing: request.forcing)
             }
             return claim.scope.submissions.isCurrent(claim)
@@ -1565,6 +1578,7 @@ extension AgentSessionRuntimeHost {
                 && handoff.providerSwitchMutation?.id == mutation.id
                 && presentedCurrent
                 && previewCurrent
+                && pickerSourceIsCurrent()
                 && callbacks.hasExactOwner(session)
                 && admissionCurrent
         }
@@ -1587,16 +1601,19 @@ extension AgentSessionRuntimeHost {
                 && command.isCurrent
                 && handoff.providerSwitchMutation?.id == mutation.id
                 && sourceCurrent
+                && identity.destination.switchedOffMessage == nil
+                && pickerSourceIsCurrent()
                 && callbacks.hasExactOwner(session)
                 && handoff.providerSwitchTransitionAdmission(
                     session,
                     ownsComposerClaim: true,
-                    resolvingHandoff: identity.originalHandoff
+                    resolvingHandoff: resolvingHandoff
                 ).isAdmissible(forcing: request.forcing)
         }
 
         func surfaceReviewFailure() async {
-            _ = await callbacks.presentFailure(AgentSessionLinkSendFailure.providerHandoverNeedsReview.message, mutation.id)
+            let failure = identity.destination.switchedOffMessage ?? AgentSessionLinkSendFailure.providerHandoverNeedsReview.message
+            _ = await callbacks.presentFailure(failure, mutation.id)
         }
 
         func quiesceSourceForForcedSwitch() async -> Bool {

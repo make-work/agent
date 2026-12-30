@@ -102,6 +102,8 @@ public class APISettingsViewModel: ObservableObject {
     /// Invalidate outstanding folder choices even after disconnecting and reconnecting the same account.
     private(set) var cliConnectionRevisions: [AgentProviderKind: UInt64] = [:]
 
+    @Published var connectorSaveError: String?
+
     /// Claude Code
     @Published var isClaudeCodeConnected: Bool = UserDefaults.standard.bool(forKey: "ClaudeCodeConnected") {
         didSet { if oldValue != isClaudeCodeConnected { connectionFlagChanged(.claudeCode) } }
@@ -131,7 +133,7 @@ public class APISettingsViewModel: ObservableObject {
         // Regular chat/oracle Claude Code models still route through the standard
         // Claude Code provider. Compatible backends are agent-mode runtimes, so do
         // not make `.claudeCode` chat models selectable from compatible backend state.
-        isClaudeCodeConnected
+        isOn(.claudeCode) && isClaudeCodeConnected
     }
 
     /// Codex CLI
@@ -207,7 +209,8 @@ public class APISettingsViewModel: ObservableObject {
     /// before accepting or replacing a saved provider/model selection.
     @Published private(set) var isContextBuilderProviderValidationComplete = false
     @Published private(set) var contextBuilderVerifiedCLIProviders: Set<AgentProviderKind> = []
-    var contextBuilderProviderValidationTask: Task<Void, Never>?
+    var contextBuilderProviderValidationTask: ContextBuilderProviderValidation?
+    let claudeAccountProbe: ClaudeAccountProbe
 
     @Published var openRouterApiKey: String = ""
     @Published var isOpenRouterKeyValid: Bool = false
@@ -369,8 +372,8 @@ public class APISettingsViewModel: ObservableObject {
             }
             return rebuilt
         }
-        let standaloneOverride = antigravityCLIInstalledProvider?()
-        let runtimeOverride = antigravityRuntimeInstalledProvider?()
+        let standaloneOverride = isOn(.antigravity) ? antigravityCLIInstalledProvider?() : false
+        let runtimeOverride = isOn(.antigravity) ? antigravityRuntimeInstalledProvider?() : false
         let devinOverride = isOn(.devin) ? devinRuntimeInstalledProvider?() : false
         let task = Task { [weak self] in
             guard !Task.isCancelled, self?.hasPreparedForWindowClose == false else {
@@ -404,12 +407,21 @@ public class APISettingsViewModel: ObservableObject {
     }
 
     var settingsCLIStatusRefresh: Task<Void, Never>?
+    var claudeBinaryCheck: (id: UUID, previous: ClaudeCodeCLIStatus)?
+
+    func cancelClaudeCLIStatusRefresh() {
+        settingsCLIStatusRefresh?.cancel()
+        settingsCLIStatusRefresh = nil
+        if let claudeBinaryCheck, claudeCodeCLIStatus == .probing { setClaudeCodeCLIStatus(claudeBinaryCheck.previous) }
+        claudeBinaryCheck = nil
+        claudeAccountProbe.invalidate()
+    }
 
     func refreshSettingsCLIStatus() {
         guard !hasPreparedForWindowClose, settingsCLIStatusRefresh == nil else { return }
         settingsCLIStatusRefresh = Task { [weak self] in
             guard let self else { return }
-            defer { settingsCLIStatusRefresh = nil }
+            defer { if !Task.isCancelled { settingsCLIStatusRefresh = nil } }
             await loadCompatibleBackendState()
             guard !Task.isCancelled else { return }
             await refreshClaudeCodeBinaryStatus()
@@ -524,6 +536,7 @@ public class APISettingsViewModel: ObservableObject {
     ) {
         var updated = contextBuilderVerifiedCLIProviders
         if verified {
+            guard isOn(provider.optionalFeature) else { return }
             updated.insert(provider)
         } else {
             updated.remove(provider)
@@ -612,7 +625,7 @@ public class APISettingsViewModel: ObservableObject {
                 provider,
                 verified: contextBuilderProviderIsConnected(provider)
             )
-            guard provider == .codexExec else { return }
+            guard isOn(provider.optionalFeature), provider == .codexExec else { return }
             if isCodexConnected {
                 Task { [weak self] in
                     await self?.refreshManagedCodexAccountSnapshotIfConnected()
@@ -626,6 +639,7 @@ public class APISettingsViewModel: ObservableObject {
         NotificationCenter.default.publisher(for: .claudeCodeDiscoveredModelsChanged)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
+                guard self?.isOn(.claudeCode) == true else { return }
                 Task { [weak self] in await self?.updateAvailableModels() }
             }
             .store(in: &cliConnectionCancellables)
@@ -640,10 +654,10 @@ public class APISettingsViewModel: ObservableObject {
     }
 
     func refreshManagedCodexAccountSnapshotIfConnected() async {
-        guard isCodexConnected else { return }
+        guard isOn(.codex), isCodexConnected else { return }
         let publicationToken = codexSessionFence.capturePublicationToken()
         let account = await codexManagedAuthRecovery.managedAccountSnapshot()
-        guard isCodexConnected,
+        guard isOn(.codex), isCodexConnected,
               codexSessionFence.allowsAuthenticationPublication(publicationToken)
         else { return }
         managedCodexAccount = account
@@ -664,14 +678,14 @@ public class APISettingsViewModel: ObservableObject {
         isCursorConnected = UserDefaults.standard.bool(forKey: "CursorCLIConnected")
         isGrokBuildConnected = UserDefaults.standard.bool(forKey: "GrokBuildCLIConnected")
         if wasGrokBuildConnected != isGrokBuildConnected {
-            if isGrokBuildConnected {
+            if isOn(.grokBuild), isGrokBuildConnected {
                 startGrokBuildModelsSubscriptionIfNeeded(workspacePath: nil)
             } else {
                 stopGrokBuildModelsSubscription(clearModels: true)
             }
         }
         if wasCursorConnected != isCursorConnected {
-            if isCursorConnected {
+            if isOn(.cursor), isCursorConnected {
                 startCursorModelsSubscriptionIfNeeded(workspacePath: nil)
             } else {
                 stopCursorModelsSubscription(clearModels: true)
@@ -682,7 +696,7 @@ public class APISettingsViewModel: ObservableObject {
 
     func refreshClaudeCodeGLMAvailability() {
         ClaudeCodeGLMIntegration.setConfigured(hasStoredZAIKey)
-        compatibleBackendSecretPresence[.glmZAI] = hasStoredZAIKey
+        compatibleBackendSecretPresence[.glmZAI] = isOn(.glmZAI) ? hasStoredZAIKey : nil
         refreshAgentAvailability()
     }
 
@@ -706,6 +720,7 @@ public class APISettingsViewModel: ObservableObject {
         aiQueriesService: AIQueriesService,
         keyManager: KeyManager,
         loadStoredDataOnInit: Bool = true,
+        claudeAccountProbe: ClaudeAccountProbe = ClaudeAccountProbe(),
         codexModelPollingService: CodexModelPollingService = .shared,
         cursorModelPollingService: CursorACPModelPollingService = .shared,
         codexManagedAuthRecovery: any CodexManagedAuthRecovering = CodexManagedAuthRecoveryService.shared,
@@ -728,6 +743,7 @@ public class APISettingsViewModel: ObservableObject {
         self.antigravityRuntimeInstalledProvider = antigravityRuntimeInstalledProvider
         self.antigravityCLIInstalledProvider = antigravityCLIInstalledProvider
         self.devinRuntimeInstalledProvider = devinRuntimeInstalledProvider
+        self.claudeAccountProbe = claudeAccountProbe
         self.codexModelPollingService = codexModelPollingService
         self.cursorModelPollingService = cursorModelPollingService
         self.codexManagedAuthRecovery = codexManagedAuthRecovery
@@ -740,9 +756,9 @@ public class APISettingsViewModel: ObservableObject {
         installProviderSwitchObserver()
         installStoredKeyObserver()
         if antigravityCLIInstalledProvider != nil || antigravityRuntimeInstalledProvider != nil || devinRuntimeInstalledProvider != nil {
-            let standalone = antigravityCLIInstalledProvider?() ?? false
+            let standalone = isOn(.antigravity) && (antigravityCLIInstalledProvider?() ?? false)
             let devin = isOn(.devin) && devinRuntimeInstalledProvider?() ?? false
-            applyCLIAvailability(standalone: standalone, runtime: antigravityRuntimeInstalledProvider?() ?? standalone, devin: devin)
+            applyCLIAvailability(standalone: standalone, runtime: isOn(.antigravity) && (antigravityRuntimeInstalledProvider?() ?? standalone), devin: devin)
             if standalone || devin { rebuildAvailableModels() }
         }
         installAgentAvailabilityObservers()
@@ -850,7 +866,7 @@ public class APISettingsViewModel: ObservableObject {
         openRouterModelsTask = nil
         customModelsTask?.cancel()
         customModelsTask = nil
-        contextBuilderProviderValidationTask?.cancel()
+        contextBuilderProviderValidationTask?.task.cancel()
         contextBuilderProviderValidationTask = nil
         cliConnectionCancellables.removeAll()
         agentAvailabilityCancellable?.cancel()
@@ -873,7 +889,7 @@ public class APISettingsViewModel: ObservableObject {
         azureModelsTask?.cancel()
         openRouterModelsTask?.cancel()
         customModelsTask?.cancel()
-        contextBuilderProviderValidationTask?.cancel()
+        contextBuilderProviderValidationTask?.task.cancel()
     }
 
     // MARK: - Internal State Mutators (preserve private(set) encapsulation)
@@ -980,7 +996,7 @@ extension APISettingsViewModel {
     }
 
     func isProviderConfigured(for model: AIModel) -> Bool {
-        guard isOn(model.providerType.optionalFeature) else { return false }
+        guard isOn(model.connectorFeature) else { return false }
         switch model.providerType {
         case .anthropic:
             return isAnthropicKeyValid

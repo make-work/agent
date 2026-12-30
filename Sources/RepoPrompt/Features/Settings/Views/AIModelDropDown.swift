@@ -421,13 +421,22 @@ struct AIModelDropdown: View {
             return compatibleClaudeBackendDisplayName(parsed) ?? parsed.displayName
         }
 
-        if destinationID == "planningModel" {
+        if isOracleDestination(destinationID) {
             let trimmedRawValue = currentModel.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmedRawValue.isEmpty ? "Select an Oracle model" : "Invalid Oracle model"
+            if trimmedRawValue.isEmpty {
+                return destinationID == "planningModel" ? "Select an Oracle model" : "Choose a model…"
+            }
+            return "Invalid Oracle model"
         }
 
         // Fallback to first available for non-Oracle destinations.
         return availableModels.first?.displayName ?? "Select a model"
+    }
+
+    private static func isOracleDestination(_ destinationID: String) -> Bool {
+        destinationID == "planningModel"
+            || destinationID == "agentModels.oracle"
+            || destinationID.hasPrefix("agentModels.oracle.additional.")
     }
 
     // MARK: - Helpers

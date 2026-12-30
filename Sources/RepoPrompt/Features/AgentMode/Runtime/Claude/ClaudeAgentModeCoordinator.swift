@@ -657,7 +657,8 @@ final class ClaudeAgentModeCoordinator {
         for session: AgentTabSession,
         providerLaunchInput: AgentProviderLaunchInput? = nil
     ) -> Bool {
-        hostCapabilities.isSessionCurrent(session)
+        if case .reconnect = intent, session.selectedAgent.switchedOffMessage != nil { return false }
+        return hostCapabilities.isSessionCurrent(session)
             && session.operationAdmissionFailureMessage == nil
             && intent.isCurrent(for: session)
             && providerLaunchInput?.isCurrent(for: session) != false

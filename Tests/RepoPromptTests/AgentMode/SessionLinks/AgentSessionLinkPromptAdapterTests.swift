@@ -6906,15 +6906,20 @@ final class MonitorRunPolicyInstallRecorder: @unchecked Sendable {
 /// Provider calls span controller lifetimes, while each fake keeps its own connection state.
 final class MonitorCodexDispatchRecorder: @unchecked Sendable {
     private let lock = NSLock()
-    private var started: [String] = []
+    typealias Start = (text: String, model: String?, effort: String?, tier: String?)
+    private var started: [Start] = []
 
-    var startedTurns: [String] {
+    var starts: [Start] {
         lock.withLock { started }
     }
 
-    func recordStart(_ text: String) -> Int {
+    var startedTurns: [String] {
+        starts.map(\.text)
+    }
+
+    func recordStart(_ start: Start) -> Int {
         lock.withLock {
-            started.append(text)
+            started.append(start)
             return started.count
         }
     }
@@ -7111,16 +7116,16 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
     func startUserTurn(
         text: String,
         attachments _: [AgentFileAttachment],
-        model _: String?,
-        reasoningEffort _: String?,
-        serviceTier _: String?
+        model: String?,
+        reasoningEffort: String?,
+        serviceTier: String?
     ) async throws -> CodexTurnStartReceipt {
         let rejectsAuth = lock.withLock {
             let rejectsAuth = rejectFirstStartForAuth && started.isEmpty
             started.append(text)
             return rejectsAuth
         }
-        let submissionNumber = dispatches.recordStart(text)
+        let submissionNumber = dispatches.recordStart((text, model, reasoningEffort, serviceTier))
         if rejectsAuth {
             throw NSError(domain: "MonitorFakeCodexController", code: 401, userInfo: [NSLocalizedDescriptionKey: "unexpected status 401 Unauthorized from api.openai.com/v1/responses"])
         }
@@ -7673,6 +7678,79 @@ extension AgentSessionLinkCodexPromptAdapterTests {
         XCTAssertTrue(fixture.session.quietLedger.hostMarkerIDs.contains(wakeID))
         XCTAssertTrue(fixture.session.quietLedger.hiddenSourceIDs.contains(wakeID))
         XCTAssertEqual(fixture.session.items.count(where: { $0.id == wakeID }), 1)
+    }
+
+    func testMapNextModelReachesExistingCodexFallbackOnlyAfterSuccessfulPublication() async throws {
+        let fixture = try await makeFixture()
+        let session = fixture.session
+        let codex = fixture.coordinator
+        let controller = fixture.controller
+        await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+        let user = AgentChatItem.user("first", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(user)
+        session.selectedModelRaw = "gpt-5.3-codex-fast-low"
+        session.selectedReasoningEffortRaw = "low"
+        let owner = session.beginRunAttempt(source: "test.map.fallback")
+        let sent = await codex.test_sendCodexNativeMessage(session: session, ownership: owner, text: user.text, attachments: [])
+        XCTAssertEqual(sent, .sent)
+        controller.markActiveTurn(id: "turn-1")
+        await codex.test_handleCodexNativeEvent(.turnStarted(turnID: "turn-1"), session: session, sourceController: controller)
+        let original = codex.effectiveCodexSelection(for: session)
+        for text in ["queued first", "queued second"] {
+            let outcome = codex.enqueueCodexFallback(
+                session: session, context: nil, text: text, attachments: [], selection: original,
+                attachmentReservationID: nil, reason: .activeWithoutAuthoritativeIdentity, controller: controller,
+                stopFence: .init(session: session), launchFence: nil
+            )
+            guard case .queuedFallback = outcome else { return XCTFail("Expected an existing fallback") }
+        }
+        let queued = session.codexFallbackQueue
+        XCTAssertEqual(queued.first?.blockingTurn?.turnID, "turn-1")
+        let links = fixture.viewModel.test_linkExecution
+        let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: fixture.tabID))
+        let command = try XCTUnwrap(links.admit(endpoint: endpoint))
+        let raw = "gpt-5.4-fast-high"
+        let selection = AgentModelCatalogSelection(
+            id: .init(agentRaw: "codexExec", modelRaw: raw), agent: .codexExec,
+            option: .init(rawValue: raw, displayName: raw, description: nil, isPlaceholderDefault: false, isProviderDefault: false),
+            reasoningEffortRaw: "high", codexServiceTier: "fast"
+        )
+        var commits = 0
+        session.nextModel = .init(owner: owner, turnID: user.id, modelID: selection.id.rawValue, configuration: "test") { _ in
+            {
+                guard command.isCurrent else { return false }
+                commits += 1
+                return links.agentSessionLinkCommitModel(selection, command: command).changed
+            }
+        }
+        fixture.viewModel.test_mcp.test_terminalPublicationOverride = { revision, successor, current in
+            XCTAssertEqual(successor, .relatedFollowUp)
+            XCTAssertEqual(revision.providerSuccessorID, queued.first?.id)
+            XCTAssertEqual(current.selectedModelRaw, "gpt-5.3-codex-fast-low")
+            XCTAssertEqual(current.codexFallbackQueue.first?.model, original.model)
+            XCTAssertEqual(commits, 0)
+            return .accepted(successorEpoch: nil)
+        }
+        defer { fixture.viewModel.test_mcp.test_terminalPublicationOverride = nil }
+        await codex.test_handleCodexNativeEvent(.turnCompleted(turnID: "turn-1", status: .completed), session: session, sourceController: controller)
+        await session.codexFallbackSuccessorDispatchTask?.value
+        XCTAssertEqual(commits, 1)
+        XCTAssertNil(session.nextModel)
+        XCTAssertNotEqual(session.activeRunOwnership, owner)
+        XCTAssertEqual(session.selectedModelRaw, raw)
+        let expected = codex.effectiveCodexSelection(for: session)
+        let calls = fixture.dispatches.starts
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertEqual(calls.first?.model, original.model)
+        let followUp = try XCTUnwrap(calls.last)
+        XCTAssertTrue(followUp.text.contains("queued first"))
+        XCTAssertEqual(followUp.model, "gpt-5.4")
+        XCTAssertEqual(followUp.effort, expected.reasoningEffort)
+        XCTAssertEqual(followUp.tier, "fast")
+        XCTAssertTrue(controller.steeredTurns.isEmpty)
+        var sibling = try XCTUnwrap(queued.last)
+        sibling.applyFollowUpSelection(expected)
+        XCTAssertEqual(session.codexFallbackQueue, [sibling], "Preserve the queued sibling's payload, identity and fences")
     }
 
     func testFallbackSuccessorRefreshesTrackerBeforePhysicalToolActivity() async throws {

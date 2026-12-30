@@ -15,11 +15,18 @@ package enum OptionalFeature: String, CaseIterable {
     case cursor
     case devin
     case grokBuild
-    case compatibleBackends
+    case codex
+    case claudeCode
+    case antigravity
+    case glmZAI
+    case kimiCode
+    case customClaudeCompatible
     case openRouter
     case customEndpoint
     case azure
     case otherHTTP
+
+    package static let compatibleConnectors: [Self] = [.glmZAI, .kimiCode, .customClaudeCompatible]
 
     package var name: String {
         switch self {
@@ -34,7 +41,12 @@ package enum OptionalFeature: String, CaseIterable {
         case .cursor: "Cursor"
         case .devin: "Devin"
         case .grokBuild: "Grok Build"
-        case .compatibleBackends: "Compatible backend support"
+        case .codex: "Codex"
+        case .claudeCode: "Claude Code"
+        case .antigravity: "Antigravity"
+        case .glmZAI: "Z.ai"
+        case .kimiCode: "Kimi Code"
+        case .customClaudeCompatible: "Custom"
         case .openRouter: "OpenRouter"
         case .customEndpoint: "Custom API"
         case .azure: "Azure OpenAI"
@@ -42,17 +54,24 @@ package enum OptionalFeature: String, CaseIterable {
         }
     }
 
+    package var isAgentConnector: Bool {
+        switch self {
+        case .codex, .claudeCode, .antigravity, .openCode, .cursor, .devin, .grokBuild, .glmZAI, .kimiCode, .customClaudeCompatible: true
+        default: false
+        }
+    }
+
     package var isProvider: Bool {
         switch self {
         case .mobileRemote, .contextBuilder, .spotlight, .operatorPresence, .agentsMapLiveState, .history, .branchSwitcher: false
-        case .openCode, .cursor, .devin, .grokBuild, .compatibleBackends, .openRouter, .customEndpoint, .azure, .otherHTTP: true
+        case .openCode, .cursor, .devin, .grokBuild, .codex, .claudeCode, .antigravity, .glmZAI, .kimiCode, .customClaudeCompatible, .openRouter, .customEndpoint, .azure, .otherHTTP: true
         }
     }
 
     fileprivate var settingsPage: String {
         switch self {
         case .openCode, .cursor, .devin, .grokBuild: "Providers → Agent CLIs"
-        case .compatibleBackends: "Providers → Agent CLIs → Claude Code–Compatible Backends"
+        case .codex, .claudeCode, .antigravity, .glmZAI, .kimiCode, .customClaudeCompatible: "Providers → Agent CLIs"
         case .openRouter: "Providers → OpenRouter"
         case .customEndpoint: "Providers → Custom API"
         case .azure: "Providers → API keys"
@@ -67,12 +86,12 @@ package enum OptionalFeature: String, CaseIterable {
     }
 
     /// Used when no choice is saved. An existing profile keeps every provider this way; a new
-    /// profile is created with its providers saved as off.
+    /// profile opts out of non-bundled providers.
     package var isOnByDefault: Bool {
         switch self {
         case .mobileRemote, .history, .branchSwitcher: false
         case .contextBuilder, .spotlight, .operatorPresence, .agentsMapLiveState, .openCode, .cursor, .devin, .grokBuild,
-             .compatibleBackends, .openRouter, .customEndpoint, .azure, .otherHTTP: true
+             .codex, .claudeCode, .antigravity, .glmZAI, .kimiCode, .customClaudeCompatible, .openRouter, .customEndpoint, .azure, .otherHTTP: true
         }
     }
 
@@ -82,7 +101,7 @@ package enum OptionalFeature: String, CaseIterable {
         case .contextBuilder: [MCPWindowToolName.contextBuilder]
         case .history: [MCPWindowToolName.history]
         case .mobileRemote, .spotlight, .operatorPresence, .agentsMapLiveState, .branchSwitcher, .openCode, .cursor, .devin, .grokBuild,
-             .compatibleBackends, .openRouter, .customEndpoint, .azure, .otherHTTP: []
+             .codex, .claudeCode, .antigravity, .glmZAI, .kimiCode, .customClaudeCompatible, .openRouter, .customEndpoint, .azure, .otherHTTP: []
         }
     }
 }
@@ -93,7 +112,10 @@ package extension AIProviderType {
     /// The switch that covers this provider, or `nil` if it is always available.
     var optionalFeature: OptionalFeature? {
         switch self {
-        case .anthropic, .openAI, .gemini, .claudeCode, .codex, .antigravity: nil
+        case .anthropic, .openAI, .gemini: nil
+        case .codex: .codex
+        case .claudeCode: .claudeCode
+        case .antigravity: .antigravity
         case .openCode: .openCode
         case .cursor: .cursor
         case .devin: .devin
@@ -110,12 +132,16 @@ package extension AgentProviderKind {
     /// The switch that covers this agent, or `nil` if it is always available.
     var optionalFeature: OptionalFeature? {
         switch self {
-        case .claudeCode, .codexExec, .antigravity: nil
+        case .codexExec: .codex
+        case .claudeCode: .claudeCode
+        case .antigravity: .antigravity
         case .openCode: .openCode
         case .cursor: .cursor
         case .devin: .devin
         case .grokBuild: .grokBuild
-        case .claudeCodeGLM, .kimiCode, .customClaudeCompatible: .compatibleBackends
+        case .claudeCodeGLM: .glmZAI
+        case .kimiCode: .kimiCode
+        case .customClaudeCompatible: .customClaudeCompatible
         }
     }
 }
@@ -124,20 +150,25 @@ package extension AgentProviderKind {
 // swiftformat:disable:next redundantSendable
 package struct OptionalFeatureSnapshot: Equatable, Sendable {
     package let revision: UInt64
+    /// Remember a Map off/on cycle even when no control request observed the disabled state.
+    package let mapGeneration: UInt64
     private let enabled: Set<OptionalFeature>
 
     package init(stored: [OptionalFeature: Bool] = [:]) {
-        self.init(revision: 1, enabled: Self.resolve(stored))
+        self.init(revision: 1, mapGeneration: 0, enabled: Self.resolve(stored))
     }
 
-    private init(revision: UInt64, enabled: Set<OptionalFeature>) {
+    private init(revision: UInt64, mapGeneration: UInt64, enabled: Set<OptionalFeature>) {
         self.revision = revision
+        self.mapGeneration = mapGeneration
         self.enabled = enabled
     }
 
     package func updated(stored: [OptionalFeature: Bool]) -> Self {
         let resolved = Self.resolve(stored)
-        return resolved == enabled ? self : Self(revision: revision &+ 1, enabled: resolved)
+        guard resolved != enabled else { return self }
+        let mapChanged = resolved.contains(.agentsMapLiveState) != isOn(.agentsMapLiveState)
+        return Self(revision: revision &+ 1, mapGeneration: mapChanged ? mapGeneration &+ 1 : mapGeneration, enabled: resolved)
     }
 
     package func isOn(_ feature: OptionalFeature) -> Bool {

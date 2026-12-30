@@ -46,6 +46,7 @@ enum ContextBuilderExecutionService {
         routingOwner: MCPHostRouteResources? = nil, contextSource: MCPHostRouteResources.ProviderContextSource? = nil,
         discoveryDeadline: ContinuousClock.Instant? = nil
     ) async throws -> MCPBootstrapLease {
+        try GlobalSettingsStore.sharedOptionalFeatures().require(agent.optionalFeature)
         let spec = AgentRunSpec(
             type: .discover, runID: runID, agentKind: agent, modelString: nil, windowID: routeID,
             restrictedTools: DiscoverMCPToolPolicy.restrictedTools, connectionTTL: ContextBuilderDefaults.mcpBootstrapConnectionTTL
@@ -86,6 +87,7 @@ enum ContextBuilderExecutionService {
                 userInfo: [NSLocalizedDescriptionKey: "The target workspace Context Builder provider is not available. Verify its Models settings and provider credentials."]
             )
         }
+        try settingsManager.optionalFeatures().require(selection.agent.optionalFeature)
         let behaviorSettings = settingsManager.contextBuilderBehaviorSettings()
         let providerWorkspacePath = workspaceContext?.providerWorkspacePath ?? providerRoot ?? workspace.repoPaths.first
         guard let providerWorkspacePath else {
