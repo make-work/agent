@@ -22,6 +22,37 @@ final class AgentsMapDirectSendWireTests: XCTestCase {
     private typealias Fixtures = AgentsMapControlV2Fixtures
     private let id = "01234567-89ab-cdef-0123-456789abcdef"
 
+    func testExternalCreationRejectsAmbiguityAndCorrelatesResponse() async throws {
+        let key = try XCTUnwrap(UUID(uuidString: id))
+        let base = #"{"version":1,"op":"create_session","idempotency_key":"\#(id)","folder":"/project""#
+        for suffix in [
+            #", "workspace_id":"\#(id)""#,
+            #", "message":" ""#,
+            #", "open_workspace":null"#,
+            #", "parent_session_id":"\#(id)""#,
+            #", "retry":"true""#,
+            #", "bearer_token":"fixture""#
+        ] {
+            let reply = await AgentsMapDirectSendCLI.exchange(Data((base + suffix + "}").utf8), externalClient: true) { _ in
+                XCTFail("Invalid creation reached the socket")
+                throw AgentsMapDirectSendCLI.CallFailure.notSent
+            }
+            guard case let .creation(result) = reply else { return XCTFail("Wrong shape") }
+            XCTAssertEqual(result.reason?.code, .invalidRequest)
+        }
+        let valid = Data((base + #", "open_workspace":true, "message":"Start", "retry":true}"#).utf8)
+        let reply = await AgentsMapDirectSendCLI.exchange(valid, externalClient: true) { outbound in
+            guard case let .creation(request) = outbound else { throw AgentsMapDirectSendCLI.CallFailure.notSent }
+            XCTAssertTrue(request.retry && request.openWorkspace)
+            XCTAssertEqual(request.message, "Start")
+            return .creation(.init(key: UUID(), status: .refused, reason: .init(.declined)))
+        }
+        guard case let .creation(result) = reply else { return XCTFail("Wrong shape") }
+        XCTAssertEqual(result.key, key)
+        XCTAssertEqual(result.reason, .init(.outcomeUnknown, acceptanceUnknown: true))
+        XCTAssertEqual(try JSONDecoder().decode(AgentsMapDirectSend.Response.self, from: JSONEncoder().encode(reply)), reply)
+    }
+
     func testMapControlV1LiteralFixtures() async throws {
         let target = #"{"window_id":3,"workspace_id":"00000000-0000-0000-0000-000000000001","tab_id":"00000000-0000-0000-0000-000000000002","session_id":"00000000-0000-0000-0000-000000000003","app_epoch":"00000000-0000-0000-0000-000000000004","persistent_binding_generation":"00000000-0000-0000-0000-000000000005","binding_transition_generation":"12"}"#
         let mutation = #""request_id":"00000000-0000-0000-0000-000000000006","expected_revision":"r:1""#

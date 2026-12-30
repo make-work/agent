@@ -35,6 +35,12 @@ extension ServerNetworkManager {
         typealias Result = ExternalClientSend.Response
     }
 
+    private enum ExternalSessionCreationMethod: MCP.Method {
+        static let name = ExternalSessionCreation.method
+        typealias Parameters = ExternalSessionCreation.Request
+        typealias Result = AgentsMapDirectSend.Response
+    }
+
     nonisolated static func directSendIdentityMatches(
         bootstrap: String?, initialized: String, hasRunBindingTicket: Bool = false
     ) -> Bool {
@@ -172,6 +178,21 @@ extension ServerNetworkManager {
         } ?? AgentsMapDirectSendService.refusal(document, status: .error, code: .connectionDenied)
     }
 
+    func handleExternalCreation(_ request: ExternalSessionCreation.Request, connectionID: UUID) async -> AgentsMapDirectSend.Response {
+        let denied = ExternalSessionCreation.Result(key: request.key, status: .refused, reason: .init(.unauthorized, acceptanceUnknown: request.retry))
+        guard let service = await admittedDirectSendService(connectionID: connectionID, clientName: ExternalClientSend.clientName),
+              let socket = connections[connectionID] as? BootstrapSocketConnectionManager else { return .creation(denied) }
+        return await service.createExternalSession(request) { [weak self, weak socket] in
+            guard let socket else { return denied }
+            // Attach cancellation to the reserved operation, including any workspace review.
+            return await socket.confirmWhileConnected { [weak self] in
+                await ExternalSessionWorkspace.create(request, epoch: service.epoch, store: AppDomainRuntimeComposition.shared.runtime.workspaceStore) { [weak self] in
+                    await self?.agentsMapConnectionIsAdmitted(connectionID, clientName: ExternalClientSend.clientName) == true
+                }
+            } ?? denied
+        }
+    }
+
     private enum OperatorPresenceMethod: MCP.Method {
         static let name = OperatorPresence.method
         typealias Parameters = OperatorPresence.SocketParameters
@@ -195,6 +216,12 @@ extension ServerNetworkManager {
         await server.withMethodHandler(AgentsMapSendMethod.self) { [weak self] document in
             await self?.handleAgentsMap(document, connectionID: connectionID)
                 ?? AgentsMapDirectSendService.refusal(document, status: .error, code: .unauthorized, unknown: document.refusalAcceptanceUnknown)
+        }
+        await server.withMethodHandler(ExternalSessionCreationMethod.self) { [weak self] request in
+            guard let self else {
+                return AgentsMapDirectSend.Response.creation(.init(key: request.key, status: .refused, reason: .init(.unauthorized)))
+            }
+            return await handleExternalCreation(request, connectionID: connectionID)
         }
         await server.withMethodHandler(ExternalClientSendMethod.self) { [weak self] request in
             guard let service = await self?.admittedDirectSendService(connectionID: connectionID, clientName: ExternalClientSend.clientName) else {

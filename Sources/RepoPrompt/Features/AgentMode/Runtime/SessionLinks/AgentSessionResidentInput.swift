@@ -26,6 +26,8 @@ struct AgentSessionResidentInput {
         /// Re-reads ownership that the synchronous target check cannot see. Nil when that check
         /// is already complete.
         var revalidate: (@AgentSessionActor () async -> Bool)?
+        /// A creation prompt must never steer or queue behind another writer's input.
+        var firstTurnOnly = false
     }
 
     /// Named command for one Direct-Send submission carrying request identity and delivery timing.
@@ -321,6 +323,9 @@ struct AgentSessionResidentInput {
         let admission = residentAdmission(
             session, direct: originatingCommand != nil, draining: drainingDirectSend, when: when
         )
+        if context.firstTurnOnly {
+            guard case .idleTurn = admission, session.items.isEmpty, !session.hasDirectFollowUps else { return busy }
+        }
         if !attachments.isEmpty {
             guard case .idleTurn = admission else {
                 return .refused(.busy, .notSendable, legacy: "Wait for the current run to finish before sending attachments.")
@@ -460,6 +465,13 @@ struct AgentSessionResidentInput {
                 attachments: attachments,
                 revalidateBeforeDispatch: context.revalidate.map { revalidate in
                     { guard await revalidate() else { throw AgentHostWorkspaceResources.Failure.contextChanged } }
+                },
+                // Environment, composer claim and provider preparation can all suspend before append.
+                appendIsCurrent: {
+                    !context.firstTurnOnly || (
+                        session.items.isEmpty && !session.runState.isActive && !session.hasDirectFollowUps
+                            && runtime.composerSubmitClaimIsCurrent(claim)
+                    )
                 },
                 prePersistIsCurrent: directSendFence,
                 noteAppended: { itemID = $0 }

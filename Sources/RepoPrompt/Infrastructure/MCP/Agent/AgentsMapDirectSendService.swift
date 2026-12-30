@@ -98,7 +98,7 @@ actor AgentsMapDirectSendService {
     private static let capacity = 512
     private static let ttl: Duration = .seconds(15 * 60)
 
-    private enum Channel: String { case agentsMap, mapControls, externalClient }
+    private enum Channel: String { case agentsMap, mapControls, externalClient, externalCreation }
 
     struct ControlPeer {
         let isCurrent: @Sendable () async -> Bool
@@ -490,6 +490,39 @@ actor AgentsMapDirectSendService {
         return accepted
     }
 
+    /// Only the admitted creation route supplies the mutation. Retry never runs it on a cache miss.
+    func createExternalSession(
+        _ input: ExternalSessionCreation.Request,
+        perform: @escaping @Sendable () async -> ExternalSessionCreation.Result
+    ) async -> Wire.Response {
+        let digest = Self.digest(
+            channel: .externalCreation, operation: "create_session", target: nil,
+            fields: [input.workspaceID?.uuidString, input.folder, String(input.openWorkspace), input.name, input.modelID, input.effort, input.message],
+            metadata: .init(origin: .externalClient)
+        )
+        let replaying = retainedEntry(input.key) != nil
+        let reply = await executeIdempotent(
+            id: input.key, channel: .externalCreation, target: nil, digest: digest,
+            request: .receipt(id: input.key, appEpoch: epoch), replayOnly: input.retry
+        ) {
+            await .creation(perform())
+        }
+        if case let .receipt(_, _, _, _, _, _, _, reason?) = reply {
+            return .creation(.init(key: input.key, status: .refused, reason: reason))
+        }
+        // The creation identity is stable. A window or binding may have changed since delivery.
+        guard replaying, case let .creation(saved) = reply, let target = saved.target else { return reply }
+        let lookup = Wire.Lookup(sessionID: target.sessionID, workspaceID: target.workspaceID, tabID: target.tabID)
+        guard case let .resolve(readiness, current, failure) = await backend.resolve(lookup, epoch: epoch) else {
+            return .creation(.init(key: input.key, status: .refused, reason: .init(.outcomeUnknown, acceptanceUnknown: true)))
+        }
+        return .creation(.init(
+            key: input.key, status: failure == nil ? saved.status : .partial, workspaceID: saved.workspaceID,
+            sessionID: saved.sessionID, deepLink: saved.deepLink, readiness: readiness, target: current,
+            delivery: saved.delivery, reason: saved.reason ?? failure
+        ))
+    }
+
     private func executeIdempotent(
         id: UUID,
         channel: Channel,
@@ -497,6 +530,7 @@ actor AgentsMapDirectSendService {
         target: Wire.Target?,
         digest: SHA256.Digest,
         request: Wire.Request,
+        replayOnly: Bool = false,
         operation: @escaping @Sendable () async -> Wire.Response
     ) async -> Wire.Response {
         if let entry = retainedEntry(id) {
@@ -504,6 +538,9 @@ actor AgentsMapDirectSendService {
                 return Self.refusal(request, status: .error, code: .keyConflict)
             }
             return replay(entry, request: request)
+        }
+        guard !replayOnly else {
+            return Self.refusal(request, status: .error, code: .outcomeUnknown, unknown: true)
         }
         let instant = now()
         entries = entries.filter { _, entry in

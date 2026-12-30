@@ -357,6 +357,25 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         }
     }
 
+    func testExternalCreationRechecksTheConnectorDespiteCachedAvailability() throws {
+        let document = Data(#"{"version":1,"op":"create_session","idempotency_key":"\#(UUID())","workspace_id":"\#(UUID())"}"#.utf8)
+        let request = try JSONDecoder().decode(ExternalSessionCreation.Request.self, from: document)
+        let availability = AgentModelCatalog.AvailabilityContext.none.assumingAvailable(.cursor)
+        func selection() -> ExternalSessionModel? {
+            ExternalSessionModel.resolve(request, preferredAgent: .cursor, preferredModel: AgentModel.cursorAuto.rawValue, availability: availability)
+        }
+        turn(.cursor, on: true)
+        XCTAssertEqual(selection()?.agent, .cursor)
+        turn(.cursor, on: false)
+        XCTAssertNil(selection())
+        for agent in [AgentProviderKind.claudeCodeGLM, .kimiCode, .customClaudeCompatible] {
+            try turn(XCTUnwrap(agent.optionalFeature), on: false)
+            XCTAssertNil(ExternalSessionModel.resolve(
+                request, preferredAgent: agent, preferredModel: "saved", availability: availability.assumingAvailable(agent)
+            ))
+        }
+    }
+
     func testSavedChoiceOfAnOffProviderIsKeptUnchanged() {
         turn(.cursor, on: false)
         let kept = AgentModelCatalog.normalizeSelection(
