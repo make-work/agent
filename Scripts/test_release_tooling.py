@@ -488,6 +488,30 @@ class PackagedSparkleLayoutTests(unittest.TestCase):
 
 
 class EmbeddedHelperLayoutTests(unittest.TestCase):
+    def test_conductor_resolves_helper_from_bundle_without_product_selector(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ):
+            os.environ.pop('MAKEWORK_PRODUCT', None)
+            for name, executable, helper in (
+                ('Minibrain Agent.app', 'MinibrainAgent', 'minibrain-agent-mcp'),
+                ('RepoPrompt CE.app', 'RepoPrompt', 'repoprompt-mcp'),
+                ('Minibrain Agent Debug.app', 'MinibrainAgentDebug', 'minibrain-agent-mcp'),
+                ('RepoPrompt.app', 'RepoPromptDebug', 'repoprompt-mcp'),
+                ('Legacy CE.app', 'LegacyCE', 'repoprompt-mcp'),
+            ):
+                with self.subTest(name=name):
+                    app = Path(directory) / name
+                    binary = app / 'Contents/MacOS' / helper
+                    binary.parent.mkdir(parents=True)
+                    binary.touch(mode=0o755)
+                    info = app / 'Contents/Info.plist'
+                    info.write_bytes(plistlib.dumps({'CFBundleExecutable': executable}))
+                    if helper != 'repoprompt-mcp':
+                        binary.with_name('repoprompt-mcp').symlink_to(helper)
+                    self.assertEqual(conductor.resolve_embedded_helper(app), str(binary.resolve()))
+                    info.write_bytes(plistlib.dumps({}))
+                    with self.assertRaisesRegex(conductor.ConductorError, 'CFBundleExecutable'):
+                        conductor.resolve_embedded_helper(app)
+
     def test_staged_links_and_invocation_are_product_specific(self):
         for agent in (False, True):
             with self.subTest(agent=agent), tempfile.TemporaryDirectory() as directory:

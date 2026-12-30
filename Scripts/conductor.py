@@ -22,6 +22,7 @@ import itertools
 import json
 import math
 import os
+import plistlib
 import queue
 import re
 import selectors
@@ -39,6 +40,7 @@ import uuid
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
+from xml.parsers.expat import ExpatError
 
 import product_identity
 from debug_app_process import ProcessIdentityError, matching_processes, terminate_matching_processes
@@ -8229,7 +8231,15 @@ def resolve_debug_cli() -> Optional[str]:
 
 def resolve_embedded_helper(app_bundle: Path) -> str:
     app = app_bundle.expanduser().resolve(strict=True)
-    candidate = app / "Contents" / "MacOS" / debug_identity().helper
+    plist = app / "Contents/Info.plist"
+    try:
+        info = plistlib.loads(plist.read_bytes())
+    except (OSError, ValueError, plistlib.InvalidFileException, ExpatError) as exc:
+        raise ConductorError(f"cannot read {plist}: {exc}") from exc
+    executable = info.get("CFBundleExecutable") if isinstance(info, dict) else None
+    if not isinstance(executable, str) or executable in ('', '.', '..') or '/' in executable:
+        raise ConductorError(f"missing or invalid CFBundleExecutable in {plist}")
+    candidate = app / "Contents" / "MacOS" / product_identity.helper_for_executable(executable)
     if candidate.is_symlink():
         raise ConductorError(f"embedded MCP helper must not be a symlink: {candidate}")
     helper = candidate.resolve(strict=True)
