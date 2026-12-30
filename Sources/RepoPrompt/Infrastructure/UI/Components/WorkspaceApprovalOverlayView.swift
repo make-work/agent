@@ -9,6 +9,16 @@ import RepoPromptFileSystem
 
 import SwiftUI
 
+extension WorkspaceApprovalRequest {
+    var denyShortcut: KeyboardShortcut? {
+        runsMessage ? .defaultAction : nil
+    }
+
+    var allowShortcut: KeyboardShortcut? {
+        runsMessage ? nil : .defaultAction
+    }
+}
+
 /// A full-screen takeover overlay for workspace operation approval requests.
 /// Presents a modern, polished UI that blocks interaction until the user responds.
 /// Aligned with MCPApprovalOverlayView for consistent UX.
@@ -261,7 +271,7 @@ struct WorkspaceApprovalOverlayView: View {
             }
 
             // Show folder path if applicable
-            if let folderPath = request.folderPath {
+            if let folderPath = request.folderPath, !request.runsMessage || !request.workspaceRoots.contains(folderPath) {
                 HStack(spacing: 8) {
                     Image(systemName: "folder")
                         .foregroundColor(.secondary)
@@ -293,9 +303,9 @@ struct WorkspaceApprovalOverlayView: View {
                 .foregroundColor(riskColor)
                 .font(.system(size: 14, weight: .medium))
 
-            Text(request.operation.riskLevel.warningMessage)
-                .font(.caption)
-                .foregroundColor(.secondary)
+            Text(request.warningMessage)
+                .font(request.runsMessage ? .subheadline : .caption)
+                .foregroundColor(request.runsMessage ? .primary : .secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -320,7 +330,7 @@ struct WorkspaceApprovalOverlayView: View {
     }
 
     private var riskColor: Color {
-        switch request.operation.riskLevel {
+        switch request.riskLevel {
         case .low: .green
         case .medium: .orange
         case .high: .red
@@ -328,7 +338,7 @@ struct WorkspaceApprovalOverlayView: View {
     }
 
     private var riskIconName: String {
-        switch request.operation.riskLevel {
+        switch request.riskLevel {
         case .low: "checkmark.shield"
         case .medium: "exclamationmark.triangle"
         case .high: "exclamationmark.octagon"
@@ -373,20 +383,21 @@ struct WorkspaceApprovalOverlayView: View {
                 .frame(height: 40)
             }
             .buttonStyle(WorkspaceApprovalDenyButtonStyle())
+            .keyboardShortcut(request.denyShortcut)
 
             // Allow button
             Button(action: { submit(allow: true) }) {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark")
                         .font(.system(size: 12, weight: .semibold))
-                    Text(alwaysAllow && request.operation.allowsStandingApproval ? "Always Allow" : "Allow Once")
+                    Text(request.runsMessage ? "Run Once" : (alwaysAllow && request.operation.allowsStandingApproval ? "Always Allow" : "Allow Once"))
                         .font(.subheadline.weight(.medium))
                 }
                 .frame(maxWidth: .infinity)
                 .frame(height: 40)
             }
-            .buttonStyle(WorkspaceApprovalAllowButtonStyle(riskLevel: request.operation.riskLevel))
-            .keyboardShortcut(.defaultAction)
+            .buttonStyle(WorkspaceApprovalAllowButtonStyle(riskLevel: request.riskLevel))
+            .keyboardShortcut(request.allowShortcut)
         }
         .padding(20)
         .disabled(isSubmitting)

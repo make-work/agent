@@ -87,7 +87,7 @@ struct OverseerWorkspaceOpen {
                 folderPath: folderPlan?.creation == nil ? nil : folderPlan?.folder.path,
                 workspaceRoots: destination.repoPaths, windowID: window.windowID
             )
-            let result = await awaitWorkspaceOpenApproval(request, eligible: canDispatchAsync)
+            let result = await Self.awaitWorkspaceOpenApproval(request, eligible: canDispatchAsync)
             try Task.checkCancellation()
             guard await canDispatchAsync(), let result else { return ineligible }
             switch result {
@@ -189,7 +189,7 @@ struct OverseerWorkspaceOpen {
         ])
     }
 
-    private func awaitWorkspaceOpenApproval(
+    static func awaitWorkspaceOpenApproval(
         _ request: WorkspaceApprovalRequest,
         eligible: @escaping @MainActor @Sendable () async -> Bool
     ) async -> WorkspaceApprovalResult? {

@@ -241,12 +241,15 @@ package final class AgentDispatchFence: Equatable {
     package let revalidate: (() async -> Bool)?
 
     package nonisolated let isOperatorAnnouncement: Bool
+    /// Creation already resolved the model. Discovery must not rewrite that selection during launch.
+    package nonisolated let preservesModelSelection: Bool
 
     package init(
-        isOperatorAnnouncement: Bool = false, _ isCurrent: @escaping AgentDispatchCondition,
+        isOperatorAnnouncement: Bool = false, preservesModelSelection: Bool = false, _ isCurrent: @escaping AgentDispatchCondition,
         revalidate: (() async -> Bool)? = nil
     ) {
         self.isOperatorAnnouncement = isOperatorAnnouncement
+        self.preservesModelSelection = preservesModelSelection
         self.isCurrent = isCurrent
         self.revalidate = revalidate
     }

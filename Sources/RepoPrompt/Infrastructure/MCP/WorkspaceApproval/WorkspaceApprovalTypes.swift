@@ -112,6 +112,20 @@ public struct WorkspaceApprovalRequest: Identifiable, Sendable {
     public let folderPath: String?
     public let workspaceRoots: [String]
     public let windowID: Int?
+    public enum ExternalSession: Sendable { case idle, sendMessage }
+    public let externalSession: ExternalSession?
+
+    var runsMessage: Bool {
+        externalSession == .sendMessage
+    }
+
+    var riskLevel: WorkspaceApprovalRiskLevel {
+        runsMessage ? .medium : operation.riskLevel
+    }
+
+    var warningMessage: String {
+        runsMessage ? "Agent will run the local client’s message immediately. Provider charges may apply." : riskLevel.warningMessage
+    }
 
     /// The target window ID for the operation.
     public var targetWindowID: Int? {
@@ -126,7 +140,8 @@ public struct WorkspaceApprovalRequest: Identifiable, Sendable {
         workspaceID: UUID? = nil,
         folderPath: String? = nil,
         workspaceRoots: [String] = [],
-        windowID: Int? = nil
+        windowID: Int? = nil,
+        externalSession: ExternalSession? = nil
     ) {
         self.id = id
         self.clientID = clientID
@@ -137,6 +152,7 @@ public struct WorkspaceApprovalRequest: Identifiable, Sendable {
         self.folderPath = folderPath
         self.workspaceRoots = workspaceRoots
         self.windowID = windowID
+        self.externalSession = operation == .openWorkspace ? externalSession : nil
     }
 
     /// Human-readable summary of what's being requested.
@@ -162,11 +178,21 @@ public struct WorkspaceApprovalRequest: Identifiable, Sendable {
         }
     }
 
+    private func externalSessionDescription(_ session: ExternalSession) -> String {
+        let action = folderPath == nil ? "Open this workspace" : "Create and open a saved workspace for this folder"
+        return switch session {
+        case .idle: "\(action) and create an empty Agent chat."
+        case .sendMessage: "\(action) and start a new Agent chat."
+        }
+    }
+
     /// Detailed description of the operation for the approval dialog.
     public var detailedDescription: String {
         switch operation {
         case .openWorkspace:
-            if folderPath != nil {
+            if let externalSession {
+                externalSessionDescription(externalSession)
+            } else if folderPath != nil {
                 "Create a new saved workspace for this folder and open its window. This does not grant session access."
             } else {
                 "Open or reuse this saved workspace window. This does not grant session access."

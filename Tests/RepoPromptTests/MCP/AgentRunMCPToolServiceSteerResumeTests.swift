@@ -4048,6 +4048,62 @@ final class AgentsMapDirectSendTests: XCTestCase {
         }
     }
 
+    func testSavedCreationPromptDistinguishesFailedDispatchFromUnconfirmedDispatch() throws {
+        let destination = try target(epoch: UUID())
+        func delivery(_ reason: Wire.Reason) -> ExternalSessionCreation.Result.Delivery {
+            let receipt = Wire.Response.receipt(
+                id: UUID(), status: .error, accepted: true, persisted: true, dispatched: false,
+                transcriptItemID: UUID().uuidString, target: destination, reason: reason
+            )
+            return AgentsMapDirectSendRouting.creationDelivery(for: receipt).0
+        }
+        XCTAssertEqual(delivery(.init(.dispatchFailed)), .notSent)
+        XCTAssertEqual(delivery(.init(.outcomeUnknown, acceptanceUnknown: true)), .unknown)
+    }
+
+    func testExternalCreationRetryNeverRecreatesAfterExpiryOrRestart() async throws {
+        let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+        let service = AgentsMapDirectSendService(now: { clock.withLock { $0 } }, connection: makeTestConnection())
+        let key = UUID(), workspace = UUID(), session = UUID()
+        func request(retry: Bool, name: String = "One") throws -> ExternalSessionCreation.Request {
+            let data = Data(#"{"version":1,"op":"create_session","workspace_id":"\#(workspace)","idempotency_key":"\#(key)","session_name":"\#(name)","retry":\#(retry),"message":"Start"}"#.utf8)
+            return try JSONDecoder().decode(ExternalSessionCreation.Request.self, from: data)
+        }
+        let partial = ExternalSessionCreation.Result(
+            key: key, status: .partial, workspaceID: workspace, sessionID: session,
+            deepLink: AgentSessionDeepLink.canonicalSessionURL(workspaceID: workspace, sessionID: session),
+            readiness: .closedOrMissing, delivery: .notSent, reason: .init(.targetChanged)
+        )
+        let gate = Gate()
+        let initial = try request(retry: false)
+        let pending = Task { await service.createExternalSession(initial) { await gate.hold()
+            return partial
+        } }
+        await gate.waitForAdmission()
+        let unexpected: @Sendable () async -> ExternalSessionCreation.Result = {
+            XCTFail("A duplicate or retry attempted a mutation")
+            return partial
+        }
+        let retry = try request(retry: true)
+        let duplicate = await service.createExternalSession(retry, perform: unexpected)
+        await gate.release()
+        guard case let .creation(progress) = duplicate else { return XCTFail("Missing creation result") }
+        XCTAssertEqual(progress.reason?.code, .inProgress)
+        let result = await pending.value
+        XCTAssertEqual(result, .creation(partial))
+        let replay = await service.createExternalSession(retry, perform: unexpected)
+        XCTAssertEqual(replay, result)
+        let conflict = try await service.createExternalSession(request(retry: true, name: "Two"), perform: unexpected)
+        guard case let .creation(rejected) = conflict else { return XCTFail("Missing conflict") }
+        XCTAssertEqual(rejected.reason?.code, .keyConflict)
+        clock.withLock { $0 = $0.advanced(by: .seconds(901)) }
+        for owner in [service, AgentsMapDirectSendService(connection: makeTestConnection())] {
+            let missing = await owner.createExternalSession(retry, perform: unexpected)
+            guard case let .creation(unknown) = missing else { return XCTFail("Missing retry result") }
+            XCTAssertEqual(unknown.reason, .init(.outcomeUnknown, acceptanceUnknown: true))
+        }
+    }
+
     func testDisconnectDoesNotReleaseReservationOrRepeatTheWrite() async throws {
         let gate = Gate()
         let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
@@ -5551,6 +5607,19 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             guard case let .resolve(.ready, target?, nil) = await fixture.service.handleExternalClient(.resolve(lookup)) else {
                 return XCTFail("Expected a ready target for an external client")
             }
+            // A competing writer entered a turn before the creation prompt could be delivered.
+            await onAgentSessionActor {
+                guard case let .success(capture) = await AgentsMapDirectSendRouting.resolveExactHost(expected: target) else {
+                    return XCTFail("Expected the same resident writer")
+                }
+                let result = await AgentsMapDirectSendRouting.submitOnHost(
+                    capture, id: UUID(), text: "late first turn", when: nil,
+                    metadata: .init(origin: .externalClient), firstTurnOnly: true
+                )
+                guard case .receipt(_, .busy, false, false, false, nil, nil, _) = result else {
+                    return XCTFail("Creation must not answer an existing turn: \(result)")
+                }
+            }
             let id = UUID()
             let reply = await fixture.service.handleExternalClient(.submit(
                 id: id, target: target, message: "from a launcher", clientLabel: "Launcher", context: "ref note"
@@ -6694,6 +6763,230 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             XCTAssertEqual(notRunningReason.code, .notRunning)
         }
 
+        func testExternalIdleCreationResolvesTheSameResidentWriterWithoutStartingATurn() async throws {
+            let fixture = try await makeFixture()
+            let window = try await openIdleSession(fixture)
+            try await window.apiSettingsViewModel.awaitInitialCLIAvailability()
+            let viewModel = window.agentModeViewModel
+            try await viewModel.applySessionToBindingsAsync(fixture.liveSession())
+            let workspaceID = fixture.workspace.id
+            let data = Data(#"{"version":1,"op":"create_session","idempotency_key":"\#(UUID())","workspace_id":"\#(workspaceID)","session_name":"Review"}"#.utf8)
+            let request = try JSONDecoder().decode(ExternalSessionCreation.Request.self, from: data)
+            let before = window.workspaceManager.activeWorkspace?.composeTabs.count ?? 0
+            let epoch = fixture.service.epoch
+            let denied = await ServerNetworkManager.shared.handleExternalCreation(request, connectionID: UUID())
+            XCTAssertEqual(denied, .creation(.init(key: request.key, status: .refused, reason: .init(.unauthorized))))
+            XCTAssertEqual(window.workspaceManager.activeWorkspace?.composeTabs.count, before)
+            let store = fixture.runtime.workspaceStore
+            let reviews = OSAllocatedUnfairLock(initialState: 0)
+            let observation = WorkspaceApprovalManager.shared.$pendingRequest.compactMap(\.self).sink { _ in reviews.withLock { $0 += 1 } }
+            defer { observation.cancel() }
+            let reply = await fixture.service.createExternalSession(request) {
+                await ExternalSessionWorkspace.create(request, epoch: epoch, store: store, admitted: { true })
+            }
+            XCTAssertEqual(reviews.withLock { $0 }, 0)
+            guard case let .creation(created) = reply else { return XCTFail("Expected a creation receipt") }
+            XCTAssertEqual(created.status, .created)
+            XCTAssertTrue(created.matches(request))
+            let target = try XCTUnwrap(created.target)
+            let lookup = try fixture.lookup(sessionID: target.sessionID, tabID: target.tabID)
+            let resolved = await fixture.service.handleExternalClient(.resolve(lookup))
+            XCTAssertEqual(resolved, .resolve(status: .ready, target: target, reason: nil))
+            XCTAssertEqual(window.workspaceManager.activeWorkspace?.composeTabs.first { $0.id == target.tabID }?.name, "Review")
+            try await AgentSessionActor.run {
+                let session = try XCTUnwrap(viewModel.test_sessions[target.tabID])
+                XCTAssertTrue(AgentSessionMCPRuntime.isMCPResidentAppOwned(session))
+                XCTAssertTrue(session.items.isEmpty)
+                XCTAssertNil(session.agentTask)
+            }
+        }
+
+        func testInactiveWorkspaceAndNewFolderRequireOneTimeReview() async throws {
+            let fixture = try await makeFixture()
+            let window = try await openWindow(fixture)
+            let folder = fixture.directory.appendingPathComponent("another-project", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let saved = WorkspaceModel(name: "Inactive", repoPaths: fixture.workspace.repoPaths, isSavedWorkspace: true)
+            try await create(saved, in: fixture)
+            let manager = WorkspaceApprovalManager.shared
+            let store = fixture.runtime.workspaceStore
+            for selector in [["workspace_id": saved.id.uuidString], ["folder": folder.path]] {
+                var object: [String: Any] = selector
+                object["version"] = 1
+                object["op"] = "create_session"
+                object["idempotency_key"] = UUID().uuidString
+                let implicit = try JSONDecoder().decode(ExternalSessionCreation.Request.self, from: JSONSerialization.data(withJSONObject: object))
+                let closed = await ExternalSessionWorkspace.create(implicit, epoch: fixture.service.epoch, store: store, admitted: { true })
+                XCTAssertEqual(closed.reason?.code, .workspaceNotActive)
+                XCTAssertNil(manager.pendingRequest)
+                object["open_workspace"] = true
+                let request = try JSONDecoder().decode(ExternalSessionCreation.Request.self, from: JSONSerialization.data(withJSONObject: object))
+                let epoch = fixture.service.epoch
+                let pending = Task { await ExternalSessionWorkspace.create(request, epoch: epoch, store: store, admitted: { true }) }
+                defer { pending.cancel() }
+                try await AsyncTestWait.waitUntil("One-time external workspace review") { manager.pendingRequest?.externalSession != nil }
+                let review = try XCTUnwrap(manager.pendingRequest)
+                XCTAssertEqual(review.windowID, window.windowID)
+                XCTAssertEqual(review.operation, .openWorkspace)
+                XCTAssertFalse(review.operation.allowsStandingApproval)
+                XCTAssertEqual(review.folderPath != nil, selector["folder"] != nil)
+                manager.resolveApproval(requestID: review.id, respondingWindowID: window.windowID, allow: false)
+                let reply = await pending.value
+                XCTAssertEqual(reply.reason?.code, .declined)
+                XCTAssertNil(reply.sessionID)
+                XCTAssertEqual(window.workspaceManager.activeWorkspaceID, fixture.workspace.id)
+            }
+            let proposal = await fixture.authority.planAgentFolder(folder.path)
+            XCTAssertTrue(try proposal.get().matches.isEmpty)
+        }
+
+        func testExternalClaudeCreationDispatchesExactlyOnceWithDefaultEffort() async throws {
+            let fixture = try await makeFixture()
+            let controller = MonitorFakeNativeController()
+            let window = try await openWindow(fixture, claudeController: controller)
+            try await window.apiSettingsViewModel.awaitInitialCLIAvailability()
+            let wasConnected = window.apiSettingsViewModel.isClaudeCodeConnected
+            window.apiSettingsViewModel.isClaudeCodeConnected = true
+            defer { window.apiSettingsViewModel.isClaudeCodeConnected = wasConnected }
+            let host = window.agentModeViewModel.runtimeHost
+            let configuredEffort = OSAllocatedUnfairLock(initialState: String?.none)
+            await AgentSessionActor.run {
+                host.scope.persistence.test_afterConfiguredCreationAcknowledgement = { handle in
+                    let effort = handle.session.selectedClaudeEffortRaw
+                    configuredEffort.withLock { $0 = effort }
+                }
+            }
+            await controller.installOwnedRouteConnector { [weak host] receipt in
+                let host = try XCTUnwrap(host)
+                let tabID = try await AgentSessionActor.run {
+                    try XCTUnwrap(host.scope.sessions.values.first { $0.runID == receipt.runID }?.tabID)
+                }
+                _ = try await MonitorFakeNativeController.installFixtureRoute(receipt, tabID: tabID)
+            }
+            let json: [String: Any] = [
+                "version": 1, "op": "create_session", "workspace_id": fixture.workspace.id.uuidString,
+                "idempotency_key": UUID().uuidString, "model_id": "claudeCode:default", "message": "Start with default effort"
+            ]
+            let request = try JSONDecoder().decode(ExternalSessionCreation.Request.self, from: JSONSerialization.data(withJSONObject: json))
+            let result = await ExternalSessionWorkspace.create(request, epoch: fixture.service.epoch, store: fixture.runtime.workspaceStore, admitted: { true })
+            let messages = await controller.sentMessages
+            await controller.completeLastTurn()
+            XCTAssertEqual(result.status, .created, "\(result)")
+            XCTAssertEqual(result.delivery, .sent)
+            XCTAssertEqual(messages.count, 1)
+            XCTAssertTrue(messages.first?.contains("Start with default effort") == true)
+            let target = try XCTUnwrap(result.target)
+            let savedEffort = try XCTUnwrap(configuredEffort.withLock { $0 })
+            try await AgentSessionActor.run {
+                let session = try XCTUnwrap(host.scope.sessions[target.tabID])
+                XCTAssertEqual(session.selectedClaudeEffortRaw, savedEffort)
+            }
+        }
+
+        func testExternalCreationStopsOnEffortChangeDuringConfigurationOrPromptSave() async throws {
+            let directory = try makeDirectory()
+            let script = try AgentSessionLinkACPServerScript.write(to: directory)
+            let provider = AgentSessionLinkCapturingACPProvider(providerID: .openCode, commandPath: script.path)
+            let fixture = try await makeFixture(directory: directory, provider: provider)
+            let window = try await openIdleSession(fixture)
+            try await window.apiSettingsViewModel.awaitInitialCLIAvailability()
+            let model = window.agentModeViewModel
+            try await model.applySessionToBindingsAsync(fixture.liveSession())
+            let host = model.runtimeHost
+            let workspaceID = fixture.workspace.id
+            let epoch = fixture.service.epoch
+            for savingPrompt in [false, true] {
+                let data = Data(#"{"version":1,"op":"create_session","idempotency_key":"\#(UUID())","workspace_id":"\#(workspaceID)","message":"First turn"}"#.utf8)
+                let request = try JSONDecoder().decode(ExternalSessionCreation.Request.self, from: data)
+                let existing = await AgentSessionActor.run { Set(host.scope.sessions.values.compactMap(\.activeAgentSessionID)) }
+                let heldID = OSAllocatedUnfairLock(initialState: UUID?.none)
+                let gate = AgentComposerTestGate()
+                host.w25_setPersistenceSaverOverrideSync { payload, workspace, count in
+                    let file = try await AgentSessionDataService.shared.saveAgentSession(
+                        payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count
+                    )
+                    if !existing.contains(payload.id), !payload.items.isEmpty == savingPrompt {
+                        heldID.withLock { $0 = payload.id }
+                        _ = await gate.wait()
+                    }
+                    return file
+                }
+                defer {
+                    host.w25_setPersistenceSaverOverrideSync(nil)
+                    Task { await gate.release() }
+                }
+                let pending = Task {
+                    await AgentsMapDirectSendRouting.createResident(request, workspaceID: workspaceID, epoch: epoch, isCurrent: { true })
+                }
+                defer { pending.cancel() }
+                try await AsyncTestWait.waitUntil("Suspend the new session's save") { heldID.withLock { $0 != nil } }
+                let id = try XCTUnwrap(heldID.withLock { $0 })
+                try await AgentSessionActor.run {
+                    let session = try XCTUnwrap(host.scope.sessions.values.first { $0.activeAgentSessionID == id })
+                    let previous = session.selectedReasoningEffortRaw
+                    session.selectedReasoningEffortRaw = previous == "high" ? "low" : "high"
+                    // Returning to the same value must not reauthorize the stale submission.
+                    session.selectedReasoningEffortRaw = previous
+                }
+                await gate.release()
+                let result = await pending.value
+                XCTAssertEqual(result.sessionID, id)
+                XCTAssertEqual(result.status, .partial)
+                XCTAssertEqual(result.delivery, .notSent)
+                XCTAssertEqual(result.reason?.code, savingPrompt ? .dispatchFailed : .targetChanged)
+                XCTAssertTrue(provider.promptedMessages.isEmpty)
+            }
+        }
+
+        func testExternalFolderHandoffStartsOneResidentTurnAndReplaysItsIdentity() async throws {
+            let directory = try makeDirectory()
+            let script = try AgentSessionLinkACPServerScript.write(to: directory)
+            let provider = AgentSessionLinkCapturingACPProvider(providerID: .openCode, commandPath: script.path)
+            let fixture = try await makeFixture(directory: directory, provider: provider)
+            let window = try await openIdleSession(fixture)
+            try await window.apiSettingsViewModel.awaitInitialCLIAvailability()
+            let model = window.agentModeViewModel
+            try await model.applySessionToBindingsAsync(fixture.liveSession())
+            let key = UUID()
+            let folder = try XCTUnwrap(fixture.workspace.repoPaths.first)
+            func input(retry: Bool) throws -> ExternalSessionCreation.Request {
+                let json: [String: Any] = [
+                    "version": 1,
+                    "op": "create_session",
+                    "idempotency_key": key.uuidString,
+                    "folder": folder,
+                    "retry": retry,
+                    "message": "Continue this task"
+                ]
+                return try JSONDecoder().decode(ExternalSessionCreation.Request.self, from: JSONSerialization.data(withJSONObject: json))
+            }
+            let request = try input(retry: false)
+            let service = fixture.service
+            let store = fixture.runtime.workspaceStore
+            let created = try await createStartingProvider(host: model.runtimeHost) {
+                await service.createExternalSession(request) {
+                    await ExternalSessionWorkspace.create(request, epoch: service.epoch, store: store, admitted: { true })
+                }
+            }
+            guard case let .creation(result) = created, let target = result.target else { return XCTFail("Expected a resident target, got \(created)") }
+            XCTAssertEqual(result.delivery, .sent)
+            let task = try await AgentSessionActor.run {
+                let session = try XCTUnwrap(model.test_sessions[target.tabID])
+                let row = try XCTUnwrap(session.items.first { $0.kind == .user })
+                XCTAssertEqual(row.externalInputMetadata?.origin, .externalClient)
+                XCTAssertEqual(row.externalInputMetadata?.requestId, key)
+                return session.agentTask
+            }
+            await task?.value
+            let retry = try await service.createExternalSession(input(retry: true)) {
+                XCTFail("Retry attempted another creation")
+                return result
+            }
+            guard case let .creation(replayed) = retry else { return XCTFail("Expected replay") }
+            XCTAssertEqual(replayed.sessionID, target.sessionID)
+            XCTAssertEqual(provider.promptedMessages.count, 1)
+        }
+
         func testCreateStartsNewSessionInWorkspaceIdempotentlyAndPersistsRequestId() async throws {
             let directory = try makeDirectory()
             let script = try AgentSessionLinkACPServerScript.write(to: directory)
@@ -6730,11 +7023,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
 
             let createID = UUID()
             let createReq = Wire.Request.create(id: createID, workspaceID: fixture.workspace.id, text: "First message from Atlas")
-            let created = try await createStartingProvider(
-                .request(createReq, bearerToken: token),
-                in: fixture,
-                host: model.runtimeHost
-            )
+            let created = try await createStartingProvider(host: model.runtimeHost) {
+                await fixture.service.handle(.request(createReq, bearerToken: token))
+            }
             guard case .receipt(createID, .sent, true, true, true, let itemID?, let newTarget?, nil) = created else {
                 return XCTFail("Expected created session receipt, got \(created)")
             }
@@ -7586,14 +7877,12 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
         }
 
         private func createStartingProvider(
-            _ document: Wire.Document,
-            in fixture: Fixture,
-            host: AgentSessionRuntimeHost
+            host: AgentSessionRuntimeHost, submit: @escaping @MainActor () async -> Wire.Response
         ) async throws -> Wire.Response {
             let existingTabIDs = await AgentSessionActor.run { Set(host.scope.sessions.keys) }
             var settled: Wire.Response?
             let submission = Task { @MainActor in
-                let reply = await fixture.service.handle(document)
+                let reply = await submit()
                 settled = reply
                 return reply
             }

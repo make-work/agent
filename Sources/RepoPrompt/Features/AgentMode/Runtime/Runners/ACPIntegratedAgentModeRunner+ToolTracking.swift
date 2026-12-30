@@ -702,8 +702,17 @@ extension ACPIntegratedAgentModeRunner {
     }
 
     func syncACPSelectedModelFromRegistryIfNeeded(
-        agentKind: AgentProviderKind,
-        session: AgentTabSession
+        agentKind: AgentProviderKind, session: AgentTabSession, dispatchFence: AgentDispatchFence? = nil
+    ) -> Bool {
+        // Late discovery cannot replace a creation's already committed provider default.
+        guard dispatchFence?.preservesModelSelection != true else { return false }
+        return Self.applyDefaultModel(for: session, agentKind: agentKind, resolvedModelSnapshot: resolvedModelSnapshot)
+    }
+
+    @discardableResult
+    static func applyDefaultModel(
+        for session: AgentTabSession, agentKind: AgentProviderKind,
+        resolvedModelSnapshot: ModelSnapshotResolver = { AgentModelCatalogRuntime.shared.acpRegistry.resolvedSnapshot(for: $0) }
     ) -> Bool {
         guard let providerID = agentKind.acpProviderID,
               providerID != .cursor,

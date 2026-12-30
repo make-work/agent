@@ -1134,8 +1134,11 @@ final class MCPTabClientHostToolTests: XCTestCase {
                 ])
                 let id = try XCTUnwrap(made["session_id"]?.stringValue.flatMap(UUID.init(uuidString:)), "\(made)")
                 let session = try await retire(id)
-                let sessionIsActive = await AgentSessionActor.run { session.runState.isActive }
-                XCTAssertFalse(sessionIsActive)
+                await AgentSessionActor.run {
+                    XCTAssertFalse(session.runState.isActive)
+                    XCTAssertNotNil(session.mcpControlContext)
+                    XCTAssertFalse(AgentSessionMCPRuntime.isMCPResidentAppOwned(session))
+                }
                 XCTAssertEqual(made["name"], .string("From outside"))
                 let tabs = try await fixture.savedWorkspace().composeTabs
                 XCTAssertEqual(tabs.count, 3)

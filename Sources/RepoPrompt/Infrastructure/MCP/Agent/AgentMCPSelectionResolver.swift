@@ -110,7 +110,13 @@ enum AgentMCPSelectionResolver {
             )
         }
 
-        // Parse compound ID
+        return try resolveCompound(trimmed, availability: availability, surface: surface)
+    }
+
+    static func resolveCompound(
+        _ trimmed: String, availability: AgentModelCatalog.AvailabilityContext,
+        surface: AgentModelCatalog.AgentSelectionSurface = .general
+    ) throws -> ResolvedSelection {
         guard let parsed = AgentModelSelectionID.parse(trimmed) else {
             throw MCPError.invalidParams(
                 "Invalid model_id '\(trimmed)'. Use agent_manage op=list_agents to get valid model_id values."

@@ -62,7 +62,9 @@ enum AgentsMapDirectSendRouting {
 
     struct CaptureFailure: Error {
         let code: Wire.Reason.Code
-        init(_ code: Wire.Reason.Code) {
+        let committedSessionID: UUID?
+        init(_ code: Wire.Reason.Code, committedSessionID: UUID? = nil) {
+            self.committedSessionID = committedSessionID
             self.code = code
         }
     }
@@ -332,13 +334,122 @@ enum AgentsMapDirectSendRouting {
         metadata: AgentExternalInputMetadata,
         epoch: UUID
     ) async -> Wire.Response {
+        let result = await publishResident(workspaceID: workspaceID, input: nil, isCurrent: { true })
         let request = Wire.Request.create(id: id, workspaceID: workspaceID, text: text)
-        let inventory = MCPRoutingInventory.shared.snapshot
-        guard !inventory.isTerminating else {
-            return AgentsMapDirectSendService.refusal(request, status: .closedOrMissing, code: .targetUnavailable)
+        let published: PublishedResident
+        switch result {
+        case let .success(created): published = created
+        case let .failure(failure):
+            return AgentsMapDirectSendService.refusal(request, status: failure.code == .persistenceFailed ? .error : .closedOrMissing, code: failure.code)
         }
+        let command = published.command
+        let generation = published.configurationGeneration
+        switch await captureHost(sessionID: command.identity.sessionID, workspaceID: workspaceID, tabID: command.writer.session.tabID, epoch: epoch) {
+        case let .failure(failure):
+            return AgentsMapDirectSendService.refusal(request, status: .closedOrMissing, code: failure.code)
+        case let .success(captured):
+            guard command.isCurrent, captured.writer.identity == command.identity else {
+                return AgentsMapDirectSendService.refusal(request, status: .closedOrMissing, code: .targetChanged)
+            }
+            return await submitOnHost(captured, id: id, text: text, when: nil, metadata: metadata, firstTurnOnly: true) { [weak session = captured.session] in
+                session?.modelConfigurationGeneration == generation
+            }
+        }
+    }
 
-        let host = AgentSessionRuntimeStore.shared.retainedExecutionHosts.first { candidate in
+    /// The caller owns peer authorization and workspace opening. This path can only use an active host.
+    static func createResident(
+        _ input: ExternalSessionCreation.Request, workspaceID: UUID, epoch: UUID,
+        folder: DomainWorkspaceAuthorityClient.AgentFolder? = nil, expectedRoots: [String]? = nil,
+        isCurrent: @escaping @Sendable () -> Bool
+    ) async -> ExternalSessionCreation.Result {
+        typealias Reply = ExternalSessionCreation.Result
+        let published: PublishedResident
+        switch await publishResident(workspaceID: workspaceID, input: input, folder: folder, expectedRoots: expectedRoots, isCurrent: isCurrent) {
+        case let .failure(failure):
+            guard let id = failure.committedSessionID else {
+                return Reply(key: input.key, status: .refused, reason: .init(failure.code))
+            }
+            return Reply(
+                key: input.key,
+                status: .partial,
+                workspaceID: workspaceID,
+                sessionID: id,
+                deepLink: AgentSessionDeepLink.canonicalSessionURL(workspaceID: workspaceID, sessionID: id),
+                readiness: .closedOrMissing,
+                delivery: input.message == nil ? nil : .notSent,
+                reason: .init(failure.code)
+            )
+        case let .success(created): published = created
+        }
+        let command = published.command
+        let id = command.identity.sessionID
+        let session = command.writer.session
+        let tab = session.tabID
+        let agent = session.selectedAgent
+        let generation = published.configurationGeneration
+        let selectionIsCurrent: AgentSessionResidentInput.TargetCheck = { [weak session] in
+            isCurrent() && agent.switchedOffMessage == nil && session?.modelConfigurationGeneration == generation
+        }
+        let link = AgentSessionDeepLink.canonicalSessionURL(workspaceID: workspaceID, sessionID: id)
+        var delivery: Reply.Delivery? = input.message == nil ? nil : .notSent
+        var reason: Wire.Reason?
+        func result(_ status: Wire.Status, _ target: Wire.Target?, _ failure: Wire.Reason?) -> Reply {
+            let issue = reason ?? failure
+            return Reply(
+                key: input.key,
+                status: issue == nil ? .created : .partial,
+                workspaceID: workspaceID,
+                sessionID: id,
+                deepLink: link,
+                readiness: status,
+                target: target,
+                delivery: delivery,
+                reason: issue
+            )
+        }
+        if let message = input.message {
+            guard case let .success(capture) = await captureHost(sessionID: id, workspaceID: workspaceID, tabID: tab, epoch: epoch),
+                  command.isCurrent, capture.writer.identity == command.identity, selectionIsCurrent()
+            else {
+                return result(.closedOrMissing, nil, .init(.targetChanged))
+            }
+            let receipt = await submitOnHost(
+                capture, id: input.key, text: message, when: nil,
+                metadata: .init(origin: .externalClient, requestId: input.key), firstTurnOnly: true, isCurrent: selectionIsCurrent
+            )
+            (delivery, reason) = creationDelivery(for: receipt)
+        }
+        switch await captureHost(sessionID: id, workspaceID: workspaceID, tabID: tab, epoch: epoch) {
+        case let .failure(failure): return result(.closedOrMissing, nil, .init(failure.code))
+        case let .success(capture):
+            guard command.isCurrent, capture.writer.identity == command.identity, selectionIsCurrent() else {
+                return result(.closedOrMissing, nil, .init(.targetChanged))
+            }
+            if let (status, code) = AgentSessionResidentInput(runtime: capture.executor).refusal(for: capture.session) {
+                return result(status, capture.target, delivery == .sent || delivery == .queued ? nil : .init(code))
+            }
+            return result(.ready, capture.target, nil)
+        }
+    }
+
+    /// A saved row is accepted even when provider dispatch was never attempted.
+    nonisolated static func creationDelivery(for receipt: Wire.Response) -> (ExternalSessionCreation.Result.Delivery, Wire.Reason?) {
+        guard case let .receipt(_, status, _, _, dispatched, _, _, failure) = receipt else {
+            return (.unknown, .init(.outcomeUnknown, acceptanceUnknown: true))
+        }
+        if dispatched { return (.sent, failure) }
+        if status == .queued { return (.queued, failure) }
+        guard let failure else { return (.unknown, .init(.outcomeUnknown, acceptanceUnknown: true)) }
+        return (failure.acceptanceUnknown || failure.code == .outcomeUnknown ? .unknown : .notSent, failure)
+    }
+
+    static func hasCreationHost(workspaceID: UUID) -> Bool {
+        !creationHosts(workspaceID: workspaceID).isEmpty
+    }
+
+    private static func creationHosts(workspaceID: UUID) -> [AgentSessionRuntimeHost] {
+        AgentSessionRuntimeStore.shared.retainedExecutionHosts.filter { candidate in
             candidate.route.identity.kind == .independent
                 && !candidate.route.isClosing
                 && !candidate.scope.isRetiring
@@ -346,30 +457,62 @@ enum AgentsMapDirectSendRouting {
                 && candidate.workspaceActivation?.retainedCarrierSessionID == nil
                 && candidate.workspaceActivation?.key.owner.workspaceID == workspaceID
         }
-        guard let host,
-              let activation = host.workspaceActivation,
-              let workspace = activation.workspaceLease?.snapshot
-        else {
-            return AgentsMapDirectSendService.refusal(request, status: .closedOrMissing, code: .workspaceNotActive)
-        }
+    }
 
+    private typealias PublishedResident = (command: AgentSessionRuntimeStore.Command, configurationGeneration: UInt64)
+
+    private static func publishResident(
+        workspaceID: UUID, input: ExternalSessionCreation.Request?, folder: DomainWorkspaceAuthorityClient.AgentFolder? = nil,
+        expectedRoots: [String]? = nil, isCurrent: @escaping @Sendable () -> Bool
+    ) async -> Result<PublishedResident, CaptureFailure> {
+        let inventory = MCPRoutingInventory.shared.snapshot
+        guard !inventory.isTerminating, isCurrent(), input?.retry != true,
+              input?.workspaceID.map({ $0 == workspaceID }) != false, input?.folder == folder?.input else { return .failure(.init(.targetUnavailable)) }
+        let hosts = creationHosts(workspaceID: workspaceID)
+        guard input == nil || hosts.count <= 1 else { return .failure(.init(.ambiguousTarget)) }
+        guard let host = hosts.first, let activation = host.workspaceActivation,
+              let workspace = activation.workspaceLease?.snapshot else { return .failure(.init(.workspaceNotActive)) }
+
+        if let expectedRoots, workspace.document.metadata.repoPaths != expectedRoots { return .failure(.init(.targetChanged)) }
+        if let folder, await !(folder.isCurrent(in: workspace.document.metadata.repoPaths)) { return .failure(.init(.targetChanged)) }
         let createOverlay: WindowStatesManager.AgentsMapCreateVisualOverlay? = if !inventory.windows.isEmpty {
             await WindowStatesManager.shared.agentsMapCreateVisualOverlay(workspaceID: workspaceID)
         } else {
             nil
         }
         if let createOverlay, createOverlay.hasVisualWindow {
-            guard createOverlay.allAllowDirectSend else {
-                return AgentsMapDirectSendService.refusal(request, status: .closedOrMissing, code: .windowToolsDisabled)
+            guard createOverlay.allAllowDirectSend() else {
+                return .failure(.init(.windowToolsDisabled))
             }
         } else {
             guard activation.detachedWindowToolsEnabled != false else {
-                return AgentsMapDirectSendService.refusal(request, status: .closedOrMissing, code: .windowToolsDisabled)
+                return .failure(.init(.windowToolsDisabled))
             }
         }
 
+        let selection: ExternalSessionModel?
+        if let input {
+            guard let availability = activation.modelAvailability,
+                  let resolved = ExternalSessionModel.resolve(
+                      input,
+                      preferredAgent: createOverlay?.preferredAgent,
+                      preferredModel: createOverlay?.preferredModelRaw,
+                      availability: availability
+                  )
+            else { return .failure(.init(.modelUnavailable)) }
+            selection = resolved
+        } else {
+            selection = nil
+        }
         func ownsDestination() -> Bool {
-            activation.owns(scope: host.scope, route: host.route) && !host.scope.isRetiring && !Task.isCancelled
+            guard isCurrent(), !MCPRoutingInventory.shared.snapshot.isTerminating,
+                  activation.owns(scope: host.scope, route: host.route), !host.scope.isRetiring, !Task.isCancelled else { return false }
+            guard let selection else { return true }
+            guard let current = activation.modelAvailability else { return false }
+            if let createOverlay, createOverlay.hasVisualWindow {
+                guard createOverlay.allAllowDirectSend() else { return false }
+            } else if activation.detachedWindowToolsEnabled == false { return false }
+            return selection.agent.switchedOffMessage == nil && AgentModelCatalog.isAgentAvailable(selection.agent, availability: current)
         }
         func matchesPlacement(_ candidate: DomainWorkspaceSnapshot) -> Bool {
             ownsDestination() && candidate.health.acceptsMutations && candidate.hasSamePlacement(as: workspace)
@@ -381,22 +524,25 @@ enum AgentsMapDirectSendRouting {
                 on: host,
                 allocation: allocation,
                 kind: .directSend,
-                name: nil,
+                name: input?.name,
                 connectionID: nil,
                 validateSource: {
                     guard ownsDestination(),
                           let current = await activation.authority.canonicalWorkspaceSnapshot(workspaceID)
                     else { return false }
+                    if let folder, await !(folder.isCurrent(in: current.document.metadata.repoPaths)) { return false }
                     return matchesPlacement(current)
                 },
                 sourceIsCurrent: ownsDestination,
                 provesSource: matchesPlacement
             )
         } catch {
-            return AgentsMapDirectSendService.refusal(request, status: .error, code: .persistenceFailed)
+            return .failure(.init(.persistenceFailed))
         }
         let session = created.command.writer.session
-        if let preferredAgent = createOverlay?.preferredAgent {
+        if let selection {
+            selection.configure(session)
+        } else if let preferredAgent = createOverlay?.preferredAgent {
             session.selectedAgent = preferredAgent
             if let preferredModelRaw = createOverlay?.preferredModelRaw {
                 session.selectedModelRaw = preferredModelRaw
@@ -406,26 +552,39 @@ enum AgentsMapDirectSendRouting {
             session.selectedAgent = normalized.agent
             session.selectedModelRaw = normalized.modelRaw
         }
+        // Seed the same defaults startup would otherwise write after the first save. The provisional
+        // writer cannot schedule a save, so use the coordinator's read-only effort resolver.
+        if session.selectedAgent.usesClaudeNativeRuntime {
+            session.selectedClaudeEffortRaw = host.claudeCoordinator.displayedClaudeEffortLevel(for: session).rawValue
+        } else if session.selectedAgent.acpProviderID != nil {
+            ACPIntegratedAgentModeRunner.applyDefaultModel(for: session, agentKind: session.selectedAgent)
+        }
+        // Capture before the first save. Changing effort and changing it back still invalidates this launch.
+        let generation = session.modelConfigurationGeneration
         let committedCommand: AgentSessionRuntimeStore.Command
         do {
+            guard ownsDestination() else {
+                await created.discardIfProvisional()
+                return .failure(.init(.targetChanged))
+            }
             committedCommand = try await created.commitConfiguredCreation()
         } catch {
+            let writer = created.command.writer
+            if input != nil, session.qualifiedRestorationReadiness == .authoritative(writer.restoration, .freshBindingDurablyCreated) {
+                return .failure(.init(.targetChanged, committedSessionID: created.command.identity.sessionID))
+            }
             await created.discardIfProvisional()
-            return AgentsMapDirectSendService.refusal(request, status: .error, code: .persistenceFailed)
+            return .failure(.init(.persistenceFailed))
         }
         if !MCPRoutingInventory.shared.snapshot.windows.isEmpty {
             await WindowStatesManager.shared.agentsMapSyncCreatedSessionPresentation(
                 host: host, workspaceID: workspaceID
             )
         }
-        let sessionID = committedCommand.identity.sessionID
-        let tabID = committedCommand.writer.session.tabID
-        switch await captureHost(sessionID: sessionID, workspaceID: workspaceID, tabID: tabID, epoch: epoch) {
-        case let .failure(failure):
-            return AgentsMapDirectSendService.refusal(request, status: .closedOrMissing, code: failure.code)
-        case let .success(captured):
-            return await submitOnHost(captured, id: id, text: text, when: nil, metadata: metadata)
+        if session.modelConfigurationGeneration != generation || (selection != nil && !ownsDestination()) {
+            return .failure(.init(.targetChanged, committedSessionID: committedCommand.identity.sessionID))
         }
+        return .success((committedCommand, generation))
     }
 
     // MARK: - Pending interaction projection & safety boundary
@@ -773,12 +932,14 @@ enum AgentsMapDirectSendRouting {
             && !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: target.sessionID)
     }
 
-    private static func submitOnHost(
+    static func submitOnHost(
         _ captured: HostCapture,
         id: UUID,
         text: String,
         when: Wire.SubmitWhen?,
-        metadata: AgentExternalInputMetadata
+        metadata: AgentExternalInputMetadata,
+        firstTurnOnly: Bool = false,
+        isCurrent: @escaping AgentSessionResidentInput.TargetCheck = { true }
     ) async -> Wire.Response {
         let expected = captured.target
         let endpoint = captured.endpoint
@@ -819,13 +980,14 @@ enum AgentsMapDirectSendRouting {
                     return false
                 }
                 return host.workspaceActivation === activation && activation.isCurrent
-            }
+            },
+            firstTurnOnly: firstTurnOnly
         )
         return await AgentSessionResidentInput(runtime: captured.executor).submitDirectSend(
             session: captured.session, endpoint: endpoint, incarnation: expected, requestID: id, text: text,
             when: when, writer: captured.writer, externalInputMetadata: metadata, context: context
         ) { [weak host = captured.host, weak session = captured.session] in
-            guard let host, let session else { return false }
+            guard let host, let session, isCurrent() else { return false }
             return hostTargetIsCurrent(
                 expected, endpoint: endpoint, session: session, host: host, workspaceRevision: workspaceRevision
             )
@@ -1071,7 +1233,7 @@ extension WindowStatesManager {
 
     struct AgentsMapCreateVisualOverlay {
         let hasVisualWindow: Bool
-        let allAllowDirectSend: Bool
+        let allAllowDirectSend: @Sendable () -> Bool
         let preferredAgent: AgentProviderKind?
         let preferredModelRaw: String?
     }
@@ -1150,9 +1312,10 @@ extension WindowStatesManager {
                 && $0.workspaceManager.activeWorkspaceID == workspaceID
         }
         let firstModel = matchingWindows.first?.agentModeViewModel
+        let servers = matchingWindows.map(\.mcpServer)
         return AgentsMapCreateVisualOverlay(
             hasVisualWindow: !matchingWindows.isEmpty,
-            allAllowDirectSend: matchingWindows.allSatisfy { !$0.mcpServer.windowToolsExplicitlyDisabled },
+            allAllowDirectSend: { servers.allSatisfy { !$0.windowToolsExplicitlyDisabled } },
             preferredAgent: firstModel?.selectedAgent,
             preferredModelRaw: firstModel?.selectedModelRaw
         )

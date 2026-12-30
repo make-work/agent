@@ -2442,7 +2442,13 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
             debugLoggingEnabled: false
         )
 
+        let generation = session.modelConfigurationGeneration
+        let creation = AgentDispatchFence(preservesModelSelection: true) { session.modelConfigurationGeneration == generation }
+        XCTAssertFalse(runner.syncACPSelectedModelFromRegistryIfNeeded(agentKind: .antigravity, session: session, dispatchFence: creation))
+        XCTAssertEqual(session.selectedModelRaw, AgentModel.defaultModel.rawValue)
+        XCTAssertTrue(creation.isCurrent(), "Bootstrap discovery must not invalidate the pending first message")
         XCTAssertTrue(runner.syncACPSelectedModelFromRegistryIfNeeded(agentKind: .antigravity, session: session))
+        XCTAssertFalse(creation.isCurrent(), "A subsequent model change still invalidates the creation")
         XCTAssertEqual(session.selectedModelRaw, "antigravity-injected-model")
         XCTAssertNil(AgentModelCatalogRuntime.shared.acpRegistry.resolvedSnapshot(for: .antigravity))
 
