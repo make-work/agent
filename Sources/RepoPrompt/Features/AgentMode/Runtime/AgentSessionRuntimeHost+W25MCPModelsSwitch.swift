@@ -1554,6 +1554,10 @@ extension AgentSessionRuntimeHost {
             } else {
                 true
             }
+            if !request.discard, let failure = identity.destination.switchedOffMessage {
+                _ = await callbacks.presentFailure(failure, mutation.id)
+                return false
+            }
             let admissionCurrent: Bool = if request.discard {
                 identity.isReview
                     && w25_providerSwitchMetadataMatchesSession(identity, session: session)
@@ -1597,6 +1601,7 @@ extension AgentSessionRuntimeHost {
                 && command.isCurrent
                 && handoff.providerSwitchMutation?.id == mutation.id
                 && sourceCurrent
+                && identity.destination.switchedOffMessage == nil
                 && pickerSourceIsCurrent()
                 && callbacks.hasExactOwner(session)
                 && handoff.providerSwitchTransitionAdmission(
@@ -1607,7 +1612,8 @@ extension AgentSessionRuntimeHost {
         }
 
         func surfaceReviewFailure() async {
-            _ = await callbacks.presentFailure(AgentSessionLinkSendFailure.providerHandoverNeedsReview.message, mutation.id)
+            let failure = identity.destination.switchedOffMessage ?? AgentSessionLinkSendFailure.providerHandoverNeedsReview.message
+            _ = await callbacks.presentFailure(failure, mutation.id)
         }
 
         func quiesceSourceForForcedSwitch() async -> Bool {

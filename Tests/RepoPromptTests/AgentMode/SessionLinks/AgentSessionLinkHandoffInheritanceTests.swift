@@ -3588,6 +3588,53 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
+        func testPickerRejectsDestinationDisabledBeforeRetirement() async throws {
+            try await assertPickerRejectsDisabledDestination(duringRetirement: false)
+        }
+
+        func testPickerRejectsDestinationDisabledDuringRetirement() async throws {
+            try await assertPickerRejectsDisabledDestination(duringRetirement: true)
+        }
+
+        private func assertPickerRejectsDisabledDestination(duringRetirement: Bool) async throws {
+            let settings = GlobalSettingsStore.shared
+            let wasEnabled = settings.optionalFeatures().isOn(.openCode)
+            defer { XCTAssertTrue(settings.setFeatures([.openCode: wasEnabled])) }
+            XCTAssertTrue(settings.setFeatures([.openCode: true]))
+            try await withFixture { fixture in
+                let vm = fixture.viewModel
+                let session = fixture.sourceSession
+                let source = await AgentSessionActor.run {
+                    (agent: session.selectedAgent, model: session.selectedModelRaw, handoff: session.pendingHandoff)
+                }
+                let gate = SwitchGate()
+                defer { gate.open() }
+                if duringRetirement {
+                    vm.test_providerSwitchRetirement = { _ in await gate.wait() }
+                } else {
+                    vm.test_providerSwitchIdleProbe = { _ in await gate.wait() }
+                    vm.test_providerSwitchRetirement = { _ in XCTFail("Disabled destination must not retire the source") }
+                }
+                vm.test_providerSwitchBeforeSave = { _ in XCTFail("Disabled destination must not be staged") }
+                XCTAssertTrue(vm.requestProviderSwitchSelection(agent: .openCode, model: "destination", tabID: session.tabID))
+                try await AsyncTestWait.waitUntil("picker paused") { gate.entered }
+                XCTAssertEqual(vm.providerSwitchMutation?.phase, duringRetirement ? .detached : .preparing)
+                XCTAssertTrue(settings.setFeatures([.openCode: false]))
+                gate.open()
+                try await AsyncTestWait.waitUntil("picker released") { vm.providerSwitchPreparation == nil }
+                XCTAssertNil(vm.providerSwitchMutation)
+                XCTAssertNil(vm.providerSwitchPreview)
+                XCTAssertFalse(vm.providerSwitchIsCompletingInBackground(session))
+                XCTAssertEqual(vm.providerSwitchBannerProjection(forTabID: session.tabID)?.showBackgroundFailureOutcome, true)
+                await AgentSessionActor.run {
+                    XCTAssertNil(session.activeComposerSubmitAttempt)
+                    XCTAssertEqual(session.selectedAgent, source.agent)
+                    XCTAssertEqual(session.selectedModelRaw, source.model)
+                    XCTAssertEqual(session.pendingHandoff, source.handoff)
+                }
+            }
+        }
+
         func testPickerAbandonsTabBindingAndContentDriftWithoutLeakingClaim() async throws {
             for drift in ["tab", "binding", "revision", "draft", "retirement"] {
                 try await withFixture { fixture in
