@@ -1058,6 +1058,71 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertTrue(fixture.factory.controllers.isEmpty)
     }
 
+    func testProviderDetachInvalidatesAnArmingRequestSuspendedAtAuthorization() async throws {
+        CodexComputerUseWorkflow.setEnabledForTesting(true)
+        defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
+        let fixture = await makeFixture(restored: true, [], freshSession: true)
+        let host = fixture.viewModel.test_runtimeHost
+        let session = fixture.session
+        let requestID = UUID()
+        session.codexComputerUseArmingRequestID = requestID
+        let gate = TestReleaseFence(name: "Computer Use authorization during provider detach")
+        let arming = Task {
+            try await host.codexCoordinator.armCodexComputerUse(session: session, requestID: requestID) {
+                await gate.enterAndWait()
+                return true
+            }
+        }
+        defer { gate.release() }
+        let waiting = await gate.waitUntilEntered(timeout: 4)
+        XCTAssertTrue(waiting)
+        XCTAssertEqual(host.modelDestinationPolicy(for: session), .blocked)
+        XCTAssertTrue(host.scope.handoff.automaticSwitchDestinations(for: session, among: [.openCode]).isEmpty)
+        let release = session.holdCodexComputerUseAdmission()
+        XCTAssertFalse(host.computerUseAllowsProviderDetach(session))
+        release()
+        session.codexComputerUseRevocationDepth = 1
+        XCTAssertFalse(host.computerUseAllowsProviderDetach(session))
+        session.codexComputerUseRevocationDepth = 0
+        host.codexCoordinator.codexControllerRetirementTaskByTabID[session.tabID] = (UUID(), Task<Void, Never> {}, true)
+        XCTAssertFalse(host.computerUseAllowsProviderDetach(session))
+        host.codexCoordinator.codexControllerRetirementTaskByTabID[session.tabID] = nil
+        XCTAssertEqual(host.scope.handoff.providerSwitchTransitionAdmission(session), .clear)
+        let retire = host.detachProviderResourcesForRetirement(session)
+        XCTAssertNil(session.codexComputerUseArmingRequestID)
+        XCTAssertNil(host.codexCoordinator.computerUseAdmissionMessage(session: session))
+        gate.release()
+        do {
+            try await arming.value
+            XCTFail("A detached request armed its former session")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, CodexComputerUseWorkflow.ineligibleMessage)
+        }
+        await retire()
+        XCTAssertNil(session.pendingCodexComputerUseActivation)
+    }
+
+    func testArmedCodexCanReconnectButCannotSwitchProviders() async throws {
+        CodexComputerUseWorkflow.setEnabledForTesting(true)
+        defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
+        let fixture = await makeFixture(restored: true, [], freshSession: true)
+        let host = fixture.viewModel.test_runtimeHost
+        let session = fixture.session
+        let command = try host.scope.admit(session: session)
+        let execution = try XCTUnwrap(host.scope.execution)
+        session.codexController = WedgeFakeCodexController(runID: AgentModeProcessRunIdentity.startFreshProcessRun(for: session), responses: [])
+        session.codexControllerFeatureState = .init(computerUseEnabled: true, goalSupportEnabled: false, reasoningSummariesEnabled: false, memoriesEnabled: false)
+        let target = try XCTUnwrap(AgentModeRunService.ReconnectTarget(command))
+        XCTAssertEqual(host.scope.handoff.providerSwitchTransitionAdmission(session), .hard("computer_use_armed"))
+        XCTAssertFalse(execution.canReconnect(target, command: command))
+        let activation = CodexComputerUseActivation(id: UUID(), createdAt: Date())
+        session.pendingCodexComputerUseActivation = activation
+        XCTAssertTrue(execution.canReconnect(target, command: command))
+        XCTAssertEqual(host.scope.handoff.providerSwitchTransitionAdmission(session), .hard("computer_use_armed"))
+        XCTAssertEqual(session.pendingCodexComputerUseActivation, activation)
+        await fixture.coordinator.shutdownCodexSession(session)
+    }
+
     func testProviderSwitchRollbackDoesNotResurrectCompletedComputerUseArming() async throws {
         let release = LockedBox<CheckedContinuation<String?, Never>?>(nil)
         let fixture = await makeFixture([], runtimePreflight: {

@@ -28,11 +28,20 @@ extension AgentSessionRuntimeHost {
         }
     }
 
+    private func computerUseTeardownOrTransferInProgress(_ session: AgentTabSession) -> Bool {
+        session.computerUseRevokingOrTransferring
+            || codexCoordinator.codexControllerRetirementTaskByTabID[session.tabID]?.includesComputerUse == true
+    }
+
+    /// Detach invalidates a pending request synchronously. It must never revoke an activation to permit a switch.
+    func computerUseAllowsProviderDetach(_ session: AgentTabSession) -> Bool {
+        !session.isCodexComputerUseArmed && session.codexControllerFeatureState?.computerUseEnabled != true
+            && !computerUseTeardownOrTransferInProgress(session)
+    }
+
     /// Pure, session-actor eligibility. Arming probes belong to activation, never catalog projection.
     func modelDestinationPolicy(for session: AgentTabSession) -> ModelDestinationPolicy {
-        guard !session.computerUseTransitionInProgress,
-              codexCoordinator.codexControllerRetirementTaskByTabID[session.tabID]?.includesComputerUse != true
-        else { return .blocked }
+        guard session.codexComputerUseArmingRequestID == nil, !computerUseTeardownOrTransferInProgress(session) else { return .blocked }
         guard let activation = session.pendingCodexComputerUseActivation else {
             return session.codexControllerFeatureState?.computerUseEnabled == true ? .blocked : .unrestricted
         }

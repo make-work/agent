@@ -675,6 +675,29 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         }
     }
 
+    func testSetModelRefusesArmedOrStrayComputerUseBeforeDetaching() async throws {
+        for source in [AgentProviderKind.codexExec, .claudeCode] {
+            let fixture = try await makeFixture()
+            seedSwitchSource(fixture, agent: source)
+            let destination: AgentProviderKind = source == .codexExec ? .claudeCode : .codexExec
+            let modelID = try destination == .claudeCode ? advertisedClaudeModel() : advertiseModel(agent: destination)
+            defer { AgentModelCatalogRuntime.shared.invalidate(destination) }
+            let activation = CodexComputerUseActivation(id: UUID(), createdAt: Date())
+            fixture.session.pendingCodexComputerUseActivation = activation
+            let before = SwitchState(fixture)
+            let result = await setModel(fixture, modelID: modelID, fence: {
+                XCTFail("An activation must block switching before authorization")
+                return .committed
+            })
+            guard case let .switchRefused(code, detail, _) = result else { return XCTFail("\(source): \(result)") }
+            XCTAssertEqual(code, "provider_switch_blocked")
+            XCTAssertTrue(detail.contains("computer_use_armed"))
+            XCTAssertEqual(fixture.session.pendingCodexComputerUseActivation, activation)
+            XCTAssertEqual(SwitchState(fixture), before)
+            XCTAssertFalse(fixture.events.contains(.save))
+        }
+    }
+
     func testSetModelProviderSwitchNeverWidensAccess() async throws {
         // A Codex override does not apply to Claude, which then falls back to its own restricted
         // level. Full Access on the destination comes from the user's settings for that provider.
@@ -693,8 +716,6 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             defer { restore() }
             // The current profile never mentions Claude: only recomputing it reveals Full Access.
             fixture.session.permissionProfile = .providerOverride(.codex(codexLevel))
-            // Set only here: a nil value could not show that the switch dropped it.
-            fixture.session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
             try installControlContext(fixture)
             let modelID = try advertisedClaudeModel()
             defer { AgentModelCatalogRuntime.shared.invalidate(.claudeCode) }
@@ -703,12 +724,11 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             if allowed {
                 guard case .accepted = result else { return XCTFail("\(label): \(result)") }
                 XCTAssertEqual(fixture.session.permissionProfile, .providerOverride(.claude(claudeLevel)), label)
-                XCTAssertNil(fixture.session.pendingCodexComputerUseActivation, label)
             } else {
                 XCTAssertEqual(switchCode(result), "provider_switch_blocked", "\(label): \(result)")
                 XCTAssertEqual(SwitchState(fixture), before, label)
-                XCTAssertNotNil(fixture.session.pendingCodexComputerUseActivation, label)
             }
+            XCTAssertNil(fixture.session.pendingCodexComputerUseActivation, label)
         }
     }
 
@@ -951,8 +971,6 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             let modelID = advertiseModel(agent: .codexExec)
             defer { AgentModelCatalogRuntime.shared.invalidate(.codexExec) }
             fixture.session.permissionProfile = .providerOverride(.claude(.requireApproval))
-            let computerUse = CodexComputerUseActivation(id: UUID(), createdAt: Date())
-            fixture.session.pendingCodexComputerUseActivation = computerUse
             let before = SwitchState(fixture)
             var fences = 0
             let result = await setModel(fixture, modelID: modelID, fence: {
@@ -963,15 +981,14 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             if beforeWrite {
                 XCTAssertEqual(switchCode(result), "persistence_failed", "\(result)")
                 XCTAssertEqual(SwitchState(fixture), before, "Includes the permission profile and no error row")
-                XCTAssertEqual(fixture.session.pendingCodexComputerUseActivation, computerUse)
             } else {
                 guard case let .accepted(receipt) = result else { return XCTFail("\(result)") }
                 XCTAssertEqual(receipt.providerSwitch, .init(handover: "history", isSaved: false))
                 XCTAssertEqual(fixture.session.selectedAgent, .codexExec)
                 XCTAssertNil(fixture.session.providerSessionID)
-                XCTAssertNil(fixture.session.pendingCodexComputerUseActivation)
                 XCTAssertFalse(fixture.session.items.contains { $0.kind == .error })
             }
+            XCTAssertNil(fixture.session.pendingCodexComputerUseActivation)
             XCTAssertNil(fixture.session.activeComposerSubmitAttempt)
         }
     }

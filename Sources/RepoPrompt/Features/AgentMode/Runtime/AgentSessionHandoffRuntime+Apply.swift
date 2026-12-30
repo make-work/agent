@@ -43,7 +43,7 @@ extension AgentSessionHandoffRuntime {
         guard let command = claim.command, switchWriterIsCurrent(claim, mutationID: mutationID),
               !command.writer.session.subscriptionAccountBinding.blocksProviderOperations,
               providerSwitchMutation?.phase == .preparing, let host = claim.scope.executableHost,
-              host.modelDestinationPolicy(for: command.writer.session) == .unrestricted,
+              host.computerUseAllowsProviderDetach(command.writer.session),
               updateProviderSwitchMutation(mutationID, phase: .detached)
         else { return nil }
         return host.detachProviderResourcesForRetirement(command.writer.session, retirementOverride: retirementOverride)
