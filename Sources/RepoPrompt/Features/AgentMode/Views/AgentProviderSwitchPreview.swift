@@ -131,6 +131,20 @@ private struct ClaudeOverflowRecoveryBanner: View {
     }
 }
 
+extension AgentSessionHandoffRuntime.ProviderSwitchBannerProjection {
+    var pendingHandoverText: String? {
+        guard hasPendingDelivery, !isUnconfirmed else { return nil }
+        let scope: String
+        switch handoverMode {
+        case .history: scope = "the full history"
+        case .newestTurns: scope = "recent turns"
+        case .summary: scope = "a summary"
+        case nil: return "Review the handover for \(selectedAgentDisplayName) before sending."
+        }
+        return "Your next message to \(selectedAgentDisplayName) includes \(scope)."
+    }
+}
+
 private struct AgentProviderSwitchBanner: View {
     let banner: AgentSessionHandoffRuntime.ProviderSwitchBannerProjection
     let onDismissBackgroundOutcome: () -> Void
@@ -140,7 +154,11 @@ private struct AgentProviderSwitchBanner: View {
         if banner.isCompletingInBackground {
             HStack {
                 ProgressView().controlSize(.small)
-                Text("Finishing change…")
+                if let destination = banner.switchingTo {
+                    Text("Switching to \(destination)…")
+                } else {
+                    Text("Finishing change…")
+                }
             }
             .providerSwitchBannerStyle()
         }
@@ -151,12 +169,14 @@ private struct AgentProviderSwitchBanner: View {
             }
             .providerSwitchBannerStyle()
         }
-        if banner.hasPendingDelivery {
+        if banner.hasPendingDelivery, !banner.isCompletingInBackground {
             VStack(alignment: .leading, spacing: 6) {
                 if banner.isUnconfirmed {
                     Text("Switch not confirmed").font(.headline)
                     Text("\(banner.selectedAgentDisplayName) may already have the handover.")
                     Text("Your last message may be included in the handover history, and the new provider may act on it.")
+                } else if let disclosure = banner.pendingHandoverText {
+                    Text(disclosure)
                 }
                 HStack {
                     Button("Review") {
@@ -190,6 +210,9 @@ struct AgentProviderSwitchPreview: View {
     static func blockerText(_ reason: String) -> String {
         if reason == AgentSessionLinkSendFailure.providerHandoverNeedsReview.message {
             return "The handover needs review. Cancel and review it again, or discard it when available."
+        }
+        if reason == "computer_use_armed" {
+            return "Turn off Computer Use before switching."
         }
         if reason == AgentModeViewModel.SendBlocker.pendingSelfCompact.rawValue {
             return "RepoPrompt can't confirm that this chat's last compaction finished cleanly. Cancel, send a message and wait for the reply, then try again."
