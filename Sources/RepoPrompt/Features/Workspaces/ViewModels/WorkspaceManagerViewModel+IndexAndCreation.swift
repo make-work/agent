@@ -125,7 +125,9 @@ extension WorkspaceManagerViewModel {
                 // Only apply if this is the latest issued task
                 guard reloadWorkspacesToken == token else { return }
 
-                workspaces = loaded
+                // Other windows can trigger this reload. The disk index cannot restore
+                // this window's temporary workspaces or their open chats.
+                workspaces = Self.preservingLocalEphemeralWorkspaces(in: loaded, currentWorkspaces: workspaces)
                 recordRepoPathBaselines(for: loaded)
                 if let currentActiveID,
                    activeWorkspaceID == currentActiveID,
