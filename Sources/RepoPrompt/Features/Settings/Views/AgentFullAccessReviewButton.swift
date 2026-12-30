@@ -61,7 +61,6 @@ struct AgentFullAccessReviewButton: View {
             Text("These app-wide settings can replace earlier opt-outs. Uncheck anything you want to keep. Agents may run commands and change files outside the workspace without asking.")
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text(AgentsMapConfirmation.computerUseWarning)
                     let map = snapshot.computerUse
                     let previous = map.allowed ? "Allowed" : (map.stored == nil ? "Ask (default)" : "Ask")
                     option(AgentFullAccessReview.mapName, previous, "Allowed", changes: !map.allowed)
@@ -74,8 +73,12 @@ struct AgentFullAccessReviewButton: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Text("Overseers can immediately control and delete any session without approval or confirmation. Subagents that inherit use each provider’s settings, including providers connected later.")
-                .fontWeight(.medium)
+            VStack(alignment: .leading, spacing: 8) {
+                Text(AgentsMapConfirmation.computerUseWarning).bold()
+                Text("Overseers can immediately control and delete any session without approval or confirmation. Subagents that inherit use each provider’s settings, including providers connected later.")
+                    .fontWeight(.medium)
+            }
+            .fixedSize(horizontal: false, vertical: true)
             Text("This does not pair Map, turn on Computer Use, answer pending requests or change hooks, subscriptions, MCP controls or macOS permissions. Undo restores unchanged settings from the last Apply until you quit. It cannot undo work already done.")
                 .foregroundStyle(.secondary)
             HStack {

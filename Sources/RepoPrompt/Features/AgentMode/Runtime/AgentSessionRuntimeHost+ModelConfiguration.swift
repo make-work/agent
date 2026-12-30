@@ -11,6 +11,14 @@ extension AgentSessionRuntimeHost {
     enum ModelDestinationPolicy: Equatable {
         case unrestricted, armedCodex, blocked
 
+        func permitsModel(_ agent: AgentProviderKind, raw: String, inputModalities: [String]? = nil, cachedOnly: Bool) -> Bool {
+            guard self == .armedCodex, agent == .codexExec else { return permits(agent, inputModalities: inputModalities) }
+            let catalog = AgentModelCatalogRuntime.shared
+            let inputs = inputModalities ?? catalog.codexInputModalities(for: raw)
+                ?? catalog.codexRegistry.inputModalities(for: raw, cachedOnly: cachedOnly)
+            return permits(agent, inputModalities: inputs)
+        }
+
         func permits(_ agent: AgentProviderKind, inputModalities: [String]?) -> Bool {
             switch self {
             case .unrestricted: true
@@ -33,20 +41,14 @@ extension AgentSessionRuntimeHost {
               session.selectedAgent.optionalFeature.map(GlobalSettingsStore.sharedOptionalFeatures().isOn) != false,
               !session.bindingTransitionInProgress, !session.isAwaitingWorkspaceAdoption,
               !session.subscriptionAccountBinding.blocksProviderOperations, session.stopState.activeManagedStopID == nil,
-              session.pendingHandoff == .init(), scope.handoff.providerSwitchMutation?.tabID != session.tabID,
-              scope.handoff.providerSwitchSummary(for: session).map({ $0.outcome != nil }) ?? true,
+              !scope.handoff.hasPendingProviderSwitch(for: session),
               codexCoordinator.codexControllerRetirementTaskByTabID[session.tabID] == nil
         else { return .blocked }
         return .armedCodex
     }
 
     func permitsModelSelection(_ session: AgentTabSession, agent: AgentProviderKind, raw: String) -> Bool {
-        let policy = modelDestinationPolicy(for: session)
-        guard policy == .armedCodex, agent == .codexExec else { return policy.permits(agent, inputModalities: nil) }
-        let catalog = AgentModelCatalogRuntime.shared
-        // MCP and native writes can precede re-advertisement after a discovery refresh.
-        let inputs = catalog.codexInputModalities(for: raw) ?? catalog.codexRegistry.inputModalities(for: raw)
-        return policy.permits(agent, inputModalities: inputs)
+        modelDestinationPolicy(for: session).permitsModel(agent, raw: raw, cachedOnly: false)
     }
 
     /// Configure the exact admitted session without a presenter. The caller supplies its

@@ -331,6 +331,35 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         }
     }
 
+    func testPendingProviderSummaryPreventsComputerUseArmingBeforePreflight() async throws {
+        let fixture = try await makeFixture()
+        seedSwitchSource(fixture, agent: .codexExec)
+        let host = fixture.viewModel.test_runtimeHost
+        let session = fixture.session
+        let command = try host.scope.admit(session: session)
+        XCTAssertFalse(host.scope.handoff.hasPendingProviderSwitch(for: session))
+        let result = await host.scope.handoff.generateProviderSwitchSummary(
+            .init(
+                rowID: UUID(),
+                destination: .openCode,
+                model: "other",
+                wordLimit: 100,
+                stopFence: AgentRunStartStopFence(session: session),
+                context: nil
+            ),
+            command: command, testGenerate: { source, _, _ in
+                XCTAssertTrue(host.scope.handoff.hasPendingProviderSwitch(for: source))
+                let prep = await host.w25_prepareComputerUseArming(
+                    tabID: source.tabID, expectedSessionIdentity: ObjectIdentifier(source),
+                    expectedAttachment: host.scope.presentation.admissionAttachment(for: source)
+                )
+                guard case .busy = prep.outcome else { return XCTFail("Arming crossed an unsettled provider summary") }
+                XCTAssertNil(source.codexComputerUseArmingRequestID)
+            }
+        )
+        guard case .started = result else { return XCTFail("Summary did not enter the generation callback") }
+    }
+
     func testArmedCodexRefusesPreSendProviderWritesBeforeTeardown() async throws {
         let fixture = try await makeFixture()
         seedSwitchSource(fixture, agent: .codexExec, turns: [])
@@ -372,7 +401,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         XCTAssertFalse(fixture.events.contains(.save))
     }
 
-    func testArmedMCPResumeRejectsTextOnlyFallbackAfterCatalogInvalidation() async throws {
+    func testArmedMCPMapAndLinkRejectTextOnlyFallbackAcrossCatalogInvalidation() async throws {
         let fixture = try await makeFixture()
         seedSwitchSource(fixture, agent: .codexExec)
         let session = fixture.session
@@ -433,6 +462,26 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         XCTAssertEqual(SwitchState(fixture), before)
         XCTAssertEqual(session.pendingCodexComputerUseActivation, activation)
         XCTAssertNil(catalog.codexInputModalities(for: low))
+
+        // A retained choice can be advertised without capabilities before the full refresh.
+        let modelID = advertiseModel(low, agent: .codexExec)
+        let choices = catalog.advertisedSelections(for: .codexExec, availability: .init())
+        XCTAssertEqual(choices.map(\.id.rawValue), [modelID])
+        XCTAssertNil(choices.first?.option.inputModalities)
+        for current in [nil, modelID] {
+            XCTAssertTrue(AgentsMapDirectSendRouting.modelIDs(choices, policy: .armedCodex, v2: true, after: current).isEmpty)
+        }
+        host.w25_refreshSnapshotCache(for: session)
+        let snapshot = try XCTUnwrap(host.w25_tabSessionSnapshotSync(forTabID: session.tabID))
+        let viewModel = fixture.viewModel
+        await MainActor.run {
+            XCTAssertFalse(viewModel.w25_canSelectModel(low, snapshot: snapshot))
+            XCTAssertTrue(viewModel.w25_canSelectModel(base + "-high", snapshot: snapshot))
+        }
+        let result = await setModel(fixture, modelID: modelID)
+        XCTAssertEqual(result, .blocked(.targetNotIdle))
+        XCTAssertEqual(SwitchState(fixture), before)
+        XCTAssertEqual(session.pendingCodexComputerUseActivation, activation)
     }
 
     func testArmedCodexAdmitsImageEffortAndFencesTransitionsAndActivationReplacement() async throws {

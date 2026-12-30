@@ -878,12 +878,12 @@ final class AgentFullAccessReviewTests: XCTestCase {
         let preference = AppDomainRuntimeComposition.mapComputerUsePreference(key: key)
         UserDefaults.standard.set("true", forKey: key)
         XCTAssertNil(preference.read())
-        UserDefaults.standard.set(1, forKey: key)
-        XCTAssertNil(preference.read())
-        preference.write(true)
-        XCTAssertEqual(AppDomainRuntimeComposition.mapComputerUsePreference(key: key).read(), true)
-        preference.write(false)
-        XCTAssertEqual(preference.read(), false)
+        for value in [true, false] {
+            UserDefaults.standard.set(value ? 1 : 0, forKey: key)
+            XCTAssertNil(preference.read())
+            preference.write(value)
+            XCTAssertEqual(AppDomainRuntimeComposition.mapComputerUsePreference(key: key).read(), value)
+        }
         preference.write(nil)
         XCTAssertNil(UserDefaults.standard.object(forKey: key))
     }

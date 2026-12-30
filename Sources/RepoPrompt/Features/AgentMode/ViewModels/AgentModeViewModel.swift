@@ -581,9 +581,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     func w25_canSelectModel(_ rawModel: String, snapshot: W25TabSessionSnapshot) -> Bool {
         if snapshot.hasPendingHandoffProviderSwitch { return rawModel == snapshot.selectedModelRaw }
         guard snapshot.isCodexComputerUseArmed else { return true }
-        return AgentSessionRuntimeHost.ModelDestinationPolicy.armedCodex.permits(
-            snapshot.selectedAgent, inputModalities: AgentModelCatalogRuntime.shared.codexInputModalities(for: rawModel)
-        )
+        return AgentSessionRuntimeHost.ModelDestinationPolicy.armedCodex.permitsModel(snapshot.selectedAgent, raw: rawModel, cachedOnly: true)
     }
 
     func w25_canSelectAgent(_ candidate: AgentProviderKind, snapshot: W25TabSessionSnapshot) -> Bool {

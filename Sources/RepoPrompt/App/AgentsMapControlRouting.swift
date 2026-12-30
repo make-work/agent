@@ -159,7 +159,7 @@ extension AgentsMapDirectSendRouting {
 
     private static func canArm(_ capture: HostCapture, requestID: UUID? = nil) -> Bool {
         let session = capture.session
-        guard session.pendingHandoff == .init(), capture.host.scope.handoff.providerSwitchMutation?.tabID != session.tabID,
+        guard !capture.host.scope.handoff.hasPendingProviderSwitch(for: session),
               let presentation = capture.controlPresentation, presentation.focusIsCurrent(),
               MCPRoutingInventory.shared.snapshot.agentWindow(withID: capture.target.windowID)?.activeWorkspace?.activeComposeTabID == session.tabID,
               armingOriginIsCurrent(
@@ -229,7 +229,7 @@ extension AgentsMapDirectSendRouting {
         guard policy != .blocked, v2 || policy == .unrestricted else { return [] }
         let source = currentID.flatMap { id in choices.first { $0.id.rawValue.utf8.elementsEqual(id.utf8) } }
         return choices.compactMap { choice in
-            guard policy.permits(choice.agent, inputModalities: choice.option.inputModalities),
+            guard policy.permitsModel(choice.agent, raw: choice.option.rawValue, inputModalities: choice.option.inputModalities, cachedOnly: true),
                   currentID == nil || modelRoute(from: source, to: choice) != .changed else { return nil }
             return choice.id.rawValue
         }
@@ -245,10 +245,8 @@ extension AgentsMapDirectSendRouting {
 
     private static func nextModelReady(_ capture: HostCapture) -> Bool {
         let session = capture.session
-        guard nextModelReady(session), capture.host.modelDestinationPolicy(for: session) != .blocked,
-              capture.host.scope.handoff.providerSwitchMutation?.tabID != session.tabID else { return false }
-        if let summary = capture.host.scope.handoff.providerSwitchSummary(for: session), summary.outcome == nil { return false }
-        return true
+        return nextModelReady(session) && capture.host.modelDestinationPolicy(for: session) != .blocked
+            && !capture.host.scope.handoff.hasPendingProviderSwitch(for: session)
     }
 
     static func controls(
@@ -330,7 +328,7 @@ extension AgentsMapDirectSendRouting {
         func permitted(in capture: HostCapture, revision: String) -> Bool {
             let session = capture.session
             return (!session.isCodexComputerUseArmed || revision.hasPrefix("v2."))
-                && capture.host.modelDestinationPolicy(for: session).permits(selection.agent, inputModalities: selection.option.inputModalities)
+                && capture.host.permitsModelSelection(session, agent: selection.agent, raw: selection.option.rawValue)
         }
 
         func isCurrent(availability: AgentModelCatalog.AvailabilityContext) -> Bool {

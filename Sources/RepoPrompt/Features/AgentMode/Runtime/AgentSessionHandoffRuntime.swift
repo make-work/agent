@@ -253,6 +253,12 @@ final class AgentSessionHandoffRuntime {
         return true
     }
 
+    func hasPendingProviderSwitch(for session: AgentTabSession) -> Bool {
+        if session.pendingHandoff != .init() || providerSwitchMutation?.tabID == session.tabID { return true }
+        guard let summary = providerSwitchSummary(for: session) else { return false }
+        return summary.outcome == nil
+    }
+
     func providerSwitchSummary(for session: AgentTabSession) -> ProviderSwitchSummary? {
         currentSummaryGeneration(for: session)?.projection
     }
