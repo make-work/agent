@@ -1,6 +1,7 @@
 import Foundation
 import os
 import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
@@ -175,11 +176,13 @@ final class CodexManagedAccountRefreshTests: XCTestCase {
         private let lock = NSLock()
         private var accountReads: [String?]
         private let readError: Error
+        private let beforeRead: @Sendable () async -> Void
         var remainingReads: Int {
             lock.withLock { accountReads.count }
         }
 
-        init(accountReads: [String?], readError: Error = URLError(.timedOut)) {
+        init(accountReads: [String?], readError: Error = URLError(.timedOut), beforeRead: @escaping @Sendable () async -> Void = {}) {
+            self.beforeRead = beforeRead
             self.accountReads = accountReads
             self.readError = readError
         }
@@ -189,6 +192,7 @@ final class CodexManagedAccountRefreshTests: XCTestCase {
         func stop() async {}
 
         func request(method: String, params _: [String: Any]?, timeout _: TimeInterval?) async throws -> [String: Any] {
+            await beforeRead()
             lock.lock()
             let accountID = accountReads.isEmpty ? "" : accountReads.removeFirst()
             lock.unlock()
@@ -326,6 +330,103 @@ extension CodexManagedAccountRefreshTests {
         XCTAssertEqual(windows[0].managedCodexAccount?.accountID, "cached")
         XCTAssertTrue(windows[0].isContextBuilderProviderValidationComplete)
         XCTAssertNil(windows[1].managedCodexAccount)
+        await poller.shutdown()
+    }
+
+    func testContextBuilderRechecksCodexAfterRapidReenable() async throws {
+        try await assertContextBuilderRecheck(.codexExec)
+    }
+
+    func testContextBuilderRechecksClaudeAfterRapidReenable() async throws {
+        try await assertContextBuilderRecheck(.claudeCode)
+    }
+
+    private func assertContextBuilderRecheck(_ provider: AgentProviderKind) async throws {
+        let feature = try XCTUnwrap(provider.optionalFeature)
+        let suite = "ContextBuilderRecheck.\(UUID().uuidString)"
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: root.appendingPathComponent("settings.json")))
+        store.setFeatures([feature: true, .cursor: true, .glmZAI: false, .kimiCode: false, .customClaudeCompatible: false])
+        let first = expectation(description: "First account check")
+        let second = expectation(description: "Fresh account check")
+        let release = AsyncStream<Void>.makeStream()
+        let fresh = AsyncStream<Void>.makeStream()
+        defer {
+            release.continuation.finish()
+            fresh.continuation.finish()
+        }
+        var calls = 0
+        let check: @MainActor @Sendable () async -> Void = {
+            calls += 1
+            if calls == 1 {
+                first.fulfill()
+                for await _ in release.stream {}
+            } else {
+                second.fulfill()
+                for await _ in fresh.stream {}
+            }
+        }
+        let client = ScriptedAccountClient(accountReads: ["revoked", "current"], beforeRead: check)
+        let recovery = CodexManagedAuthRecoveryService(clientFactory: { client })
+        let poller = CodexModelPollingService(client: ModelSpy())
+        let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+        let settings = APISettingsViewModel(
+            aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false,
+            codexModelPollingService: poller, codexManagedAuthRecovery: recovery, codexSessionFence: CodexManagedSessionFence(),
+            antigravityRuntimeInstalledProvider: { false }, antigravityCLIInstalledProvider: { false }, devinRuntimeInstalledProvider: { false },
+            featureSettings: store
+        )
+        defer { settings.prepareForWindowClose() }
+        settings.claudeAccountStatus = {
+            await check()
+            return .reported(true)
+        }
+        settings.isCodexConnected = provider == .codexExec
+        settings.isClaudeCodeConnected = provider == .claudeCode
+        settings.isCursorConnected = true
+        settings.test_completeContextBuilderProviderValidation(verifiedProviders: [provider, .cursor])
+        let profile = AgentModelsSettingsProfile(contextBuilderAgentRaw: provider.rawValue)
+        XCTAssertEqual(settings.contextBuilderSelection(for: profile)?.agent, provider)
+
+        store.setFeatures([feature: false])
+        settings.applyProviderSwitches()
+        XCTAssertFalse(settings.isVerifiedContextBuilderProvider(provider))
+        settings.setContextBuilderProviderVerified(provider, verified: true) // Late live result while Off.
+        XCTAssertFalse(settings.isVerifiedContextBuilderProvider(provider))
+        XCTAssertTrue(settings.isVerifiedContextBuilderProvider(.cursor))
+        await settings.validateCachedContextBuilderProvidersIfNeeded(setupPending: false)
+        XCTAssertEqual(calls, 0)
+        store.setFeatures([feature: true])
+        XCTAssertNil(settings.contextBuilderSelection(for: profile))
+        await fulfillment(of: [first], timeout: 3)
+        // Both changes precede the next main-queue reconciliation.
+        store.setFeatures([feature: false])
+        store.setFeatures([feature: true])
+        release.continuation.finish()
+        await fulfillment(of: [second], timeout: 3)
+        XCTAssertFalse(settings.isContextBuilderProviderValidationComplete)
+        XCTAssertFalse(settings.isVerifiedContextBuilderProvider(provider))
+        XCTAssertNil(settings.managedCodexAccount)
+        XCTAssertNil(settings.contextBuilderSelection(for: profile))
+        XCTAssertTrue(settings.contextBuilderRestorationAvailabilityContext.cursorAvailable)
+        fresh.continuation.finish()
+        await settings.validateCachedContextBuilderProvidersIfNeeded(setupPending: false)
+        XCTAssertTrue(settings.isContextBuilderProviderValidationComplete)
+        XCTAssertEqual(settings.contextBuilderSelection(for: profile)?.agent, provider)
+        if provider == .codexExec { XCTAssertEqual(settings.managedCodexAccount?.accountID, "current") }
+        store.setFeatures([feature: false])
+        settings.isCodexConnected = false
+        settings.isClaudeCodeConnected = false
+        store.setFeatures([feature: true])
+        XCTAssertTrue(settings.isContextBuilderProviderValidationComplete)
+        XCTAssertFalse(settings.isVerifiedContextBuilderProvider(provider))
+        XCTAssertEqual(calls, 2)
         await poller.shutdown()
     }
 
