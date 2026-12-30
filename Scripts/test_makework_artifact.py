@@ -243,6 +243,19 @@ class SigningTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'Sparkle policy'):
             mw.policy({key: value for key, value in TEMPLATE.items() if key != 'SUBundleName'})
 
+    def test_signer_rejects_malformed_release_before_plist_insert(self):
+        script = (mw.SCRIPTS / 'sign_staged_release.sh').read_text()
+        start = script.index('if [[ -n ${MAKEWORK_RELEASE:-} ]]')
+        block = script[start:script.index('\n        fi', start)] + '\nfi'
+        harness = 'fail() { exit 1; }\nplutil() { echo "$@"; }\n' + block
+        for value in ('', '89', '9999', '0', '089', '90.1', '+89', '89\n', '10000'):
+            with self.subTest(value=value):
+                result = subprocess.run(['/bin/bash', '-eu', '-c', harness], text=True, capture_output=True,
+                                        env=dict(MAKEWORK_RELEASE=value, APP_BUNDLE='fixture'))
+                self.assertEqual(result.returncode, 0 if value in ('', '89', '9999') else 1, result.stderr)
+                expected = f'-insert MakeWorkRelease -string {value} fixture/Contents/Info.plist\n'
+                self.assertEqual(result.stdout, expected if value in ('89', '9999') else '')
+
     def test_build_and_plist_delta(self):
         for number in ('89', '9999'):
             with patch.dict(os.environ, MAKEWORK_BUILD=number): self.assertEqual(mw.build_number(), number)
@@ -1230,6 +1243,15 @@ class UpdateTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, 'highWater decreased'):
                 up.snapshot(91)
 
+    def test_numbered_metadata_rejects_malformed_slots(self):
+        tree = b'100644 blob ' + b'a' * 40 + b'\tstate.json\0'
+        state = dict(schema=3, stableHighWater=88, alphaHighWater=89, stable=None, alpha=None, pending=None)
+        for slot in ('stable', 'alpha', 'pending'):
+            for malformed in (42, [], {}, {'build': '89'}):
+                with self.subTest(slot=slot, record=malformed), patch.object(up, 'read_blob',
+                        return_value=json.dumps({**state, slot: malformed})), self.assertRaisesRegex(SystemExit, 'release record'):
+                    up.read_state(lambda *args: tree, 'head')
+
     def test_invalid_history(self):
         with self.metadata_repo() as (start, state, save):
             state.update(highWater=87, pending=dict(self.record, predecessor='f'*40))
@@ -1560,6 +1582,7 @@ class UpdateTests(unittest.TestCase):
                 self.assertEqual((stable.read_bytes(), alpha.read_bytes()), (xml, xml))
                 self.assertIsNone(state['pending'])
                 self.assertEqual(state['stable'], dict(record, promotion=state['stable']['promotion']))
+                self.assertEqual(up.snapshot(record=state['stable'])[2], 'completed')
                 self.assertEqual(mw.digest(Path(work)/'resume'/'alpha'/up.XML), record['assets'][up.XML]['sha256'])
                 self.assertEqual(up.next_alpha(state), dict(release=90, attempt=1, build=91))
                 next_record, later = add_alpha(91)

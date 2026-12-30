@@ -50,13 +50,14 @@ resolve() {
         here=$(cd -- "$(/usr/bin/dirname "${BASH_SOURCE[0]}")" && pwd -P) || return 1
         [[ -r $here && ! $here -ef $apps ]] || return 1
         for dir in "$here"/.rollback-*.noindex; do
-            [[ ${dir##*/} =~ ^\.rollback-[0-9]+\.noindex$ ]] || continue
+            local base=${dir##*/}
+            [[ $base =~ ^\.rollback-[0-9]+\.noindex$ ]] || continue
             [[ -d $dir && ! -L $dir && -x $dir ]] || return 1
             absent "$dir/$name" && continue
-            case ${dir##*/} in
+            case $base in
                 ".rollback-$to.noindex") candidate=$dir/$name ;;
                 .rollback-8[678].noindex)
-                    local sibling=${dir##*/.rollback-}
+                    local sibling=${base#.rollback-}
                     verify "$dir/$name" "${sibling%.noindex}" >/dev/null || return 1 ;;
                 *) return 1 ;;
             esac
@@ -162,13 +163,15 @@ apps_id=$(identity "$apps") && old_id=$(identity "$target") || die 'Missing app.
 [[ ${old_id%%:*} == "${apps_id%%:*}" ]] || die 'Installed app is not on the Applications volume.'
 info=$target/Contents/Info.plist
 plain "$info" && [[ -f $info ]] && from=$(field "$info" CFBundleVersion) || die 'Cannot read installed build.'
+expected="build $from"
 case $from in
     88) to=87 ;;
     87) to=86 ;;
     *) [[ $from =~ ^[1-9][0-9]{1,3}$ ]] && (( from >= 89 )) || die 'Expected signed Make Work release 89 or build 88 or 87 installed.'
+       expected="release 89 (build $from)"
        to=88 ;;
 esac
-old_sig=$(verify "$target" "$from") || die "Expected signed Make Work build $from installed."
+old_sig=$(verify "$target" "$from") || die "Expected signed Make Work $expected installed."
 source_app=$(resolve) || die "Supply exactly one distinct, non-symlinked staged app for build $to."
 source_id=$(identity "$source_app") && new_sig=$(verify "$source_app" "$to") || die "Expected signed Make Work build $to staged."
 headers=$(compatible 2>/dev/null) || die "Missing, unsafe, pending or incompatible production profile/settings for build $to."

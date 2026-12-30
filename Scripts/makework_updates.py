@@ -160,9 +160,11 @@ def read_state(git, sha):
     require(set(state) == {'schema', *slots, *floors} and (not legacy or ALPHA not in files)
             and all(type(state[k]) is int and mw.FLOOR <= state[k] <= 9999 for k in floors), 'state schema')
     for slot in slots:
-        if state[slot] is not None:
-            validate(state[slot], allow_historical=legacy, allow_promotion=not legacy and slot != 'alpha',
-                     numbered=state['schema'] == 3 and state[slot]['build'] != 88)
+        record = state[slot]
+        if record is not None:
+            require(isinstance(record, dict) and type(record.get('build')) is int, 'release record')
+            validate(record, allow_historical=legacy, allow_promotion=not legacy and slot != 'alpha',
+                     numbered=state['schema'] == 3 and record['build'] != 88)
     return state, files
 
 def read_blob(git, oid):
@@ -299,7 +301,7 @@ def snapshot(build=None, predecessor='', record=None, *, promote='', numbers=Non
         head = git('rev-parse', f'refs/heads/{META_BRANCH}').decode().strip()
         git('merge-base', '--is-ancestor', GENESIS, head)
         state = channels(history(git, head))
-    if build is None and not promote:
+    if build is None and not promote and record is None:
         return head, state, 'preview'
     if record and 'promotion' in record:
         promote = record['tag']
@@ -307,6 +309,7 @@ def snapshot(build=None, predecessor='', record=None, *, promote='', numbers=Non
     if promote:
         require(alpha and alpha['tag'] == promote and alpha['build'] == state['alphaHighWater'], 'not the completed high-water alpha')
         build = alpha['build']
+    require(type(build) is int, 'missing or invalid build')
     slot = 'stable' if promote else 'alpha'
     high, current = state[slot + 'HighWater'], state[slot]
     if pending is not None:
