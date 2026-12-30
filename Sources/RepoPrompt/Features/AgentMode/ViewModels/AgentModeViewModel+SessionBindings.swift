@@ -691,13 +691,15 @@ extension AgentModeViewModel {
 
     /// Identity-only preparation of already-loaded state. Never mounts, hydrates, or resumes.
     /// A repaired binding remains pending: menu activity cannot earn restoration authority.
-    func prepareSidebarOversightSession(tabID: UUID, sessionID: UUID, workspaceID: UUID) {
+    /// Returns the admitted attempt, or nil when the request is refused outright.
+    @discardableResult
+    func prepareSidebarOversightSession(tabID: UUID, sessionID: UUID, workspaceID: UUID) -> Task<Void, Never>? {
         guard !Task.isCancelled, workspaceManager?.activeWorkspaceID == workspaceID,
               agentSessionLinkComposeTabDescriptors().contains(where: {
                   $0.tabID == tabID && $0.sessionID == sessionID && $0.workspaceID == workspaceID
               })
-        else { return }
-        Task { [weak self] in
+        else { return nil }
+        return Task { [weak self] in
             guard let self else { return }
             let prepared = await runtimeHost.w25_prepareSidebarOversightSession(
                 tabID: tabID,

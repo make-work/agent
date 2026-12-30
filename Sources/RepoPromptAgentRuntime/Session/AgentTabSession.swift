@@ -2617,11 +2617,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     }
 
     package var createdByOverseerSessionID: UUID? {
-        willSet { if createdByOverseerSessionID != newValue { AgentRuntimeCatalogAdvertisementSignal.didChange(sessionID: activeAgentSessionID) } }
-        didSet {
-            if createdByOverseerSessionID != nil { oversight.overseerActivation = nil }
-            syncLiveProjectionMirror()
-        }
+        didSet { syncLiveProjectionMirror() }
     }
 
     /// Mutable organizational placement (see `AgentSession.organizationalParentID`).

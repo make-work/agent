@@ -2728,7 +2728,7 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
     }
 
     func testSidebarPreparationRejectsStaleClaimsAndInProgressRebinding() async throws {
-        let fixture = try await makeFixture(peerCount: 1)
+        let fixture = try await makeFixture(peerCount: 1, mountsSidebar: false)
         let hydrationBefore = fixture.hydrationAttempts.events
         let vm = fixture.vm
         let tabID = fixture.tabs[0].id
@@ -2741,20 +2741,22 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
                 windowID: windowID, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID
             ))
         }
+        func attemptPreparation() async throws {
+            let attempt = vm.prepareSidebarOversightSession(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID)
+            try await XCTUnwrap(attempt, "The runtime guards, not the entry check, must refuse this attempt").value
+        }
         XCTAssertTrue(canPrepare, "This registered fixture must exercise the binding guards, not fail host qualification")
         await AgentSessionActor.run {
             session.testInstallPersistentSessionBinding(sessionID: nil)
         }
-        vm.prepareSidebarOversightSession(tabID: tabID, sessionID: UUID(), workspaceID: workspaceID)
-        vm.prepareSidebarOversightSession(tabID: tabID, sessionID: sessionID, workspaceID: UUID())
-        await Task.yield()
+        XCTAssertNil(vm.prepareSidebarOversightSession(tabID: tabID, sessionID: UUID(), workspaceID: workspaceID))
+        XCTAssertNil(vm.prepareSidebarOversightSession(tabID: tabID, sessionID: sessionID, workspaceID: UUID()))
         await AgentSessionActor.run {
             XCTAssertNil(session.activeAgentSessionID)
             session.items.append(AgentChatItem(kind: .user, text: "Unsaved retained change"))
             session.isDirty = true
         }
-        vm.prepareSidebarOversightSession(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID)
-        await Task.yield()
+        try await attemptPreparation()
         await AgentSessionActor.run {
             XCTAssertNil(session.activeAgentSessionID)
             XCTAssertEqual(session.items.last?.text, "Unsaved retained change")
@@ -2762,36 +2764,124 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
             session.isDirty = false
             session.hasLoadedPersistedState = false
         }
-        vm.prepareSidebarOversightSession(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID)
-        await Task.yield()
+        try await attemptPreparation()
         let ownership = await AgentSessionActor.run {
             XCTAssertNil(session.activeAgentSessionID, "Cold retained state must not be rebound or hydrated")
             XCTAssertNil(session.persistedLoadTask)
             session.hasLoadedPersistedState = true
             return session.beginRunAttempt(source: "hosted-fixture")
         }
-        vm.prepareSidebarOversightSession(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID)
-        await Task.yield()
+        try await attemptPreparation()
         let transition = await AgentSessionActor.run {
             XCTAssertNil(session.activeAgentSessionID, "Idle run ownership still blocks repair")
             XCTAssertEqual(session.activeRunOwnership, ownership)
             _ = session.endRunAttempt(ifCurrent: ownership, source: "hosted-fixture")
             return session.beginPersistentBindingTransition()
         }
-        vm.prepareSidebarOversightSession(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID)
-        await Task.yield()
+        try await attemptPreparation()
         let replacementID = UUID()
         await AgentSessionActor.run {
             XCTAssertNil(session.activeAgentSessionID, "Never replace an in-progress transition")
             session.finishPersistentBindingTransition(generation: transition)
             session.testInstallPersistentSessionBinding(sessionID: replacementID)
         }
-        vm.prepareSidebarOversightSession(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID)
-        await Task.yield()
+        try await attemptPreparation()
         let finalSessionID = await AgentSessionActor.run { session.activeAgentSessionID }
         XCTAssertEqual(finalSessionID, replacementID, "Never steal a conflicting live binding")
         XCTAssertEqual(fixture.hydrationAttempts.events, hydrationBefore, "No-launch boundary: refused repair must not enter hydration")
         XCTAssertTrue(fixture.providerAttempts.events.isEmpty, "Refused repair must not request a provider")
+    }
+
+    /// The workspace lookup suspends the runtime actor, so anything may claim the session before it resumes.
+    func testSidebarPreparationRechecksEligibilityAfterWorkspaceLookup() async throws {
+        let fixture = try await makeFixture(peerCount: 1, mountsSidebar: false)
+        let runtimeHost = fixture.vm.runtimeHost
+        let windowID = fixture.state.windowID
+        let tabID = fixture.tabs[0].id
+        let workspaceID = try XCTUnwrap(fixture.state.workspaceManager.activeWorkspaceID)
+        let sessionID = try XCTUnwrap(fixture.tabs[0].activeAgentSessionID)
+        let session = await fixture.vm.session(for: tabID)
+
+        /// Starts eligible, then runs `mutate` while preparation is suspended in its lookup.
+        func prepare(
+            claim: UUID?, duringLookup mutate: @escaping @AgentSessionActor @Sendable () -> Void = {}
+        ) async -> Bool {
+            await AgentSessionActor.run {
+                session.testInstallPersistentSessionBinding(sessionID: nil)
+                session.isDirty = false
+            }
+            return await runtimeHost.w25_prepareSidebarOversightSession(
+                tabID: tabID, sessionID: sessionID, workspaceID: workspaceID, windowID: windowID,
+                lookupSingleClaimWorkspaceID: { _ in
+                    await AgentSessionActor.run(body: mutate)
+                    return claim
+                }
+            )
+        }
+
+        for claim in [workspaceID, nil] {
+            let prepared = await prepare(claim: claim)
+            XCTAssertTrue(prepared, "An undisturbed session stays repairable")
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.persistentSessionBindingIdentity?.sessionID, sessionID)
+                XCTAssertEqual(session.persistentSessionBindingIdentity?.workspaceID, claim)
+                XCTAssertFalse(session.bindingTransitionInProgress)
+            }
+        }
+
+        let conflicting = await prepare(claim: UUID())
+        XCTAssertFalse(conflicting, "Another workspace owns the tab")
+        await AgentSessionActor.run { XCTAssertNil(session.activeAgentSessionID) }
+
+        let replacementID = UUID()
+        let replaced = await prepare(claim: workspaceID) {
+            session.testInstallPersistentSessionBinding(sessionID: replacementID)
+        }
+        XCTAssertFalse(replaced)
+        await AgentSessionActor.run { XCTAssertEqual(session.activeAgentSessionID, replacementID) }
+
+        let dirtied = await prepare(claim: workspaceID) { session.isDirty = true }
+        XCTAssertFalse(dirtied)
+        await AgentSessionActor.run {
+            XCTAssertNil(session.activeAgentSessionID)
+            XCTAssertTrue(session.isDirty)
+        }
+
+        let started = await prepare(claim: workspaceID) {
+            _ = session.beginRunAttempt(source: "hosted-fixture")
+        }
+        XCTAssertFalse(started)
+        try await AgentSessionActor.run {
+            XCTAssertNil(session.activeAgentSessionID)
+            let ownership = try XCTUnwrap(session.activeRunOwnership)
+            _ = session.endRunAttempt(ifCurrent: ownership, source: "hosted-fixture")
+        }
+
+        let transitioned = await prepare(claim: workspaceID) {
+            _ = session.beginPersistentBindingTransition()
+        }
+        XCTAssertFalse(transitioned)
+        await AgentSessionActor.run {
+            XCTAssertNil(session.activeAgentSessionID)
+            XCTAssertTrue(session.bindingTransitionInProgress, "The newer transition keeps its own completion")
+        }
+
+        let deleting = await prepare(claim: workspaceID) {
+            _ = try? AgentSessionDeletionRegistry.shared.beginDurableDeletion(sessionID: sessionID)
+        }
+        XCTAssertFalse(deleting)
+        await AgentSessionActor.run {
+            XCTAssertNil(session.activeAgentSessionID)
+            XCTAssertTrue(AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID))
+            AgentSessionDeletionRegistry.shared.test_reset()
+        }
+
+        let retired = await prepare(claim: workspaceID) { runtimeHost.scope.removeSession(tabID: tabID) }
+        XCTAssertFalse(retired)
+        await AgentSessionActor.run {
+            XCTAssertNil(runtimeHost.scope.sessions[tabID])
+            XCTAssertNil(session.activeAgentSessionID)
+        }
     }
 
     private func recoverByOpening(
@@ -3153,7 +3243,7 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
         XCTAssertNil(fixture.window.stableMenuPresenter.openMenu)
     }
 
-    private func makeFixture(peerCount: Int = 9, idless: Bool = false) async throws -> Fixture {
+    private func makeFixture(peerCount: Int = 9, idless: Bool = false, mountsSidebar: Bool = true) async throws -> Fixture {
         _ = NSApplication.shared
         let oldAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
         GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
@@ -3284,11 +3374,14 @@ final class AgentSidebarHostedContextMenuTests: XCTestCase {
             }
         }
         let host = NSHostingView(rootView: sidebar(for: state, tabID: tabs[0].id))
-        window.contentView = host
-        // Data/provider tests use this hosted fixture without displaying a window.
-        // Only the explicitly opted-in native opening helper may order it front.
-        host.layoutSubtreeIfNeeded()
-        await Task.yield()
+        // A mounted row prepares its own session, so tests that drive preparation leave it unmounted.
+        if mountsSidebar {
+            window.contentView = host
+            // Data/provider tests use this hosted fixture without displaying a window.
+            // Only the explicitly opted-in native opening helper may order it front.
+            host.layoutSubtreeIfNeeded()
+            await Task.yield()
+        }
         return Fixture(state: state, tabs: tabs, host: host, window: window, providerAttempts: providerAttempts, hydrationAttempts: hydrationAttempts)
     }
 

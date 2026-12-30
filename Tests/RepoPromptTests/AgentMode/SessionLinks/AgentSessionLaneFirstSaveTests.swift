@@ -1244,8 +1244,8 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                     await self.restoreLocalRetirementSink(previousRetiredSink)
                     return XCTFail("seed must save")
                 }
+                // The seed keeps its lane creator stamp, so each exclusion below is tested on a lane.
                 let session = try XCTUnwrap(viewModel.sessions[tabID])
-                await AgentSessionActor.run { session.createdByOverseerSessionID = nil }
                 let endpoint = try XCTUnwrap(host.agentSessionLinkCandidates().first { $0.sessionID == sessionID }).domainEndpoint
                 let authority = DomainAgentSessionLinkAuthority(identity: DomainRuntimeIdentity(
                     runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()
@@ -1264,25 +1264,26 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                 let disabledActivation = await AgentSessionActor.run { session.oversight.overseerActivation }
                 XCTAssertNil(disabledActivation)
                 XCTAssertTrue(invalidated.sessionIDs.isEmpty)
-                for exclusion in ["mcp-origin", "child", "lane", "mcp-control"] {
+                for exclusion in ["mcp-origin", "child", "mcp-control"] {
                     if exclusion == "mcp-control" {
                         await self.installDeniedRoleControlFixture(on: session, sessionID: sessionID)
                     } else {
                         await AgentSessionActor.run {
                             switch exclusion {
                             case "mcp-origin": session.isMCPOriginated = true
-                            case "child": session.parentSessionID = UUID()
-                            default: session.createdByOverseerSessionID = UUID()
+                            default: session.parentSessionID = UUID()
                             }
                         }
                     }
                     let refused = await bridge.enableOverseerFromToolbar(endpoint: endpoint, expected: expected, isEnabled: { true })
                     XCTAssertFalse(refused, exclusion)
                     let (refusedActivation, hasControlContext) = await AgentSessionActor.run {
+                        XCTAssertNotNil(session.createdByOverseerSessionID, exclusion)
+                        let refusal = viewModel.test_linkExecution.agentSessionLinkBootstrapRefusal(for: endpoint)
+                        XCTAssertEqual(refusal?.isPermanent, true, exclusion)
                         let activation = session.oversight.overseerActivation
                         session.isMCPOriginated = false
                         session.parentSessionID = nil
-                        session.createdByOverseerSessionID = nil
                         return (activation, session.mcpControlContext != nil)
                     }
                     XCTAssertNil(refusedActivation, exclusion)
@@ -1934,6 +1935,105 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
         }
     }
 
+    /// A lane is a chat: with Full Access off it can oversee on its own opt-in, while its creator still
+    /// manages it. Opting in grants no session, and the creator's standing consent stays the creator's.
+    func testLinkedLaneBecomesOverseerWithoutReachingUnrelatedSessionsOrBorrowingCreatorConsent() async throws {
+        try await withFixture(ephemeral: false) { fixture in
+            try await withLinkedOverseer(fixture: fixture) { overseer in
+                let host = WindowStatesManager.shared
+                let viewModel = fixture.window.agentModeViewModel
+                let bridge = overseer.bridge
+                let lane = try await createLinkedLane(
+                    fixture: fixture, overseer: overseer, name: "Independent lane", idempotencyKey: "independent-lane"
+                )
+                let seed = try await host.agentSessionLinkCreateLane(
+                    destinationWindowID: fixture.window.windowID, workspaceID: fixture.workspaceID,
+                    creatorSessionID: UUID(), sessionName: "Unrelated", selection: fixture.selection
+                )
+                guard case let .created(unrelatedID, _, _) = seed else { return XCTFail("unrelated seed must save") }
+                let laneEndpoint = try await makeEndpoint(viewModel, tabID: lane.tabID)
+                let session = try XCTUnwrap(viewModel.sessions[lane.tabID])
+                try await AgentSessionActor.run {
+                    bridge.delegationScopes.isGlobalAutoApproveEnabled = { false }
+                    let request = try bridge.delegationScopes.requestScope(
+                        requesterSessionID: overseer.sessionID, requesterTabID: overseer.endpoint.tabID,
+                        kind: .allSessions, capabilities: [.observe], guardrails: .init(), reason: nil, idempotencyKey: nil
+                    ).get()
+                    _ = try bridge.delegationScopes.approve(requestID: request.id, grantAllForSession: true).get()
+                    XCTAssertEqual(bridge.delegationScopes.sessionWideApprovals, [overseer.sessionID])
+                }
+                let service = BecomeOverseerMCPToolService(
+                    captureRequestMetadata: { .init(connectionID: UUID(), clientName: "lane", windowID: laneEndpoint.windowID) },
+                    resolveObserverEndpoint: { _ in laneEndpoint }, isEnabled: { true }, bridge: bridge,
+                    prepareActivationCommit: { _, _ in .init(commitIfCurrent: { $0() }, invalidate: {}) }
+                )
+
+                let result = try await service.execute(args: [:])
+                try await AgentSessionActor.run {
+                    XCTAssertEqual(result, .string(BecomeOverseerMCPToolService.nextTurnResult))
+                    let activation = try XCTUnwrap(session.oversight.overseerActivation)
+                    let creatorID = try XCTUnwrap(session.createdByOverseerSessionID)
+                    XCTAssertEqual(creatorID, overseer.sessionID)
+                    session.createdByOverseerSessionID = creatorID // Hydration writes the saved stamp again.
+                    XCTAssertEqual(session.oversight.overseerActivation, activation)
+                    XCTAssertEqual(viewModel.test_linkExecution.agentSessionLinkBootstrapState(for: laneEndpoint)?.activation, activation)
+                }
+
+                let response = try await service.execute(args: [
+                    "session_id": .string(unrelatedID.uuidString), "message": .string("Report status")
+                ])
+                let request = try XCTUnwrap(response.objectValue)
+                XCTAssertEqual(request["result"], .string("approval_requested"), "\(request)")
+                await AgentSessionActor.run {
+                    XCTAssertFalse(bridge.delegationScopes.hasLiveScope(grantedTo: lane.sessionID))
+                    XCTAssertEqual(
+                        bridge.delegationScopes.pendingRequests(forTab: lane.tabID, sessionID: lane.sessionID).map(\.kind),
+                        [.session(targetSessionID: unrelatedID)]
+                    )
+                }
+                let laneLinks = await overseer.authority.links(forObserver: lane.sessionID)
+                XCTAssertTrue(laneLinks.items.isEmpty, "opting in and asking must neither list nor link another session")
+                let creatorLinks = await overseer.authority.links(forObserver: overseer.sessionID)
+                XCTAssertEqual(creatorLinks.items.map(\.targetSessionID), [lane.sessionID], "the creator still manages the lane")
+            }
+        }
+    }
+
+    /// Accepted difference from the old refusal: an unlinked lane may start lanes once it opts in,
+    /// exactly like a chat the user opened.
+    func testUnlinkedLaneCreatesLanesOnlyAfterActivation() async throws {
+        try await withFixture(ephemeral: false) { fixture in
+            try await withLinkedOverseer(fixture: fixture) { overseer in
+                let viewModel = fixture.window.agentModeViewModel
+                let bridge = overseer.bridge
+                await AgentSessionActor.run { bridge.delegationScopes.isGlobalAutoApproveEnabled = { false } }
+                let lane = try await createLinkedLane(
+                    fixture: fixture, overseer: overseer, name: "Unlinked lane", idempotencyKey: "unlinked-lane"
+                )
+                let endpoint = try await makeEndpoint(viewModel, tabID: lane.tabID)
+                let links = await overseer.authority.links(forObserver: overseer.sessionID)
+                let link = try XCTUnwrap(links.items.first { $0.targetSessionID == lane.sessionID })
+                await bridge.revokeLink(linkID: link.linkID, generation: link.generation)
+                let before = await bridge.laneCreationCallerPreflight(endpoint)
+                XCTAssertEqual(before, .denied)
+
+                let activated = await bridge.becomeOverseer(
+                    endpoint: endpoint, isEnabled: { true }, revalidateRoute: { true }, commitIfCurrent: { $0() }
+                )
+                XCTAssertNotNil(activated)
+                let nested = try await createLinkedLane(
+                    fixture: fixture,
+                    overseer: LinkedOverseer(
+                        bridge: bridge, authority: overseer.authority, endpoint: endpoint, sessionID: lane.sessionID
+                    ),
+                    name: "Nested lane", idempotencyKey: "nested-lane"
+                )
+                let creatorID = await AgentSessionActor.run { viewModel.test_session(for: nested.tabID)?.createdByOverseerSessionID }
+                XCTAssertEqual(creatorID, lane.sessionID)
+            }
+        }
+    }
+
     func testOverseerActivationIsIncarnationLocalAndExcludedSessionsCannotBootstrap() async throws {
         try await withFixture(ephemeral: false) { fixture in
             let retired = AdvertisementRecorder()
@@ -1949,14 +2049,9 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                 }
                 let session = try XCTUnwrap(viewModel.sessions[tabID])
                 let endpoint = try XCTUnwrap(host.agentSessionLinkCandidates().first { $0.sessionID == sessionID }).domainEndpoint
-                let initialExcluded = await AgentSessionActor.run {
-                    viewModel.test_linkExecution.agentSessionLinkBootstrapState(for: endpoint)
-                }
-                XCTAssertNil(initialExcluded, "lane-created sessions are excluded")
-                // Model an ordinary user-created session using the owning real memory/binding fixture.
                 let initial = try await AgentSessionActor.run {
-                    session.createdByOverseerSessionID = nil
-                    return try XCTUnwrap(viewModel.test_linkExecution.agentSessionLinkBootstrapState(for: endpoint))
+                    XCTAssertNotNil(session.createdByOverseerSessionID, "the seed is a lane throughout")
+                    return try XCTUnwrap(viewModel.test_linkExecution.agentSessionLinkBootstrapState(for: endpoint), "a lane is eligible")
                 }
                 let firstActivated = await viewModel.agentSessionLinkActivateOverseer(for: endpoint, expected: initial)
                 XCTAssertTrue(firstActivated)
@@ -1984,19 +2079,17 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                         XCTAssertNil(linkHost.agentSessionLinkBootstrapState(for: endpoint), "catalog forwarding must refuse stale activation")
                         XCTAssertEqual(session.oversight.overseerActivation, staleActivation, "catalog reads must not retire stored state")
                     }
-                    for exclusion in ["mcp-origin", "child", "lane"] {
+                    for exclusion in ["mcp-origin", "child"] {
                         session.oversight.overseerActivation = activation
                         switch exclusion {
                         case "mcp-origin": session.isMCPOriginated = true
                         case "child": session.parentSessionID = UUID()
-                        case "lane": session.createdByOverseerSessionID = UUID()
                         default: XCTFail("uncovered exclusion")
                         }
                         XCTAssertNil(session.oversight.overseerActivation, exclusion)
                         XCTAssertNil(viewModel.test_linkExecution.agentSessionLinkBootstrapState(for: endpoint), exclusion)
                         session.isMCPOriginated = false
                         session.parentSessionID = nil
-                        session.createdByOverseerSessionID = nil
                     }
                     session.oversight.overseerActivation = activation
                 }

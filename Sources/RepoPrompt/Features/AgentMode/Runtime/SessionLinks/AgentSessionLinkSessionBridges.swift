@@ -9,8 +9,7 @@ extension AgentSessionLinkExecutionRuntime {
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentSessionOverseerBootstrapRefusal? {
         guard agentSessionLinkBootstrapState(for: endpoint) == nil else { return nil }
-        let isLane = sessions[endpoint.tabID]?.createdByOverseerSessionID != nil
-        return .classify(candidate: agentSessionLinkModelCandidate(for: endpoint), isOverseerLane: isLane)
+        return .classify(candidate: agentSessionLinkModelCandidate(for: endpoint))
     }
 
     func agentSessionLinkBootstrapState(
@@ -18,7 +17,6 @@ extension AgentSessionLinkExecutionRuntime {
     ) -> AgentSessionOverseerBootstrapState? {
         guard let candidate = agentSessionLinkModelCandidate(for: endpoint),
               let session = sessions[endpoint.tabID],
-              session.createdByOverseerSessionID == nil,
               AgentSessionLinkEndpointEligibility.addDisabledReason(
                   candidate.eligibilityInput,
                   roleAllowsOutboundMonitoring: candidate.roleAllowsOutboundMonitoring

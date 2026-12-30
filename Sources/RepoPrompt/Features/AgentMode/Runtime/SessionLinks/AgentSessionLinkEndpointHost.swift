@@ -54,7 +54,7 @@ extension AgentSessionLinkEndpointHost {
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentSessionOverseerBootstrapRefusal? {
         guard agentSessionLinkBootstrapState(for: endpoint) == nil else { return nil }
-        return .classify(candidate: agentSessionLinkModelCandidate(for: endpoint), isOverseerLane: false)
+        return .classify(candidate: agentSessionLinkModelCandidate(for: endpoint))
     }
 
     func agentSessionLinkActivateOverseer(

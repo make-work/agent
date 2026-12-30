@@ -1429,7 +1429,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertTrue(fixture.bridge.delegationScopes.pendingRequests(forTab: endpoint.tabID, sessionID: endpoint.sessionID).isEmpty)
     }
 
-    func testBootstrapEligibilityRejectsExploreMCPChildLaneAndTransientBindings() async throws {
+    func testBootstrapEligibilityRejectsExploreMCPChildAndTransientBindings() async throws {
         let fixture = try await makeReadReleaseFixture()
         defer { fixture.tearDown() }
         let referenceValue = await fixture.linkReference()
@@ -1437,7 +1437,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         _ = await fixture.bridge.stopMonitorLink(observerSessionID: fixture.observer.sessionID, targetSessionID: fixture.target.sessionID, linkID: reference.linkID, generation: reference.generation)
         let original = fixture.observer
         let token = try XCTUnwrap(original.restorationReadiness.bindingToken)
-        for exclusion in ["explore", "mcp-controlled", "mcp-origin", "child", "nested", "lane", "loading", "closing", "rebinding"] {
+        for exclusion in ["explore", "mcp-controlled", "mcp-origin", "child", "nested", "loading", "closing", "rebinding"] {
             let candidate = AgentSessionLinkEndpointCandidate(
                 windowID: original.windowID, workspaceID: original.workspaceID, tabID: original.tabID, sessionID: original.sessionID,
                 persistentBindingGeneration: original.persistentBindingGeneration, bindingTransitionGeneration: original.bindingTransitionGeneration,
@@ -1448,7 +1448,6 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
                 restorationReadiness: exclusion == "loading" ? .pending(token) : original.restorationReadiness
             )
             fixture.host.candidates = [candidate, fixture.target]
-            fixture.host.laneCreatorByEndpoint = exclusion == "lane" ? [candidate.domainEndpoint: UUID()] : [:]
             let activation = await fixture.bridge.becomeOverseer(endpoint: candidate.domainEndpoint, isEnabled: { true }, revalidateRoute: { true }, commitIfCurrent: { $0() })
             XCTAssertNil(activation, exclusion)
             XCTAssertNil(fixture.host.activations[candidate.domainEndpoint], exclusion)
@@ -1460,7 +1459,6 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
             XCTAssertFalse(unwrapped.reason.isEmpty, exclusion)
         }
         fixture.host.candidates = [original, fixture.target]
-        fixture.host.laneCreatorByEndpoint = [:]
         let eligibleRefusal = fixture.bridge.overseerBootstrapRefusal(for: original.domainEndpoint)
         XCTAssertNil(eligibleRefusal, "an eligible session has no refusal")
     }
@@ -4497,17 +4495,13 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
 
         func agentSessionLinkBootstrapState(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionOverseerBootstrapState? {
             guard let candidate = candidates.first(where: { $0.domainEndpoint == endpoint }),
-                  laneCreatorByEndpoint[endpoint] == nil,
                   AgentSessionLinkEndpointEligibility.addDisabledReason(candidate.eligibilityInput, roleAllowsOutboundMonitoring: candidate.roleAllowsOutboundMonitoring) == nil else { return nil }
             return .init(sessionIdentity: ObjectIdentifier(fenceSession), provider: bootstrapProvider, activation: activations[endpoint])
         }
 
         func agentSessionLinkBootstrapRefusal(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionOverseerBootstrapRefusal? {
             guard agentSessionLinkBootstrapState(for: endpoint) == nil else { return nil }
-            return .classify(
-                candidate: candidates.first(where: { $0.domainEndpoint == endpoint }),
-                isOverseerLane: laneCreatorByEndpoint[endpoint] != nil
-            )
+            return .classify(candidate: candidates.first(where: { $0.domainEndpoint == endpoint }))
         }
 
         func agentSessionLinkActivateOverseer(for endpoint: DomainAgentSessionLinkEndpointIdentity, expected: AgentSessionOverseerBootstrapState) -> Bool {

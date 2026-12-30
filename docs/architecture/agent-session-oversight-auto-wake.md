@@ -494,9 +494,11 @@ continuity separately; local-only decisions are never represented as durable or 
 Managed task assignment is distinct from inheriting authority. An app-verified managed link's task
 (including `create_lane`'s first message) is the lane's job, not a request for the user to repeat the
 assignment. The bridge uses management framing for that first send and rechecks the management
-lease at submission. The lane still obeys its own user's direct instructions and existing workspace
-and permission boundaries. It does not inherit the overseer's unrelated approvals: permission or
-sandbox changes, destructive actions, and out-of-workspace work need their own user approval.
+lease at submission. The task may assign oversight of other sessions; each action on them still needs
+the lane's own grant or its user's approval. The lane still obeys its own user's direct instructions
+and existing workspace and permission boundaries. It does not inherit the overseer's unrelated
+approvals: permission or sandbox changes, destructive actions, and out-of-workspace work need their
+own user approval.
 Arbitrary cross-session text and agent tool arguments cannot stand in for that approval.
 
 ## Same-process window reopen
@@ -1009,9 +1011,10 @@ for evidence of provider acceptance and the turn outcome.
 
 The provider sees a RepoPrompt-authored envelope with `delegation="user_delegated_management"`:
 direction from the user's delegated overseer, to be followed within the session's workspace and
-existing permissions, with the target's own user prevailing and approvals still applying. It also
-says that direction is never authority to direct or answer any other Agent session, so management
-never chains: if A manages B and B manages C, A's words give B no authority over C. Plain
+existing permissions, with the target's own user prevailing and approvals still applying. The task may
+assign oversight of other sessions, but management neither passes on nor widens grants: if A manages
+B, A's words can ask B to act on C, and B acts only within B's own grant over C or its user's approval.
+Plain
 `send` keeps the byte-identical `bounded_coordination` framing, which still tells a target to leave
 permission decisions and prompts to its user. The transcript row stores the raw words with the
 ordinary cross-session attribution badge.
@@ -1644,8 +1647,17 @@ activated sessions receive the unchanged full definition. Eligible ordinary no-l
 memory, not a link, badge, prompt supplement, or persisted authority. It survives final unlink and
 controller repair but not rebind/restart. Prompt readiness and inventory remain outbound-only.
 
-The toolbar eye/chevron dashboard also offers **Enable overseer mode** for an eligible loaded,
-user-owned top-level session with zero links. The user's click commits the same exact
+A lane made by `create_lane` can become an overseer like any other top-level session. While its
+creator still manages it, it activates through `become_overseer`; the toolbar button below needs an
+unlinked session. The saved
+`createdByOverseerSessionID` is a placement, quota and attribution fact; activation eligibility does
+not read it, and setting it does not retire activation. Child, MCP-created, MCP-controlled and
+explore-role sessions are refused permanently, with or without that stamp.
+
+The toolbar eye/chevron dashboard also offers **Enable overseer mode** for an eligible loaded
+top-level session, human-opened or lane, with no links. The button stays disabled while the dashboard
+lists any inbound or outbound link, and the commit independently rejects a lane-qualifying link (Manage
+or legacy). The user's click commits the same exact
 incarnation opt-in and notifies tool discovery without starting a turn or inventing a grant. The
 dashboard displays the enabled state independently of the outbound-only role eye and counts. An
 activated session can create its first lane through the existing activation-qualified `create_lane`
