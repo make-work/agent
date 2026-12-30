@@ -205,19 +205,61 @@ enum SettingsTab: String, CaseIterable {
         sidebarTab == self ? title : "\(sidebarTab.title) › \(title)"
     }
 
-    static func searchResults(for text: String) -> [SettingsTab] {
+    static func searchResults(
+        for text: String,
+        product: MCPFilesystemIdentity.Product = MCPFilesystemIdentity.current.product
+    ) -> [SettingsTab] {
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !query.isEmpty else { return [] }
+        func tags(_ tab: SettingsTab) -> [String] {
+            tab == .agentModels ? Self.agentModelsSearchTags(for: product) : tab.searchTags
+        }
         return allCases.filter { tab in
             switch tab {
             case .agentMode, .advanced, .experimental: false
             case .copyPresets, .chatPresets:
-                tab.title.lowercased() == query || (tab.searchTags.contains(query) && !SettingsTab.workflowPresets.searchTags.contains(query))
+                tab.title.lowercased() == query || (tags(tab).contains(query) && !tags(.workflowPresets).contains(query))
             case .workflowPresets where query == "copy presets" || query == "chat presets": false
             default:
-                tab.title.lowercased().contains(query) || tab.searchTags.contains { $0.lowercased().contains(query) }
+                tab.title.lowercased().contains(query) || tags(tab).contains { $0.lowercased().contains(query) }
             }
         }.sorted { $0.searchTitle < $1.searchTitle }
+    }
+
+    private static func agentModelsSearchTags(for product: MCPFilesystemIdentity.Product) -> [String] {
+        var tags = [
+            "model selection policy", "effort",
+            "agent models",
+            "default models",
+            "model guidance",
+            "model options",
+            "oracle model",
+            "planning model",
+            "context builder agent",
+            "sub-agent role defaults",
+            "sub-agent roles",
+            "sub agent roles",
+            "subagent role defaults",
+            "subagent roles",
+            "agent role defaults",
+            "agent roles",
+            "task labels",
+            "default assistant",
+            "developer",
+            "planner & designer",
+            "explorer",
+            "explore",
+            "engineer",
+            "pair",
+            "design",
+            "oracle model presets",
+            "model selection",
+            "model destinations"
+        ]
+        if product.showsBuiltInChatModelSettings {
+            tags.append("chat model")
+        }
+        return tags
     }
 
     var searchTags: [String] {
@@ -704,36 +746,7 @@ enum SettingsTab: String, CaseIterable {
             ]
         case .agentMode: []
         case .agentModels:
-            [
-                "model selection policy", "effort",
-                "agent models",
-                "default models",
-                "model guidance",
-                "model options",
-                "oracle model",
-                "planning model",
-                "chat model",
-                "context builder agent",
-                "sub-agent role defaults",
-                "sub-agent roles",
-                "sub agent roles",
-                "subagent role defaults",
-                "subagent roles",
-                "agent role defaults",
-                "agent roles",
-                "task labels",
-                "default assistant",
-                "developer",
-                "planner & designer",
-                "explorer",
-                "explore",
-                "engineer",
-                "pair",
-                "design",
-                "oracle model presets",
-                "model selection",
-                "model destinations"
-            ]
+            Self.agentModelsSearchTags(for: MCPFilesystemIdentity.current.product)
         case .agentPermissions:
             [
                 "direct agents", "sub-agents", "overseers", "full access", "yolo",
