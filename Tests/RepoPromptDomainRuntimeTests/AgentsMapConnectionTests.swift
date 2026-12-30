@@ -265,6 +265,47 @@ final class AgentsMapConnectionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: recordURL), bytes)
     }
 
+    func testComputerUseConsentSurvivesRestartAndReplacementWithoutPersistingRoutineConsent() async throws {
+        let saved = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        let preference: AgentsMapConnection.ComputerUsePreference = (
+            read: { saved.withLock { $0 } },
+            write: { value in saved.withLock { $0 = value } }
+        )
+        let connection = AgentsMapConnection(recordURL: recordURL, computerUsePreference: preference)
+        let initial = connection.computerUseChoice
+        XCTAssertNil(initial.stored)
+        let applied = try await connection.setComputerUseAllowed(true, ifUnchanged: initial)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: recordURL.path))
+        let token = try await connectToken(connection)
+        let bytes = try Data(contentsOf: recordURL)
+        try await connection.setRoutineAllowed(true, ifUnchanged: connection.snapshot())
+        let current = try await authorization(connection, token)
+        XCTAssertTrue(current.computerUse.allowed)
+        XCTAssertTrue(current.computerUseIsCurrent)
+        let denied = try await connection.setComputerUseAllowed(false, ifUnchanged: applied)
+        try await connection.setComputerUseAllowed(true, ifUnchanged: denied)
+        XCTAssertFalse(current.computerUseIsCurrent)
+        XCTAssertTrue(current.isCurrent)
+        XCTAssertTrue(current.routineAllowed)
+        do {
+            try await connection.setComputerUseAllowed(nil, ifUnchanged: applied)
+            XCTFail("A stale Undo must not revoke a newer opt-in")
+        } catch AgentsMapConnection.ConnectionError.connectionChanged {}
+        XCTAssertEqual(try Data(contentsOf: recordURL), bytes)
+        let older = try await authorization(AgentsMapConnection(recordURL: recordURL), token)
+        XCTAssertFalse(older.computerUse.allowed)
+        let restarted = AgentsMapConnection(recordURL: recordURL, computerUsePreference: preference)
+        let restored = try await authorization(restarted, token)
+        XCTAssertTrue(restored.computerUse.allowed)
+        XCTAssertFalse(restored.routineAllowed)
+        let replacement = try await connectToken(restarted)
+        let fresh = try await authorization(restarted, replacement)
+        XCTAssertFalse(restored.computerUseIsCurrent)
+        XCTAssertTrue(fresh.computerUse.allowed)
+        try await restarted.setComputerUseAllowed(nil, ifUnchanged: fresh.computerUse)
+        XCTAssertNil(saved.withLock { $0 })
+    }
+
     func testCompetingGrantsAndStalePermissionChangesLoseSnapshotRace() async throws {
         let connection = AgentsMapConnection(recordURL: recordURL)
         let token = try await connectToken(connection)

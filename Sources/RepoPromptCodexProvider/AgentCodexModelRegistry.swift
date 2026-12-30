@@ -134,6 +134,7 @@ package final class AgentCodexModelRegistry {
                     )
                 },
                 defaultReasoningEffort: record.defaultReasoningEffort,
+                inputModalities: record.inputModalities,
                 serviceTiers: record.serviceTiers
             )
         }

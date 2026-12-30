@@ -30,7 +30,7 @@ package enum CodexDynamicModelMapper {
                 id: id, model: record.model, displayName: "\(record.displayName) \(label)",
                 description: [record.description, tier.description].filter { !$0.isEmpty }.joined(separator: " "),
                 isDefault: false, supportedReasoningEfforts: record.supportedReasoningEfforts,
-                defaultReasoningEffort: record.defaultReasoningEffort
+                defaultReasoningEffort: record.defaultReasoningEffort, inputModalities: record.inputModalities
             )
         }
         for record in records + speedRecords {
@@ -62,6 +62,7 @@ package enum CodexDynamicModelMapper {
                         isDefault: record.isDefault,
                         baseID: baseID,
                         reasoningEffort: nil,
+                        inputModalities: record.inputModalities,
                         supportedReasoningEffortRawValues: rawEfforts,
                         defaultReasoningEffortRawValue: record.defaultReasoningEffort,
                         defaultReasoningEffort: CodexReasoningEffort.parse(record.defaultReasoningEffort)
@@ -83,6 +84,7 @@ package enum CodexDynamicModelMapper {
                         isDefault: record.isDefault && effortEntry.isDefault,
                         baseID: baseID,
                         reasoningEffort: effortEntry.effort,
+                        inputModalities: record.inputModalities,
                         supportedReasoningEffortRawValues: rawEfforts,
                         defaultReasoningEffortRawValue: record.defaultReasoningEffort,
                         defaultReasoningEffort: CodexReasoningEffort.parse(record.defaultReasoningEffort)

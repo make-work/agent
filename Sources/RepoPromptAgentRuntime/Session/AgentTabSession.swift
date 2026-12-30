@@ -2548,8 +2548,17 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     /// this set are the command turn. Not persisted.
     package var selfCompactACPCommandItemIDs: Set<UUID>?
 
+    package var computerUseTransitionInProgress: Bool {
+        codexComputerUseArmingRequestID != nil || codexComputerUseRevocationDepth != 0
+            || !codexComputerUseOwnershipTransitionHolds.isEmpty
+    }
+
+    package var computerUseBlocksProviderSwitch: Bool {
+        isCodexComputerUseArmed || computerUseTransitionInProgress || codexControllerFeatureState?.computerUseEnabled == true
+    }
+
     package var isProviderSelectionLocked: Bool {
-        hasSentFirstMessage && !pendingHandoff.defersProviderLockUntilSend
+        isCodexComputerUseArmed || (hasSentFirstMessage && !pendingHandoff.defersProviderLockUntilSend)
     }
 
     /// Persistence

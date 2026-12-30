@@ -36,6 +36,7 @@ package struct CodexDynamicModelRecord: Codable, Hashable {
     package let description: String
     package let isDefault: Bool
     package let supportedReasoningEfforts: [CodexDynamicReasoningRecord]
+    package let inputModalities: [String]?
     package let defaultReasoningEffort: String?
     package let serviceTiers: [CodexModelServiceTier]
 
@@ -47,6 +48,7 @@ package struct CodexDynamicModelRecord: Codable, Hashable {
         isDefault: Bool,
         supportedReasoningEfforts: [CodexDynamicReasoningRecord] = [],
         defaultReasoningEffort: String? = nil,
+        inputModalities: [String]? = nil,
         serviceTiers: [CodexModelServiceTier] = []
     ) {
         self.id = id
@@ -56,6 +58,7 @@ package struct CodexDynamicModelRecord: Codable, Hashable {
         self.isDefault = isDefault
         self.supportedReasoningEfforts = supportedReasoningEfforts
         self.defaultReasoningEffort = defaultReasoningEffort
+        self.inputModalities = inputModalities
         self.serviceTiers = serviceTiers
     }
 
@@ -67,6 +70,7 @@ package struct CodexDynamicModelRecord: Codable, Hashable {
         case isDefault
         case supportedReasoningEfforts
         case defaultReasoningEffort
+        case inputModalities
         case serviceTiers
     }
 
@@ -79,6 +83,7 @@ package struct CodexDynamicModelRecord: Codable, Hashable {
         isDefault = try container.decode(Bool.self, forKey: .isDefault)
         supportedReasoningEfforts = try container.decodeIfPresent([CodexDynamicReasoningRecord].self, forKey: .supportedReasoningEfforts) ?? []
         defaultReasoningEffort = try container.decodeIfPresent(String.self, forKey: .defaultReasoningEffort)
+        inputModalities = try container.decodeIfPresent([String].self, forKey: .inputModalities)
         serviceTiers = try container.decodeIfPresent([CodexModelServiceTier].self, forKey: .serviceTiers) ?? []
     }
 }
@@ -90,6 +95,7 @@ package struct CodexDynamicModelOption: Hashable {
     package let isDefault: Bool
     package let baseID: String
     package let reasoningEffort: CodexReasoningEffort?
+    package let inputModalities: [String]?
     package let supportedReasoningEffortRawValues: [String]
     package let defaultReasoningEffortRawValue: String?
     package let defaultReasoningEffort: CodexReasoningEffort?
@@ -101,6 +107,7 @@ package struct CodexDynamicModelOption: Hashable {
         isDefault: Bool,
         baseID: String,
         reasoningEffort: CodexReasoningEffort?,
+        inputModalities: [String]? = nil,
         supportedReasoningEffortRawValues: [String] = [],
         defaultReasoningEffortRawValue: String? = nil,
         defaultReasoningEffort: CodexReasoningEffort? = nil
@@ -111,6 +118,7 @@ package struct CodexDynamicModelOption: Hashable {
         self.isDefault = isDefault
         self.baseID = baseID
         self.reasoningEffort = reasoningEffort
+        self.inputModalities = inputModalities
         self.supportedReasoningEffortRawValues = supportedReasoningEffortRawValues
         self.defaultReasoningEffortRawValue = defaultReasoningEffortRawValue
         self.defaultReasoningEffort = defaultReasoningEffort

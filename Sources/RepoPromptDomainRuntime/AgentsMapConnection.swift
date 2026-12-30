@@ -43,12 +43,27 @@ package actor AgentsMapConnection {
         }
     }
 
+    /// Profile-wide choice for present and future pairings. Its revision is independent of model consent.
+    // swiftformat:disable:next redundantSendable
+    package struct ComputerUseChoice: Equatable, Sendable {
+        package let stored: Bool?
+        fileprivate let generation = UUID()
+        package var allowed: Bool {
+            stored == true
+        }
+    }
+
     // swiftformat:disable:next redundantSendable
     package struct ControlAuthorization: Sendable {
         package let connectionID: UUID
         package let generation: UUID
         package let routineAllowed: Bool
         fileprivate let connection: AgentsMapConnection
+        package let computerUse: ComputerUseChoice
+
+        package var computerUseIsCurrent: Bool {
+            isCurrent && connection.computerUseChoice == computerUse
+        }
 
         /// The final, synchronous check at the point of use. No file access.
         package var isCurrent: Bool {
@@ -64,6 +79,7 @@ package actor AgentsMapConnection {
 
     package enum ConnectionError: Error, Equatable {
         case connectionChanged
+        case preferenceWriteFailed
         case removeFailed(Int32)
     }
 
@@ -135,9 +151,35 @@ package actor AgentsMapConnection {
     /// Only the actor writes. A control can check for revocation without an actor hop.
     private nonisolated let latest = OSAllocatedUnfairLock<Snapshot?>(initialState: nil)
 
-    package init(recordURL: URL, features: @escaping @Sendable () -> OptionalFeatureSnapshot = { .init() }) {
+    package typealias ComputerUsePreference = (read: @Sendable () -> Bool?, write: @Sendable (Bool?) -> Void)
+    private let computerUsePreference: ComputerUsePreference?
+    private nonisolated let choice: OSAllocatedUnfairLock<ComputerUseChoice>
+    package nonisolated var computerUseChoice: ComputerUseChoice {
+        choice.withLock { $0 }
+    }
+
+    package init(recordURL: URL, computerUsePreference: ComputerUsePreference? = nil, features: @escaping @Sendable () -> OptionalFeatureSnapshot = { .init() }) {
+        self.computerUsePreference = computerUsePreference
+        choice = .init(initialState: ComputerUseChoice(stored: computerUsePreference?.read()))
         self.recordURL = recordURL
         self.features = features
+    }
+
+    @discardableResult
+    package func setComputerUseAllowed(
+        _ value: Bool?, ifUnchanged expected: ComputerUseChoice, stillCurrent: @Sendable () -> Bool = { true }
+    ) throws -> ComputerUseChoice {
+        guard computerUseChoice == expected, stillCurrent() else { throw ConnectionError.connectionChanged }
+        guard value != expected.stored else { return expected }
+        if let preference = computerUsePreference {
+            guard preference.read() == expected.stored else { throw ConnectionError.connectionChanged }
+            preference.write(value)
+            guard preference.read() == value else { throw ConnectionError.preferenceWriteFailed }
+        }
+        let updated = ComputerUseChoice(stored: value)
+        choice.withLock { $0 = updated }
+        NotificationCenter.default.post(name: Self.didChange, object: self)
+        return updated
     }
 
     package static let didChange = Notification.Name("AgentsMapConnection.didChange")
@@ -189,7 +231,7 @@ package actor AgentsMapConnection {
         guard current.accepts(token) else { return nil }
         return ControlAuthorization(
             connectionID: current.connectionID, generation: current.generation,
-            routineAllowed: current.routineAllowed, connection: self
+            routineAllowed: current.routineAllowed, connection: self, computerUse: computerUseChoice
         )
     }
 

@@ -40,6 +40,7 @@ struct AgentsMapConnectionSection: View {
         fontScale.preset
     }
 
+    @State private var computerUse: AgentsMapConnection.ComputerUseChoice
     @State private var snapshot: AgentsMapConnection.Snapshot?
     @State private var pendingReplacement: AgentsMapConnection.Snapshot?
     @State private var justCopied = false
@@ -60,6 +61,7 @@ struct AgentsMapConnectionSection: View {
         copyToPasteboard: @escaping @MainActor @Sendable (Data) -> Bool = { AgentsMapConnectionClipboard.copyConnectJSON($0) }
     ) {
         _snapshot = State(initialValue: initialSnapshot)
+        _computerUse = State(initialValue: connection.computerUseChoice)
         self.connection = connection
         featureChanges = connection === AppDomainRuntimeComposition.agentsMapConnection
             ? GlobalSettingsStore.shared.optionalFeatureChanges
@@ -90,7 +92,7 @@ struct AgentsMapConnectionSection: View {
             if let snapshot, case .connected = snapshot.state, snapshot.mapEnabled {
                 SettingToggle(
                     title: "Allow model changes without asking",
-                    description: "Until Agent quits, Map can change models in your chats on this connection. Usage and cost can change. Switching providers and turning on Computer Use still require approval.",
+                    description: "Until Agent quits, this connection can change models and reasoning effort, including during Computer Use. Costs can change. Switching providers still requires approval.",
                     isOn: Binding(
                         get: { snapshot.routineAllowed },
                         set: { setRoutineAllowed($0, for: snapshot) }
@@ -98,6 +100,12 @@ struct AgentsMapConnectionSection: View {
                 )
                 .fixedSize(horizontal: false, vertical: true)
             }
+            SettingToggle(
+                title: "Allow Computer Use without asking",
+                description: AgentsMapConfirmation.computerUseWarning,
+                isOn: Binding(get: { computerUse.allowed }, set: { setComputerUseAllowed($0, for: computerUse) })
+            )
+            .fixedSize(horizontal: false, vertical: true)
             if snapshot?.state == .notConnected {
                 if pairing == .unavailable {
                     Text("Map didn’t respond. Open it and retry, or use the setup prompt below.")
@@ -182,7 +190,22 @@ struct AgentsMapConnectionSection: View {
         }
     }
 
+    private func setComputerUseAllowed(_ allowed: Bool, for expected: AgentsMapConnection.ComputerUseChoice) {
+        isWorking = true
+        errorMessage = nil
+        Task {
+            do {
+                try await connection.setComputerUseAllowed(allowed, ifUnchanged: expected)
+            } catch {
+                errorMessage = "Couldn’t save the Computer Use permission. Check the current setting."
+            }
+            computerUse = connection.computerUseChoice
+            isWorking = false
+        }
+    }
+
     private func refreshState() {
+        computerUse = connection.computerUseChoice
         Task {
             let next = await connection.snapshot()
             if snapshot != next {

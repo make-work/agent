@@ -18,6 +18,27 @@ final class AgentCodexModelRegistryOwnershipTests: XCTestCase {
         XCTAssertEqual(ports.mappingCount, 0)
     }
 
+    func testInputCapabilityAloneInvalidatesLiveProjection() {
+        let ports = RegistryPorts()
+        let registry = ports.makeRegistry()
+        func model(_ inputs: [String]) -> CodexAppServerClient.RemoteModel {
+            .init(
+                id: "future",
+                model: "future",
+                displayName: "Future",
+                description: "",
+                isDefault: true,
+                supportedReasoningEfforts: [],
+                defaultReasoningEffort: nil,
+                inputModalities: inputs
+            )
+        }
+        XCTAssertTrue(registry.updateLiveModels([model(["text", "image"])]))
+        XCTAssertTrue(registry.updateLiveModels([model(["text"])]))
+        XCTAssertEqual(registry.currentLiveModels().first?.inputModalities, ["text"])
+        XCTAssertEqual(ports.invalidationCount, 2)
+    }
+
     func testPreferredModelSnapshotsDoNotReuseAnotherCatalogsOptions() {
         let ports = RegistryPorts()
         let registry = ports.makeRegistry()
@@ -174,6 +195,7 @@ private func modelRecord(_ model: CodexAppServerClient.RemoteModel) -> CodexDyna
             .init(reasoningEffort: $0.reasoningEffort, description: $0.description)
         },
         defaultReasoningEffort: model.defaultReasoningEffort,
+        inputModalities: model.inputModalities,
         serviceTiers: model.serviceTiers
     )
 }

@@ -466,7 +466,7 @@ actor AgentsMapDirectSendService {
         }
         let routine = v2 && access.authorization.routineAllowed && prepared.routineModel
         let needsConfirmation = switch change {
-        case let .computerUse(enabled): enabled
+        case let .computerUse(enabled): enabled && !access.authorization.computerUse.allowed
         case .model, .nextModel: !routine
         }
         if needsConfirmation {
@@ -484,7 +484,12 @@ actor AgentsMapDirectSendService {
                 return Self.refusal(request, status: .error, code: code)
             }
         }
-        if let failure = await prepared.commit(access.reauthorize) {
+        let reauthorize: AgentsMapPreparedControl.Reauthorize = {
+            if let code = await access.reauthorize() { return code }
+            if change == .computerUse(true), !access.authorization.computerUseIsCurrent { return .unauthorized }
+            return nil
+        }
+        if let failure = await prepared.commit(reauthorize) {
             return Self.refusal(request, status: failure.status, code: failure.code)
         }
         return accepted

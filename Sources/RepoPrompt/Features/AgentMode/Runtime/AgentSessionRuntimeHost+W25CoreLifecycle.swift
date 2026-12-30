@@ -1631,6 +1631,7 @@ extension AgentSessionRuntimeHost {
         guard let session = w25SettingTargetSync(owner) else { return nil }
         let allowed = (changingProvider ? session.permitsMCPProviderSelection(selectedAgent) : session.selectedAgent == selectedAgent)
             && (session.pendingHandoff.providerSwitchDelivery == nil || session.selectedModelRaw == model)
+            && permitsModelSelection(session, agent: selectedAgent, raw: model)
         if allowed {
             let previousAgent = session.selectedAgent
             if previousAgent != selectedAgent {
@@ -1664,6 +1665,7 @@ extension AgentSessionRuntimeHost {
         selectedReasoningEffortRaw: String?
     ) -> W25SelectionChangeResult? {
         guard let session = w25SettingTargetSync(owner) else { return nil }
+        guard permitsModelSelection(session, agent: session.selectedAgent, raw: session.selectedModelRaw) else { return nil }
         session.selectedReasoningEffortRaw = selectedReasoningEffortRaw
         codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: true)
         if session.selectedAgent == .codexExec,

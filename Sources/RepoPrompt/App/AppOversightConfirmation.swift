@@ -236,6 +236,7 @@ final class AppOversightConfirmation: ObservableObject {
 }
 
 struct AgentsMapConfirmation: View {
+    static let computerUseWarning = "Paired Map connections can turn on Codex Computer Use without asking. This includes future connections. Codex can see your screen and control apps on this Mac."
     static let title = "Connect \(AgentsMapDirectSend.displayName)?"
     static let explanation = "\(AgentsMapDirectSend.shortName) can send messages, start chats, answer questions and stop turns. Approve permission requests in Agent."
     struct Review {
@@ -262,6 +263,9 @@ struct AgentsMapConfirmation: View {
             } else {
                 Text("Only connect if you just clicked Connect in \(AgentsMapDirectSend.shortName). Agent can't verify which app asked.")
                 Text(Self.explanation)
+                if AppDomainRuntimeComposition.agentsMapConnection.computerUseChoice.allowed {
+                    Text(Self.computerUseWarning).fontWeight(.medium)
+                }
                 if replacing {
                     Text("This will replace your current connection. The old connection will stop working.").bold()
                 }

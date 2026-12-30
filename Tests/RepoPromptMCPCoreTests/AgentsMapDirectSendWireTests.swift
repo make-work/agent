@@ -68,6 +68,19 @@ final class AgentsMapDirectSendWireTests: XCTestCase {
         ])
     }
 
+    func testArmedModelChoicesRoundTripWithoutAdditionalWireKeys() async throws {
+        let fixtures = [Fixtures.idleControlsResponse, Fixtures.controlsResponse].map {
+            (Fixtures.controlsRequest, $0.replacingOccurrences(of: #""computer_use_enabled":false"#, with: #""computer_use_enabled":true"#))
+        }
+        try await assertMapFixtures(fixtures)
+        for (_, response) in fixtures {
+            let decoded = try JSONDecoder().decode(AgentsMapDirectSend.Response.self, from: Data(response.utf8))
+            guard case let .controlsV2(.controls, _, controls?, nil) = decoded else { return XCTFail() }
+            XCTAssertTrue(controls.base.computerUseEnabled)
+            XCTAssertEqual(controls.turnID == nil ? controls.base.modelIDs : controls.nextModelIDs, ["codexExec:alpha-low", "codexExec:alpha-high"])
+        }
+    }
+
     private func assertMapFixtures(_ fixtures: [(String, String)]) async throws {
         typealias Wire = AgentsMapDirectSend
         for (request, response) in fixtures {

@@ -1813,6 +1813,38 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertFalse(Routing.nextModelReady(session))
     }
 
+    func testArmedMapProjectsOnlyV2CodexChoicesAndPinsTheRunningTier() async {
+        let catalog = AgentModelCatalogRuntime(dependencies: .init(
+            makeACPRegistry: { _ in preconditionFailure() }, makeCodexRegistry: { _ in preconditionFailure() },
+            isAgentAvailable: { _, _ in true }, codexRecords: { [] }, reasoningEffortRaw: { _, _ in nil }
+        ), registerBackendChanges: { _ in })
+        func option(_ raw: String, _ inputs: [String]?) -> AgentModelOption {
+            .init(rawValue: raw, displayName: raw, description: nil, isPlaceholderDefault: false, isProviderDefault: false, inputModalities: inputs)
+        }
+        let available = AgentModelCatalog.AvailabilityContext()
+        let entries = [
+            option("gpt-5.4-medium", ["image"]),
+            option("gpt-5.4-fast-high", ["text", "image"]),
+            option("text-only", ["text"]),
+            option("unknown", nil)
+        ]
+        catalog.record(entries, for: .codexExec, generation: catalog.productionGeneration(for: .codexExec))
+        let choices = catalog.advertisedSelections(for: .codexExec, availability: available)
+        typealias Routing = AgentsMapDirectSendRouting
+        XCTAssertTrue(Routing.modelIDs(choices, policy: .armedCodex, v2: false).isEmpty)
+        XCTAssertTrue(Routing.modelIDs(choices, policy: .blocked, v2: true).isEmpty)
+        XCTAssertEqual(
+            Routing.modelIDs(choices, policy: .armedCodex, v2: true),
+            ["codexExec:gpt-5.4-fast-high", "codexExec:gpt-5.4-medium", "codexExec:unknown"]
+        )
+        XCTAssertEqual(
+            Routing.modelIDs(choices, policy: .armedCodex, v2: true, after: "codexExec:gpt-5.4-fast-high"),
+            ["codexExec:gpt-5.4-fast-high"]
+        )
+        XCTAssertTrue(Routing.modelIDs(choices, policy: .armedCodex, v2: true, after: "codexExec:missing").isEmpty)
+        XCTAssertEqual(Routing.modelIDs(choices, policy: .unrestricted, v2: false).count, entries.count)
+    }
+
     func testMapNextModelPromotesAfterPublicationBeforeComposerAndDirectDrain() async throws {
         let (host, f, _, provider, _, _, _) = try await hostStartupFixture()
         host.scope.retainExecutableHost()

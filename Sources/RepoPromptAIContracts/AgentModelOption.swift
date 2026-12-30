@@ -21,6 +21,7 @@ package struct AgentModelOption: Identifiable, Hashable {
     package let isProviderDefault: Bool
     package let supportedReasoningEfforts: [CodexReasoningEffort]
     /// Exact provider-advertised values, including values this app cannot yet execute.
+    package let inputModalities: [String]?
     package let supportedReasoningEffortRawValues: [String]
     package let defaultReasoningEffort: CodexReasoningEffort?
     package let defaultReasoningEffortRawValue: String?
@@ -35,6 +36,7 @@ package struct AgentModelOption: Identifiable, Hashable {
         isPlaceholderDefault: Bool,
         isProviderDefault: Bool,
         supportedReasoningEfforts: [CodexReasoningEffort] = [],
+        inputModalities: [String]? = nil,
         supportedReasoningEffortRawValues: [String] = [],
         defaultReasoningEffort: CodexReasoningEffort? = nil,
         defaultReasoningEffortRawValue: String? = nil,
@@ -47,6 +49,7 @@ package struct AgentModelOption: Identifiable, Hashable {
         self.isPlaceholderDefault = isPlaceholderDefault
         self.isProviderDefault = isProviderDefault
         self.supportedReasoningEfforts = supportedReasoningEfforts
+        self.inputModalities = inputModalities
         self.supportedReasoningEffortRawValues = supportedReasoningEffortRawValues
         self.defaultReasoningEffort = defaultReasoningEffort
         self.defaultReasoningEffortRawValue = defaultReasoningEffortRawValue

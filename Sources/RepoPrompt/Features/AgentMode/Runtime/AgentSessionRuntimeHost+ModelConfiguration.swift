@@ -3,9 +3,57 @@ import MCP
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
+import RepoPromptCodexProvider
+import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
 extension AgentSessionRuntimeHost {
+    enum ModelDestinationPolicy: Equatable {
+        case unrestricted, armedCodex, blocked
+
+        func permits(_ agent: AgentProviderKind, inputModalities: [String]?) -> Bool {
+            switch self {
+            case .unrestricted: true
+            case .blocked: false
+            case .armedCodex: agent == .codexExec && inputModalities?.contains("image") != false
+            }
+        }
+    }
+
+    /// Pure, session-actor eligibility. Arming probes belong to activation, never catalog projection.
+    func modelDestinationPolicy(for session: AgentTabSession) -> ModelDestinationPolicy {
+        guard !session.computerUseTransitionInProgress,
+              codexCoordinator.codexControllerRetirementTaskByTabID[session.tabID]?.includesComputerUse != true
+        else { return .blocked }
+        guard let activation = session.pendingCodexComputerUseActivation else {
+            return session.codexControllerFeatureState?.computerUseEnabled == true ? .blocked : .unrestricted
+        }
+        guard activation.stayedOn, session.selectedAgent == .codexExec, session.parentSessionID == nil,
+              CodexComputerUseWorkflow.isEnabled, codexCoordinator.featurePreferences().computerUseEnabled,
+              session.selectedAgent.optionalFeature.map(GlobalSettingsStore.sharedOptionalFeatures().isOn) != false,
+              !session.bindingTransitionInProgress, !session.isAwaitingWorkspaceAdoption,
+              !session.subscriptionAccountBinding.blocksProviderOperations, session.stopState.activeManagedStopID == nil,
+              session.pendingHandoff == .init(), scope.handoff.providerSwitchMutation?.tabID != session.tabID,
+              scope.handoff.providerSwitchSummary(for: session).map({ $0.outcome != nil }) ?? true,
+              codexCoordinator.codexControllerRetirementTaskByTabID[session.tabID] == nil
+        else { return .blocked }
+        return .armedCodex
+    }
+
+    func permitsModelSelection(_ session: AgentTabSession, agent: AgentProviderKind, raw: String) -> Bool {
+        let policy = modelDestinationPolicy(for: session)
+        guard policy == .armedCodex, agent == .codexExec else { return policy.permits(agent, inputModalities: nil) }
+        let catalog = AgentModelCatalogRuntime.shared
+        if let inputs = catalog.codexInputModalities(for: raw) {
+            return policy.permits(agent, inputModalities: inputs)
+        }
+        // A native write can precede advertisement after discovery invalidates the index.
+        // Only this write path may resolve the registry. Map projection stays memory-only.
+        let options = catalog.codexRegistry.resolvedOptions(staticOptions: [])
+        let option = options.first { $0.rawValue == raw } ?? options.first { $0.effortVariant?.baseModelRaw == raw }
+        return policy.permits(agent, inputModalities: option?.inputModalities)
+    }
+
     /// Configure the exact admitted session without a presenter. The caller supplies its
     /// original authority fence so it is checked again after the provider transition.
     func configureMCPModel(
@@ -16,7 +64,11 @@ extension AgentSessionRuntimeHost {
         beforeCommit: (@AgentSessionActor () async -> Void)? = nil,
         requireAdmission: @AgentSessionActor () throws -> Void
     ) async throws {
+        let activation = session.pendingCodexComputerUseActivation
         func requireProviderSwitchPermission() throws {
+            guard activation == session.pendingCodexComputerUseActivation,
+                  permitsModelSelection(session, agent: selection.agent, raw: selection.modelRaw)
+            else { throw MCPError.invalidParams(AgentSessionLinkSendFailure.targetBusy.message) }
             let differs = selection.agent != session.selectedAgent || selection.modelRaw != session.selectedModelRaw
             if session.pendingHandoff.providerSwitchDelivery != nil, differs {
                 throw MCPError.invalidParams(AgentSessionLinkSendFailure.providerHandoverNeedsReview.message)

@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 import os
 import RepoPromptAgentProviderContracts
@@ -40,8 +41,21 @@ final class AppDomainRuntimeComposition: Sendable {
     static let shared = AppDomainRuntimeComposition()
     static let appEpoch = UUID()
     static let agentsMapConnection = AgentsMapConnection(
-        recordURL: AgentsMapConnection.recordURL(in: .current), features: { GlobalSettingsStore.sharedOptionalFeatures() }
+        recordURL: AgentsMapConnection.recordURL(in: .current),
+        computerUsePreference: mapComputerUsePreference(key: MCPFilesystemIdentity.current.authorityPreferenceKey("agentsMap.allowComputerUseWithoutAsking")),
+        features: { GlobalSettingsStore.sharedOptionalFeatures() }
     )
+
+    static func mapComputerUsePreference(key: String) -> AgentsMapConnection.ComputerUsePreference {
+        (read: {
+            guard let number = UserDefaults.standard.object(forKey: key) as? NSNumber,
+                  CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+            return number.boolValue
+        }, write: { value in
+            if let value { UserDefaults.standard.set(value, forKey: key) }
+            else { UserDefaults.standard.removeObject(forKey: key) }
+        })
+    }
 
     static func makeAgentsMapDirectSendService(
         epoch: UUID = appEpoch,
