@@ -171,7 +171,7 @@ if [[ $to == 87 ]]; then
     printf '%s\n' 'Build 87 can resume Codex, Claude Code and Antigravity even if switched off.' \
         'Mixed GLM, Kimi and custom choices become all off. Saving settings in 87 can reset the split.' \
         'In 87, use one editor for custom HTTP credentials. A stale editor can restore revoked consent.' \
-        'Rollback grants no permissions. Map permission ends when the app quits.'
+        'Rollback grants no permissions. Map permission for routine model changes ends when the app quits.'
 fi
 printf '%s\n' 'Both originals are kept. Existing grants (including Full Access) and changes persist.' \
     'Keep the app and helpers closed. Nothing will be launched.'

@@ -273,10 +273,12 @@ import XCTest
                     let object = try JSONSerialization.jsonObject(with: Data(contentsOf: file))
                     var fields = try XCTUnwrap(object as? [String: Any])
                     if var transcript = fields.removeValue(forKey: "transcript") as? [String: Any] {
-                        for turn in transcript.removeValue(forKey: "turns") as? [[String: Any]] ?? [] {
+                        let turns = transcript.removeValue(forKey: "turns") as? [[String: Any]] ?? []
+                        for (position, turn) in turns.enumerated() {
                             let turnID = try XCTUnwrap(turn["id"] as? String)
                             let key = "chat/\(id)/turn/\(turnID)"
-                            XCTAssertNil(items.updateValue(Self.digest(json: turn), forKey: key), "Duplicate turn \(key)")
+                            let value = "\(position):\(Self.digest(json: turn))"
+                            XCTAssertNil(items.updateValue(value, forKey: key), "Duplicate turn \(key)")
                         }
                         Self.add(transcript, at: "chat/\(id)/transcript", depth: 1, to: &items)
                     }
