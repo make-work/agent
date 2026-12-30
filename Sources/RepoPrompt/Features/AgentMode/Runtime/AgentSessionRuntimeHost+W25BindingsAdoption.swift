@@ -357,24 +357,30 @@ extension AgentSessionRuntimeHost {
         windowID: Int,
         lookupSingleClaimWorkspaceID: @escaping @Sendable (UUID) async -> UUID?
     ) async -> Bool {
-        guard let session = scope.sessions[tabID],
-              session.activeAgentSessionID == nil,
-              session.hasLoadedPersistedState,
-              session.persistedLoadTask == nil,
-              !session.bindingTransitionInProgress,
-              session.activeRunOwnership == nil,
-              !session.runState.isActive,
-              session.mcpControlContext == nil,
-              !session.hasBindingBlockingInteraction,
-              !session.isDirty,
-              AgentSessionLinkRuntimeBridge.shared.canPrepareSidebarSession(.init(
-                  windowID: windowID, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID
-              )),
-              !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: sessionID),
-              !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID),
-              scope.permitsBinding(sessionID, on: session)
-        else { return false }
+        guard let session = scope.sessions[tabID] else { return false }
+        func isEligible() -> Bool {
+            scope.sessions[tabID] === session
+                && session.activeAgentSessionID == nil
+                && session.hasLoadedPersistedState
+                && session.persistedLoadTask == nil
+                && !session.bindingTransitionInProgress
+                && session.activeRunOwnership == nil
+                && !session.runState.isActive
+                && session.mcpControlContext == nil
+                && !session.hasBindingBlockingInteraction
+                && !session.isDirty
+                && AgentSessionLinkRuntimeBridge.shared.canPrepareSidebarSession(.init(
+                    windowID: windowID, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID
+                ))
+                && !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: sessionID)
+                && !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID)
+                && scope.permitsBinding(sessionID, on: session)
+        }
+        guard isEligible() else { return false }
         let bindingWorkspaceID = await lookupSingleClaimWorkspaceID(tabID)
+        // The lookup suspends this actor: a newer binding, edit, run or deletion wins. A nil claim
+        // is unowned or ambiguous and still installs an unscoped binding.
+        guard bindingWorkspaceID == nil || bindingWorkspaceID == workspaceID, isEligible() else { return false }
         _ = session.beginPersistentBindingTransition()
         session.installPersistentSessionBinding(.init(
             tabID: tabID,
