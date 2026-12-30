@@ -1324,8 +1324,10 @@ final class ACPIntegratedAgentModeRunner {
                     session: session
                 )
                 let previousModel = session.selectedModelRaw
-                if syncACPSelectedModelFromRegistryIfNeeded(agentKind: runRequest.agentKind, session: session),
-                   let initialUserItemID
+                if syncACPSelectedModelFromRegistryIfNeeded(
+                    agentKind: runRequest.agentKind, session: session, dispatchFence: providerLaunchInput?.dispatchFence
+                ),
+                    let initialUserItemID
                 {
                     hooks.bindingObservation.providerResolvedDefaultModel(session, initialUserItemID, previousModel, ingressOwner)
                 }

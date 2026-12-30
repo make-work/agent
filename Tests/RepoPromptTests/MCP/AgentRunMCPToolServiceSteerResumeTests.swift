@@ -6781,6 +6781,49 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             XCTAssertTrue(try proposal.get().matches.isEmpty)
         }
 
+        func testExternalClaudeCreationDispatchesExactlyOnceWithDefaultEffort() async throws {
+            let fixture = try await makeFixture()
+            let controller = MonitorFakeNativeController()
+            let window = try await openWindow(fixture, claudeController: controller)
+            try await window.apiSettingsViewModel.awaitInitialCLIAvailability()
+            let wasConnected = window.apiSettingsViewModel.isClaudeCodeConnected
+            window.apiSettingsViewModel.isClaudeCodeConnected = true
+            defer { window.apiSettingsViewModel.isClaudeCodeConnected = wasConnected }
+            let host = window.agentModeViewModel.runtimeHost
+            let configuredEffort = OSAllocatedUnfairLock(initialState: String?.none)
+            await AgentSessionActor.run {
+                host.scope.persistence.test_afterConfiguredCreationAcknowledgement = { handle in
+                    let effort = handle.session.selectedClaudeEffortRaw
+                    configuredEffort.withLock { $0 = effort }
+                }
+            }
+            await controller.installOwnedRouteConnector { [weak host] receipt in
+                let host = try XCTUnwrap(host)
+                let tabID = try await AgentSessionActor.run {
+                    try XCTUnwrap(host.scope.sessions.values.first { $0.runID == receipt.runID }?.tabID)
+                }
+                _ = try await MonitorFakeNativeController.installFixtureRoute(receipt, tabID: tabID)
+            }
+            let json: [String: Any] = [
+                "version": 1, "op": "create_session", "workspace_id": fixture.workspace.id.uuidString,
+                "idempotency_key": UUID().uuidString, "model_id": "claudeCode:default", "message": "Start with default effort"
+            ]
+            let request = try JSONDecoder().decode(ExternalSessionCreation.Request.self, from: JSONSerialization.data(withJSONObject: json))
+            let result = await ExternalSessionWorkspace.create(request, epoch: fixture.service.epoch, store: fixture.runtime.workspaceStore, admitted: { true })
+            let messages = await controller.sentMessages
+            await controller.completeLastTurn()
+            XCTAssertEqual(result.status, .created, "\(result)")
+            XCTAssertEqual(result.delivery, .sent)
+            XCTAssertEqual(messages.count, 1)
+            XCTAssertTrue(messages.first?.contains("Start with default effort") == true)
+            let target = try XCTUnwrap(result.target)
+            let savedEffort = try XCTUnwrap(configuredEffort.withLock { $0 })
+            try await AgentSessionActor.run {
+                let session = try XCTUnwrap(host.scope.sessions[target.tabID])
+                XCTAssertEqual(session.selectedClaudeEffortRaw, savedEffort)
+            }
+        }
+
         func testExternalCreationStopsOnEffortChangeDuringConfigurationOrPromptSave() async throws {
             let directory = try makeDirectory()
             let script = try AgentSessionLinkACPServerScript.write(to: directory)

@@ -552,6 +552,13 @@ enum AgentsMapDirectSendRouting {
             session.selectedAgent = normalized.agent
             session.selectedModelRaw = normalized.modelRaw
         }
+        // Seed the same defaults startup would otherwise write after the first save. The provisional
+        // writer cannot schedule a save, so use the coordinator's read-only effort resolver.
+        if session.selectedAgent.usesClaudeNativeRuntime {
+            session.selectedClaudeEffortRaw = host.claudeCoordinator.displayedClaudeEffortLevel(for: session).rawValue
+        } else if session.selectedAgent.acpProviderID != nil {
+            ACPIntegratedAgentModeRunner.applyDefaultModel(for: session, agentKind: session.selectedAgent)
+        }
         // Capture before the first save. Changing effort and changing it back still invalidates this launch.
         let generation = session.modelConfigurationGeneration
         let committedCommand: AgentSessionRuntimeStore.Command

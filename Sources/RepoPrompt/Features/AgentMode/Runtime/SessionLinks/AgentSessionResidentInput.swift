@@ -473,7 +473,9 @@ struct AgentSessionResidentInput {
                             && runtime.composerSubmitClaimIsCurrent(claim)
                     )
                 },
-                prePersistIsCurrent: directSendFence,
+                externalInputFence: directSendFence.map {
+                    AgentDispatchFence(preservesModelSelection: context.firstTurnOnly, $0, revalidate: context.revalidate)
+                },
                 noteAppended: { itemID = $0 }
             ) {
                 guard targetIsCurrent(), directSendFence?() ?? true,
