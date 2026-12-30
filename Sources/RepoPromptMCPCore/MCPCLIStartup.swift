@@ -73,12 +73,14 @@ func debugLog(_ message: @autoclosure () -> String) {
 // MARK: - App launch
 
 enum AppLaunchError: LocalizedError, Equatable {
+    case executablePathUnavailable
     case outsideApp(String)
     case wrongApp(String)
 
     var errorDescription: String? {
         let name = MCPFilesystemIdentity.current.productDisplayName
         return switch self {
+        case .executablePathUnavailable: "Could not determine the running helper’s location. Open \(name) directly."
         case let .outsideApp(path): "\(path) is not inside \(name). Open the installed app once to repair this command."
         case let .wrongApp(path): "\(path) is not an intact copy of \(name)."
         }
@@ -123,11 +125,12 @@ private func enclosingApp(of executableURL: URL) -> URL {
 }
 
 /// The running helper itself, with links resolved. The invoked name may be only a PATH entry.
-private func runningExecutable() -> URL {
+func runningExecutable(pid: pid_t = getpid()) throws -> URL {
     var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-    let length = proc_pidpath(getpid(), &buffer, UInt32(buffer.count))
-    let path = length > 0 ? String(cString: buffer) : CommandLine.arguments[0]
-    return URL(fileURLWithPath: path).resolvingSymlinksInPath()
+    guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else {
+        throw AppLaunchError.executablePathUnavailable
+    }
+    return URL(fileURLWithPath: String(cString: buffer)).resolvingSymlinksInPath()
 }
 
 /// Launches the app that contains this CLI. RepoPrompt CE falls back to Launch Services.

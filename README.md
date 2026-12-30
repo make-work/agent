@@ -10,7 +10,7 @@ For Macs with Apple silicon, macOS 14 or later:
 
 `brew install --cask make-work/tap/minibrain-agent`
 
-Or [Download minibrain Agent for Mac](https://github.com/make-work/agent/releases/latest/download/Minibrain-Agent-arm64.dmg). The app is signed by Make Work Ltd and checked by Apple, and it updates itself.
+Or [Download minibrain Agent for Mac](https://github.com/make-work/agent/releases/latest/download/Minibrain-Agent-arm64.dmg). The app is signed by Make Work Ltd and checked by Apple, and it checks for updates.
 
 When you first open it, you can copy your workspaces and conversations from RepoPrompt CE. RepoPrompt CE stays as it is.
 

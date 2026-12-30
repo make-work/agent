@@ -446,6 +446,12 @@ final class MinibrainProfileTests: XCTestCase {
 
     // MARK: - Launching the app from the helper
 
+    func testMissingProcessPathRejectsLaunchInsteadOfUsingArgv() {
+        XCTAssertThrowsError(try runningExecutable(pid: -1)) { error in
+            XCTAssertEqual(error as? AppLaunchError, .executablePathUnavailable)
+        }
+    }
+
     func testHelperOpensOnlyTheIntactAppAroundIt() throws {
         let identity = MCPFilesystemIdentity.minibrainAgent(.release)
         func app(_ name: String, bundle: String = "dev.minibrain.agent", executable: String = "MinibrainAgent") throws -> URL {
