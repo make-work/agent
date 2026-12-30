@@ -132,6 +132,12 @@ struct AgentSessionLinkAddEndpointExpectations: Equatable, Hashable {
         laneCreationActivation != nil || delegatedAuthorization != nil
     }
 
+    /// Nothing the user agreed to still supports this Add, so shutdown must not keep its fresh row.
+    @AgentSessionActor var confirmationWaiverEnded: Bool {
+        guard let delegatedAuthorization, delegatedAuthorization.waivesConfirmation else { return false }
+        return !delegatedAuthorization.isCurrent
+    }
+
     func matches(
         observer actualObserver: DomainAgentSessionLinkEndpointIdentity,
         target actualTarget: DomainAgentSessionLinkEndpointIdentity

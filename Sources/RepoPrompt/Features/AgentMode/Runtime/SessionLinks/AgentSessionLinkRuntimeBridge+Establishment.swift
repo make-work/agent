@@ -344,16 +344,17 @@ extension AgentSessionLinkRuntimeBridge {
             defersCleanupReassertion = defers
         }
 
-        // The insert is committed. A freeze that lands now preserves the token for the next launch
-        // rather than compensating it away: the user's request is durable, it just cannot start here.
-        if isFrozenForTermination {
-            return .rejected(message: AgentSessionOversightPersistenceCopy.shutdownAfterInsert)
-        }
-        publishPersistencePresentation()
-
         #if DEBUG
             await test_afterAddInsertionBeforeEstablishment?(pair)
         #endif
+
+        // The insert is committed. A freeze that lands now preserves the token for the next launch
+        // rather than compensating it away: the user's request is durable, it just cannot start here.
+        // A fresh row whose confirmation waiver ended is refused by establishment and compensated below.
+        if isFrozenForTermination, !(insertedDurableIntent && expectedEndpoints.confirmationWaiverEnded) {
+            return .rejected(message: AgentSessionOversightPersistenceCopy.shutdownAfterInsert)
+        }
+        publishPersistencePresentation()
 
         if let token, let assertionGeneration {
             fence.assertions?.slots[pair] = .init(token: token, assertion: assertionGeneration)
@@ -386,7 +387,7 @@ extension AgentSessionLinkRuntimeBridge {
         guard insertedDurableIntent else { return outcome }
         guard outcome.failureMessage != nil, let store, let token else { return outcome }
         // Shutdown is not a failure that owes a compensation — see above.
-        guard !isFrozenForTermination else {
+        guard !isFrozenForTermination || expectedEndpoints.confirmationWaiverEnded else {
             return .rejected(message: AgentSessionOversightPersistenceCopy.shutdownAfterInsert)
         }
 

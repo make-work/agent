@@ -909,10 +909,18 @@ extension AgentSessionLinkEndpointHost {
 @AgentSessionActor
 final class AgentSessionLinkDelegatedAddAuthorization: Hashable {
     let sourceScopeID: UUID?
+    /// Stands in for the user's confirmation, so a fresh row may not outlive it even at shutdown.
+    /// Scope authority reads as ended during any quit, which must not discard its committed row.
+    let waivesConfirmation: Bool
     private let isCurrentPredicate: @AgentSessionActor () -> Bool
 
-    init(sourceScopeID: UUID? = nil, isCurrent: @escaping @AgentSessionActor () -> Bool) {
+    init(
+        sourceScopeID: UUID? = nil,
+        waivesConfirmation: Bool = false,
+        isCurrent: @escaping @AgentSessionActor () -> Bool
+    ) {
         self.sourceScopeID = sourceScopeID
+        self.waivesConfirmation = waivesConfirmation
         isCurrentPredicate = isCurrent
     }
 

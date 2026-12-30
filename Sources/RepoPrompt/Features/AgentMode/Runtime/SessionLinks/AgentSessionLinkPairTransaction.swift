@@ -189,7 +189,7 @@ enum AgentSessionLinkPairTransaction {
             targetSessionID: target.sessionID
         )
         let engine = bridge.delegationScopes.authorization
-        let fullAccess = suppressConfirmation ? nil : AgentSessionLinkDelegatedAddAuthorization {
+        let fullAccess = suppressConfirmation ? nil : AgentSessionLinkDelegatedAddAuthorization(waivesConfirmation: true) {
             engine.skipsOverseeShortcutConfirmation
         }
         if suppressConfirmation || fullAccess?.isCurrent == true, let store = bridge.intentStore,
@@ -221,7 +221,11 @@ enum AgentSessionLinkPairTransaction {
                 ),
                 proof: nil
             )
-            if outcome.failureMessage != nil, fullAccess?.isCurrent == false {
+            // Ask only when nothing was left behind and the app can still act on the answer.
+            if let message = outcome.failureMessage, fullAccess?.isCurrent == false,
+               message != AgentSessionOversightPersistenceCopy.addCompensationFailed,
+               !bridge.isFrozenForTermination
+            {
                 return .proceedWithLegacyConfirmation
             }
             switch outcome {

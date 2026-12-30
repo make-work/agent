@@ -634,6 +634,58 @@ final class AgentSessionOversightPersistenceTransactionTests: XCTestCase {
         await assertNothingLeftBehind(fixture, "the unconfirmed row must be compensated")
     }
 
+    /// Quitting must not save a link whose only consent, Full Access, already ended. Consent that
+    /// still stands (the user's own, or Full Access left on) keeps its row for the next launch.
+    func testFreezeAfterTheInsertKeepsOnlyConsentedOverseeRows() async {
+        for freezesBeforeEstablishment in [true, false] {
+            for (suppressConfirmation, revokesFullAccess) in [(false, true), (false, false), (true, true)] {
+                let label = "early=\(freezesBeforeEstablishment) consent=\(suppressConfirmation) revoked=\(revokesFullAccess)"
+                let fixture = makeFixture()
+                fixture.bridge.delegationScopes.isGlobalAutoApproveEnabled = { true }
+                var reachedSeam = false
+                let revokeAndFreeze: @AgentSessionActor () -> Void = {
+                    reachedSeam = true
+                    if revokesFullAccess { fixture.bridge.delegationScopes.isGlobalAutoApproveEnabled = { false } }
+                    fixture.bridge.freezeForTermination()
+                }
+                if freezesBeforeEstablishment {
+                    fixture.bridge.test_afterAddInsertionBeforeEstablishment = { _ in revokeAndFreeze() }
+                } else {
+                    fixture.bridge.test_beforeSynchronousSeed = revokeAndFreeze
+                }
+
+                let decision = await overseeShortcut(fixture, suppressConfirmation: suppressConfirmation)
+
+                XCTAssertTrue(reachedSeam, label)
+                if suppressConfirmation || !revokesFullAccess {
+                    XCTAssertEqual(decision, .failed(message: AgentSessionOversightPersistenceCopy.shutdownAfterInsert), label)
+                    let token = await fixture.store.token(for: fixture.pair)
+                    XCTAssertNotNil(token, label)
+                } else {
+                    guard case .failed = decision else { return XCTFail("quitting must not ask: \(decision) \(label)") }
+                    await assertNothingLeftBehind(fixture, label)
+                }
+                // The next fixture reuses this directory's store file.
+                if let token = await fixture.store.token(for: fixture.pair) {
+                    _ = await fixture.store.remove(fixture.pair, ifCurrent: token)
+                }
+                await fixture.store.serializationBarrier()
+            }
+        }
+    }
+
+    /// Scope authority reads as ended during any quit, so that alone must not discard its row.
+    func testFreezeAfterADelegatedInsertPreservesTheRow() async {
+        let fixture = makeFixture()
+        fixture.bridge.test_afterAddInsertionBeforeEstablishment = { _ in fixture.bridge.freezeForTermination() }
+
+        let outcome = await delegatedAdd(fixture) { fixture.bridge.delegationScopes.canUseAuthority }
+
+        XCTAssertEqual(outcome, .rejected(message: AgentSessionOversightPersistenceCopy.shutdownAfterInsert))
+        let token = await fixture.store.token(for: fixture.pair)
+        XCTAssertNotNil(token)
+    }
+
     /// Revoked during the insert hop: establishment refuses before reserving and the transaction
     /// compensates exactly the row it freshly inserted.
     func testDelegatedAddRevokedAfterTheInsertCompensatesItsOwnFreshRow() async {
