@@ -341,18 +341,27 @@ extension CodexManagedAccountRefreshTests {
         try await assertContextBuilderRecheck(.claudeCode)
     }
 
-    private func assertContextBuilderRecheck(_ provider: AgentProviderKind) async throws {
-        let feature = try XCTUnwrap(provider.optionalFeature)
+    func testCodexReenableCannotAdoptHeldTestConnectionAccountRead() async throws {
+        try await assertContextBuilderRecheck(.codexExec, duringTestConnection: true)
+    }
+
+    private func makeRecheckStore(_ feature: OptionalFeature) throws -> GlobalSettingsStore {
         let suite = "ContextBuilderRecheck.\(UUID().uuidString)"
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer {
+        addTeardownBlock {
             defaults.removePersistentDomain(forName: suite)
             try? FileManager.default.removeItem(at: root)
         }
         let store = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: root.appendingPathComponent("settings.json")))
         store.setFeatures([feature: true, .cursor: true, .glmZAI: false, .kimiCode: false, .customClaudeCompatible: false])
+        return store
+    }
+
+    private func assertContextBuilderRecheck(_ provider: AgentProviderKind, duringTestConnection: Bool = false) async throws {
+        let feature = try XCTUnwrap(provider.optionalFeature)
+        let store = try makeRecheckStore(feature)
         let first = expectation(description: "First account check")
         let second = expectation(description: "Fresh account check")
         let release = AsyncStream<Void>.makeStream()
@@ -378,15 +387,18 @@ extension CodexManagedAccountRefreshTests {
         let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
         let settings = APISettingsViewModel(
             aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false,
+            claudeAccountProbe: ClaudeAccountProbe(binaryOperation: { .binaryPresent }, operation: {
+                await check()
+                return .checked(binary: .binaryPresent, ready: true)
+            }),
             codexModelPollingService: poller, codexManagedAuthRecovery: recovery, codexSessionFence: CodexManagedSessionFence(),
+            codexExecutablePreflight: { _ in
+                .init(commandName: "codex", resolvedCommand: "codex", status: .available, runtime: nil, userMessage: "", debugMessage: "")
+            },
             antigravityRuntimeInstalledProvider: { false }, antigravityCLIInstalledProvider: { false }, devinRuntimeInstalledProvider: { false },
             featureSettings: store
         )
         defer { settings.prepareForWindowClose() }
-        settings.claudeAccountStatus = {
-            await check()
-            return .reported(true)
-        }
         settings.isCodexConnected = provider == .codexExec
         settings.isClaudeCodeConnected = provider == .claudeCode
         settings.isCursorConnected = true
@@ -394,22 +406,34 @@ extension CodexManagedAccountRefreshTests {
         let profile = AgentModelsSettingsProfile(contextBuilderAgentRaw: provider.rawValue)
         XCTAssertEqual(settings.contextBuilderSelection(for: profile)?.agent, provider)
 
-        store.setFeatures([feature: false])
-        settings.applyProviderSwitches()
-        XCTAssertFalse(settings.isVerifiedContextBuilderProvider(provider))
-        settings.setContextBuilderProviderVerified(provider, verified: true) // Late live result while Off.
-        XCTAssertFalse(settings.isVerifiedContextBuilderProvider(provider))
-        XCTAssertTrue(settings.isVerifiedContextBuilderProvider(.cursor))
-        await settings.validateCachedContextBuilderProvidersIfNeeded(setupPending: false)
-        XCTAssertEqual(calls, 0)
-        store.setFeatures([feature: true])
-        XCTAssertNil(settings.contextBuilderSelection(for: profile))
+        let connection: Task<Bool, Error>?
+        if duringTestConnection {
+            connection = Task { try await settings.testCodexConnection() }
+        } else {
+            connection = nil
+            store.setFeatures([feature: false])
+            settings.applyProviderSwitches()
+            XCTAssertFalse(settings.isVerifiedContextBuilderProvider(provider))
+            settings.setContextBuilderProviderVerified(provider, verified: true) // Late live result while Off.
+            XCTAssertFalse(settings.isVerifiedContextBuilderProvider(provider))
+            XCTAssertTrue(settings.isVerifiedContextBuilderProvider(.cursor))
+            await settings.validateCachedContextBuilderProvidersIfNeeded(setupPending: false)
+            XCTAssertEqual(calls, 0)
+            store.setFeatures([feature: true])
+            XCTAssertNil(settings.contextBuilderSelection(for: profile))
+        }
         await fulfillment(of: [first], timeout: 3)
         // Both changes precede the next main-queue reconciliation.
         store.setFeatures([feature: false])
         store.setFeatures([feature: true])
         release.continuation.finish()
         await fulfillment(of: [second], timeout: 3)
+        if let connection {
+            let accepted = try await connection.value
+            XCTAssertFalse(accepted)
+            let cached = await recovery.managedAccountSnapshot()
+            XCTAssertNil(cached)
+        }
         XCTAssertFalse(settings.isContextBuilderProviderValidationComplete)
         XCTAssertFalse(settings.isVerifiedContextBuilderProvider(provider))
         XCTAssertNil(settings.managedCodexAccount)
@@ -428,6 +452,114 @@ extension CodexManagedAccountRefreshTests {
         XCTAssertFalse(settings.isVerifiedContextBuilderProvider(provider))
         XCTAssertEqual(calls, 2)
         await poller.shutdown()
+    }
+
+    func testClaudeReenableSharesOneAccountProbePerGenerationAcrossWindows() async throws {
+        try await assertSharedClaudeProbe(connected: true)
+    }
+
+    func testDisconnectedClaudeReenableSharesAndRevokesBinaryProbeAcrossEightWindows() async throws {
+        try await assertSharedClaudeProbe(connected: false)
+    }
+
+    private func assertSharedClaudeProbe(connected: Bool) async throws {
+        let store = try makeRecheckStore(.claudeCode)
+        let count = 8
+        let started = expectation(description: "First generation started")
+        let restarted = expectation(description: "Second generation started")
+        let joined = expectation(description: "First generation shared")
+        let rejoined = expectation(description: "Second generation shared")
+        joined.expectedFulfillmentCount = count - 1
+        rejoined.expectedFulfillmentCount = count - 1
+        let joins = OSAllocatedUnfairLock(initialState: 0)
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let old = AsyncStream<Void>.makeStream()
+        let fresh = AsyncStream<Void>.makeStream()
+        defer {
+            old.continuation.finish()
+            fresh.continuation.finish()
+        }
+        let cancelled = expectation(description: "Off cancels the suspended check")
+        let onJoin: @Sendable () -> Void = {
+            let first = joins.withLock { value in
+                value += 1
+                return value < count
+            }
+            (first ? joined : rejoined).fulfill()
+        }
+        let check: @Sendable () async -> Bool = {
+            let first = calls.withLock { value in
+                value += 1
+                return value == 1
+            }
+            if first {
+                // Simulate a process that returns a stale result after cancellation.
+                await withTaskCancellationHandler {
+                    started.fulfill()
+                    await Task { for await _ in old.stream {} }.value
+                } onCancel: { cancelled.fulfill() }
+                XCTAssertTrue(Task.isCancelled)
+                return false
+            }
+            restarted.fulfill()
+            for await _ in fresh.stream {}
+            return true
+        }
+        let probe = ClaudeAccountProbe(onJoin: onJoin, binaryOperation: {
+            XCTAssertFalse(connected)
+            return await check() ? .binaryPresent : .binaryMissing(message: "Stale result")
+        }, operation: {
+            XCTAssertTrue(connected)
+            return await .checked(binary: .binaryPresent, ready: check())
+        })
+        let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+        let windows = (0 ..< count).map { _ in
+            let settings = APISettingsViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false,
+                claudeAccountProbe: probe,
+                antigravityRuntimeInstalledProvider: { false }, antigravityCLIInstalledProvider: { false }, devinRuntimeInstalledProvider: { false },
+                featureSettings: store
+            )
+            settings.isClaudeCodeConnected = connected
+            settings.test_completeContextBuilderProviderValidation(verifiedProviders: connected ? [.claudeCode] : [])
+            return settings
+        }
+        defer { windows.forEach { $0.prepareForWindowClose() } }
+        let prior = windows.map(\.claudeCodeCLIStatus)
+        store.setFeatures([.claudeCode: false])
+        store.setFeatures([.claudeCode: true])
+        await fulfillment(of: [started, joined], timeout: 3)
+        XCTAssertEqual(calls.withLock { $0 }, 1)
+        let original = windows.compactMap(\.settingsCLIStatusRefresh)
+        if !connected { XCTAssertEqual(original.count, count) }
+        store.setFeatures([.claudeCode: false])
+        if !connected {
+            XCTAssertTrue(original.allSatisfy(\.isCancelled))
+            XCTAssertEqual(windows.map(\.claudeCodeCLIStatus), prior)
+        }
+        store.setFeatures([.claudeCode: true])
+        await fulfillment(of: [cancelled, restarted, rejoined], timeout: 3)
+        old.continuation.finish()
+        for task in original {
+            await task.value
+        }
+        let replacements = windows.compactMap(\.settingsCLIStatusRefresh)
+        if connected {
+            XCTAssertTrue(windows.allSatisfy { !$0.isContextBuilderProviderValidationComplete })
+        } else {
+            XCTAssertEqual(replacements.count, count)
+            XCTAssertTrue(windows.allSatisfy { $0.claudeCodeCLIStatus == .probing })
+        }
+        fresh.continuation.finish()
+        for task in replacements {
+            await task.value
+        }
+        for settings in windows {
+            await settings.validateCachedContextBuilderProvidersIfNeeded(setupPending: false)
+            XCTAssertEqual(settings.isVerifiedContextBuilderProvider(.claudeCode), connected)
+            XCTAssertEqual(settings.claudeCodeCLIStatus, .binaryPresent)
+        }
+        XCTAssertEqual(calls.withLock { $0 }, 2)
     }
 
     func testOffThenOnDuringExecutableLookupRevokesCodexTest() async throws {

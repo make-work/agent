@@ -105,6 +105,7 @@ extension APISettingsViewModel {
     func contextBuilderSwitchesChanged(from old: OptionalFeatureSnapshot, to new: OptionalFeatureSnapshot) {
         let changed = ContextBuilderProviderValidation.changedProviders(from: old, to: new)
         guard !changed.isEmpty, !hasPreparedForWindowClose else { return }
+        defer { if changed.contains(.codexExec) { codexManagedAuthRecovery.invalidateAccountRefresh() } }
         let active = contextBuilderProviderValidationTask
         let connected = changed.filter { contextBuilderProviderIsConnected($0) }
         for provider in changed.subtracting(connected) {
@@ -128,11 +129,8 @@ extension APISettingsViewModel {
     }
 
     private func startContextBuilderValidation(rechecks: Set<AgentProviderKind>?) {
-        let previous = contextBuilderProviderValidationTask?.task
-        previous?.cancel()
+        contextBuilderProviderValidationTask?.task.cancel()
         let task = Task { [weak self] in
-            // Drain a revoked check before joining a single-flight auth refresh again.
-            await previous?.value
             guard let self, !Task.isCancelled, !hasPreparedForWindowClose else { return }
             if rechecks == nil {
                 // A live refresh may omit persisted dynamic metadata, especially for Cursor.
@@ -163,26 +161,17 @@ extension APISettingsViewModel {
         let ifNeeded = ifNeeded && contextBuilderProviderIsConnected(.claudeCode)
         guard ifNeeded || verifyBinaryForCompatibleBackends else { return false }
         guard ifNeeded else {
-            _ = await refreshClaudeCodeBinaryStatus(timeout: 10, forceProbe: true)
+            _ = await refreshClaudeCodeBinaryStatus(forceProbe: true)
             return false
         }
 
-        let result = await claudeAccountStatus()
+        let result = await claudeAccountProbe.status()
         guard contextBuilderProviderIsConnected(.claudeCode), !Task.isCancelled, !hasPreparedForWindowClose else { return false }
-        switch result {
-        case let .reported(loggedIn):
-            let previousStatus = claudeCodeCLIStatus
-            setClaudeCodeCLIStatus(.binaryPresent)
-            notifyClaudeCompatibleBackendRuntimeAvailabilityIfNeeded(previousStatus: previousStatus)
-            return loggedIn
-        case .unsupported:
-            return await refreshClaudeCodeBinaryStatus(timeout: 10, forceProbe: true)
-        case .failed:
-            _ = await refreshClaudeCodeBinaryStatus(timeout: 10, forceProbe: true)
-            return false
-        case .unverified:
-            return false
-        }
+        guard case let .checked(binary, ready) = result else { return false }
+        let previousStatus = claudeCodeCLIStatus
+        setClaudeCodeCLIStatus(binary)
+        notifyClaudeCompatibleBackendRuntimeAvailabilityIfNeeded(previousStatus: previousStatus)
+        return ready
     }
 
     func probeCachedCodexConnection(ifNeeded: Bool) async -> Bool {

@@ -275,6 +275,7 @@ public enum AgentsMapDirectSend {
         case pending(PendingTarget)
         case presence
         case controls(Target)
+        case controlsV2(Target)
         case setControl(id: UUID, target: Target, expectedRevision: String, change: ControlChange)
         case submit(id: UUID, target: Target, text: String, when: SubmitWhen? = nil)
         case receipt(id: UUID, appEpoch: UUID)
@@ -289,7 +290,7 @@ public enum AgentsMapDirectSend {
 
         package var requiresBearerToken: Bool {
             switch self {
-            case .respond, .stop, .create, .controls, .presence, .setControl: true
+            case .respond, .stop, .create, .controls, .controlsV2, .presence, .setControl: true
             case .resolve, .pending, .submit, .receipt: false
             }
         }
@@ -310,9 +311,15 @@ public enum AgentsMapDirectSend {
 
         private enum Operation: String, Codable {
             case resolve, pending, submit, receipt, revoke, respond, stop, create, connect, controls
+            case controlsV2 = "controls_v2"
             case setModel = "set_model"
+            case setNextModel = "set_next_model"
             case setComputerUse = "set_computer_use"
             case presence
+
+            var version: Int {
+                self == .controlsV2 || self == .setNextModel ? 2 : 1
+            }
         }
 
         private enum Key: String, CodingKey, CaseIterable {
@@ -341,8 +348,11 @@ public enum AgentsMapDirectSend {
 
         public init(from decoder: any Decoder) throws {
             let box = try decoder.strictContainer(Key.self)
-            guard try box.decode(Int.self, forKey: .version) == 1 else {
-                throw ValidationError.unsupportedVersion
+            let version = try box.decode(Int.self, forKey: .version)
+            guard version == 1 || version == 2 else { throw ValidationError.unsupportedVersion }
+            let operation = try box.decode(Operation.self, forKey: .op)
+            guard version == operation.version else {
+                throw version == 1 ? ValidationError.invalidRequest : ValidationError.unsupportedVersion
             }
             let bearerToken: String? = if box.contains(.bearerToken) {
                 try box.decode(String.self, forKey: .bearerToken)
@@ -351,15 +361,15 @@ public enum AgentsMapDirectSend {
             }
             let allKeys = Set(box.allKeys)
             let keys = allKeys.subtracting([.bearerToken])
-            let operation = try box.decode(Operation.self, forKey: .op)
             switch operation {
-            case .controls:
+            case .controls, .controlsV2:
                 guard keys == [.version, .op, .target], let bearerToken else { throw ValidationError.invalidRequest }
-                self = try .request(.controls(box.decode(Target.self, forKey: .target)), bearerToken: bearerToken)
+                let target = try box.decode(Target.self, forKey: .target)
+                self = .request(operation == .controlsV2 ? .controlsV2(target) : .controls(target), bearerToken: bearerToken)
             case .presence:
                 guard keys == [.version, .op], let bearerToken else { throw ValidationError.invalidRequest }
                 self = .request(.presence, bearerToken: bearerToken)
-            case .setModel, .setComputerUse:
+            case .setModel, .setNextModel, .setComputerUse:
                 let revision = try box.decode(String.self, forKey: .expectedRevision)
                 guard let bearerToken, !revision.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     throw ValidationError.invalidRequest
@@ -367,10 +377,14 @@ public enum AgentsMapDirectSend {
                 let fields = keys.subtracting([.version, .op, .target, .requestID, .expectedRevision])
                 let change: ControlChange
                 switch operation {
-                case .setModel where fields == [.modelID]:
+                case .setModel where fields == [.modelID], .setNextModel where fields == [.turnID, .modelID]:
                     let model = try box.decode(String.self, forKey: .modelID)
                     guard Controls.validModelID(model) else { throw ValidationError.invalidRequest }
-                    change = .model(model)
+                    if operation == .setNextModel {
+                        change = try .nextModel(turnID: box.decode(UUID.self, forKey: .turnID), modelID: model)
+                    } else {
+                        change = .model(model)
+                    }
                 case .setComputerUse where fields == [.enabled]:
                     change = try .computerUse(box.decode(Bool.self, forKey: .enabled))
                 default:
@@ -479,14 +493,17 @@ public enum AgentsMapDirectSend {
 
         public func encode(to encoder: any Encoder) throws {
             var box = encoder.container(keyedBy: Key.self)
-            try box.encode(1, forKey: .version)
+            let operation: Operation
             switch self {
             case let .request(request, bearerToken):
                 switch request {
                 case .presence:
-                    try box.encode(Operation.presence, forKey: .op)
+                    operation = .presence
                 case let .controls(target):
-                    try box.encode(Operation.controls, forKey: .op)
+                    operation = .controls
+                    try box.encode(target, forKey: .target)
+                case let .controlsV2(target):
+                    operation = .controlsV2
                     try box.encode(target, forKey: .target)
                 case let .setControl(id, target, revision, change):
                     try box.encode(id, forKey: .requestID)
@@ -494,20 +511,24 @@ public enum AgentsMapDirectSend {
                     try box.encode(revision, forKey: .expectedRevision)
                     switch change {
                     case let .model(model):
-                        try box.encode(Operation.setModel, forKey: .op)
+                        operation = .setModel
+                        try box.encode(model, forKey: .modelID)
+                    case let .nextModel(turnID, model):
+                        operation = .setNextModel
+                        try box.encode(turnID, forKey: .turnID)
                         try box.encode(model, forKey: .modelID)
                     case let .computerUse(enabled):
-                        try box.encode(Operation.setComputerUse, forKey: .op)
+                        operation = .setComputerUse
                         try box.encode(enabled, forKey: .enabled)
                     }
                 case let .resolve(target):
-                    try box.encode(Operation.resolve, forKey: .op)
+                    operation = .resolve
                     try box.encode(target, forKey: .target)
                 case let .pending(target):
-                    try box.encode(Operation.pending, forKey: .op)
+                    operation = .pending
                     try box.encode(target, forKey: .target)
                 case let .submit(id, target, text, when):
-                    try box.encode(Operation.submit, forKey: .op)
+                    operation = .submit
                     try box.encode(id, forKey: .requestID)
                     try box.encode(target, forKey: .target)
                     try box.encode(text, forKey: .text)
@@ -515,36 +536,37 @@ public enum AgentsMapDirectSend {
                         try box.encode(when, forKey: .when)
                     }
                 case let .receipt(id, epoch):
-                    try box.encode(Operation.receipt, forKey: .op)
+                    operation = .receipt
                     try box.encode(id, forKey: .requestID)
                     try box.encode(epoch, forKey: .appEpoch)
                 case let .respond(id, target, interactionID, answer):
-                    try box.encode(Operation.respond, forKey: .op)
+                    operation = .respond
                     try box.encode(id, forKey: .requestID)
                     try box.encode(target, forKey: .target)
                     try box.encode(interactionID, forKey: .interactionID)
                     try box.encode(answer, forKey: .answer)
                 case let .stop(id, target, turnID):
-                    try box.encode(Operation.stop, forKey: .op)
+                    operation = .stop
                     try box.encode(id, forKey: .requestID)
                     try box.encode(target, forKey: .target)
                     try box.encode(turnID, forKey: .turnID)
                 case let .create(id, workspaceID, text):
-                    try box.encode(Operation.create, forKey: .op)
+                    operation = .create
                     try box.encode(id, forKey: .requestID)
                     try box.encode(workspaceID, forKey: .workspaceID)
                     try box.encode(text, forKey: .text)
                 }
-                if let bearerToken {
-                    try box.encode(bearerToken, forKey: .bearerToken)
-                }
+                guard operation.version == 1 || bearerToken != nil else { throw ValidationError.invalidRequest }
+                try box.encodeIfPresent(bearerToken, forKey: .bearerToken)
             case let .connect(id):
-                try box.encode(Operation.connect, forKey: .op)
+                operation = .connect
                 try box.encode(id, forKey: .requestID)
             case let .revoke(bearerToken):
-                try box.encode(Operation.revoke, forKey: .op)
+                operation = .revoke
                 try box.encode(bearerToken, forKey: .bearerToken)
             }
+            try box.encode(operation.version, forKey: .version)
+            try box.encode(operation, forKey: .op)
         }
     }
 }
@@ -674,9 +696,9 @@ private struct AgentsMapWireKey: CodingKey {
 }
 
 extension Decoder {
-    func strictContainer<Key: CodingKey & CaseIterable>(_: Key.Type) throws -> KeyedDecodingContainer<Key> {
+    func strictContainer<Key: CodingKey & CaseIterable>(_: Key.Type, allowing extraKeys: [String] = []) throws -> KeyedDecodingContainer<Key> {
         let raw = try container(keyedBy: AgentsMapWireKey.self)
-        let allowed = Set(Key.allCases.map(\.stringValue))
+        let allowed = Set(Key.allCases.map(\.stringValue)).union(extraKeys)
         guard raw.allKeys.allSatisfy({ allowed.contains($0.stringValue) }) else {
             throw AgentsMapDirectSend.ValidationError.invalidRequest
         }
@@ -689,6 +711,10 @@ public extension AgentsMapDirectSend {
         case ready, revoked, waiting, none, sent, queued, stopped, busy, error, controls, accepted
         case needsApproval = "needs_approval"
         case closedOrMissing = "closed_or_missing"
+
+        package var isControlFailure: Bool {
+            self == .error || self == .busy || self == .closedOrMissing || self == .needsApproval
+        }
     }
 
     struct Reason: Codable, Hashable, Sendable {
@@ -798,6 +824,7 @@ public extension AgentsMapDirectSend {
         case resolve(status: Status, target: Target?, reason: Reason?)
         case presence(Presence?)
         case controls(status: Status, target: Target?, controls: Controls?, reason: Reason?)
+        case controlsV2(status: Status, target: Target?, controls: ControlsV2?, reason: Reason?)
         case pending(status: Status, target: Target?, interaction: PendingInteraction?, reason: Reason?)
         case receipt(
             id: UUID?, status: Status, accepted: Bool, persisted: Bool, dispatched: Bool,
@@ -816,10 +843,23 @@ public extension AgentsMapDirectSend {
 
         public init(from decoder: any Decoder) throws {
             let box = try decoder.strictContainer(Key.self)
-            guard try box.decode(Int.self, forKey: .version) == 1 else {
-                throw ValidationError.unsupportedVersion
-            }
+            let version = try box.decode(Int.self, forKey: .version)
             let keys = Set(box.allKeys)
+            if version == 2 {
+                let status = try box.decode(Status.self, forKey: .status)
+                if status == .controls, keys == [.version, .status, .target, .controls] {
+                    self = try .controlsV2(
+                        status: status, target: box.decode(Target.self, forKey: .target),
+                        controls: box.decode(ControlsV2.self, forKey: .controls), reason: nil
+                    )
+                } else if status.isControlFailure, keys == [.version, .status, .reason] {
+                    self = try .controlsV2(status: status, target: nil, controls: nil, reason: box.decode(Reason.self, forKey: .reason))
+                } else {
+                    throw ValidationError.invalidRequest
+                }
+                return
+            }
+            guard version == 1 else { throw ValidationError.unsupportedVersion }
             if try box.decode(String.self, forKey: .status) == "presence" {
                 guard keys.subtracting([.presence]) == [.version, .status] else { throw ValidationError.invalidRequest }
                 self = try .presence(box.contains(.presence) ? box.decode(Presence.self, forKey: .presence) : nil)
@@ -842,7 +882,7 @@ public extension AgentsMapDirectSend {
             if box.contains(.controls) {
                 let controls = try box.decode(Controls?.self, forKey: .controls)
                 guard keys == [.version, .status, .target, .controls, .reason],
-                      [Status.controls, .error, .busy, .closedOrMissing, .needsApproval].contains(status),
+                      status == .controls || status.isControlFailure,
                       (status == .controls) == (controls != nil), (controls != nil) == (target != nil),
                       (controls != nil) == (reason == nil)
                 else { throw ValidationError.invalidRequest }
@@ -894,8 +934,19 @@ public extension AgentsMapDirectSend {
 
         public func encode(to encoder: any Encoder) throws {
             var box = encoder.container(keyedBy: Key.self)
-            try box.encode(1, forKey: .version)
+            let version = if case .controlsV2 = self { 2 } else { 1 }
+            try box.encode(version, forKey: .version)
             switch self {
+            case let .controlsV2(status, target, controls, reason):
+                try box.encode(status, forKey: .status)
+                if status == .controls, let target, let controls, reason == nil {
+                    try box.encode(target, forKey: .target)
+                    try box.encode(controls, forKey: .controls)
+                } else if status.isControlFailure, let reason, target == nil, controls == nil {
+                    try box.encode(reason, forKey: .reason)
+                } else {
+                    throw ValidationError.invalidRequest
+                }
             case let .connect(id, payload, reason):
                 try box.encode(id, forKey: .requestID)
                 try box.encode(Self.connectStatus(reason), forKey: .status)

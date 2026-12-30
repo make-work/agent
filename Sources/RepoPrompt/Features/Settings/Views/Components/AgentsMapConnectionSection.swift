@@ -1,6 +1,9 @@
 import AppKit
+import Combine
 import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 import RepoPromptShared
 import SwiftUI
 
@@ -29,6 +32,7 @@ struct AgentsMapConnectionSection: View {
     }
 
     let connection: AgentsMapConnection
+    private let featureChanges: AnyPublisher<OptionalFeatureSnapshot, Never>
     let copyToPasteboard: @MainActor @Sendable (Data) -> Bool
 
     @ObservedObject private var fontScale = FontScaleManager.shared
@@ -51,11 +55,15 @@ struct AgentsMapConnectionSection: View {
     """
 
     init(
-        connection: AgentsMapConnection = .shared, initialSnapshot: AgentsMapConnection.Snapshot? = nil,
+        connection: AgentsMapConnection = AppDomainRuntimeComposition.agentsMapConnection,
+        initialSnapshot: AgentsMapConnection.Snapshot? = nil,
         copyToPasteboard: @escaping @MainActor @Sendable (Data) -> Bool = { AgentsMapConnectionClipboard.copyConnectJSON($0) }
     ) {
         _snapshot = State(initialValue: initialSnapshot)
         self.connection = connection
+        featureChanges = connection === AppDomainRuntimeComposition.agentsMapConnection
+            ? GlobalSettingsStore.shared.optionalFeatureChanges
+            : Empty().eraseToAnyPublisher()
         self.copyToPasteboard = copyToPasteboard
     }
 
@@ -78,6 +86,17 @@ struct AgentsMapConnectionSection: View {
                 } else {
                     Text("Checking saved connection…")
                 }
+            }
+            if let snapshot, case .connected = snapshot.state, snapshot.mapEnabled {
+                SettingToggle(
+                    title: "Allow model changes without asking",
+                    description: "Until Agent quits, Map can change models in your chats on this connection. Usage and cost can change. Switching providers and turning on Computer Use still require approval.",
+                    isOn: Binding(
+                        get: { snapshot.routineAllowed },
+                        set: { setRoutineAllowed($0, for: snapshot) }
+                    )
+                )
+                .fixedSize(horizontal: false, vertical: true)
             }
             if snapshot?.state == .notConnected {
                 if pairing == .unavailable {
@@ -125,6 +144,9 @@ struct AgentsMapConnectionSection: View {
         .preference(key: SectionCount.self, value: 1)
         .onReceive(NotificationCenter.default.publisher(for: AgentsMapConnection.didChange, object: connection).receive(on: DispatchQueue.main)) { _ in
             refreshState()
+        }
+        .onReceive(featureChanges) { features in
+            if snapshot?.matchesMap(features) != true { refreshState() }
         }
         .onAppear {
             justCopied = false
@@ -195,6 +217,20 @@ struct AgentsMapConnectionSection: View {
                 errorMessage = "Couldn't save the connection. Nothing changed."
                 isWorking = false
             }
+        }
+    }
+
+    private func setRoutineAllowed(_ allowed: Bool, for expected: AgentsMapConnection.Snapshot) {
+        isWorking = true
+        errorMessage = nil
+        Task {
+            do {
+                try await connection.setRoutineAllowed(allowed, ifUnchanged: expected)
+            } catch {
+                errorMessage = "The connection or permission changed. Check the current setting."
+            }
+            snapshot = await connection.snapshot()
+            isWorking = false
         }
     }
 

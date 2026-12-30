@@ -278,7 +278,8 @@ extension AgentSessionLinkExecutionRuntime {
         ))
     }
 
-    private func agentSessionLinkCommitModel(
+    /// Both idle admission and post-publication promotion have fenced this exact writer without suspension.
+    func agentSessionLinkCommitModel(
         _ selection: AgentModelCatalogRuntime.Selection,
         command: AgentSessionRuntimeStore.Command
     ) -> AgentSessionLinkModelReceipt {

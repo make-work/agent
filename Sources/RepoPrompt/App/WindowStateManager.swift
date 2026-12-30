@@ -130,6 +130,8 @@ class WindowStatesManager: ObservableObject {
     /// credentials and availability services out of ordinary window/test setup.
     lazy var remoteGatewayController = RemoteGatewayController()
 
+    let claudeAccountProbe = ClaudeAccountProbe()
+
     /// One key cache for every window. Weak, so keys leave memory with the last window.
     private weak var sharedKeyManager: KeyManager?
     var keyManager: KeyManager {

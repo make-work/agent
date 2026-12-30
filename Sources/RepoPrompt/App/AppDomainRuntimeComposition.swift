@@ -39,10 +39,13 @@ private enum AppDomainRuntimeMetrics {
 final class AppDomainRuntimeComposition: Sendable {
     static let shared = AppDomainRuntimeComposition()
     static let appEpoch = UUID()
+    static let agentsMapConnection = AgentsMapConnection(
+        recordURL: AgentsMapConnection.recordURL(in: .current), features: { GlobalSettingsStore.sharedOptionalFeatures() }
+    )
 
     static func makeAgentsMapDirectSendService(
         epoch: UUID = appEpoch,
-        connection: AgentsMapConnection = .shared
+        connection: AgentsMapConnection = agentsMapConnection
     ) -> AgentsMapDirectSendService {
         AgentsMapDirectSendService(
             epoch: epoch, connection: connection, backend: AgentsMapDirectSendRoutingBackend(), controlBackend: AgentsMapLiveControls()

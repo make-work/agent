@@ -152,7 +152,7 @@ enum ClaudeCompatibleBackendTestResult: Equatable {
 
 enum ClaudeCodeCLIDiagnostics {
     enum AccountStatus {
-        case reported(Bool), unsupported, failed, unverified
+        case checked(binary: ClaudeCodeCLIStatus, ready: Bool), unverified
     }
 
     private static func probe(
@@ -179,9 +179,13 @@ enum ClaudeCodeCLIDiagnostics {
         }
     }
 
-    static func binaryStatus(timeout: TimeInterval, collector: CLIProcessLogCollector) async -> ClaudeCodeCLIStatus {
+    static func binaryStatus() async -> ClaudeCodeCLIStatus {
+        await CLIEnvironmentCache.shared.invalidate()
+        guard !Task.isCancelled else { return .unknown }
+        let collector = CLIProcessLogCollector()
+        collector.append("Claude Code binary probe started")
         do {
-            let result = try await probe(["--version"], timeout: timeout, tail: 16 * 1024, collector: collector)
+            let result = try await probe(["--version"], timeout: 10, tail: 16 * 1024, collector: collector)
             collector.append("Claude Code binary probe exited with status \(result.status)")
             return result.status == 0 ? .binaryPresent : .binaryMissing(message: binaryUnavailableMessage(from: result))
         } catch {
@@ -190,20 +194,25 @@ enum ClaudeCodeCLIDiagnostics {
         }
     }
 
-    static func accountStatus() async -> AccountStatus {
+    static func accountStatus(binaryStatus: @Sendable () async -> ClaudeCodeCLIStatus?) async -> AccountStatus {
+        let unsupported: Bool
         do {
             let result = try await probe(["auth", "status", "--json"], timeout: 10, tail: 8 * 1024)
             if !result.timedOut,
                let payload = try? JSONSerialization.jsonObject(with: result.stdout) as? [String: Any],
                let loggedIn = payload["loggedIn"] as? Bool
             {
-                return .reported(loggedIn)
+                return .checked(binary: .binaryPresent, ready: loggedIn)
             }
             let diagnostic = String(data: result.stderr + result.stdout, encoding: .utf8)?.lowercased() ?? ""
-            return diagnostic.contains("unknown command") || diagnostic.contains("unknown option") ? .unsupported : .unverified
+            guard diagnostic.contains("unknown command") || diagnostic.contains("unknown option") else { return .unverified }
+            unsupported = true
         } catch {
-            return .failed
+            unsupported = false
         }
+        // Share the fallback process too. Only older CLIs without auth status can verify by version alone.
+        guard !Task.isCancelled, let binary = await binaryStatus() else { return .unverified }
+        return .checked(binary: binary, ready: unsupported && binary.binaryPresent)
     }
 
     static func binaryUnavailableMessage(from result: CLIProcessRunner.Result) -> String {

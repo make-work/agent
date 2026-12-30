@@ -62,13 +62,11 @@ extension APISettingsViewModel {
         return compatibleBackendStore.config(for: id)
     }
 
+    /// A cancelled or superseded check has no result. Only a completed check can report a missing CLI.
     @discardableResult
-    func refreshClaudeCodeBinaryStatus(
-        timeout: TimeInterval = 10,
-        forceProbe: Bool = false
-    ) async -> Bool {
-        guard !Task.isCancelled, !hasPreparedForWindowClose else { return false }
-        guard isOn(.claudeCode) || OptionalFeature.compatibleConnectors.contains(where: { isOn($0) }) else { return false }
+    func refreshClaudeCodeBinaryStatus(forceProbe: Bool = false) async -> Bool? {
+        guard !Task.isCancelled, !hasPreparedForWindowClose else { return nil }
+        guard isOn(.claudeCode) || OptionalFeature.compatibleConnectors.contains(where: { isOn($0) }) else { return nil }
         let previousAvailability = isClaudeFamilyModelProviderAvailable
         let previousStatus = claudeCodeCLIStatus
         if case .probing = claudeCodeCLIStatus {
@@ -82,16 +80,16 @@ extension APISettingsViewModel {
             return true
         }
 
+        let id = UUID()
+        claudeBinaryCheck = (id, previousStatus)
         setClaudeCodeCLIStatus(.probing)
-        defer {
+        let status = await claudeAccountProbe.binaryStatus()
+        guard claudeBinaryCheck?.id == id else { return nil }
+        claudeBinaryCheck = nil
+        guard let status, !Task.isCancelled, !hasPreparedForWindowClose else {
             if claudeCodeCLIStatus == .probing { setClaudeCodeCLIStatus(previousStatus) }
+            return nil
         }
-        let collector = CLIProcessLogCollector()
-        collector.append("Claude Code binary probe started")
-        await CLIEnvironmentCache.shared.invalidate()
-        guard !Task.isCancelled, !hasPreparedForWindowClose else { return false }
-        let status = await ClaudeCodeCLIDiagnostics.binaryStatus(timeout: timeout, collector: collector)
-        guard !Task.isCancelled, !hasPreparedForWindowClose else { return false }
         setClaudeCodeCLIStatus(status)
         notifyClaudeCompatibleBackendRuntimeAvailabilityIfNeeded(previousStatus: previousStatus)
         await refreshClaudeFamilyModelAvailabilityIfNeeded(previousAvailability: previousAvailability)
@@ -134,7 +132,7 @@ extension APISettingsViewModel {
 
     func testCompatibleBackendConnection(
         _ id: ClaudeCodeCompatibleBackendID,
-        binaryStatus: () async -> Bool,
+        binaryStatus: () async -> Bool?,
         probe: (@escaping @Sendable () throws -> Void) async throws -> Bool
     ) async -> ClaudeCompatibleBackendTestResult {
         let cancelled = ClaudeCompatibleBackendTestResult.failed(message: CancellationError().localizedDescription)
@@ -165,8 +163,7 @@ extension APISettingsViewModel {
                 && compatibleBackendStore.config(for: id) == config
                 && SecureKeysService.changes(in: id.secureStorageAccount) == key
         }
-        let binaryPresent = await binaryStatus()
-        guard current(), canTestCompatibleBackend(id) else { return cancelled }
+        guard let binaryPresent = await binaryStatus(), current(), canTestCompatibleBackend(id) else { return cancelled }
         guard binaryPresent else {
             let result = ClaudeCompatibleBackendTestResult.binaryMissing(message: currentClaudeCodeBinaryUnavailableMessage)
             setCompatibleBackendLastTestResult(result, for: id)

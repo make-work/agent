@@ -183,6 +183,11 @@ extension APISettingsViewModel {
                 previous = features
                 if !features.isOn(.codex) { self?.cancelSettingsLogin() }
                 self?.contextBuilderSwitchesChanged(from: old, to: features)
+                // Deferred reconciliation can collapse a rapid Off/On into no change.
+                if let self, old.isOn(.claudeCode) != features.isOn(.claudeCode) {
+                    if !features.isOn(.claudeCode) { cancelClaudeCLIStatusRefresh() }
+                    else if !isLoadingStoredKeys { refreshSettingsCLIStatus() }
+                }
             })
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.applyProviderSwitches() }
@@ -283,7 +288,7 @@ extension APISettingsViewModel {
         case .codex:
             if isCodexConnected, isVerifiedContextBuilderProvider(.codexExec) { startCodexModelsSubscriptionIfNeeded() }
         case .claudeCode:
-            refreshSettingsCLIStatus()
+            break
         case .antigravity:
             _ = await refreshCLIAvailability()
             startAntigravityModelsSubscriptionIfNeeded()

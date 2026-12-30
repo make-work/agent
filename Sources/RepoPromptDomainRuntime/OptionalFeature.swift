@@ -150,20 +150,25 @@ package extension AgentProviderKind {
 // swiftformat:disable:next redundantSendable
 package struct OptionalFeatureSnapshot: Equatable, Sendable {
     package let revision: UInt64
+    /// Remember a Map off/on cycle even when no control request observed the disabled state.
+    package let mapGeneration: UInt64
     private let enabled: Set<OptionalFeature>
 
     package init(stored: [OptionalFeature: Bool] = [:]) {
-        self.init(revision: 1, enabled: Self.resolve(stored))
+        self.init(revision: 1, mapGeneration: 0, enabled: Self.resolve(stored))
     }
 
-    private init(revision: UInt64, enabled: Set<OptionalFeature>) {
+    private init(revision: UInt64, mapGeneration: UInt64, enabled: Set<OptionalFeature>) {
         self.revision = revision
+        self.mapGeneration = mapGeneration
         self.enabled = enabled
     }
 
     package func updated(stored: [OptionalFeature: Bool]) -> Self {
         let resolved = Self.resolve(stored)
-        return resolved == enabled ? self : Self(revision: revision &+ 1, enabled: resolved)
+        guard resolved != enabled else { return self }
+        let mapChanged = resolved.contains(.agentsMapLiveState) != isOn(.agentsMapLiveState)
+        return Self(revision: revision &+ 1, mapGeneration: mapChanged ? mapGeneration &+ 1 : mapGeneration, enabled: resolved)
     }
 
     package func isOn(_ feature: OptionalFeature) -> Bool {

@@ -431,7 +431,7 @@ enum AgentsMapDirectSendRouting {
     // MARK: - Pending interaction projection & safety boundary
 
     static func currentTurnRequestID(for session: AgentTabSession) -> UUID? {
-        session.latestUserItemID ?? session.transcript.turns.last?.request?.id
+        session.currentTurnRequestID
     }
 
     /// Opaque UUID of the active pending interaction in the exact priority order of

@@ -210,7 +210,7 @@ public class APISettingsViewModel: ObservableObject {
     @Published private(set) var isContextBuilderProviderValidationComplete = false
     @Published private(set) var contextBuilderVerifiedCLIProviders: Set<AgentProviderKind> = []
     var contextBuilderProviderValidationTask: ContextBuilderProviderValidation?
-    var claudeAccountStatus: @Sendable () async -> ClaudeCodeCLIDiagnostics.AccountStatus = { await ClaudeCodeCLIDiagnostics.accountStatus() }
+    let claudeAccountProbe: ClaudeAccountProbe
 
     @Published var openRouterApiKey: String = ""
     @Published var isOpenRouterKeyValid: Bool = false
@@ -407,12 +407,21 @@ public class APISettingsViewModel: ObservableObject {
     }
 
     var settingsCLIStatusRefresh: Task<Void, Never>?
+    var claudeBinaryCheck: (id: UUID, previous: ClaudeCodeCLIStatus)?
+
+    func cancelClaudeCLIStatusRefresh() {
+        settingsCLIStatusRefresh?.cancel()
+        settingsCLIStatusRefresh = nil
+        if let claudeBinaryCheck, claudeCodeCLIStatus == .probing { setClaudeCodeCLIStatus(claudeBinaryCheck.previous) }
+        claudeBinaryCheck = nil
+        claudeAccountProbe.invalidate()
+    }
 
     func refreshSettingsCLIStatus() {
         guard !hasPreparedForWindowClose, settingsCLIStatusRefresh == nil else { return }
         settingsCLIStatusRefresh = Task { [weak self] in
             guard let self else { return }
-            defer { settingsCLIStatusRefresh = nil }
+            defer { if !Task.isCancelled { settingsCLIStatusRefresh = nil } }
             await loadCompatibleBackendState()
             guard !Task.isCancelled else { return }
             await refreshClaudeCodeBinaryStatus()
@@ -711,6 +720,7 @@ public class APISettingsViewModel: ObservableObject {
         aiQueriesService: AIQueriesService,
         keyManager: KeyManager,
         loadStoredDataOnInit: Bool = true,
+        claudeAccountProbe: ClaudeAccountProbe = ClaudeAccountProbe(),
         codexModelPollingService: CodexModelPollingService = .shared,
         cursorModelPollingService: CursorACPModelPollingService = .shared,
         codexManagedAuthRecovery: any CodexManagedAuthRecovering = CodexManagedAuthRecoveryService.shared,
@@ -733,6 +743,7 @@ public class APISettingsViewModel: ObservableObject {
         self.antigravityRuntimeInstalledProvider = antigravityRuntimeInstalledProvider
         self.antigravityCLIInstalledProvider = antigravityCLIInstalledProvider
         self.devinRuntimeInstalledProvider = devinRuntimeInstalledProvider
+        self.claudeAccountProbe = claudeAccountProbe
         self.codexModelPollingService = codexModelPollingService
         self.cursorModelPollingService = cursorModelPollingService
         self.codexManagedAuthRecovery = codexManagedAuthRecovery

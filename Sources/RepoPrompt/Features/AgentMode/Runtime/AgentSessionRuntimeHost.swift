@@ -670,6 +670,31 @@ final class AgentSessionRuntimeHost {
         coordinator.installExecutionServices(drafts: scope.drafts, mcpServerEnabler: mcpServerEnabler)
     }
 
+    /// Still inside the terminal barrier: neither queued composer nor direct input can start yet.
+    static func settleNextModel(
+        for session: AgentTabSession, revision: AgentRunTerminalCommitRevision, publication: AgentRunTerminalPublicationResult,
+        codex: CodexAgentModeCoordinator? = nil
+    ) async {
+        guard let pending = session.nextModel, pending.owner == revision.ownership else { return }
+        session.nextModel = nil
+        let stop = AgentRunStartStopFence(session: session)
+        func matchesTerminal() -> Bool {
+            !Task.isCancelled && stop.permitsStart(of: session) && session.terminalCommitInProgress
+                && session.lastTerminalCommitRevision?.commitID == revision.commitID
+                && session.activeRunOwnership == nil && session.runState == .completed
+                && session.currentTurnRequestID == pending.turnID
+        }
+        guard case .accepted = publication, revision.terminalState == .completed,
+              revision.successorKind == nil || revision.successorKind == .relatedFollowUp,
+              revision.providerSuccessorID == nil || (revision.successorKind == .relatedFollowUp && codex != nil),
+              matchesTerminal(), let commit = await pending.prepare(session), matchesTerminal() else { return }
+        if revision.providerSuccessorID != nil {
+            codex?.promoteFallbackModel(for: session, revision: revision, commit: commit)
+        } else {
+            _ = commit()
+        }
+    }
+
     func makeExecution(
         dependencies: AgentModeRunService.Dependencies,
         inputEnvironmentForSession: @escaping @AgentSessionActor (AgentTabSession) -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment,
@@ -717,7 +742,11 @@ final class AgentSessionRuntimeHost {
                 },
                 publishTerminalCommit: { session, revision, successorKind in
                     await links.drainPendingSendEffects(for: session)
-                    return await publication.publishTerminalCommit(revision, successorKind: successorKind, for: session)
+                    let result = await publication.publishTerminalCommit(revision, successorKind: successorKind, for: session)
+                    await AgentSessionRuntimeHost.settleNextModel(
+                        for: session, revision: revision, publication: result, codex: links.codexCoordinator
+                    )
+                    return result
                 },
                 onSelfCompactTerminalSettled: { [worktrees = scope.worktrees, handoff = scope.handoff] session, revision, result, teardownSettled in
                     links.agentSelfCompactTerminalSettled(

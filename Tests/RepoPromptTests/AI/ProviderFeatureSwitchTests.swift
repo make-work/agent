@@ -1363,6 +1363,45 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         XCTAssertFalse(second.launchKeyIsCurrent)
     }
 
+    func testTurningOffDisconnectedClaudeDuringKimiTestPreservesPreviousResult() async throws {
+        preserveDefaults([ClaudeCodeCompatibleBackendStore.configsDefaultsKey])
+        let held = HeldResponse()
+        let checks = Counter()
+        let probe = ClaudeAccountProbe(binaryOperation: {
+            checks.add()
+            if checks.value == 1 { await held.wait() }
+            return .binaryMissing(message: "CLI missing")
+        })
+        let settings = try makeSettings(on: [.claudeCode, .kimiCode], claudeAccountProbe: probe)
+        let model = settings.model
+        model.isClaudeCodeConnected = false
+        model.compatibleBackendStore.saveConfig(ClaudeCodeCompatibleBackendID.kimi.defaultPreset)
+        model.compatibleBackendSecretPresence[.kimi] = true
+        let previous = ClaudeCompatibleBackendTestResult.success(responseTimeMilliseconds: 42)
+        model.setCompatibleBackendLastTestResult(previous, for: .kimi)
+
+        func testKimi() async -> ClaudeCompatibleBackendTestResult {
+            await model.testCompatibleBackendConnection(.kimi, binaryStatus: { await model.refreshClaudeCodeBinaryStatus() }) { _ in
+                XCTFail("No backend request should start without a confirmed binary")
+                return false
+            }
+        }
+        let pending = Task { await testKimi() }
+        await fulfillment(of: [held.started], timeout: 2)
+        settings.store.setFeatures([.claudeCode: false])
+        held.answer.finish()
+        let cancelled = await pending.value
+        XCTAssertEqual(cancelled, .failed(message: CancellationError().localizedDescription))
+        XCTAssertTrue(model.canTestCompatibleBackend(.kimi))
+        XCTAssertEqual(model.compatibleBackendLastTestResult[.kimi], previous)
+
+        // A subsequent completed check must still report a genuinely missing executable.
+        let missing = await testKimi()
+        XCTAssertEqual(missing, .binaryMissing(message: "CLI missing"))
+        XCTAssertEqual(model.compatibleBackendLastTestResult[.kimi], missing)
+        XCTAssertEqual(checks.value, 2)
+    }
+
     func testUnrelatedSwitchDoesNotDiscardKimiSecretRead() async throws {
         let settings = try makeSettings(on: [.kimiCode])
         let held = HeldResponse()
@@ -1469,6 +1508,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         storedDataLoadBoundary: (@MainActor @Sendable () async -> Void)? = nil,
         queries: (KeyManager) -> AIQueriesService = { AIQueriesService(keyManager: $0) },
         cursor: CursorACPModelPollingService = .shared,
+        claudeAccountProbe: ClaudeAccountProbe = ClaudeAccountProbe(),
         devinInstalled: @escaping @MainActor () -> Bool = { false }
     ) throws -> Settings {
         // Loading the Z.AI key updates GLM's flag. A saved custom endpoint would be contacted.
@@ -1487,6 +1527,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
             aiQueriesService: queries(keys),
             keyManager: keys,
             loadStoredDataOnInit: false,
+            claudeAccountProbe: claudeAccountProbe,
             cursorModelPollingService: cursor,
             storedDataLoadBoundary: storedDataLoadBoundary,
             antigravityRuntimeInstalledProvider: { false },
