@@ -2617,7 +2617,6 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     }
 
     package var createdByOverseerSessionID: UUID? {
-        willSet { if createdByOverseerSessionID != newValue { AgentRuntimeCatalogAdvertisementSignal.didChange(sessionID: activeAgentSessionID) } }
         didSet { syncLiveProjectionMirror() }
     }
 

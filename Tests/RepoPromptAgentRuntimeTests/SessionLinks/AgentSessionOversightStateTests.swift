@@ -46,4 +46,23 @@ final class AgentSessionOversightStateTests: XCTestCase {
     func testUnloadedSessionBootstrapRefusalIsTransient() {
         XCTAssertFalse(AgentSessionOverseerBootstrapRefusal.classify(candidate: nil).isPermanent)
     }
+
+    func testWorkerSessionBootstrapRefusalsArePermanentWithTheLaneStamp() {
+        for worker in ["none", "child", "mcp-controlled", "mcp-originated", "explore"] {
+            let candidate = AgentSessionLinkEndpointCandidate(
+                windowID: 1, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+                persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1,
+                isTopLevel: worker != "child", hasLoadedPersistedState: true,
+                bindingTransitionInProgress: false, isClosing: false,
+                isMCPControlled: worker == "mcp-controlled", isMCPOriginated: worker == "mcp-originated",
+                roleAllowsOutboundMonitoring: worker != "explore",
+                displayName: nil, providerDisplayName: nil, locationLabel: nil,
+                createdByOverseerSessionID: UUID()
+            )
+            XCTAssertEqual(
+                AgentSessionOverseerBootstrapRefusal.classify(candidate: candidate).isPermanent,
+                worker != "none", worker
+            )
+        }
+    }
 }
