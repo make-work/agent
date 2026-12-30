@@ -953,12 +953,15 @@ public extension AgentsMapDirectSend {
         }
 
         public func encode(to encoder: any Encoder) throws {
+            if case let .creation(result) = self {
+                try result.encode(to: encoder)
+                return
+            }
             var box = encoder.container(keyedBy: Key.self)
             let version = if case .controlsV2 = self { 2 } else { 1 }
             try box.encode(version, forKey: .version)
             switch self {
-            case let .creation(result):
-                try result.encode(to: encoder)
+            case .creation: return
             case let .controlsV2(status, target, controls, reason):
                 try box.encode(status, forKey: .status)
                 if status == .controls, let target, let controls, reason == nil {

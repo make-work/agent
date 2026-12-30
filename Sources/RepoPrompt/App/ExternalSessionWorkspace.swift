@@ -12,10 +12,28 @@ struct ExternalSessionWorkspace {
     let id: UUID
     let folderPlan: FolderPlan?
 
+    typealias Preparation = Result<(plan: ExternalSessionWorkspace, roots: [String]?), Failure>
+
     static func create(
         _ request: ExternalSessionCreation.Request, epoch: UUID, store: DomainWorkspaceStore,
+        whileConnected: @Sendable (@escaping @Sendable () async -> Preparation) async -> Preparation? = { await $0() },
         admitted: @escaping @Sendable () async -> Bool
     ) async -> ExternalSessionCreation.Result {
+        let prepared = await whileConnected { await prepare(request, store: store, admitted: admitted) }
+        switch prepared ?? .failure(.init(.unauthorized)) {
+        case let .failure(error):
+            return .init(key: request.key, status: .refused, reason: .init(error.code, acceptanceUnknown: error.code == .outcomeUnknown))
+        case let .success((plan, roots)):
+            // The ledger owns the configured save, dispatch and receipt after the final admission check.
+            return await AgentsMapDirectSendRouting.createResident(
+                request, workspaceID: plan.id, epoch: epoch, folder: plan.folderPlan?.folder, expectedRoots: roots, admitted: admitted
+            )
+        }
+    }
+
+    private static func prepare(
+        _ request: ExternalSessionCreation.Request, store: DomainWorkspaceStore, admitted: @escaping @Sendable () async -> Bool
+    ) async -> Preparation {
         let cancelled = OSAllocatedUnfairLock(initialState: false)
         let current: @Sendable () -> Bool = { !Task.isCancelled && !cancelled.withLock { $0 } }
         return await withTaskCancellationHandler {
@@ -43,14 +61,12 @@ struct ExternalSessionWorkspace {
                         cancelled.withLock { !$0 && claim() }
                     }
                 }
-                guard current(), await admitted() else { throw Failure(.unauthorized) }
-                return await AgentsMapDirectSendRouting.createResident(
-                    request, workspaceID: plan.id, epoch: epoch, folder: plan.folderPlan?.folder, expectedRoots: roots, isCurrent: current
-                )
+                guard current() else { throw Failure(.unauthorized) }
+                return .success((plan, roots))
             } catch let error as Failure {
-                return .init(key: request.key, status: .refused, reason: .init(error.code, acceptanceUnknown: error.code == .outcomeUnknown))
+                return .failure(error)
             } catch {
-                return .init(key: request.key, status: .refused, reason: .init(.outcomeUnknown, acceptanceUnknown: true))
+                return .failure(.init(.outcomeUnknown))
             }
         } onCancel: {
             cancelled.withLock { $0 = true }

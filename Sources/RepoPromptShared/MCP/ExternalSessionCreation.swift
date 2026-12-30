@@ -109,6 +109,10 @@ public enum ExternalSessionCreation {
             self.reason = reason
         }
 
+        package static func isResident(_ readiness: AgentsMapDirectSend.Status) -> Bool {
+            readiness == .ready || readiness == .busy || readiness == .needsApproval
+        }
+
         package func matches(_ request: Request) -> Bool {
             guard version == 1, key == request.key else { return false }
             if status == .refused || status == .unknown {
@@ -125,10 +129,12 @@ public enum ExternalSessionCreation {
                   ],
                   link.fragment == nil, link.user == nil, link.password == nil, link.port == nil else { return false }
             if let target, target.workspaceID != workspaceID || target.sessionID != sessionID { return false }
-            guard [.ready, .busy, .needsApproval, .closedOrMissing].contains(readiness),
-                  readiness != .ready || target != nil else { return false }
+            guard Self.isResident(readiness) else {
+                return status == .partial && reason != nil && (readiness == .closedOrMissing || readiness == .error)
+            }
+            guard target != nil else { return false }
             if status == .partial { return reason != nil }
-            return reason == nil && target != nil && (delivery == .sent || delivery == .queued || (delivery == nil && readiness == .ready))
+            return reason == nil && (delivery == .sent || delivery == .queued || delivery == nil)
         }
     }
 }

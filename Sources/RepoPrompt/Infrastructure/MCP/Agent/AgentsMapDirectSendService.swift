@@ -5,6 +5,7 @@ import RepoPromptDomainRuntime
 import RepoPromptShared
 
 protocol AgentsMapDirectSendBackend: Sendable {
+    func resolveCreation(_ lookup: AgentsMapDirectSend.Lookup, epoch: UUID) async -> AgentsMapDirectSend.Response
     func resolve(_ lookup: AgentsMapDirectSend.Lookup, epoch: UUID) async -> AgentsMapDirectSend.Response
     func pending(_ target: AgentsMapDirectSend.PendingTarget, epoch: UUID) async -> AgentsMapDirectSend.Response
     func submit(
@@ -28,6 +29,12 @@ protocol AgentsMapDirectSendBackend: Sendable {
         metadata: AgentExternalInputMetadata,
         epoch: UUID
     ) async -> AgentsMapDirectSend.Response
+}
+
+extension AgentsMapDirectSendBackend {
+    func resolveCreation(_ lookup: AgentsMapDirectSend.Lookup, epoch: UUID) async -> AgentsMapDirectSend.Response {
+        await resolve(lookup, epoch: epoch)
+    }
 }
 
 struct AgentsMapControlFailure: Error {
@@ -516,15 +523,27 @@ actor AgentsMapDirectSendService {
             return .creation(.init(key: input.key, status: .refused, reason: reason))
         }
         // The creation identity is stable. A window or binding may have changed since delivery.
-        guard replaying, case let .creation(saved) = reply, let target = saved.target else { return reply }
-        let lookup = Wire.Lookup(sessionID: target.sessionID, workspaceID: target.workspaceID, tabID: target.tabID)
-        guard case let .resolve(readiness, current, failure) = await backend.resolve(lookup, epoch: epoch) else {
-            return .creation(.init(key: input.key, status: .refused, reason: .init(.outcomeUnknown, acceptanceUnknown: true)))
+        guard replaying, case let .creation(saved) = reply, let sessionID = saved.sessionID else { return reply }
+        let lookup = Wire.Lookup(sessionID: sessionID, workspaceID: saved.workspaceID, tabID: saved.target?.tabID)
+        let resolution = await backend.resolveCreation(lookup, epoch: epoch)
+        var readiness = Wire.Status.error
+        var target: Wire.Target?
+        var reason = saved.reason
+        if case let .resolve(status, current, failure) = resolution {
+            if ExternalSessionCreation.Result.isResident(status), let current {
+                readiness = status
+                target = current
+            } else {
+                if status == .closedOrMissing { readiness = status }
+                reason = reason ?? failure ?? .init(.targetUnavailable)
+            }
+        } else {
+            reason = reason ?? .init(.targetUnavailable)
         }
         return .creation(.init(
-            key: input.key, status: failure == nil ? saved.status : .partial, workspaceID: saved.workspaceID,
-            sessionID: saved.sessionID, deepLink: saved.deepLink, readiness: readiness, target: current,
-            delivery: saved.delivery, reason: saved.reason ?? failure
+            key: input.key, status: reason == nil ? .created : .partial, workspaceID: saved.workspaceID,
+            sessionID: sessionID, deepLink: saved.deepLink, readiness: readiness, target: target,
+            delivery: saved.delivery, reason: reason
         ))
     }
 

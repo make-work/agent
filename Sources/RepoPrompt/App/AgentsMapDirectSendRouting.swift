@@ -10,6 +10,10 @@ struct AgentsMapDirectSendRoutingBackend: AgentsMapDirectSendBackend {
         await AgentsMapDirectSendRouting.resolve(lookup, epoch: epoch)
     }
 
+    func resolveCreation(_ lookup: AgentsMapDirectSend.Lookup, epoch: UUID) async -> AgentsMapDirectSend.Response {
+        await AgentsMapDirectSendRouting.resolve(lookup, epoch: epoch, includeResidentTarget: true)
+    }
+
     func pending(_ target: AgentsMapDirectSend.PendingTarget, epoch: UUID) async -> AgentsMapDirectSend.Response {
         await AgentsMapDirectSendRouting.pending(target, epoch: epoch)
     }
@@ -90,6 +94,10 @@ enum AgentsMapDirectSendRouting {
     }
 
     static func resolve(_ lookup: Wire.Lookup, epoch: UUID) async -> Wire.Response {
+        await resolve(lookup, epoch: epoch, includeResidentTarget: false)
+    }
+
+    static func resolve(_ lookup: Wire.Lookup, epoch: UUID, includeResidentTarget: Bool) async -> Wire.Response {
         let request = Wire.Request.resolve(lookup)
         switch await captureHost(
             sessionID: lookup.sessionID,
@@ -101,6 +109,9 @@ enum AgentsMapDirectSendRouting {
             return AgentsMapDirectSendService.refusal(request, status: .closedOrMissing, code: failure.code)
         case let .success(capture):
             if let (status, code) = AgentSessionResidentInput(runtime: capture.executor).refusal(for: capture.session) {
+                if includeResidentTarget, ExternalSessionCreation.Result.isResident(status) {
+                    return .resolve(status: status, target: capture.target, reason: .init(code))
+                }
                 return AgentsMapDirectSendService.refusal(request, status: status, code: code)
             }
             return .resolve(status: .ready, target: capture.target, reason: nil)
@@ -334,7 +345,7 @@ enum AgentsMapDirectSendRouting {
         metadata: AgentExternalInputMetadata,
         epoch: UUID
     ) async -> Wire.Response {
-        let result = await publishResident(workspaceID: workspaceID, input: nil, isCurrent: { true })
+        let result = await publishResident(workspaceID: workspaceID, input: nil, admitted: { true })
         let request = Wire.Request.create(id: id, workspaceID: workspaceID, text: text)
         let published: PublishedResident
         switch result {
@@ -352,7 +363,7 @@ enum AgentsMapDirectSendRouting {
                 return AgentsMapDirectSendService.refusal(request, status: .closedOrMissing, code: .targetChanged)
             }
             return await submitOnHost(captured, id: id, text: text, when: nil, metadata: metadata, firstTurnOnly: true) { [weak session = captured.session] in
-                session?.modelConfigurationGeneration == generation
+                session?.modelConfigurationGeneration == generation && session?.computerUseBlocksProviderSwitch == false
             }
         }
     }
@@ -361,11 +372,11 @@ enum AgentsMapDirectSendRouting {
     static func createResident(
         _ input: ExternalSessionCreation.Request, workspaceID: UUID, epoch: UUID,
         folder: DomainWorkspaceAuthorityClient.AgentFolder? = nil, expectedRoots: [String]? = nil,
-        isCurrent: @escaping @Sendable () -> Bool
+        admitted: @escaping @Sendable () async -> Bool
     ) async -> ExternalSessionCreation.Result {
         typealias Reply = ExternalSessionCreation.Result
         let published: PublishedResident
-        switch await publishResident(workspaceID: workspaceID, input: input, folder: folder, expectedRoots: expectedRoots, isCurrent: isCurrent) {
+        switch await publishResident(workspaceID: workspaceID, input: input, folder: folder, expectedRoots: expectedRoots, admitted: admitted) {
         case let .failure(failure):
             guard let id = failure.committedSessionID else {
                 return Reply(key: input.key, status: .refused, reason: .init(failure.code))
@@ -389,7 +400,7 @@ enum AgentsMapDirectSendRouting {
         let agent = session.selectedAgent
         let generation = published.configurationGeneration
         let selectionIsCurrent: AgentSessionResidentInput.TargetCheck = { [weak session] in
-            isCurrent() && agent.switchedOffMessage == nil && session?.modelConfigurationGeneration == generation
+            agent.switchedOffMessage == nil && session?.modelConfigurationGeneration == generation && session?.computerUseBlocksProviderSwitch == false
         }
         let link = AgentSessionDeepLink.canonicalSessionURL(workspaceID: workspaceID, sessionID: id)
         var delivery: Reply.Delivery? = input.message == nil ? nil : .notSent
@@ -423,11 +434,11 @@ enum AgentsMapDirectSendRouting {
         switch await captureHost(sessionID: id, workspaceID: workspaceID, tabID: tab, epoch: epoch) {
         case let .failure(failure): return result(.closedOrMissing, nil, .init(failure.code))
         case let .success(capture):
-            guard command.isCurrent, capture.writer.identity == command.identity, selectionIsCurrent() else {
+            guard command.isCurrent, capture.writer.identity == command.identity else {
                 return result(.closedOrMissing, nil, .init(.targetChanged))
             }
             if let (status, code) = AgentSessionResidentInput(runtime: capture.executor).refusal(for: capture.session) {
-                return result(status, capture.target, delivery == .sent || delivery == .queued ? nil : .init(code))
+                return result(status, capture.target, Reply.isResident(status) ? nil : .init(code))
             }
             return result(.ready, capture.target, nil)
         }
@@ -463,10 +474,11 @@ enum AgentsMapDirectSendRouting {
 
     private static func publishResident(
         workspaceID: UUID, input: ExternalSessionCreation.Request?, folder: DomainWorkspaceAuthorityClient.AgentFolder? = nil,
-        expectedRoots: [String]? = nil, isCurrent: @escaping @Sendable () -> Bool
+        expectedRoots: [String]? = nil, admitted: @escaping @Sendable () async -> Bool
     ) async -> Result<PublishedResident, CaptureFailure> {
+        guard await admitted() else { return .failure(.init(.unauthorized)) }
         let inventory = MCPRoutingInventory.shared.snapshot
-        guard !inventory.isTerminating, isCurrent(), input?.retry != true,
+        guard !inventory.isTerminating, !Task.isCancelled, input?.retry != true,
               input?.workspaceID.map({ $0 == workspaceID }) != false, input?.folder == folder?.input else { return .failure(.init(.targetUnavailable)) }
         let hosts = creationHosts(workspaceID: workspaceID)
         guard input == nil || hosts.count <= 1 else { return .failure(.init(.ambiguousTarget)) }
@@ -505,7 +517,7 @@ enum AgentsMapDirectSendRouting {
             selection = nil
         }
         func ownsDestination() -> Bool {
-            guard isCurrent(), !MCPRoutingInventory.shared.snapshot.isTerminating,
+            guard !MCPRoutingInventory.shared.snapshot.isTerminating,
                   activation.owns(scope: host.scope, route: host.route), !host.scope.isRetiring, !Task.isCancelled else { return false }
             guard let selection else { return true }
             guard let current = activation.modelAvailability else { return false }
@@ -563,6 +575,10 @@ enum AgentsMapDirectSendRouting {
         let generation = session.modelConfigurationGeneration
         let committedCommand: AgentSessionRuntimeStore.Command
         do {
+            guard await admitted() else {
+                await created.discardIfProvisional()
+                return .failure(.init(.unauthorized))
+            }
             guard ownsDestination() else {
                 await created.discardIfProvisional()
                 return .failure(.init(.targetChanged))

@@ -184,12 +184,13 @@ extension ServerNetworkManager {
               let socket = connections[connectionID] as? BootstrapSocketConnectionManager else { return .creation(denied) }
         return await service.createExternalSession(request) { [weak self, weak socket] in
             guard let socket else { return denied }
-            // Attach cancellation to the reserved operation, including any workspace review.
-            return await socket.confirmWhileConnected { [weak self] in
-                await ExternalSessionWorkspace.create(request, epoch: service.epoch, store: AppDomainRuntimeComposition.shared.runtime.workspaceStore) { [weak self] in
-                    await self?.agentsMapConnectionIsAdmitted(connectionID, clientName: ExternalClientSend.clientName) == true
-                }
-            } ?? denied
+            return await ExternalSessionWorkspace.create(
+                request, epoch: service.epoch, store: AppDomainRuntimeComposition.shared.runtime.workspaceStore,
+                whileConnected: { await socket.confirmWhileConnected($0) }
+            ) { [weak self] in
+                guard await socket.canConfirm() else { return false }
+                return await self?.agentsMapConnectionIsAdmitted(connectionID, clientName: ExternalClientSend.clientName) == true
+            }
         }
     }
 
@@ -219,7 +220,7 @@ extension ServerNetworkManager {
         }
         await server.withMethodHandler(ExternalSessionCreationMethod.self) { [weak self] request in
             guard let self else {
-                return AgentsMapDirectSend.Response.creation(.init(key: request.key, status: .refused, reason: .init(.unauthorized)))
+                return AgentsMapDirectSend.Response.creation(.init(key: request.key, status: .refused, reason: .init(.unauthorized, acceptanceUnknown: request.retry)))
             }
             return await handleExternalCreation(request, connectionID: connectionID)
         }
