@@ -22,6 +22,7 @@ extension AgentSessionHandoffRuntime {
         let tabID: UUID
         let binding: AgentSessionRestorationBindingToken?
         let isCompletingInBackground: Bool
+        var switchingTo: String?
         let showBackgroundFailureOutcome: Bool
         let hasPendingDelivery: Bool
         let isUnconfirmed: Bool
@@ -41,7 +42,7 @@ extension AgentSessionHandoffRuntime {
         let model: String
     }
 
-    struct ProviderSwitchSessionSnapshot {
+    struct ProviderSwitchSessionSnapshot: Equatable {
         let tabID: UUID
         let sessionObjectID: ObjectIdentifier
         let binding: AgentSessionRestorationBindingToken?

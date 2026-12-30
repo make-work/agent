@@ -140,7 +140,11 @@ private struct AgentProviderSwitchBanner: View {
         if banner.isCompletingInBackground {
             HStack {
                 ProgressView().controlSize(.small)
-                Text("Finishing change…")
+                if let destination = banner.switchingTo {
+                    Text("Switching to \(destination)…")
+                } else {
+                    Text("Finishing change…")
+                }
             }
             .providerSwitchBannerStyle()
         }
@@ -151,7 +155,7 @@ private struct AgentProviderSwitchBanner: View {
             }
             .providerSwitchBannerStyle()
         }
-        if banner.hasPendingDelivery {
+        if banner.hasPendingDelivery, !banner.isCompletingInBackground {
             VStack(alignment: .leading, spacing: 6) {
                 if banner.isUnconfirmed {
                     Text("Switch not confirmed").font(.headline)
@@ -190,6 +194,9 @@ struct AgentProviderSwitchPreview: View {
     static func blockerText(_ reason: String) -> String {
         if reason == AgentSessionLinkSendFailure.providerHandoverNeedsReview.message {
             return "The handover needs review. Cancel and review it again, or discard it when available."
+        }
+        if reason == "computer_use_armed" {
+            return "Turn off Computer Use before switching."
         }
         if reason == AgentModeViewModel.SendBlocker.pendingSelfCompact.rawValue {
             return "RepoPrompt can't confirm that this chat's last compaction finished cleanly. Cancel, send a message and wait for the reply, then try again."

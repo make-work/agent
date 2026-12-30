@@ -1483,6 +1483,7 @@ extension AgentSessionRuntimeHost {
         let discard: Bool
         let forcing: Bool
         let requiresPresentedPreview: Bool
+        let pickerSource: AgentSessionHandoffRuntime.ProviderSwitchSessionSnapshot?
         let source: AgentProviderHandover.Source?
         let budget: AgentProviderHandover.Budget?
         let historyReference: AgentProviderHandover.HistoryReference?
@@ -1536,6 +1537,14 @@ extension AgentSessionRuntimeHost {
             dispatcher.enqueue { callbacks.notifyObjectWillChange() }
         }
 
+        // Only an explicit review can resolve an uncertain handover. The picker also
+        // needs the original composition to survive retirement, including draft edits.
+        let resolvingHandoff = request.pickerSource == nil ? identity.originalHandoff : nil
+        func pickerSourceIsCurrent() -> Bool {
+            guard let source = request.pickerSource else { return true }
+            return handoff.captureProviderSwitchSessionSnapshot(for: session) == source && !session.isCodexComputerUseArmed
+        }
+
         func current() async -> Bool {
             let previewCurrent = request.forcing
                 ? await callbacks.isPreviewCurrent(false, mutation.id)
@@ -1557,7 +1566,7 @@ extension AgentSessionRuntimeHost {
                 handoff.providerSwitchTransitionAdmission(
                     session,
                     ownsComposerClaim: true,
-                    resolvingHandoff: identity.originalHandoff
+                    resolvingHandoff: resolvingHandoff
                 ).isAdmissible(forcing: request.forcing)
             }
             return claim.scope.submissions.isCurrent(claim)
@@ -1565,6 +1574,7 @@ extension AgentSessionRuntimeHost {
                 && handoff.providerSwitchMutation?.id == mutation.id
                 && presentedCurrent
                 && previewCurrent
+                && pickerSourceIsCurrent()
                 && callbacks.hasExactOwner(session)
                 && admissionCurrent
         }
@@ -1587,11 +1597,12 @@ extension AgentSessionRuntimeHost {
                 && command.isCurrent
                 && handoff.providerSwitchMutation?.id == mutation.id
                 && sourceCurrent
+                && pickerSourceIsCurrent()
                 && callbacks.hasExactOwner(session)
                 && handoff.providerSwitchTransitionAdmission(
                     session,
                     ownsComposerClaim: true,
-                    resolvingHandoff: identity.originalHandoff
+                    resolvingHandoff: resolvingHandoff
                 ).isAdmissible(forcing: request.forcing)
         }
 
