@@ -176,9 +176,13 @@ extension APISettingsViewModel {
     // MARK: - Switching while the app runs
 
     func installProviderSwitchObserver() {
+        var previous = featureSettings.optionalFeatures()
         featureSettings.optionalFeatureChanges
             .handleEvents(receiveOutput: { [weak self] features in
+                let old = previous
+                previous = features
                 if !features.isOn(.codex) { self?.cancelSettingsLogin() }
+                self?.contextBuilderSwitchesChanged(from: old, to: features)
             })
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.applyProviderSwitches() }
@@ -277,7 +281,7 @@ extension APISettingsViewModel {
             _ = await refreshCLIAvailability()
             refreshDevinModels()
         case .codex:
-            if isCodexConnected { startCodexModelsSubscriptionIfNeeded() }
+            if isCodexConnected, isVerifiedContextBuilderProvider(.codexExec) { startCodexModelsSubscriptionIfNeeded() }
         case .claudeCode:
             refreshSettingsCLIStatus()
         case .antigravity:
@@ -309,13 +313,10 @@ extension APISettingsViewModel {
         switch feature {
         case .openCode:
             stopOpenCodeModelsSubscription(clearModels: true)
-            setContextBuilderProviderVerified(.openCode, verified: false)
         case .cursor:
             stopCursorModelsSubscription(clearModels: true)
-            setContextBuilderProviderVerified(.cursor, verified: false)
         case .grokBuild:
             stopGrokBuildModelsSubscription(clearModels: true)
-            setContextBuilderProviderVerified(.grokBuild, verified: false)
         case .devin:
             devinModelsTask?.cancel()
             devinModelsTask = nil
@@ -325,9 +326,8 @@ extension APISettingsViewModel {
         case .codex:
             stopCodexModelsSubscription()
             setAvailableCodexModels([])
-            setContextBuilderProviderVerified(.codexExec, verified: false)
         case .claudeCode:
-            setContextBuilderProviderVerified(.claudeCode, verified: false)
+            break
         case .antigravity:
             antigravityModelsTask?.cancel()
             antigravityModelsTask = nil

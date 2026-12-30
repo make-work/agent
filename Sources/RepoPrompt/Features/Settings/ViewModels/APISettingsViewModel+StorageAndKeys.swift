@@ -101,88 +101,74 @@ extension APISettingsViewModel {
         await loadStoredData(accessMode: accessMode)
     }
 
-    /// Revalidates persisted CLI connection hints once per view-model lifetime. Startup uses
-    /// bounded, non-generation checks and the shared single-flight ACP pollers, so restoration
-    /// cannot reject a saved dynamic model before discovery has had a chance to run.
-    @MainActor
+    /// Invalidate before deferred subscription cleanup, even for Off/On in the same queue turn.
+    func contextBuilderSwitchesChanged(from old: OptionalFeatureSnapshot, to new: OptionalFeatureSnapshot) {
+        let changed = ContextBuilderProviderValidation.changedProviders(from: old, to: new)
+        guard !changed.isEmpty, !hasPreparedForWindowClose else { return }
+        let active = contextBuilderProviderValidationTask
+        let connected = changed.filter { contextBuilderProviderIsConnected($0) }
+        for provider in changed.subtracting(connected) {
+            setContextBuilderProviderVerified(provider, verified: false)
+        }
+        // Until initial validation starts, the setup gate still owns admission.
+        if let active {
+            guard !connected.isEmpty || active.rechecks?.isDisjoint(with: changed) != true else { return }
+            startContextBuilderValidation(rechecks: active.rechecks?.union(connected))
+        } else if isContextBuilderProviderValidationComplete, !connected.isEmpty {
+            setIsContextBuilderProviderValidationComplete(false)
+            startContextBuilderValidation(rechecks: connected)
+        }
+    }
+
     func validateCachedContextBuilderProvidersIfNeeded(setupPending: Bool? = nil) async {
-        // Independent restoration callers must not bypass the deferred initial load.
-        guard !(setupPending ?? AgentOnboardingGate.isSetupPending), !Task.isCancelled, !hasPreparedForWindowClose else { return }
-        if isContextBuilderProviderValidationComplete { return }
-        if let contextBuilderProviderValidationTask {
-            await contextBuilderProviderValidationTask.value
-            return
-        }
+        guard !(setupPending ?? AgentOnboardingGate.isSetupPending), !Task.isCancelled,
+              !hasPreparedForWindowClose, !isContextBuilderProviderValidationComplete else { return }
+        if contextBuilderProviderValidationTask == nil { startContextBuilderValidation(rechecks: nil) }
+        await contextBuilderProviderValidationTask?.task.value
+    }
 
-        // Load persisted ACP catalogs before any provider result can trigger restoration.
-        // A live refresh may legitimately omit dynamic metadata, especially for Cursor.
-        await AgentModelCatalogRuntime.shared.acpRegistry.warmStandardStoreIfNeeded()
-        guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
-        if isContextBuilderProviderValidationComplete { return }
-        if let contextBuilderProviderValidationTask {
-            await contextBuilderProviderValidationTask.value
-            return
-        }
-        await contextBuilderProviderValidationWillBegin?()
-        guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
-
-        let shouldValidateClaude = contextBuilderProviderIsConnected(.claudeCode)
-        let shouldValidateClaudeBinary = hasActiveClaudeCompatibleBackend
-        let shouldValidateCodex = contextBuilderProviderIsConnected(.codexExec)
-        let codexPublicationToken = codexSessionFence.capturePublicationToken()
-        let shouldValidateOpenCode = contextBuilderProviderIsConnected(.openCode)
-        let shouldValidateCursor = contextBuilderProviderIsConnected(.cursor)
-        let shouldValidateGrokBuild = contextBuilderProviderIsConnected(.grokBuild)
-
-        let task = Task { @MainActor [weak self] in
+    private func startContextBuilderValidation(rechecks: Set<AgentProviderKind>?) {
+        let previous = contextBuilderProviderValidationTask?.task
+        previous?.cancel()
+        let task = Task { [weak self] in
+            // Drain a revoked check before joining a single-flight auth refresh again.
+            await previous?.value
             guard let self, !Task.isCancelled, !hasPreparedForWindowClose else { return }
-
-            async let claudeReady = probeCachedClaudeCodeConnection(
-                ifNeeded: shouldValidateClaude,
-                verifyBinaryForCompatibleBackends: shouldValidateClaudeBinary
-            )
-            async let codexReady = probeCachedCodexConnection(ifNeeded: shouldValidateCodex)
-            async let openCodeReady = probeCachedOpenCodeConnection(ifNeeded: shouldValidateOpenCode)
-            async let cursorReady = probeCachedCursorConnection(ifNeeded: shouldValidateCursor)
-            async let grokBuildReady = probeCachedGrokBuildConnection(ifNeeded: shouldValidateGrokBuild)
-            let readiness = await (claudeReady, codexReady, openCodeReady, cursorReady, grokBuildReady)
-            guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
-
-            applyContextBuilderProviderValidationResult(readiness.0, provider: .claudeCode)
-            let codexPublicationAllowed = codexSessionFence.allowsAuthenticationPublication(codexPublicationToken)
-            applyContextBuilderProviderValidationResult(
-                codexPublicationAllowed && readiness.1,
-                provider: .codexExec
-            )
-            applyContextBuilderProviderValidationResult(readiness.2, provider: .openCode)
-            applyContextBuilderProviderValidationResult(readiness.3, provider: .cursor)
-            applyContextBuilderProviderValidationResult(readiness.4, provider: .grokBuild)
-            if codexPublicationAllowed,
-               isCodexConnected,
-               isVerifiedContextBuilderProvider(.codexExec)
-            {
-                startCodexModelsSubscriptionIfNeeded()
+            if rechecks == nil {
+                // A live refresh may omit persisted dynamic metadata, especially for Cursor.
+                await AgentModelCatalogRuntime.shared.acpRegistry.warmStandardStoreIfNeeded()
+                await contextBuilderProviderValidationWillBegin?()
+                guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
             }
-            setIsContextBuilderProviderValidationComplete(true)
+            let targets = (rechecks ?? ContextBuilderProviderValidation.providers).filter { contextBuilderProviderIsConnected($0) }
+            let token = codexSessionFence.capturePublicationToken()
+            let results = await ContextBuilderProviderValidation.check(targets, verifyBinary: rechecks == nil && hasActiveClaudeCompatibleBackend, settings: self)
+            guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
+            for provider in targets {
+                if provider == .codexExec, !codexSessionFence.allowsAuthenticationPublication(token) { continue }
+                applyContextBuilderProviderValidationResult(results[provider] == true, provider: provider)
+                if provider == .codexExec, isVerifiedContextBuilderProvider(provider) { startCodexModelsSubscriptionIfNeeded() }
+            }
             contextBuilderProviderValidationTask = nil
+            setIsContextBuilderProviderValidationComplete(true)
         }
-        contextBuilderProviderValidationTask = task
-        await task.value
+        contextBuilderProviderValidationTask = ContextBuilderProviderValidation(rechecks: rechecks, task: task)
     }
 
     func probeCachedClaudeCodeConnection(
         ifNeeded: Bool,
         verifyBinaryForCompatibleBackends: Bool
     ) async -> Bool {
-        let ifNeeded = ifNeeded && isOn(.claudeCode)
+        guard !Task.isCancelled else { return false }
+        let ifNeeded = ifNeeded && contextBuilderProviderIsConnected(.claudeCode)
         guard ifNeeded || verifyBinaryForCompatibleBackends else { return false }
         guard ifNeeded else {
             _ = await refreshClaudeCodeBinaryStatus(timeout: 10, forceProbe: true)
             return false
         }
 
-        let result = await ClaudeCodeCLIDiagnostics.accountStatus()
-        guard isOn(.claudeCode), !Task.isCancelled, !hasPreparedForWindowClose else { return false }
+        let result = await claudeAccountStatus()
+        guard contextBuilderProviderIsConnected(.claudeCode), !Task.isCancelled, !hasPreparedForWindowClose else { return false }
         switch result {
         case let .reported(loggedIn):
             let previousStatus = claudeCodeCLIStatus
@@ -200,10 +186,11 @@ extension APISettingsViewModel {
     }
 
     func probeCachedCodexConnection(ifNeeded: Bool) async -> Bool {
-        guard isOn(.codex), ifNeeded else { return false }
+        guard ifNeeded, !Task.isCancelled, contextBuilderProviderIsConnected(.codexExec) else { return false }
         let publicationToken = codexSessionFence.capturePublicationToken()
         let refreshResult = await codexManagedAuthRecovery.refreshManagedAccount()
-        guard isOn(.codex), codexSessionFence.allowsAuthenticationPublication(publicationToken) else { return false }
+        guard !Task.isCancelled, !hasPreparedForWindowClose, contextBuilderProviderIsConnected(.codexExec),
+              codexSessionFence.allowsAuthenticationPublication(publicationToken) else { return false }
         switch refreshResult {
         case let .recovered(account):
             setManagedCodexAccount(account)
@@ -218,12 +205,13 @@ extension APISettingsViewModel {
     }
 
     func probeCachedOpenCodeConnection(ifNeeded: Bool) async -> Bool {
-        guard ifNeeded else { return false }
+        guard ifNeeded, !Task.isCancelled, contextBuilderProviderIsConnected(.openCode) else { return false }
         if let latest = await OpenCodeACPModelPollingService.shared.latestSnapshot(),
            latest.isLiveDiscovery
         {
             return true
         }
+        guard !Task.isCancelled, contextBuilderProviderIsConnected(.openCode) else { return false }
         let service = OpenCodeACPModelPollingService.shared
         let outcome = await service.refreshNow(workspacePath: nil)
         if outcome == .noModelsAdvertised {
@@ -235,22 +223,24 @@ extension APISettingsViewModel {
     }
 
     func probeCachedCursorConnection(ifNeeded: Bool) async -> Bool {
-        guard ifNeeded else { return false }
+        guard ifNeeded, !Task.isCancelled, contextBuilderProviderIsConnected(.cursor) else { return false }
         if let latest = await cursorModelPollingService.latestSnapshot(),
            latest.isLiveDiscovery
         {
             return true
         }
+        guard !Task.isCancelled, contextBuilderProviderIsConnected(.cursor) else { return false }
         return await cursorModelPollingService.refreshNow(workspacePath: nil)
     }
 
     func probeCachedGrokBuildConnection(ifNeeded: Bool) async -> Bool {
-        guard ifNeeded else { return false }
+        guard ifNeeded, !Task.isCancelled, contextBuilderProviderIsConnected(.grokBuild) else { return false }
         if let latest = await GrokBuildACPModelPollingService.shared.latestSnapshot(),
            latest.isLiveDiscovery
         {
             return true
         }
+        guard !Task.isCancelled, contextBuilderProviderIsConnected(.grokBuild) else { return false }
         let outcome = await GrokBuildACPModelPollingService.shared.refreshNow(workspacePath: nil)
         // Historically any completed Grok discovery, including readiness-only discovery with
         // no model catalog, verified the connection for preflight.
@@ -983,7 +973,7 @@ extension APISettingsViewModel {
         }
 
         func test_resetContextBuilderProviderValidation() {
-            contextBuilderProviderValidationTask?.cancel()
+            contextBuilderProviderValidationTask?.task.cancel()
             contextBuilderProviderValidationTask = nil
             setContextBuilderVerifiedCLIProviders([])
             setIsContextBuilderProviderValidationComplete(false)

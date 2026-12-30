@@ -209,7 +209,8 @@ public class APISettingsViewModel: ObservableObject {
     /// before accepting or replacing a saved provider/model selection.
     @Published private(set) var isContextBuilderProviderValidationComplete = false
     @Published private(set) var contextBuilderVerifiedCLIProviders: Set<AgentProviderKind> = []
-    var contextBuilderProviderValidationTask: Task<Void, Never>?
+    var contextBuilderProviderValidationTask: ContextBuilderProviderValidation?
+    var claudeAccountStatus: @Sendable () async -> ClaudeCodeCLIDiagnostics.AccountStatus = { await ClaudeCodeCLIDiagnostics.accountStatus() }
 
     @Published var openRouterApiKey: String = ""
     @Published var isOpenRouterKeyValid: Bool = false
@@ -526,6 +527,7 @@ public class APISettingsViewModel: ObservableObject {
     ) {
         var updated = contextBuilderVerifiedCLIProviders
         if verified {
+            guard isOn(provider.optionalFeature) else { return }
             updated.insert(provider)
         } else {
             updated.remove(provider)
@@ -853,7 +855,7 @@ public class APISettingsViewModel: ObservableObject {
         openRouterModelsTask = nil
         customModelsTask?.cancel()
         customModelsTask = nil
-        contextBuilderProviderValidationTask?.cancel()
+        contextBuilderProviderValidationTask?.task.cancel()
         contextBuilderProviderValidationTask = nil
         cliConnectionCancellables.removeAll()
         agentAvailabilityCancellable?.cancel()
@@ -876,7 +878,7 @@ public class APISettingsViewModel: ObservableObject {
         azureModelsTask?.cancel()
         openRouterModelsTask?.cancel()
         customModelsTask?.cancel()
-        contextBuilderProviderValidationTask?.cancel()
+        contextBuilderProviderValidationTask?.task.cancel()
     }
 
     // MARK: - Internal State Mutators (preserve private(set) encapsulation)
