@@ -298,6 +298,7 @@ extension AgentModeViewModel {
             switchingTo: preparing ? providerSwitchPreparation?.destination?.displayName : nil,
             showBackgroundFailureOutcome: showBackgroundFailureOutcome,
             hasPendingDelivery: cache.hasPendingDelivery,
+            handoverMode: cache.sessionSnapshot.handoverMode,
             isUnconfirmed: cache.isUnconfirmed,
             selectedAgentDisplayName: cache.selectedAgentDisplayName,
             canDiscard: canDiscard,
@@ -370,9 +371,7 @@ extension AgentModeViewModel {
             // Include editor writes queued before the click, without retargeting a changed chat.
             guard let drained = runtimeHost.w25_cachedProviderSwitchTab(for: tabID), target.matches(drained) else { return }
             let source = drained.sessionSnapshot
-            if source.originalHandoff == cache.sessionSnapshot.originalHandoff,
-               source.stopFence == cache.stopFence, source.sourceAgent == cache.sessionSnapshot.sourceAgent,
-               source.sourceModel == cache.sessionSnapshot.sourceModel, source.draftText == clickedDraft,
+            if source.matchesPickerSource(cache.sessionSnapshot), source.draftText == clickedDraft,
                source.sourceItemsRevision == cache.sourceItemsRevision || drained.defaultTransitionAdmission != .clear,
                await performProviderSwitchSelection(cache: drained, agent: agent, model: model, cursorParameterIntent: cursorParameterIntent, live: live) { return }
             if providerSwitchPreparation?.id == target.id, runtimeHost === host,
@@ -389,9 +388,12 @@ extension AgentModeViewModel {
         cache: W25ProviderSwitchTabCache, agent: AgentProviderKind, model: String,
         cursorParameterIntent: ProviderSwitchCursorParameterIntent?, live: @escaping ProviderSwitchLiveness
     ) async -> Bool {
-        guard let preview = await captureProviderSwitchPreview(
+        #if DEBUG
+            await test_beforeProviderSwitchSelectionBuild?()
+        #endif
+        guard live(), let preview = await captureProviderSwitchPreview(
             agent: agent, model: model, tabID: cache.tabID, cursorParameterIntent: cursorParameterIntent,
-            expectedSource: cache.sessionSnapshot
+            pickerCache: cache
         ), live() else { return false }
         // Review may resolve an uncertain delivery. A picker click must never authorize that.
         guard cache.defaultTransitionAdmission == .clear, providerSwitchPreviewAdmission(preview) == .clear else {
@@ -399,10 +401,7 @@ extension AgentModeViewModel {
             await presentProviderSwitchPreview(preview)
             return true
         }
-        #if DEBUG
-            await test_beforeProviderSwitchSelectionBuild?()
-        #endif
-        guard live(), let built = await buildProviderSwitchPreview(preview, live: live), live(),
+        guard let built = await buildProviderSwitchPreview(preview, live: live), live(),
               await providerSwitchPreviewIsCurrentAuthoritative(built), live() else { return false }
         guard built.failure == nil else { return false }
         // A narrower handover is a prior content choice. Never silently expand it
@@ -489,7 +488,7 @@ extension AgentModeViewModel {
         agent: AgentProviderKind, model: String, tabID: UUID, cursorParameterIntent: ProviderSwitchCursorParameterIntent?,
         updated: Bool = false, retainingSummary: ProviderSwitchGeneratedSummary? = nil,
         expectedBannerTarget: AgentSessionHandoffRuntime.ProviderSwitchBannerActionTarget? = nil,
-        expectedSource: AgentSessionHandoffRuntime.ProviderSwitchSessionSnapshot? = nil
+        pickerCache: W25ProviderSwitchTabCache? = nil
     ) async -> ProviderSwitchPreview? {
         let host = runtimeHost
         guard let opened = await host.w25_providerSwitchOpenSnapshot(
@@ -499,7 +498,13 @@ extension AgentModeViewModel {
                 self?.inputBarModelDisplayName(rawModel: rawModel, agentKind: kind) ?? rawModel
             },
             expectedBannerTarget: expectedBannerTarget
-        ), runtimeHost === host, expectedSource == nil || opened.sessionSnapshot == expectedSource else { return nil }
+        ), runtimeHost === host else { return nil }
+        if let pickerCache, opened.sessionSnapshot != pickerCache.sessionSnapshot {
+            // A streaming turn can advance during capture. Only a forced review may
+            // follow it, and only on the original binding, provider and handover.
+            guard case .forceable = pickerCache.defaultTransitionAdmission,
+                  opened.sessionSnapshot.matchesPickerSource(pickerCache.sessionSnapshot) else { return nil }
+        }
         return makeProviderSwitchPreview(
             from: opened.sessionSnapshot,
             instructions: opened.instructions,
@@ -1249,9 +1254,12 @@ extension AgentModeViewModel {
         else { return false }
 
         let parameters: AgentSessionHandoffRuntime.ProviderSwitchDestination.ParameterChange?
-        if let intent = preview.cursorParameterIntent,
-           let selections = intent.applying(to: preview.sourceParameters, model: preview.model)
-        {
+        if !discard, let intent = preview.cursorParameterIntent {
+            // Discovery can replace the catalog while the composer claim is pending.
+            guard let selections = intent.applying(to: preview.sourceParameters, model: preview.model) else {
+                await releaseComposerSubmitClaim(claim)
+                return false
+            }
             let writes: [ACPModelParameterSelection] = switch intent {
             case let .select(selection): [selection]
             case let .clear(identity): preview.sourceParameters.filter { $0.identity == identity }

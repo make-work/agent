@@ -3480,6 +3480,70 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
+        func testRunningPickerReviewsStreamingDeltaDuringCaptureWithoutStopping() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel
+                let session = fixture.sourceSession
+                let originalRevision = await AgentSessionActor.run {
+                    session.runState = .running
+                    vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
+                    return session.sourceItemsRevision
+                }
+                let gate = SwitchGate()
+                defer { gate.open() }
+                vm.test_beforeProviderSwitchSelectionBuild = { await gate.wait() }
+                vm.test_providerSwitchForceStop = { _ in XCTFail("Streaming cannot authorize Stop") }
+                XCTAssertTrue(vm.requestProviderSwitchSelection(agent: .openCode, model: "unknown-window", tabID: session.tabID))
+                try await AsyncTestWait.waitUntil("running picker capturing source") { gate.entered }
+                let revision = await AgentSessionActor.run {
+                    session.appendItem(.assistant("streamed during capture", sequenceIndex: session.nextSequenceIndex))
+                    vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
+                    return session.sourceItemsRevision
+                }
+                XCTAssertNotEqual(revision, originalRevision)
+                gate.open()
+                try await AsyncTestWait.waitUntil("streaming review built") { vm.providerSwitchPreview?.building == false }
+                let preview = try XCTUnwrap(vm.providerSwitchPreview)
+                XCTAssertEqual(preview.sourceRevision, revision)
+                XCTAssertEqual(vm.providerSwitchPreviewAdmission(preview), .forceable(.running))
+                let payload = await vm.providerSwitchPayload(preview.id, mode: .history)
+                XCTAssertTrue(payload?.contains("streamed during capture") == true)
+                XCTAssertNil(vm.providerSwitchBackgroundOutcome)
+                vm.cancelProviderSwitchPreview()
+                await AgentSessionActor.run {
+                    XCTAssertEqual(session.runState, .running)
+                    XCTAssertNil(session.activeComposerSubmitAttempt)
+                    XCTAssertNil(session.pendingHandoff.payload)
+                    session.runState = .idle
+                }
+            }
+        }
+
+        func testPendingHandoverBannerShowsSavedScopeOnlyForConfirmedDelivery() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel
+                let session = fixture.sourceSession
+                try await installSwitch(fixture)
+                let payload = try switchCarrier()
+                for (mode, scope) in [("history", "the full history"), ("newest_turns", "recent turns"), ("summary", "a summary")] {
+                    let provider = await AgentSessionActor.run {
+                        session.pendingHandoff.payload = payload.replacingOccurrences(of: "mode=\"history\"", with: "mode=\"\(mode)\"")
+                        vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
+                        return session.selectedAgent.displayName
+                    }
+                    let banner = try XCTUnwrap(vm.providerSwitchBannerProjection(forTabID: session.tabID))
+                    XCTAssertEqual(banner.pendingHandoverText, "Your next message to \(provider) includes \(scope).")
+                }
+                await AgentSessionActor.run {
+                    session.pendingHandoff.providerSwitchDelivery = .sending
+                    vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
+                }
+                let unconfirmed = try XCTUnwrap(vm.providerSwitchBannerProjection(forTabID: session.tabID))
+                XCTAssertTrue(unconfirmed.isUnconfirmed)
+                XCTAssertNil(unconfirmed.pendingHandoverText)
+            }
+        }
+
         func testPickerRequiresDecisionForRunningBlockedUnconfirmedAndOversizeHandover() async throws {
             for reason in ["running", "blocked", "armed", "unconfirmed", "oversize"] {
                 try await withFixture { fixture in
@@ -3525,7 +3589,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
         }
 
         func testPickerAbandonsTabBindingAndContentDriftWithoutLeakingClaim() async throws {
-            for drift in ["tab", "binding", "draft", "retirement"] {
+            for drift in ["tab", "binding", "revision", "draft", "retirement"] {
                 try await withFixture { fixture in
                     let vm = fixture.viewModel
                     let session = fixture.sourceSession
@@ -3544,9 +3608,13 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     XCTAssertTrue(vm.providerSwitchIsCompletingInBackground(session))
                     if drift == "tab" {
                         vm.test_setCurrentTabIDOverride(UUID())
-                    } else if drift == "binding" {
+                    } else if drift == "binding" || drift == "revision" {
                         await AgentSessionActor.run {
-                            session.testInstallPersistentSessionBinding(sessionID: UUID())
+                            if drift == "binding" {
+                                session.testInstallPersistentSessionBinding(sessionID: UUID())
+                            } else {
+                                session.appendItem(.assistant("changed while idle", sequenceIndex: session.nextSequenceIndex))
+                            }
                             vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
                         }
                     } else {
@@ -3570,20 +3638,66 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
+        private nonisolated static func cursorCatalog(model: String, efforts: [String]) -> ACPDiscoveredSessionModels {
+            let definition = ACPModelParameterDefinition(
+                kind: .thinking, configID: "effort", displayName: "Effort",
+                choices: efforts.map { .init(rawValue: $0, displayName: $0.capitalized) },
+                currentValueRaw: "low"
+            )
+            return .init(
+                options: [.init(rawValue: model, displayName: "Grok 4.6", description: nil, isDefault: false)],
+                currentModelRaw: model, modelParameterSets: [.init(baseModelRaw: model, parameters: [definition])]
+            )
+        }
+
+        func testPickerReleasesClaimWhenCursorDiscoveryRemovesRequestedEffort() async throws {
+            GlobalSettingsStore.installApplicationModelIdentityPolicy()
+            let registry = AgentModelCatalogRuntime.shared.acpRegistry
+            registry.test_reset(providerID: .cursor)
+            defer { registry.test_reset(providerID: .cursor) }
+            let model = "grok-4.6"
+            registry.updateDiscoveredModels(Self.cursorCatalog(model: model, efforts: ["low", "high"]), for: .cursor)
+            let high = ACPModelParameterSelection(providerID: .cursor, baseModelRaw: model, kind: .thinking, configID: "effort", valueRaw: "high")
+            try await withFixture { fixture in
+                let vm = fixture.viewModel
+                let session = fixture.sourceSession
+                let source = await AgentSessionActor.run {
+                    (agent: session.selectedAgent, model: session.selectedModelRaw, parameters: session.acpModelParameterSelections, token: session.composerSubmissionToken)
+                }
+                let owner = try XCTUnwrap(vm.providerSwitchExactOwnerProbe)
+                defer { vm.providerSwitchExactOwnerProbe = owner }
+                // The exact-owner check runs inside providerSwitchClaim after picker admission.
+                vm.providerSwitchExactOwnerProbe = { candidate in
+                    guard owner(candidate) else { return false }
+                    registry.updateDiscoveredModels(Self.cursorCatalog(model: model, efforts: ["low", "medium"]), for: .cursor)
+                    return true
+                }
+                vm.test_providerSwitchRetirement = { _ in XCTFail("Invalid Cursor intent must not retire the source") }
+                XCTAssertTrue(vm.requestProviderSwitchSelection(agent: .cursor, model: model, tabID: session.tabID, cursorParameterIntent: .select(high)))
+                try await AsyncTestWait.waitUntil("invalidated Cursor choice refused") { vm.providerSwitchPreparation == nil }
+                let replacement = try XCTUnwrap(ACPModelParameterResolver.parameterSet(providerID: .cursor, selectedModelRaw: model)?.definition(configID: "effort"))
+                XCTAssertNotNil(replacement.choice(matching: "medium"))
+                XCTAssertNil(replacement.choice(matching: "high"))
+                XCTAssertNotNil(vm.providerSwitchBackgroundOutcome)
+                XCTAssertNil(vm.providerSwitchMutation)
+                XCTAssertNil(vm.providerSwitchPreview)
+                await AgentSessionActor.run {
+                    XCTAssertNotEqual(session.composerSubmissionToken, source.token, "The switch must reach claim acquisition")
+                    XCTAssertNil(session.activeComposerSubmitAttempt)
+                    XCTAssertEqual(session.selectedAgent, source.agent)
+                    XCTAssertEqual(session.selectedModelRaw, source.model)
+                    XCTAssertEqual(session.acpModelParameterSelections, source.parameters)
+                    XCTAssertNil(session.pendingHandoff.payload)
+                }
+            }
+        }
+
         func testCursorModelMenuVariantsStayTransientUntilSwitchAndRollbackWithTuple() async throws {
             GlobalSettingsStore.installApplicationModelIdentityPolicy()
             AgentModelCatalogRuntime.shared.acpRegistry.test_reset(providerID: .cursor)
             defer { AgentModelCatalogRuntime.shared.acpRegistry.test_reset(providerID: .cursor) }
             let model = "grok-4.6"
-            let definition = ACPModelParameterDefinition(
-                kind: .thinking, configID: "effort", displayName: "Effort",
-                choices: [.init(rawValue: "low", displayName: "Low"), .init(rawValue: "high", displayName: "High")],
-                currentValueRaw: "low"
-            )
-            _ = AgentModelCatalogRuntime.shared.acpRegistry.updateDiscoveredModels(.init(
-                options: [.init(rawValue: model, displayName: "Grok 4.6", description: nil, isDefault: false)],
-                currentModelRaw: model, modelParameterSets: [.init(baseModelRaw: model, parameters: [definition])]
-            ), for: .cursor)
+            AgentModelCatalogRuntime.shared.acpRegistry.updateDiscoveredModels(Self.cursorCatalog(model: model, efforts: ["low", "high"]), for: .cursor)
             let low = ACPModelParameterSelection(providerID: .cursor, baseModelRaw: model, kind: .thinking, configID: "effort", valueRaw: "low")
             let high = ACPModelParameterSelection(providerID: .cursor, baseModelRaw: model, kind: .thinking, configID: "effort", valueRaw: "high")
             for clear in [false, true] {

@@ -25,6 +25,7 @@ extension AgentSessionHandoffRuntime {
         var switchingTo: String?
         let showBackgroundFailureOutcome: Bool
         let hasPendingDelivery: Bool
+        let handoverMode: AgentProviderHandover.Mode?
         let isUnconfirmed: Bool
         let selectedAgentDisplayName: String
         let canDiscard: Bool
@@ -53,6 +54,7 @@ extension AgentSessionHandoffRuntime {
         let sourceClaudeEffort: String?
         let sourceParameters: [ACPModelParameterSelection]
         let originalHandoff: AgentPendingHandoffState
+        let handoverMode: AgentProviderHandover.Mode?
         let draftText: String
         let selectedWorkflow: AgentWorkflowDefinition?
         let userWorkflowSelectionMutationGeneration: UInt64
@@ -62,6 +64,14 @@ extension AgentSessionHandoffRuntime {
         let pendingTaggedFileAttachments: [AgentTaggedFileAttachment]
         let sourceItemsRevision: Int
         let draftMutationGeneration: UInt64
+
+        func matchesPickerSource(_ other: Self) -> Bool {
+            tabID == other.tabID && sessionObjectID == other.sessionObjectID && binding == other.binding
+                && stopFence == other.stopFence && originalHandoff == other.originalHandoff
+                && sourceAgent == other.sourceAgent && sourceModel == other.sourceModel
+                && sourceReasoningEffort == other.sourceReasoningEffort && sourceClaudeEffort == other.sourceClaudeEffort
+                && sourceParameters == other.sourceParameters
+        }
     }
 
     func claudeOverflowBannerProjection(for session: AgentTabSession) -> ClaudeOverflowBannerProjection {
@@ -132,6 +142,7 @@ extension AgentSessionHandoffRuntime {
             ),
             showBackgroundFailureOutcome: backgroundOutcome?.matches(session) == true,
             hasPendingDelivery: hasPendingDelivery,
+            handoverMode: AgentProviderHandover.displayMode(in: session.pendingHandoff.payload),
             isUnconfirmed: hasPendingDelivery && AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session),
             selectedAgentDisplayName: session.selectedAgent.displayName,
             canDiscard: hasPendingDelivery ? canDiscard(session) : false,
@@ -179,6 +190,7 @@ extension AgentSessionHandoffRuntime {
             sourceClaudeEffort: session.selectedClaudeEffortRaw,
             sourceParameters: session.acpModelParameterSelections,
             originalHandoff: session.pendingHandoff,
+            handoverMode: AgentProviderHandover.displayMode(in: session.pendingHandoff.payload),
             draftText: session.draftText,
             selectedWorkflow: session.selectedWorkflow,
             userWorkflowSelectionMutationGeneration: session.userWorkflowSelectionMutationGeneration,

@@ -131,6 +131,20 @@ private struct ClaudeOverflowRecoveryBanner: View {
     }
 }
 
+extension AgentSessionHandoffRuntime.ProviderSwitchBannerProjection {
+    var pendingHandoverText: String? {
+        guard hasPendingDelivery, !isUnconfirmed else { return nil }
+        let scope: String
+        switch handoverMode {
+        case .history: scope = "the full history"
+        case .newestTurns: scope = "recent turns"
+        case .summary: scope = "a summary"
+        case nil: return "Review the handover for \(selectedAgentDisplayName) before sending."
+        }
+        return "Your next message to \(selectedAgentDisplayName) includes \(scope)."
+    }
+}
+
 private struct AgentProviderSwitchBanner: View {
     let banner: AgentSessionHandoffRuntime.ProviderSwitchBannerProjection
     let onDismissBackgroundOutcome: () -> Void
@@ -161,6 +175,8 @@ private struct AgentProviderSwitchBanner: View {
                     Text("Switch not confirmed").font(.headline)
                     Text("\(banner.selectedAgentDisplayName) may already have the handover.")
                     Text("Your last message may be included in the handover history, and the new provider may act on it.")
+                } else if let disclosure = banner.pendingHandoverText {
+                    Text(disclosure)
                 }
                 HStack {
                     Button("Review") {
