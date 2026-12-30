@@ -600,9 +600,16 @@ def main(action):
         return promote(action, mw.validate_tag(promotion))
     commit, version = ENV['GITHUB_SHA'], mw.marketing()
     requested = inputs.get('release_tag', '')
-    if action == 'preflight':
+    if action in ('preflight', 'check-numbering'):
         head, state, _ = snapshot()
         numbers = next_alpha(state)
+        if action == 'check-numbering':
+            # A promotion can change the release and attempt without consuming a wire build.
+            require(ENV.get('PREDECESSOR') == head, 'stale signing predecessor')
+            if release:
+                return require(mw.release_numbers() == numbers, 'stale signing numbers')
+            return require(not ENV.get('MAKEWORK_RELEASE') and not ENV.get('MAKEWORK_ATTEMPT')
+                           and mw.build_number() == str(numbers['build']), 'invalid QA preview')
         tag = mw.alpha_tag(version, commit, numbers, requested)
         if release:
             require(token and branch_head(SOURCE_BRANCH) == commit and not api('/git/ref/heads/' + tag, missing=True)
@@ -612,7 +619,7 @@ def main(action):
         label = f'{title(numbers, True)} · {tag}' if release else 'QA only (unreserved preview)'
         print(f"{label} · Sparkle build {numbers['build']} · metadata {head}")
         emit('build', numbers['build'])
-        return emit('predecessor', head if release else '')
+        return emit('predecessor', head)
     directory, xml = Path(ENV['RUNNER_TEMP'])/'return', Path(ENV['RUNNER_TEMP'])/'xml'/XML
     stage, receipt, predecessor = ENV['STAGE_SHA256'], ENV['RECEIPT_SHA256'], ENV['PREDECESSOR']
     mw.verify_return(directory, commit, stage, receipt)

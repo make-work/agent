@@ -135,16 +135,11 @@ jobs:
           path: ${{ runner.temp }}/incoming
       - name: Verify stage before loading credentials
         env:
-          PUBLISH_ALPHA: ${{ inputs.publish_release }}
+          PREDECESSOR: ${{ needs.build.outputs.predecessor }}
         run: |
           set -euo pipefail
-          [[ -n "$MAKEWORK_BUILD" ]]
-          if [[ "$PUBLISH_ALPHA" == true ]]; then
-            [[ -n "$MAKEWORK_RELEASE" && -n "$MAKEWORK_ATTEMPT" ]]
-          else
-            [[ -z "$MAKEWORK_RELEASE" && -z "$MAKEWORK_ATTEMPT" ]]
-          fi
           python3 -I Scripts/makework_artifact.py check "$RUNNER_TEMP/incoming/stage.zip" "$GITHUB_SHA" "$STAGE_SHA256"
+          python3 -I -B Scripts/makework_updates.py check-numbering
       - name: Sign with a disposable keychain
         env:
           DEVELOPER_ID_APPLICATION_P12_BASE64: ${{ secrets.DEVELOPER_ID_APPLICATION_P12_BASE64 }}
@@ -267,7 +262,7 @@ jobs:
       MAKEWORK_BUILD: ${{ needs.build.outputs.build }}
       MAKEWORK_RELEASE: ${{ needs.build.outputs.release }}
       MAKEWORK_ATTEMPT: ${{ needs.build.outputs.attempt }}
-      PREDECESSOR: ${{ needs.build.outputs.predecessor }}
+      PREDECESSOR: ${{ inputs.publish_release && needs.build.outputs.predecessor || '' }}
       XML_SHA256: ${{ needs.sign_updates.outputs.digest }}
     runs-on: macos-26
     timeout-minutes: 30

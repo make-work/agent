@@ -787,6 +787,15 @@ esac''',
             self.assertEqual(jobs['build']['outputs'][field], '${{ steps.preflight.outputs.' + field + ' }}')
             for job in ('sign', 'sign_updates', 'qualify', 'publish'):
                 self.assertEqual(jobs[job]['env']['MAKEWORK_' + field.upper()], '${{ needs.build.outputs.' + field + ' }}')
+        signing = jobs['sign']['steps']
+        first_secret = next(i for i, step in enumerate(signing) if 'secrets.' in str(step))
+        precheck = signing[first_secret - 1]
+        self.assertEqual(precheck['env'], {'PREDECESSOR': '${{ needs.build.outputs.predecessor }}'})
+        self.assertNotIn('if', precheck)
+        self.assertTrue(precheck['run'].strip().endswith('python3 -I -B Scripts/makework_updates.py check-numbering'))
+        self.assertEqual(signing[first_secret]['run'], 'bash Scripts/makework_ci.sh sign')
+        self.assertNotIn('if', signing[first_secret])
+        self.assertEqual(jobs['qualify']['env']['PREDECESSOR'], "${{ inputs.publish_release && needs.build.outputs.predecessor || '' }}")
         # Resolve YAML aliases too: promotion downloads signed default XML, never QA or the Apple transfer.
         def downloads(job):
             return [(s['with']['artifact-ids'], s.get('if')) for s in jobs[job]['steps'] if s.get('uses', '').startswith('actions/download-artifact@')]
@@ -935,7 +944,14 @@ class UpdateTests(unittest.TestCase):
                     up.main('preflight')
                 outputs = dict(c.args for c in emit.call_args_list)
                 self.assertEqual(outputs, dict(predecessor='c'*40, build=91, release=90, attempt=1)
-                                 if pub in (True,'true') else dict(predecessor='', build=91))
+                                 if pub in (True,'true') else dict(predecessor='c'*40, build=91))
+                if pub in (False, 'false'):
+                    with self.assertRaisesRegex(SystemExit, 'invalid QA preview'):
+                        up.main('check-numbering')
+                    with patch.dict(os.environ, MAKEWORK_RELEASE='', MAKEWORK_ATTEMPT=''):
+                        up.main('check-numbering')
+                        with patch.dict(os.environ, MAKEWORK_BUILD='92'), self.assertRaisesRegex(SystemExit, 'invalid QA preview'):
+                            up.main('check-numbering')
             xml = self.root/'xml'/up.XML
             xml.parent.mkdir()
             xml.write_bytes(b'changed')
@@ -982,6 +998,29 @@ class UpdateTests(unittest.TestCase):
                 GITHUB_RUN_ID=r['runId'], QA_ID=r['qaId'], XML_ID=r['xmlId']), patch.object(mw, 'verify_return'), patch.object(up, 'verify'), \
                 patch.object(subprocess, 'check_output', return_value=b'1') as output, patch.object(up,'snapshot') as snapshot:
             yield output, snapshot
+
+    def test_signing_precheck_rejects_competing_promotion_with_same_wire_build(self):
+        with self.release_inputs() as (_, snapshot), patch.object(up, 'api', return_value=None), \
+                patch.object(up, 'branch_head', return_value=os.environ['GITHUB_SHA']), patch.object(up, 'emit') as emit:
+            head = os.environ['PREDECESSOR']
+            alpha = dict(self.record, release=89, attempt=1, build=89)
+            state = dict(schema=3, stable=dict(build=88), alpha=alpha, pending=None, stableHighWater=88, alphaHighWater=89)
+            snapshot.return_value = (head, state, 'preview')
+            os.environ['GH_TOKEN'] = 'fixture'
+            up.main('preflight')
+            self.assertEqual(dict(c.args for c in emit.call_args_list), dict(predecessor=head, release=89, attempt=2, build=90))
+            up.main('check-numbering')
+            for change in (dict(MAKEWORK_BUILD='91'), dict(MAKEWORK_ATTEMPT='1'), dict(MAKEWORK_RELEASE='')):
+                with patch.dict(os.environ, change), self.assertRaises(SystemExit):
+                    up.main('check-numbering')
+
+            promoted = up.advancement(up.reservation(state, dict(alpha, promotion=dict(predecessor=head)), head))
+            snapshot.return_value = ('f'*40, promoted, 'preview')
+            self.assertEqual(up.next_alpha(promoted), dict(release=90, attempt=1, build=90))
+            with self.assertRaisesRegex(SystemExit, 'stale signing predecessor'):
+                up.main('check-numbering')
+            with patch.dict(os.environ, PREDECESSOR='f'*40), self.assertRaisesRegex(SystemExit, 'stale signing numbers'):
+                up.main('check-numbering')
 
     def test_appcast_titles(self):
         feed = up.body('v1', 51, 1, base64.b64encode(bytes(64)).decode(), '1.0', 'Thu, 01 Jan 1970 00:00:00 GMT')
