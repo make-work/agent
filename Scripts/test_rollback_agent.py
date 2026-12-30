@@ -204,7 +204,9 @@ if [[ $* == *--deep* ]]; then [[ ! -e bad-deep ]]; exit; fi
         for build in ('89', '90', '100'):
             make_app(self.target, build, MakeWorkRelease='89')
             self.assertIn(str(staged), self.invoke())
-        for build, release in [('90', '90'), ('90', '089'), ('89', 89), ('89', '89\n'), ('89.1', '89'), ('10000', '89')]:
+        make_app(self.target, '90', MakeWorkRelease='90')
+        self.invoke(error='Expected signed Make Work release 89 (build 90) installed.')
+        for build, release in [('90', '089'), ('89', 89), ('89', '89\n'), ('89.1', '89'), ('10000', '89')]:
             make_app(self.target, build, MakeWorkRelease=release)
             self.invoke(error='Expected signed')
         make_app(self.target, '90', MakeWorkRelease='89')

@@ -99,6 +99,7 @@ if (( makework )); then
         ci_build=$(python3 -I "$SCRIPT_DIR/makework_artifact.py" build-number)
         plutil -replace CFBundleVersion -string "$ci_build" "$APP_BUNDLE/Contents/Info.plist"
         if [[ -n ${MAKEWORK_RELEASE:-} ]]; then
+            [[ $MAKEWORK_RELEASE =~ ^[1-9][0-9]{0,3}$ ]] || fail 'Invalid Make Work release number'
             plutil -insert MakeWorkRelease -string "$MAKEWORK_RELEASE" "$APP_BUNDLE/Contents/Info.plist"
         fi
     fi
