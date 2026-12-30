@@ -210,7 +210,7 @@ public class APISettingsViewModel: ObservableObject {
     @Published private(set) var isContextBuilderProviderValidationComplete = false
     @Published private(set) var contextBuilderVerifiedCLIProviders: Set<AgentProviderKind> = []
     var contextBuilderProviderValidationTask: ContextBuilderProviderValidation?
-    var claudeAccountStatus: @Sendable () async -> ClaudeCodeCLIDiagnostics.AccountStatus = { await ClaudeCodeCLIDiagnostics.accountStatus() }
+    let claudeAccountProbe: ClaudeAccountProbe
 
     @Published var openRouterApiKey: String = ""
     @Published var isOpenRouterKeyValid: Bool = false
@@ -711,6 +711,7 @@ public class APISettingsViewModel: ObservableObject {
         aiQueriesService: AIQueriesService,
         keyManager: KeyManager,
         loadStoredDataOnInit: Bool = true,
+        claudeAccountProbe: ClaudeAccountProbe = ClaudeAccountProbe(),
         codexModelPollingService: CodexModelPollingService = .shared,
         cursorModelPollingService: CursorACPModelPollingService = .shared,
         codexManagedAuthRecovery: any CodexManagedAuthRecovering = CodexManagedAuthRecoveryService.shared,
@@ -733,6 +734,7 @@ public class APISettingsViewModel: ObservableObject {
         self.antigravityRuntimeInstalledProvider = antigravityRuntimeInstalledProvider
         self.antigravityCLIInstalledProvider = antigravityCLIInstalledProvider
         self.devinRuntimeInstalledProvider = devinRuntimeInstalledProvider
+        self.claudeAccountProbe = claudeAccountProbe
         self.codexModelPollingService = codexModelPollingService
         self.cursorModelPollingService = cursorModelPollingService
         self.codexManagedAuthRecovery = codexManagedAuthRecovery

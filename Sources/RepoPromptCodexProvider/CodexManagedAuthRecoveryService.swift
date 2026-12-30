@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptAIContracts
 import RepoPromptShared
 
@@ -15,6 +16,7 @@ package protocol CodexManagedAuthRPCClient: Sendable {
 }
 
 package protocol CodexManagedAuthRecovering: Sendable {
+    func invalidateAccountRefresh()
     func refreshManagedAccount() async -> CodexManagedAuthRefreshResult
     func managedAccountSnapshot() async -> CodexManagedAccount?
     func startManagedChatgptLogin(
@@ -24,6 +26,11 @@ package protocol CodexManagedAuthRecovering: Sendable {
         presentDeviceCode: @escaping @Sendable (CodexManagedChatgptDeviceCode, Bool) async -> Void
     ) async -> CodexManagedChatgptLoginResult
     func logoutManagedAccount() async -> CodexManagedAuthLogoutResult
+}
+
+package extension CodexManagedAuthRecovering {
+    /// Stateless implementations have no shared read to retire.
+    func invalidateAccountRefresh() {}
 }
 
 package enum CodexManagedLoginFlow: Equatable {
@@ -223,6 +230,7 @@ package enum CodexManagedAuthRecoveryClassifier {
 package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
     private struct InFlightRefresh {
         let id: UUID
+        let generation: UInt64
         let task: Task<CodexManagedAuthRefreshResult, Never>
     }
 
@@ -299,7 +307,28 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         return report
     }
 
+    /// A switch change must fence reads synchronously, including a read started by another window.
+    private nonisolated let refreshGeneration = OSAllocatedUnfairLock(initialState: UInt64(0))
+
+    private nonisolated var currentRefreshGeneration: UInt64 {
+        refreshGeneration.withLock { $0 }
+    }
+
+    package nonisolated func invalidateAccountRefresh() {
+        refreshGeneration.withLock { $0 &+= 1 }
+    }
+
     package func refreshManagedAccount() async -> CodexManagedAuthRefreshResult {
+        let generation = currentRefreshGeneration
+        let unavailable = CodexManagedAuthRefreshResult.temporarilyUnavailable(message: CodexManagedAuthRecoveryClassifier.temporaryVerificationFailureMessage)
+        // Serialize token refreshes without adopting an obsolete account or racing sign-out.
+        if let pending = inFlightRefresh, pending.generation != generation {
+            let mutation = authMutationGeneration
+            _ = await pending.task.value
+            guard mutation == authMutationGeneration else { return unavailable }
+            if inFlightRefresh?.id == pending.id { inFlightRefresh = nil }
+        }
+        guard !Task.isCancelled, generation == currentRefreshGeneration else { return unavailable }
         allowanceEpoch.invalidate()
         if let inFlightLogout {
             switch await inFlightLogout.task.value {
@@ -310,12 +339,14 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
                 break
             }
         }
+        guard generation == currentRefreshGeneration else { return unavailable }
         let operationGeneration = authMutationGeneration
         if let inFlightLogin {
             let result = await inFlightLogin.task.value
             guard operationGeneration == authMutationGeneration else {
                 return .requiresUserLogin(message: CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage)
             }
+            guard generation == currentRefreshGeneration else { return unavailable }
             switch result {
             case let .authenticated(account):
                 latestManagedAccount = account
@@ -335,16 +366,22 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
             guard operationGeneration == authMutationGeneration else {
                 return .requiresUserLogin(message: CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage)
             }
+            guard generation == currentRefreshGeneration else { return unavailable }
             applyRefreshResult(result)
             return result
         }
 
         let task = Task<CodexManagedAuthRefreshResult, Never> { [clientFactory, refreshRequestTimeout] in
+            guard generation == currentRefreshGeneration else { return unavailable }
             let client = clientFactory()
             let result: CodexManagedAuthRefreshResult
             do {
                 await client.updateDefaultRequestTimeout(refreshRequestTimeout)
                 try await client.startIfNeeded()
+                guard generation == currentRefreshGeneration else {
+                    await client.stop()
+                    return unavailable
+                }
                 let response = try await client.request(
                     method: "account/read",
                     params: ["refreshToken": true],
@@ -372,7 +409,7 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
             return result
         }
         let refreshID = UUID()
-        inFlightRefresh = InFlightRefresh(id: refreshID, task: task)
+        inFlightRefresh = InFlightRefresh(id: refreshID, generation: generation, task: task)
         let result = await task.value
         if inFlightRefresh?.id == refreshID {
             inFlightRefresh = nil
@@ -380,6 +417,7 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         guard operationGeneration == authMutationGeneration else {
             return .requiresUserLogin(message: CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage)
         }
+        guard generation == currentRefreshGeneration else { return unavailable }
         applyRefreshResult(result)
         return result
     }
@@ -510,6 +548,7 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
                 guard operationGeneration == authMutationGeneration else {
                     return .failed(message: "Codex sign-in was canceled because sign out started.")
                 }
+                guard refresh.generation == currentRefreshGeneration else { continue }
                 switch refreshResult {
                 case let .recovered(account?):
                     latestManagedAccount = account

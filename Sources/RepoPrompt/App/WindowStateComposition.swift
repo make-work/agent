@@ -143,6 +143,7 @@ enum WindowStateCompositionFactory {
             aiQueriesService: aiQueriesService,
             keyManager: keyManager,
             loadStoredDataOnInit: loadStoredAPISettingsDataOnInit && automaticProviderModelDiscoveryEnabled,
+            claudeAccountProbe: windowRegistry.claudeAccountProbe,
             codexModelPollingService: codexModelPollingService
         )
 

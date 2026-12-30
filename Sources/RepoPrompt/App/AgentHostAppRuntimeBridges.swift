@@ -111,8 +111,11 @@ enum W25AppHostMainActorBridge {
     }
 
     static func makeSavedSessionProviderSettings() async throws -> APISettingsViewModel {
-        let keys = WindowStatesManager.shared.keyManager
-        let settings = APISettingsViewModel(aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys)
+        let manager = WindowStatesManager.shared
+        let keys = manager.keyManager
+        let settings = APISettingsViewModel(
+            aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, claudeAccountProbe: manager.claudeAccountProbe
+        )
         // An approved delivery can dispatch as soon as the writer is published. Ready the app
         // settings before then; a stuck load must not hold the requester, route or writer.
         let ready = await settings.awaitInitialAgentProviderSettings(until: .now.advanced(by: .seconds(8)))
