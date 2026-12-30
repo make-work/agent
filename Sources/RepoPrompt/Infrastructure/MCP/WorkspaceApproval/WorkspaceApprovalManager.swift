@@ -64,7 +64,7 @@ public final class WorkspaceApprovalManager: ObservableObject {
             principalSummary: request.clientID,
             toolName: request.externalSession == nil ? toolName : "external_client",
             action: request.operation.rawValue,
-            risk: request.operation.riskLevel.domainRisk,
+            risk: request.riskLevel.domainRisk,
             summary: request.summary,
             windowID: request.windowID,
             deadline: (allowsStandingApproval ? Date() : request.timestamp)

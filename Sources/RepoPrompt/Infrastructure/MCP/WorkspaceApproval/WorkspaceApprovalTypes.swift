@@ -115,6 +115,18 @@ public struct WorkspaceApprovalRequest: Identifiable, Sendable {
     public enum ExternalSession: Sendable { case idle, sendMessage }
     public let externalSession: ExternalSession?
 
+    var runsMessage: Bool {
+        externalSession == .sendMessage
+    }
+
+    var riskLevel: WorkspaceApprovalRiskLevel {
+        runsMessage ? .medium : operation.riskLevel
+    }
+
+    var warningMessage: String {
+        runsMessage ? "Agent will run the local client’s message immediately. Provider charges may apply." : riskLevel.warningMessage
+    }
+
     /// The target window ID for the operation.
     public var targetWindowID: Int? {
         windowID
@@ -170,7 +182,7 @@ public struct WorkspaceApprovalRequest: Identifiable, Sendable {
         let action = folderPath == nil ? "Open this workspace" : "Create and open a saved workspace for this folder"
         return switch session {
         case .idle: "\(action) and create an empty Agent chat."
-        case .sendMessage: "\(action) and start a new Agent chat with a message from a local client."
+        case .sendMessage: "\(action) and start a new Agent chat."
         }
     }
 

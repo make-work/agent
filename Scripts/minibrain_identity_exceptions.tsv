@@ -311,6 +311,7 @@ wire	Sources/RepoPromptMCPServer/Transport/UnixSocketMCPTransport.swift	1	packag
 wire	Sources/RepoPromptSettingsCore/GlobalSettingsDocument.swift	1	package static let schemaLineage =	repoprompt-ce.global-settings
 wire	Sources/RepoPromptShared/MCP/AgentsMapDirectSendMessages.swift	1	public static let method =	repoprompt/agents-map/direct-send
 wire	Sources/RepoPromptShared/MCP/AgentsMapDirectSendMessages.swift	1	public static let method =	repoprompt/external-client/send
+wire	Sources/RepoPromptShared/MCP/ExternalSessionCreation.swift	1	package static let method =	repoprompt/external-client/create-session
 wire	Sources/RepoPromptShared/MCP/MCPControlMessages.swift	1	let marker =	repoprompt/control/
 wire	Sources/RepoPromptShared/MCP/MCPControlMessages.swift	1	public static let progress =	repoprompt/control/progress
 wire	Sources/RepoPromptShared/MCP/MCPControlMessages.swift	1	public static let runCompleted =	repoprompt/control/run_completed

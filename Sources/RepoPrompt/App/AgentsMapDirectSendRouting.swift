@@ -336,17 +336,24 @@ enum AgentsMapDirectSendRouting {
     ) async -> Wire.Response {
         let result = await publishResident(workspaceID: workspaceID, input: nil, isCurrent: { true })
         let request = Wire.Request.create(id: id, workspaceID: workspaceID, text: text)
-        let command: AgentSessionRuntimeStore.Command
+        let published: PublishedResident
         switch result {
-        case let .success(created): command = created
+        case let .success(created): published = created
         case let .failure(failure):
             return AgentsMapDirectSendService.refusal(request, status: failure.code == .persistenceFailed ? .error : .closedOrMissing, code: failure.code)
         }
+        let command = published.command
+        let generation = published.configurationGeneration
         switch await captureHost(sessionID: command.identity.sessionID, workspaceID: workspaceID, tabID: command.writer.session.tabID, epoch: epoch) {
         case let .failure(failure):
             return AgentsMapDirectSendService.refusal(request, status: .closedOrMissing, code: failure.code)
         case let .success(captured):
-            return await submitOnHost(captured, id: id, text: text, when: nil, metadata: metadata, firstTurnOnly: true)
+            guard command.isCurrent, captured.writer.identity == command.identity else {
+                return AgentsMapDirectSendService.refusal(request, status: .closedOrMissing, code: .targetChanged)
+            }
+            return await submitOnHost(captured, id: id, text: text, when: nil, metadata: metadata, firstTurnOnly: true) { [weak session = captured.session] in
+                session?.modelConfigurationGeneration == generation
+            }
         }
     }
 
@@ -357,7 +364,7 @@ enum AgentsMapDirectSendRouting {
         isCurrent: @escaping @Sendable () -> Bool
     ) async -> ExternalSessionCreation.Result {
         typealias Reply = ExternalSessionCreation.Result
-        let command: AgentSessionRuntimeStore.Command
+        let published: PublishedResident
         switch await publishResident(workspaceID: workspaceID, input: input, folder: folder, expectedRoots: expectedRoots, isCurrent: isCurrent) {
         case let .failure(failure):
             guard let id = failure.committedSessionID else {
@@ -373,15 +380,16 @@ enum AgentsMapDirectSendRouting {
                 delivery: input.message == nil ? nil : .notSent,
                 reason: .init(failure.code)
             )
-        case let .success(created): command = created
+        case let .success(created): published = created
         }
+        let command = published.command
         let id = command.identity.sessionID
         let session = command.writer.session
         let tab = session.tabID
         let agent = session.selectedAgent
-        let model = session.selectedModelRaw
+        let generation = published.configurationGeneration
         let selectionIsCurrent: AgentSessionResidentInput.TargetCheck = { [weak session] in
-            isCurrent() && agent.switchedOffMessage == nil && session?.selectedAgent == agent && session?.selectedModelRaw == model
+            isCurrent() && agent.switchedOffMessage == nil && session?.modelConfigurationGeneration == generation
         }
         let link = AgentSessionDeepLink.canonicalSessionURL(workspaceID: workspaceID, sessionID: id)
         var delivery: Reply.Delivery? = input.message == nil ? nil : .notSent
@@ -410,14 +418,7 @@ enum AgentsMapDirectSendRouting {
                 capture, id: input.key, text: message, when: nil,
                 metadata: .init(origin: .externalClient, requestId: input.key), firstTurnOnly: true, isCurrent: selectionIsCurrent
             )
-            guard case let .receipt(_, status, accepted, _, dispatched, _, _, failure) = receipt else {
-                delivery = .unknown
-                return result(.closedOrMissing, nil, .init(.outcomeUnknown, acceptanceUnknown: true))
-            }
-            reason = failure
-            if dispatched { delivery = .sent }
-            else if status == .queued { delivery = .queued }
-            else if failure?.acceptanceUnknown == true || accepted { delivery = .unknown }
+            (delivery, reason) = creationDelivery(for: receipt)
         }
         switch await captureHost(sessionID: id, workspaceID: workspaceID, tabID: tab, epoch: epoch) {
         case let .failure(failure): return result(.closedOrMissing, nil, .init(failure.code))
@@ -430,6 +431,17 @@ enum AgentsMapDirectSendRouting {
             }
             return result(.ready, capture.target, nil)
         }
+    }
+
+    /// A saved row is accepted even when provider dispatch was never attempted.
+    nonisolated static func creationDelivery(for receipt: Wire.Response) -> (ExternalSessionCreation.Result.Delivery, Wire.Reason?) {
+        guard case let .receipt(_, status, _, _, dispatched, _, _, failure) = receipt else {
+            return (.unknown, .init(.outcomeUnknown, acceptanceUnknown: true))
+        }
+        if dispatched { return (.sent, failure) }
+        if status == .queued { return (.queued, failure) }
+        guard let failure else { return (.unknown, .init(.outcomeUnknown, acceptanceUnknown: true)) }
+        return (failure.acceptanceUnknown || failure.code == .outcomeUnknown ? .unknown : .notSent, failure)
     }
 
     static func hasCreationHost(workspaceID: UUID) -> Bool {
@@ -447,10 +459,12 @@ enum AgentsMapDirectSendRouting {
         }
     }
 
+    private typealias PublishedResident = (command: AgentSessionRuntimeStore.Command, configurationGeneration: UInt64)
+
     private static func publishResident(
         workspaceID: UUID, input: ExternalSessionCreation.Request?, folder: DomainWorkspaceAuthorityClient.AgentFolder? = nil,
         expectedRoots: [String]? = nil, isCurrent: @escaping @Sendable () -> Bool
-    ) async -> Result<AgentSessionRuntimeStore.Command, CaptureFailure> {
+    ) async -> Result<PublishedResident, CaptureFailure> {
         let inventory = MCPRoutingInventory.shared.snapshot
         guard !inventory.isTerminating, isCurrent(), input?.retry != true,
               input?.workspaceID.map({ $0 == workspaceID }) != false, input?.folder == folder?.input else { return .failure(.init(.targetUnavailable)) }
@@ -538,6 +552,8 @@ enum AgentsMapDirectSendRouting {
             session.selectedAgent = normalized.agent
             session.selectedModelRaw = normalized.modelRaw
         }
+        // Capture before the first save. Changing effort and changing it back still invalidates this launch.
+        let generation = session.modelConfigurationGeneration
         let committedCommand: AgentSessionRuntimeStore.Command
         do {
             guard ownsDestination() else {
@@ -558,10 +574,10 @@ enum AgentsMapDirectSendRouting {
                 host: host, workspaceID: workspaceID
             )
         }
-        if let selection, !ownsDestination() || session.selectedAgent != selection.agent || session.selectedModelRaw != selection.model {
+        if session.modelConfigurationGeneration != generation || (selection != nil && !ownsDestination()) {
             return .failure(.init(.targetChanged, committedSessionID: committedCommand.identity.sessionID))
         }
-        return .success(committedCommand)
+        return .success((committedCommand, generation))
     }
 
     // MARK: - Pending interaction projection & safety boundary
