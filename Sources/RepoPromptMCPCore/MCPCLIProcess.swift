@@ -3007,8 +3007,9 @@ package func stdinHasImmediateDisconnect() -> Bool {
 
 package func cliDisplayCommand() -> String {
     let invokedName = URL(fileURLWithPath: CommandLine.arguments.first ?? "").lastPathComponent
-    if invokedName == "repoprompt-mcp" || invokedName.isEmpty {
-        return MCPFilesystemIdentity.current.pathCLICommandName
+    let identity = MCPFilesystemIdentity.current
+    if invokedName.isEmpty || invokedName == identity.helperLinkName || invokedName == identity.bundledHelperExecutableName {
+        return identity.pathCLICommandName
     }
     return invokedName
 }
@@ -3415,7 +3416,7 @@ func printAdvancedUsage() {
 }
 
 func printVersion() {
-    print("\(cliDisplayCommand()) (repoprompt-mcp) \(CLI_VERSION)")
+    print("\(cliDisplayCommand()) (\(MCPFilesystemIdentity.current.bundledHelperExecutableName)) \(CLI_VERSION)")
 }
 
 // MARK: - Debug Helpers

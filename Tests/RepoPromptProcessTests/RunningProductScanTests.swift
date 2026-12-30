@@ -33,6 +33,7 @@ final class RunningProductScanTests: XCTestCase {
             "/Applications/RepoPrompt CE.app/Contents/MacOS/RepoPrompt",
             "/tmp/Build/RepoPrompt.app/Contents/MacOS/RepoPromptDebug",
             "/Applications/Minibrain Agent.app/Contents/MacOS/MinibrainAgent",
+            "/Applications/Minibrain Agent.app/Contents/MacOS/minibrain-agent-mcp",
             "/Applications/RepoPrompt CE.app/Contents/MacOS/repoprompt-mcp",
             "/usr/local/bin/rpce-cli",
             "/Users/someone/RepoPrompt/repoprompt_ce_cli",

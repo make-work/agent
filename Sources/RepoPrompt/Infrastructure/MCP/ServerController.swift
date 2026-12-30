@@ -403,7 +403,7 @@ final actor ServerController: ObservableObject {
     }
 
     nonisolated static func bundledRepoPromptHelperIdentity(peerPID: Int32) -> MCPApprovalProcessIdentity? {
-        guard let expectedURL = Bundle.main.url(forAuxiliaryExecutable: "repoprompt-mcp"),
+        guard let expectedURL = Bundle.main.url(forAuxiliaryExecutable: MCPFilesystemIdentity.current.bundledHelperExecutableName),
               let peer = MCPApprovalProcessIdentity.read(pid: peerPID)
         else { return nil }
         let expected = expectedURL.resolvingSymlinksInPath().standardizedFileURL.path

@@ -120,7 +120,7 @@ class DistributionNameTests(unittest.TestCase):
     def test_distribution_names(self):
         self.assertEqual((mw.STAGE, str(mw.APP), mw.MANIFEST),
                          ('RepoPrompt', '.build/release/RepoPrompt.app', 'RepoPrompt-artifact-manifest.json'))
-        self.assertEqual((mw.EXECUTABLE, mw.HELPER), ('MinibrainAgent', 'repoprompt-mcp'))
+        self.assertEqual((mw.EXECUTABLE, mw.HELPER), ('MinibrainAgent', 'minibrain-agent-mcp'))
         self.assertEqual(mw.CANDIDATE_BUNDLE, 'dev.minibrain.agent.candidate')
         self.assertIn('BUNDLE_ID="$BUNDLE_ID.candidate"', (mw.SCRIPTS / 'package_app.sh').read_text())
         self.assertIn('install_product_app_icon', (mw.SCRIPTS / 'package_app.sh').read_text())
@@ -314,10 +314,38 @@ class SigningTests(unittest.TestCase):
         binaries.mkdir(parents=True)
         for path in (app, app / 'Contents', binaries):
             path.chmod(0o755)
-        for name in ('MinibrainAgent', 'repoprompt-mcp'):
+        for name in ('MinibrainAgent', 'minibrain-agent-mcp'):
             (binaries / name).touch()
             (binaries / name).chmod(0o755)
+        for path, target in {
+            'MacOS/repoprompt-mcp': 'minibrain-agent-mcp',
+            'Resources/repoprompt-mcp': '../MacOS/minibrain-agent-mcp',
+            'Resources/bin/repoprompt-mcp': '../../MacOS/minibrain-agent-mcp',
+        }.items():
+            link = app / 'Contents' / path
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.parent.chmod(0o755)
+            link.symlink_to(target)
         return app
+
+    def test_exact_helper_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self.distribution_app(tmp)
+            validate = lambda: mw.product_metadata(app, candidate_info(), mw.CANDIDATE_BUNDLE)
+            validate()
+            link = app / 'Contents/MacOS/repoprompt-mcp'
+            link.unlink()
+            with self.assertRaisesRegex(SystemExit, 'inventory'):
+                validate()
+            for target in ('./minibrain-agent-mcp', '../Resources/repoprompt-mcp', '../../escape',
+                           'missing', str(link.with_name(mw.HELPER))):
+                link.symlink_to(target)
+                with self.subTest(target=target), self.assertRaisesRegex(SystemExit, 'helper link'):
+                    validate()
+                link.unlink()
+            link.touch()
+            with self.assertRaisesRegex(SystemExit, 'helper link'):
+                validate()
 
     def test_distribution_requires_world_traversal(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -591,11 +619,11 @@ class SigningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(mw, 'distribution_modes'), \
                 patch.object(mw, 'run') as run, patch.object(mw, 'output') as output:
             root = Path(tmp)
-            helper = root / 'Contents/MacOS/repoprompt-mcp'
+            helper = root / 'Contents/MacOS/minibrain-agent-mcp'
             helper.parent.mkdir(parents=True)
             helper.touch()
             for wrong in (b'x86_64', b'x86_64 arm64'):
-                for pair, name in [([wrong, b'arm64'], 'MinibrainAgent'), ([b'arm64', wrong], 'repoprompt-mcp')]:
+                for pair, name in [([wrong, b'arm64'], 'MinibrainAgent'), ([b'arm64', wrong], 'minibrain-agent-mcp')]:
                     for verify in (mw.candidate, mw.signed):
                         output.side_effect = pair
                         with self.assertRaisesRegex(SystemExit, name + ' architectures'):

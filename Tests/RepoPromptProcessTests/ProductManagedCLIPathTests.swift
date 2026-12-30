@@ -93,7 +93,9 @@ final class ProductManagedCLIPathTests: XCTestCase {
         for name in ["Minibrain Agent", "Minibrain Agent Debug"] {
             let helper = "\(name).app/Contents/MacOS/repoprompt-mcp"
             let destinations = ManagedCLIPathPolicy.managedDestinations(currentBundledCLIPath: nil, identity: name == "Minibrain Agent" ? .minibrainAgent(.release) : .minibrainAgent(.debug))
+            let canonical = "\(name).app/Contents/MacOS/minibrain-agent-mcp"
             XCTAssertEqual(destinations, [
+                "/Applications/\(canonical)", "\(home)/Applications/\(canonical)", "\(home)/Library/Application Support/\(name) Apps/\(canonical)",
                 "/Applications/\(helper)", "\(home)/Applications/\(helper)", "\(home)/Library/Application Support/\(name) Apps/\(helper)"
             ])
             func classify(_ destination: String) throws -> ManagedCLIPathPolicy.SymlinkClassification {
@@ -103,7 +105,7 @@ final class ProductManagedCLIPathTests: XCTestCase {
                 )
             }
             let translocated = "/private/var/folders/x/AppTranslocation/ABC/d/\(helper)"
-            for own in ["/Applications/\(helper)", translocated] {
+            for own in ["/Applications/\(helper)", "/Applications/\(canonical)", translocated] {
                 XCTAssertEqual(try classify(own), .managedStale(destination: own))
             }
             let otherFlavor = name == "Minibrain Agent" ? "Minibrain Agent Debug" : "Minibrain Agent"

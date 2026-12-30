@@ -14,6 +14,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+import product_identity
+
 
 def fail(message: str) -> None:
     raise SystemExit(f"ERROR: {message}")
@@ -161,7 +163,7 @@ def collect_manifest(app: Path, expected_architectures: list[str] | None) -> dic
         ),
         executable_entry(
             app,
-            "Contents/MacOS/repoprompt-mcp",
+            f"Contents/MacOS/{product_identity.helper_for_executable(executable_name)}",
             allow_adhoc_without_requirement=allow_adhoc_without_requirement,
             require_leaf_certificate=require_leaf_certificate,
         ),

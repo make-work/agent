@@ -176,6 +176,21 @@ public extension MCPFilesystemIdentity {
         }
     }
 
+    /// Managed commands keep this entry point across upgrades and restores to Build 88.
+    var helperLinkName: String {
+        switch product {
+        case .repoPromptCE: bundledHelperExecutableName
+        case .minibrainAgent: "repoprompt-mcp"
+        }
+    }
+
+    var bundledHelperExecutableName: String {
+        switch product {
+        case .repoPromptCE: "repoprompt-mcp"
+        case .minibrainAgent: "minibrain-agent-mcp"
+        }
+    }
+
     /// The main executable inside this product's app bundle.
     var appExecutableName: String {
         switch (product, buildFlavor) {

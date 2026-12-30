@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import zipfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -486,6 +487,39 @@ class PackagedSparkleLayoutTests(unittest.TestCase):
             self.assertIn("Autoupdate", bad_alias.stderr)
 
 
+class EmbeddedHelperLayoutTests(unittest.TestCase):
+    def test_staged_links_and_invocation_are_product_specific(self):
+        for agent in (False, True):
+            with self.subTest(agent=agent), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                archive = root / "stage.zip"
+                bundle = Path(".build/release/RepoPrompt.app")
+                helper = "minibrain-agent-mcp" if agent else "repoprompt-mcp"
+                command = "minibrain-agent" if agent else "rpce-cli"
+                links = {"Resources/repoprompt-mcp": f"../MacOS/{helper}",
+                         "Resources/bin/repoprompt-mcp": f"../../MacOS/{helper}"}
+                if agent:
+                    links["MacOS/repoprompt-mcp"] = helper
+                with zipfile.ZipFile(archive, "w") as stage:
+                    binary = zipfile.ZipInfo(str(bundle / "Contents/MacOS" / helper))
+                    binary.external_attr = 0o100755 << 16
+                    stage.writestr(binary, f'#!/bin/sh\necho "{command} ({helper}) 1"\n')
+                    for name, target in links.items():
+                        entry = zipfile.ZipInfo(str(bundle / "Contents" / name))
+                        entry.external_attr = 0o120777 << 16
+                        stage.writestr(entry, target)
+                extract = [sys.executable, SCRIPT_DIR / "extract_staged_release.py", archive]
+                wrong = subprocess.run([*extract, root / "wrong", "RepoPrompt", *([] if agent else ["--makework"])],
+                                       capture_output=True, text=True)
+                self.assertNotEqual(wrong.returncode, 0)
+                self.assertIn("unexpected or escaping staged archive symlink", wrong.stderr)
+                subprocess.run([*extract, root / "right", "RepoPrompt", *(["--makework"] if agent else [])], check=True)
+                app = root / "right" / bundle
+                for script, args in [("validate_embedded_mcp_helper_layout.sh", [helper]),
+                                     ("smoke_embedded_mcp_helper.sh", [command, helper])]:
+                    subprocess.run([SCRIPT_DIR / script, app, "fixture", *args], capture_output=True, check=True)
+
+
 class ArtifactManifestCompatibilityTests(unittest.TestCase):
     def test_verify_accepts_the_retired_reporting_field_only(self) -> None:
         actual = {"bundle": {"identifier": "fixture"}, "executables": []}
@@ -614,7 +648,7 @@ class DebugSymbolRequestTests(unittest.TestCase):
             for executable in ("RepoPrompt", "repoprompt-mcp"):
                 (Path(directory) / executable).touch()
             body = (functions + 'phase() { :; }; xcrun() { :; }; run() { echo "$*"; }; fail() { echo "$*"; exit 3; }\n'
-                    'APP_NAME=RepoPrompt BUILD_DIR="$1" DEBUG_SYMBOLS_DIR="$1/symbols" PUBLIC_RELEASE=0\ngenerate_debug_symbols\n')
+                    'APP_NAME=RepoPrompt IDENTITY_HELPER=repoprompt-mcp BUILD_DIR="$1" DEBUG_SYMBOLS_DIR="$1/symbols" PUBLIC_RELEASE=0\ngenerate_debug_symbols\n')
             for flag, count in (("1", 2), ("0", 0), ("", 0)):
                 with self.subTest(flag=flag):
                     result = subprocess.run(["bash", "-euc", body, "package", directory], text=True, capture_output=True,
@@ -632,7 +666,7 @@ class DebugSymbolRequestTests(unittest.TestCase):
             root = Path(directory)
             app = root / "RepoPrompt.app"
             symbols = root / "symbols"
-            for exe in ("MinibrainAgent", "repoprompt-mcp"):
+            for exe in ("MinibrainAgent", "minibrain-agent-mcp"):
                 binary = app / "Contents/MacOS" / exe
                 binary.parent.mkdir(parents=True, exist_ok=True)
                 binary.touch()
@@ -640,7 +674,7 @@ class DebugSymbolRequestTests(unittest.TestCase):
                 dwarf.parent.mkdir(parents=True, exist_ok=True)
                 dwarf.touch()
             body = (functions + 'phase() { :; }; xcrun() { :; }; run() { echo "$*"; }; fail() { echo "$*" >&2; exit 3; }\n'
-                    'IS_RELEASE="$1" PACKAGED_APP_EXECUTABLE=MinibrainAgent APP_BUNDLE="$2" DEBUG_SYMBOLS_DIR="$3"\n'
+                    'IS_RELEASE="$1" PACKAGED_APP_EXECUTABLE=MinibrainAgent IDENTITY_HELPER=minibrain-agent-mcp APP_BUNDLE="$2" DEBUG_SYMBOLS_DIR="$3"\n'
                     'strip_release_binaries\n')
             for is_release, flag, expected in (("1", "1", 2), ("0", "1", 0), ("1", "0", 0)):
                 with self.subTest(is_release=is_release, flag=flag):

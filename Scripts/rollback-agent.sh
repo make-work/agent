@@ -70,10 +70,10 @@ idle() {
         !sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "") || !NF {bad=1; next}
         {sub(/[[:space:]]+$/, ""); $0=tolower($0)}
         /^\/[^\/[:space:]]/ {paths=1}
-        /^(minibrainagent|repoprompt-mcp|unknown|\(unknown\)|<unknown>|\?+|-)$/ {bad=1}
+        /^(minibrainagent|minibrain-agent-mcp|repoprompt-mcp|unknown|\(unknown\)|<unknown>|\?+|-)$/ {bad=1}
         /\/contents\/macos\/minibrainagent$/ {busy=1}
         sub(/^.*\/minibrain agent\.app\/contents\//, "") {
-            if ($0 == "macos/repoprompt-mcp" ||
+            if ($0 == "macos/repoprompt-mcp" || $0 == "macos/minibrain-agent-mcp" ||
                 index($0, "frameworks/sparkle.framework/")==1 ||
                 index($0, "resources/bundledruntimes/codex/")==1) busy=1
         }
@@ -140,7 +140,13 @@ signed_hash() {
 verify() {
     local app=$1 info=$1/Contents/Info.plist bin=$1/Contents/MacOS p
     plain "$app" && [[ -d $app && ! -L $app/Contents && -f $info && ! -L $info && -d $bin && ! -L $bin ]] || return 1
-    for p in "$bin/MinibrainAgent" "$bin/repoprompt-mcp"; do
+    local helper=$bin/repoprompt-mcp canonical=$bin/minibrain-agent-mcp
+    if [[ -e $canonical || -L $canonical ]]; then
+        [[ -L $helper && $(/usr/bin/readlink "$helper") == "${canonical##*/}" &&
+           $helper -ef $canonical ]] || return 1
+        helper=$canonical
+    fi
+    for p in "$bin/MinibrainAgent" "$helper"; do
         [[ -f $p && -x $p && ! -L $p ]] || return 1
     done
     [[ $(field "$info" CFBundleIdentifier) == "$bundle" && $(field "$info" CFBundleVersion) == "$2" &&
@@ -148,7 +154,7 @@ verify() {
        $(field "$info" CFBundleDisplayName) == 'minibrain Agent' && $(field "$info" RepoPromptSigningMode) == makework-developer-id &&
        $(field "$info" RepoPromptIdentityMigrationPhase) == disabled && $(field "$info" RepoPromptDebugSecureStorageBackend) == keychain ]] &&
         /usr/bin/codesign --verify --deep --strict --all-architectures "$app" &&
-        signed_hash "$app" "$bundle" && signed_hash "$bin/repoprompt-mcp" repoprompt-mcp
+        signed_hash "$app" "$bundle" && signed_hash "$helper" repoprompt-mcp
 }
 
 plain "$apps" && [[ -d $apps && -w $apps && -x $apps && -r $apps ]] || die 'Applications is unsafe or not writable.'

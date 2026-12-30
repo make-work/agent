@@ -77,7 +77,7 @@ class RollbackTests(unittest.TestCase):
         self.assertNotRegex(text, r'/Applications|/Users/|\bpgrep\b|\$HOME|\bHOME=|~/')
         self.assertEqual(set(re.findall(r'(?:/usr)?/bin/[\w-]+', text)), {
             '/bin/bash', '/bin/cat', '/bin/date', '/bin/mkdir', '/usr/bin/awk', '/usr/bin/dirname',
-            '/usr/bin/ditto', '/usr/bin/plutil', '/usr/bin/sort', '/usr/bin/stat', '/usr/bin/uuidgen'})
+            '/usr/bin/ditto', '/usr/bin/plutil', '/usr/bin/readlink', '/usr/bin/sort', '/usr/bin/stat', '/usr/bin/uuidgen'})
         self.script.write_text(text)
         self.fake('listing', '''
 [[ "$*" == '-A -ww -o pid=,comm=' ]] || exit 2
@@ -93,7 +93,7 @@ exec /bin/mv "$@"
 ''')
         self.fake('signature', r'''
 id=dev.minibrain.agent
-[[ ${!#} != */repoprompt-mcp ]] || id=repoprompt-mcp
+[[ ${!#} != */repoprompt-mcp && ${!#} != */minibrain-agent-mcp ]] || id=repoprompt-mcp
 if [[ $1 == -d ]]; then
     team=USTGZADT6L
     [[ ! -e wrong-team ]] || team=OTHER
@@ -232,7 +232,7 @@ if [[ $* == *--deep* ]]; then [[ ! -e bad-deep ]]; exit; fi
     def test_process_paths_and_unknown_state(self):
         idle = self.rows.read_text()
         self.invoke()  # CE and debug helpers are not the installed production executables.
-        running = [idle + f'  99 {self.target}/Contents/MacOS/{exe}\n' for exe in ('MinibrainAgent', 'repoprompt-mcp')]
+        running = [idle + f'  99 {self.target}/Contents/MacOS/{exe}\n' for exe in ('MinibrainAgent', 'repoprompt-mcp', 'minibrain-agent-mcp')]
         running += [idle + f'  99 {self.source}/Contents/MacOS/MinibrainAgent\n',
                     idle + f'  99 {self.root}/Renamed Copy.app/contents/MacOS/MINIBRAINagent\n',
                     idle + f'  99 {self.root}/MINIBRAIN agent.APP/Contents/MacOS/repoprompt-mcp\n']
@@ -252,6 +252,21 @@ if [[ $* == *--deep* ]]; then [[ ! -e bad-deep ]]; exit; fi
         link = self.root / NAME
         link.symlink_to(self.source)
         self.invoke(str(link), error='non-symlinked')
+
+    def test_helper_layout_preserves_signing_identifier(self):
+        old = self.target / 'Contents/MacOS/repoprompt-mcp'
+        canonical = old.with_name('minibrain-agent-mcp')
+        old.rename(canonical)
+        self.invoke(error='Expected signed')
+        old.symlink_to(canonical.name)
+        self.invoke()
+        old.unlink()
+        old.symlink_to(canonical)
+        self.invoke(error='Expected signed')
+        old.unlink()
+        old.write_bytes(canonical.read_bytes())
+        old.chmod(0o755)
+        self.invoke(error='Expected signed')
 
     def test_pins_and_signatures(self):
         self.invoke()

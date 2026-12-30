@@ -36,6 +36,7 @@ class Identity:
     swift_condition: str = ''
     # Optional product-specific .icns override relative to repo root. RepoPrompt CE uses default AppResources/AppBundle icons.
     icon_source: str = ''
+    helper: str = 'repoprompt-mcp'
 
 
 IDENTITIES = {
@@ -52,15 +53,35 @@ IDENTITIES = {
         'dev.minibrain.agent.document', 'minibrain-agent', 'Minibrain Agent CLI', 'Minibrain Agent', 'Minibrain Agent',
         'minibrain-agent-mcp', 'minibrain-agent', 'minibrain-agent-socket-identity-v1',
         'Minibrain Agent Debug Apps/Minibrain Agent Debug.app', 'MINIBRAIN_AGENT',
-        'AppBundle/AppIconMinibrainAgent.icns'),
+        'AppBundle/AppIconMinibrainAgent.icns', 'minibrain-agent-mcp'),
     (MINIBRAIN_AGENT, 'debug'): Identity(
         'minibrain Agent Debug', 'MinibrainAgentDebug', 'dev.minibrain.agent.debug', 'dev.minibrain.agent.debug', 'minibrain-agent-debug',
         'dev.minibrain.agent.debug.document', 'minibrain-agent-debug', 'Minibrain Agent Debug CLI', 'Minibrain Agent Debug', 'Minibrain Agent Debug',
         'minibrain-agent-mcp-d', 'minibrain-agent-D', 'minibrain-agent-debug-socket-identity-v1',
         'Minibrain Agent Debug Apps/Minibrain Agent Debug.app', 'MINIBRAIN_AGENT',
-        'AppBundle/AppIconMinibrainAgentDebug.icns'),
+        'AppBundle/AppIconMinibrainAgentDebug.icns', 'minibrain-agent-mcp'),
 }
 PRODUCTS = tuple(dict.fromkeys(product for product, _ in IDENTITIES))
+
+
+def helper_for_executable(executable):
+    for identity in IDENTITIES.values():
+        if identity.executable == executable:
+            return identity.helper
+    # Older CE packages may use a different app executable.
+    return IDENTITIES[REPOPROMPT_CE, 'release'].helper
+
+
+def helper_links(contents, helper):
+    """Exact relative links accepted in a staged or signed bundle."""
+    legacy = IDENTITIES[REPOPROMPT_CE, 'release'].helper
+    links = {
+        contents / 'Resources' / legacy: f'../MacOS/{helper}',
+        contents / 'Resources/bin' / legacy: f'../../MacOS/{helper}',
+    }
+    if helper != legacy:
+        links[contents / 'MacOS' / legacy] = helper
+    return links
 
 
 def selected():

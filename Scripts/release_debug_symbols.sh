@@ -3,10 +3,10 @@
 
 # Each pair names a dSYM and its executable path relative to the app's Contents.
 configure_release_dsym_mappings() {
-    local app_name="$1"
+    local app_name="$1" helper="${2:-repoprompt-mcp}"
     RELEASE_DSYM_MAPPINGS=(
         "$app_name.dSYM" "MacOS/$app_name"
-        "repoprompt-mcp.dSYM" "MacOS/repoprompt-mcp"
+        "$helper.dSYM" "MacOS/$helper"
         "Sparkle.framework.dSYM" "Frameworks/Sparkle.framework/Versions/B/Sparkle"
     )
 }

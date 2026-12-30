@@ -10,6 +10,8 @@ import sys
 import zipfile
 from pathlib import Path, PurePosixPath
 
+import product_identity
+
 
 def fail(message: str) -> None:
     raise SystemExit(f"ERROR: {message}")
@@ -49,10 +51,7 @@ def normalized_link_target(member: PurePosixPath, target: str) -> PurePosixPath:
 
 def allowed_symlink(member: PurePosixPath, target: str, app_name: str) -> bool:
     app = PurePosixPath(".build", "release", f"{app_name}.app")
-    cli_links = {
-        app / "Contents" / "Resources" / "repoprompt-mcp": "../MacOS/repoprompt-mcp",
-        app / "Contents" / "Resources" / "bin" / "repoprompt-mcp": "../../MacOS/repoprompt-mcp",
-    }
+    cli_links = product_identity.helper_links(app / "Contents", helper)
     sparkle = app / "Contents" / "Frameworks" / "Sparkle.framework"
     if member in cli_links:
         return target == cli_links[member]
@@ -95,6 +94,8 @@ def extract(archive: Path, destination: Path, app_name: str) -> None:
         output.symlink_to(target)
 
 
-if len(sys.argv) != 4:
-    fail("usage: extract_staged_release.py <archive> <destination> <app-name>")
+if len(sys.argv) < 4 or sys.argv[4:] not in ([], ["--makework"]):
+    fail("usage: extract_staged_release.py <archive> <destination> <app-name> [--makework]")
+product = product_identity.MINIBRAIN_AGENT if sys.argv[4:] else product_identity.REPOPROMPT_CE
+helper = product_identity.IDENTITIES[product, "release"].helper
 extract(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3])

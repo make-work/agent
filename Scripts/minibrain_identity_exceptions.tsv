@@ -1,13 +1,6 @@
 # role	file	count	sink	literal. Roles and their reasons are in test_minibrain_identity.py.
-bundle	Sources/RepoPrompt/App/CLI/CLIPathInstaller.swift	1	Bundle.main.url(forAuxiliaryExecutable:	repoprompt-mcp
-bundle	Sources/RepoPrompt/App/CLI/CLISymlinkManager.swift	4	Bundle.main.url(forAuxiliaryExecutable:	repoprompt-mcp
 bundle	Sources/RepoPrompt/App/MCPBackgroundModeCoordinator.swift	1	NSImage(named:	RepoPromptLogoNoBg_Monochrome
-bundle	Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexAgentModeCoordinator+WatchdogAndLiveness.swift	1	reasons.append(	repoprompt-mcp
-bundle	Sources/RepoPrompt/Infrastructure/MCP/ServerController.swift	1	Bundle.main.url(forAuxiliaryExecutable:	repoprompt-mcp
 bundle	Sources/RepoPromptDomainRuntime/MCPDomainCanonicalToolDefinitions.swift	1	Provenance(generatedFrom:	Sources/RepoPromptDomainRuntime/MCPDomainCanonicalToolDefinitions.swift
-bundle	Sources/RepoPromptMCPCore/MCPCLIProcess.swift	1	if invokedName ==	repoprompt-mcp
-bundle	Sources/RepoPromptMCPCore/MCPCLIStartup.swift	1	app.appendingPathComponent(	Contents/MacOS/repoprompt-mcp
-bundle	Sources/RepoPromptProcess/CLI/ManagedCLIPathPolicy.swift	1		/Contents/MacOS/repoprompt-mcp
 bundle	Sources/RepoPromptSecureStorage/RuntimeCodeSigningPolicy.swift	1	private static let debugStoragePlistKey =	RepoPromptDebugSecureStorageBackend
 bundle	Sources/RepoPromptSecureStorage/RuntimeCodeSigningPolicy.swift	1	private static let localServiceGenerationPlistKey =	RepoPromptLocalSecureStorageGeneration
 bundle	Sources/RepoPromptSecureStorage/RuntimeCodeSigningPolicy.swift	1	private static let localSigningFingerprintPlistKey =	RepoPromptLocalSigningCertificateSHA256
@@ -91,7 +84,11 @@ distribution	Scripts/rollback-agent.sh	1	name=	Minibrain Agent.app
 distribution	Scripts/rollback-agent.sh	1	printf	Minibrain Agent.app
 distribution	Scripts/rollback-agent.sh	1	state=	Minibrain Agent
 distribution	Scripts/rollback-agent.sh	1	sub	minibrain
+distribution	Scripts/rollback-agent.sh	1	/^	minibrain-agent-mcp
+distribution	Scripts/rollback-agent.sh	1	if	minibrain-agent-mcp
+distribution	Scripts/rollback-agent.sh	1	helper=	minibrain-agent-mcp
 distribution	Scripts/sign_staged_release.sh	1		MinibrainAgent
+distribution	Scripts/sign_staged_release.sh	1		minibrain-agent-mcp
 distribution	Scripts/sign_staged_release.sh	1	BUNDLE_ID=	dev.minibrain.agent
 distribution	Scripts/validate_staged_release.sh	1	[[	minibrain-agent
 distribution	Scripts/validate_staged_release.sh	1	product=	repoprompt-ce
@@ -219,7 +216,8 @@ tooling	Scripts/install_local_production.sh	1	CERTIFICATE_PEM=	repoprompt-ce-loc
 tooling	Scripts/install_local_production.sh	1	LOCAL_SIGNING_IDENTITY_REGISTRY_PATH=	Application Support/RepoPrompt CE/local-signing-identity-v1.json
 tooling	Scripts/install_local_production.sh	1	security	repoprompt-ce-local-signing.p12
 tooling	Scripts/main_tip_release.sh	1	if	RepoPrompt CE.app
-tooling	Scripts/package_app.sh	2	if	repoprompt-ce
+tooling	Scripts/package_app.sh	4	if	repoprompt-ce
+tooling	Scripts/smoke_packaged_mcp_roundtrip.sh	1	if	repoprompt-ce
 tooling	Scripts/publish_public_update_test.sh	1	SPARKLE_KEY_ACCOUNT=	repoprompt-ce
 tooling	Scripts/smoke_macos_compatibility.py	1	app=	RepoPrompt CE.app
 tooling	Scripts/smoke_packaged_mcp_roundtrip.sh	1	PRODUCT=	repoprompt-ce
