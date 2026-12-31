@@ -18,6 +18,14 @@ extension AgentSessionLinkExecutionRuntime {
         )
     }
 
+    /// Once a provider has the message that carries a switch, a steer would cancel that message. Composer input
+    /// waits for the turn to end. Before that, a new row would make the handover look out of date.
+    func composerInputFollowsSwitch(_ session: TabSession) -> Bool {
+        guard case .steer = inputRouting(for: session, hasImages: false).composer else { return false }
+        return session.pendingHandoff.providerSwitchDispatch?.dispatchID != nil
+            && AgentSessionLinkDeliveryReadiness.providerSwitchHasOwnedCarryingAttempt(session)
+    }
+
     /// Managed input deliberately has no draft, attachment, interview or local workflow access.
     func agentSessionLinkManagedSteerRoute(for session: AgentTabSession) -> AgentSessionLinkManagedSteerRoute? {
         inputRouting(for: session, hasImages: false).managedSteering

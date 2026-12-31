@@ -757,6 +757,7 @@ final class AgentSessionRuntimeHost {
                     worktrees.selfWorktreeRelocationTerminalSettled(
                         session: session, revision: revision, publication: result, teardownSettled: teardownSettled
                     )
+                    handoff.turnSettled(session, state: revision.terminalState)
                 }
             ),
             continuation: scope.continuation.makeRunHooks(prepareSessionLaunch: prepareContinuation),

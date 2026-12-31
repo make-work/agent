@@ -67,12 +67,14 @@ package struct AgentComposerSubmitAttempt: Equatable {
     /// the session composer's. Only the originating editor can consume that input.
     package enum DraftOrigin: Equatable {
         case session, peerWindow
+        /// Holds the composer without sending anything, so input can still be queued.
+        case providerSwitch
 
         /// The peer editor only supplies text and never owns the writer's staged files.
         package var usesSessionAttachments: Bool {
             switch self {
             case .session: true
-            case .peerWindow: false
+            case .peerWindow, .providerSwitch: false
             }
         }
     }

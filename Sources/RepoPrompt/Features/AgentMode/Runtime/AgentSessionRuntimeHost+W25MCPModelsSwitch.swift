@@ -611,6 +611,27 @@ extension AgentSessionRuntimeHost {
         )
     }
 
+    /// The model or Cursor setting that came with a picker choice of the current provider.
+    func w25ApplyPickedSettings(_ pick: AgentProviderPick, to session: AgentTabSession, owner: AgentModeViewModel.ModelSelectionOwner) {
+        let current = session.selectedModelRaw
+        // A setting is chosen for a base model, which can already be selected with other settings.
+        let keepsModel = pick.modelRaw == current || pick.cursorParameter != nil
+            && ACPModelParameterIdentity.canonicalBaseModelRaw(pick.modelRaw, providerID: .cursor)
+            == ACPModelParameterIdentity.canonicalBaseModelRaw(current, providerID: .cursor)
+        if !keepsModel { _ = w25_applyModelSelection(owner: owner, agent: pick.agent, model: pick.modelRaw, changingProvider: false) }
+        let model = session.selectedModelRaw
+        switch pick.cursorParameter {
+        case let .select(parameter):
+            _ = w25_selectACPModelParameter(
+                parameter, owner: owner, selectedAgent: pick.agent, selectedModelRaw: model,
+                isMCPControlled: false, workspacePath: nil, openCodeParameters: nil
+            )
+        case let .clear(identity):
+            _ = w25_clearCursorModelParameter(identity, owner: owner, selectedAgent: pick.agent, selectedModelRaw: model, isMCPControlled: false)
+        case nil: break
+        }
+    }
+
     func w25_applyRunActivity(tabID: UUID, isActive: Bool) -> Date? {
         guard let session = scope.sessions[tabID] else { return nil }
         AgentSessionPresentationRuntime.applyRunActivity(to: session, isActive: isActive)

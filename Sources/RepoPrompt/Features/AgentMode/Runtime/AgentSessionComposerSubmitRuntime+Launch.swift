@@ -249,7 +249,8 @@ extension AgentSessionComposerSubmitRuntime {
                 else { return stale }
 
                 let row = turn.publication.item
-                let route = links.inputRouting(for: session, hasImages: !row.attachments.isEmpty).composer
+                let route = links.composerInputFollowsSwitch(session)
+                    ? .followUp : links.inputRouting(for: session, hasImages: !row.attachments.isEmpty).composer
                 if route == .followUp, !row.attachments.isEmpty || !row.taggedFileAttachments.isEmpty {
                     return AgentSessionAttachmentRuntime.activeSendRefusalMessage
                 }

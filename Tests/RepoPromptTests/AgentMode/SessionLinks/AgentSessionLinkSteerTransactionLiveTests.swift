@@ -318,6 +318,46 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
         await assertComposerUntouched(fixture, workflow: workflow)
     }
 
+    /// Claude's withdrawn steer leaves its usual line, and the pick that waited beside it still applies.
+    func testStopWithAWaitingSteerAndPickLeavesTheSameNoticeAndSwitches() async throws {
+        for picks in [false, true] {
+            let fixture = try await makeFixture()
+            let vm = fixture.viewModel, session = fixture.session
+            await makeRunning(fixture)
+            await AgentSessionActor.run { session.isMCPInstructionDispatchInProgress = true } // Hold the flush.
+            guard case let .delivered(receipt) = await steer(fixture) else { return XCTFail("Expected queue acceptance") }
+            XCTAssertEqual(receipt.deliveryState, .queuedInterrupt)
+            if picks {
+                let model = vm.defaultModelRaw(for: .codexExec)
+                let binding = await AgentSessionActor.run { session.currentRestorationBindingToken }
+                _ = await vm.test_handoff.applyPick(.init(agent: .codexExec, modelRaw: model), tabID: fixture.tabID, binding: binding)
+                await AgentSessionActor.run {
+                    XCTAssertNotNil(session.pendingProviderPick)
+                    XCTAssertEqual(session.pendingClaudeSteeringInstructions.count, 1)
+                }
+            }
+
+            await vm.cancelAgentRun(tabID: fixture.tabID)
+            try await AsyncTestWait.waitUntil("Stop and any switch end, picks: \(picks)", timeout: 10) {
+                await AgentSessionActor.run {
+                    !session.runState.isActive && session.pendingProviderPick == nil && vm.test_handoff.providerSwitchMutation == nil
+                        && session.selectedAgent == (picks ? .codexExec : .claudeCode)
+                }
+            }
+            await AgentSessionActor.run {
+                XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
+                XCTAssertFalse(session.items.contains { $0.kind == .user })
+                XCTAssertEqual(
+                    session.items.filter { $0.recoveryDiagnostic?.outcome == "notDispatched" }.map(\.text),
+                    ["A message from Overseer was not delivered."], "picks: \(picks)"
+                )
+                XCTAssertEqual(session.draftText, "")
+                XCTAssertTrue(fixture.providerLog.messages.isEmpty)
+                session.isMCPInstructionDispatchInProgress = false
+            }
+        }
+    }
+
     func testWaitingInstructionReceivesTheSteerAsItsNextInstruction() async throws {
         let fixture = try await makeFixture()
         let workflow = await stageComposerState(fixture)

@@ -73,7 +73,7 @@ enum AgentComposerProjection {
             imageAttachmentNotice: sessionSnapshot?.imageAttachmentNotice,
             submitDisabledReason: vm?.composerSubmitDisabledReason(tabID: tabID, snapshot: sessionSnapshot),
             currentTabID: tabID,
-            submitTarget: current ? vm?.makeComposerSubmitTarget(tabID: tabID, session: session) : session.flatMap { vm?.makeComposerSubmitTarget(tabID: tabID, session: $0) },
+            submitTarget: current || session != nil ? vm?.makeComposerSubmitTarget(tabID: tabID, session: session, forEditor: true) : nil,
             attachments: .init(
                 scopeTabID: tabID,
                 attachments: current ? (vm?.pendingFileAttachments ?? []) : (sessionSnapshot?.pendingFileAttachments ?? []),

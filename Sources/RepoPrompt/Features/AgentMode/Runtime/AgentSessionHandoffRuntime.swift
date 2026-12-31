@@ -34,7 +34,8 @@ final class AgentSessionHandoffRuntime {
     }
 
     struct ProviderSwitchMutation {
-        enum Phase { case preparing, detached, staged }
+        /// `cancelled` means that a newer pick replaced this one before the new provider was selected.
+        enum Phase { case preparing, detached, staged, cancelled }
         let id: UUID
         let tabID: UUID
         let sessionObjectID: ObjectIdentifier
@@ -89,6 +90,23 @@ final class AgentSessionHandoffRuntime {
         {
             scope.persistence.scheduleSave(for: session)
         }
+        // One switch runs at a time, so a pick in another chat may have waited for this one.
+        for session in scope?.sessions.values.filter({ $0.pendingProviderPick != nil }) ?? [] {
+            session.noteMonitorObservationInputsChanged()
+        }
+    }
+
+    /// The automatic switch, not the review sheet, holds this chat's composer.
+    func switchHoldsComposer(of session: AgentTabSession) -> Bool {
+        guard let mutation = providerSwitchMutation, mutation.sessionObjectID == ObjectIdentifier(session) else { return false }
+        return session.activeComposerSubmitAttempt?.id == mutation.previewID
+    }
+
+    /// Too late once the new provider is selected. Going back is then an ordinary switch.
+    func cancelSwitch(in session: AgentTabSession) {
+        guard switchHoldsComposer(of: session), let phase = providerSwitchMutation?.phase,
+              phase == .preparing || phase == .detached else { return }
+        providerSwitchMutation?.phase = .cancelled
     }
 
     func providerSwitchBlocksSave(for session: AgentTabSession) -> Bool {
@@ -478,6 +496,7 @@ final class AgentSessionHandoffRuntime {
             case running
             case waitingForInput
             case compaction
+            case parkedNote
             case finishingTurn
             case sessionTransfer
             case stopping
@@ -488,6 +507,7 @@ final class AgentSessionHandoffRuntime {
                 case .running: "\(provider) is still working on its last turn."
                 case .waitingForInput: "\(provider) is waiting for your input."
                 case .compaction: "\(provider) is still finishing a compaction."
+                case .parkedNote: "\(provider) still has a compaction note for its next turn. Send it a message first."
                 case .finishingTurn: "\(provider) is still finishing its last turn."
                 case .sessionTransfer: "\(provider) is still finishing a session transfer."
                 case .stopping: "\(provider) is stopping."
@@ -518,16 +538,21 @@ final class AgentSessionHandoffRuntime {
     }
 
     func providerSwitchTransitionAdmission(
-        _ session: AgentTabSession, ownsComposerClaim: Bool = false, resolvingHandoff: AgentPendingHandoffState? = nil
+        _ session: AgentTabSession, ownsComposerClaim: Bool = false, resolvingHandoff: AgentPendingHandoffState? = nil,
+        holding held: Set<UUID> = []
     ) -> ProviderSwitchAdmission {
         guard let host = scope?.executableHost else { return .hard(AgentSessionLinkSendFailure.endpointInvalidated.message) }
         guard host.computerUseAllowsProviderDetach(session) else { return .hard("computer_use_armed") }
-        return providerTransitionReadiness(session, ownsComposerClaim: ownsComposerClaim, resolvingHandoff: resolvingHandoff)
+        return providerTransitionReadiness(
+            session, ownsComposerClaim: ownsComposerClaim, resolvingHandoff: resolvingHandoff, holding: held
+        )
     }
 
     /// Shared by switching and reconnecting the same provider. Only a switch can force a stop.
+    /// `held` names the queued messages that wait for this switch. Every other queued message still blocks it.
     func providerTransitionReadiness(
-        _ session: AgentTabSession, ownsComposerClaim: Bool, resolvingHandoff: AgentPendingHandoffState? = nil
+        _ session: AgentTabSession, ownsComposerClaim: Bool, resolvingHandoff: AgentPendingHandoffState? = nil,
+        holding held: Set<UUID> = []
     ) -> ProviderSwitchAdmission {
         guard let scope, scope.sessions[session.tabID] === session,
               let host = scope.executableHost, let execution = scope.execution
@@ -550,6 +575,12 @@ final class AgentSessionHandoffRuntime {
         if let resolvingHandoff, session.pendingHandoff == resolvingHandoff {
             snapshot.providerSwitchUnconfirmed = false
             snapshot.providerHandoverNeedsReview = false
+        }
+        let others = session.pendingInstructions.count { !$0.isHeld(in: held) }
+        if others < snapshot.pendingInstructionCount {
+            snapshot.pendingInstructionCount = others
+            // Linked messages wait for the held ones, so they can't go first.
+            snapshot.hasDirectFollowUps = false
         }
         let evaluation = AgentSessionLinkDeliveryReadiness.evaluate(snapshot: snapshot)
         if case let .blocked(reason) = evaluation {
@@ -579,7 +610,7 @@ final class AgentSessionHandoffRuntime {
             return .hard("pending_self_compact")
         }
         if host.claudeCoordinator.hasPendingResumeTransfer(for: session) { return .forceable(.sessionTransfer) }
-        if session.selfCompactState.active != nil { return .forceable(.compaction) }
+        if let active = session.selfCompactState.active { return .forceable(active.phase == .parked ? .parkedNote : .compaction) }
         if case .blocked(.targetNotIdle) = evaluation {
             if snapshot.hasWaitingPrompt || snapshot.hasPendingAskUser || snapshot.hasPendingUserInputRequest
                 || snapshot.hasPendingApproval || snapshot.hasPendingPermissionsRequest
@@ -594,7 +625,7 @@ final class AgentSessionHandoffRuntime {
             if snapshot.runStateIsActive { return .forceable(.running) }
             return .forceable(.workInFlight)
         }
-        if !execution.providerSwitchTerminalIsSettled(session) { return .forceable(.finishingTurn) }
+        if !execution.providerSwitchTerminalIsSettled(session, holding: held) { return .forceable(.finishingTurn) }
         return .clear
     }
 

@@ -337,7 +337,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             didSet { runtimeHost.w25_setProviderSwitchStartOverrideSync(test_providerSwitchStart) }
         }
 
-        var test_beforeProviderSwitchSelectionBuild: (@Sendable () async -> Void)?
         var test_beforeProviderSwitchBannerAction: (@Sendable () async -> Void)?
         var test_beforeProviderSwitchScheduledAdmission: W25SessionRetirementOverride?
         var test_afterExplicitTaggedFilePreparation: W25SessionRetirementOverride?

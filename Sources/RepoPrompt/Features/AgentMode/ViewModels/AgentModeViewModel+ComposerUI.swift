@@ -144,7 +144,8 @@ extension AgentModeViewModel {
         return makeComposerSubmitTarget(tabID: tabID, session: session)
     }
 
-    func makeComposerSubmitTarget(tabID: UUID?, session: TabSession?) -> AgentComposerSubmitTarget? {
+    /// `forEditor` still has a target while a provider switch holds the composer, because the editor's input joins the queue.
+    func makeComposerSubmitTarget(tabID: UUID?, session: TabSession?, forEditor: Bool = false) -> AgentComposerSubmitTarget? {
         let activationAllowsSubmission = refusedWorkspaceActivationOwner == nil
             && (canonicalWorkspaceHostPreparation == nil || !isAwaitingWorkspaceAdoption)
         guard let tabID, activationAllowsSubmission else { return nil }
@@ -165,7 +166,8 @@ extension AgentModeViewModel {
         guard let resolvedSession,
               let snapshot = w25_liveTabSnapshot(for: resolvedSession.tabID, session: resolvedSession),
               snapshot.operationAdmissionFailureMessage == nil,
-              !snapshot.isComposerSubmissionInFlight,
+              !snapshot.isComposerSubmissionInFlight
+              || forEditor && resolvedSession.liveProjectionMirror()?.providerSwitchHoldsComposer == true,
               !snapshot.isPreparingInitialWorktree,
               !snapshot.isChangingExecutionLocation
         else { return nil }

@@ -266,6 +266,15 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         )
     }
 
+    private func steer(_ fixture: RealFixture, request: AgentSessionLinkSendRequest) async
+        -> AgentSessionLinkSendTransactionOutcome
+    {
+        await fixture.viewModel.test_linkExecution.agentSessionLinkPerformSteer(
+            to: fixture.candidate, request: request,
+            liveness: { Self.liveness }, commitAuthorization: { .committed }
+        )
+    }
+
     private func mixedSteeringBatch(
         _ fixture: Fixture,
         localDraft: String = "typed local draft",
@@ -2467,7 +2476,8 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
     private func makeRealFixture(
         providerID: ACPProviderID = .openCode,
         extraEnv: [String: String] = [:],
-        diagnosticSink: ACPAgentSessionController.DiagnosticSink? = nil
+        diagnosticSink: ACPAgentSessionController.DiagnosticSink? = nil,
+        coldStart: (@Sendable () async throws -> Void)? = nil
     ) async throws -> RealFixture {
         GlobalSettingsStore.installApplicationModelIdentityPolicy()
         let directory = FileManager.default.temporaryDirectory
@@ -2549,6 +2559,11 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
                 codexControllerFactory: { _, _, _, _, _, _ in
                     LifecycleNoopCodexController(recorder: LifecycleRecorder())
                 },
+                acpProviderFactory: { agent, model in
+                    guard let coldStart else { return try await ACPAgentProviderFactory.makeProvider(for: agent, modelString: model) }
+                    try await coldStart()
+                    return provider
+                },
                 connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
                 mcpServerEnabler: { true },
                 testPromptManager: prompt,
@@ -2584,9 +2599,11 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         )
         // Pre-attach the bootstrapped controller and process runID so the real runner reuses
         // this scripted ACP process without spawning an external CLI binary.
-        session.providerSessionID = "monitor-acp-session"
-        session.acpController = controller
-        session.installRunID(UUID())
+        if coldStart == nil {
+            session.providerSessionID = "monitor-acp-session"
+            session.acpController = controller
+            session.installRunID(UUID())
+        }
 
         let cleanupFixture = Fixture(
             viewModel: viewModel, manager: manager, session: session, candidate: candidate,
@@ -3569,6 +3586,268 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         fixture.scheduler.complete(3, stopReason: "end_turn")
         try await AsyncTestWait.waitUntil("the next turn completes", timeout: 4.0) { session.runState == .completed }
         XCTAssertEqual(session.items.count(where: { $0.kind == .user && $0.text == "Second message" }), 1)
+    }
+
+    /// A steer accepted before the pick was accepted for the old provider.
+    func testASteerQueuedBeforeAPickReachesTheOldProviderBeforeTheSwitch() async throws {
+        let fixture = try await makeRealFixture()
+        let vm = fixture.viewModel, session = fixture.session, tabID = session.tabID
+        let model = await MainActor.run { vm.defaultModelRaw(for: .antigravity) }
+        await vm.submitUserTurn(text: "Start working", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+
+        let held = expectation(description: "the steer waits before its write")
+        let release = AgentSessionLinkStopSignal<Void>()
+        addTeardownBlock { await AgentSessionActor.run { release.finish(()) } }
+        vm.acpTest_beforeACPToolIdleWait = {
+            vm.acpTest_beforeACPToolIdleWait = nil
+            held.fulfill()
+            await release.value()
+        }
+        let steer = request("steered message")
+        let steered = Task { await self.steer(fixture, request: steer) }
+        await fulfillment(of: [held], timeout: 3)
+        XCTAssertFalse(session.pendingACPSteeringInstructions.isEmpty)
+
+        let picked = vm.test_handoff.applyPick(
+            .init(agent: .antigravity, modelRaw: model), tabID: tabID, binding: session.currentRestorationBindingToken
+        )
+        XCTAssertEqual(picked.result, .settled)
+        XCTAssertNil(picked.running)
+        XCTAssertNotNil(session.pendingProviderPick)
+        XCTAssertNil(vm.test_handoff.providerSwitchMutation)
+
+        release.finish(())
+        let written = try await fixture.scheduler.waitForPrompt(2)
+        XCTAssertTrue(written.text.contains("steered message"))
+        XCTAssertEqual(session.selectedAgent, .openCode, "The old provider has the steer before anything changes")
+        XCTAssertNotNil(session.pendingProviderPick)
+        fixture.scheduler.complete(2, stopReason: "end_turn")
+        guard case .delivered = await steered.value else { return XCTFail("The steer was not delivered") }
+        try await AsyncTestWait.waitUntil("the switch follows the turn", timeout: 10) {
+            session.selectedAgent == .antigravity && vm.test_handoff.providerSwitchMutation == nil
+        }
+        XCTAssertNil(session.pendingProviderPick)
+        XCTAssertFalse(fixture.scheduler.hasPrompt(3))
+    }
+
+    /// A waiting pick changes nothing about how a steer that was never written is withdrawn.
+    func testAWaitingPickLeavesSteerWithdrawalAloneAndStillApplies() async throws {
+        for stops in [true, false] {
+            for picks in [false, true] {
+                let label = "stops: \(stops), picks: \(picks)"
+                let fixture = try await makeRealFixture()
+                let vm = fixture.viewModel, session = fixture.session, tabID = session.tabID
+                let model = await MainActor.run { vm.defaultModelRaw(for: .antigravity) }
+                await vm.submitUserTurn(text: "Start working", tabID: tabID)
+                _ = try await fixture.scheduler.waitForPrompt(1)
+                let written = request("written steer"), waiting = request("waiting steer")
+                let first = Task { await self.steer(fixture, request: written) }
+                _ = try await fixture.scheduler.waitForPrompt(2)
+                let second = Task { await self.steer(fixture, request: waiting) }
+                try await AsyncTestWait.waitUntil("the second steer waits: \(label)") {
+                    session.pendingACPSteeringInstructions.contains { $0.providerText.contains("waiting steer") }
+                }
+                if picks {
+                    _ = vm.test_handoff.applyPick(
+                        .init(agent: .antigravity, modelRaw: model), tabID: tabID, binding: session.currentRestorationBindingToken
+                    )
+                    XCTAssertNotNil(session.pendingProviderPick, label)
+                }
+
+                if stops {
+                    await vm.cancelAgentRun(tabID: tabID, completion: .terminalTeardownCompleted)
+                } else {
+                    fixture.scheduler.fail(2, message: "transport failure")
+                }
+                _ = await first.value
+                let outcome = await second.value
+                XCTAssertEqual(outcome, .blocked(.steerNotAccepted), label)
+                try await AsyncTestWait.waitUntil("the turn and any switch end: \(label)", timeout: 10) {
+                    !session.runState.isActive && !session.terminalCommitInProgress && session.pendingProviderPick == nil
+                        && vm.test_handoff.providerSwitchMutation == nil && session.selectedAgent == (picks ? .antigravity : .openCode)
+                }
+                XCTAssertTrue(session.pendingACPSteeringInstructions.isEmpty, label)
+                XCTAssertTrue(session.pendingInstructions.isEmpty, label)
+                XCTAssertFalse(session.items.contains { $0.text == "waiting steer" }, label)
+                XCTAssertFalse(session.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" }, label)
+                XCTAssertEqual(session.draftText, "", label)
+                XCTAssertFalse(fixture.scheduler.hasPrompt(3), label)
+            }
+        }
+    }
+
+    /// No turn takes what a failed one left in the queue. The next pick gives it back instead of sending it to the new
+    /// provider, and a switch in another chat makes no difference.
+    func testAPickAfterAFailedTurnReturnsItsQueueEvenWhileAnotherChatSwitches() async throws {
+        for anotherChatSwitches in [false, true] {
+            let label = "another chat switches: \(anotherChatSwitches)"
+            let fixture = try await makeRealFixture()
+            let vm = fixture.viewModel, session = fixture.session, tabID = session.tabID
+            let model = await MainActor.run { vm.defaultModelRaw(for: .antigravity) }
+            await vm.submitUserTurn(text: "Start working", tabID: tabID)
+            _ = try await fixture.scheduler.waitForPrompt(1)
+            for text in ["one", "two"] {
+                let queued = await vm.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: text)
+                XCTAssertEqual(queued, .queued, label)
+            }
+            fixture.scheduler.fail(1, message: "transport failure")
+            try await AsyncTestWait.waitUntil("the turn fails: \(label)", timeout: 4) {
+                session.runState == .failed && !session.terminalCommitInProgress
+            }
+            XCTAssertEqual(waiting(session), ["one", "two"], label)
+
+            let release = AgentSessionLinkStopSignal<Void>()
+            addTeardownBlock { await AgentSessionActor.run { release.finish(()) } }
+            var other: Task<Void, Never>?
+            if anotherChatSwitches {
+                let sibling = try await idleSibling(of: fixture)
+                other = vm.test_handoff.applyPick(
+                    .init(agent: .antigravity, modelRaw: model), tabID: sibling.tabID, binding: sibling.currentRestorationBindingToken,
+                    overrides: .init(idleProbe: { _ in await release.value() }, retirement: { _ in })
+                ).running
+                XCTAssertEqual(vm.test_handoff.providerSwitchMutation?.tabID, sibling.tabID, label)
+            }
+            let picked = vm.test_handoff.applyPick(
+                .init(agent: .antigravity, modelRaw: model), tabID: tabID, binding: session.currentRestorationBindingToken
+            )
+            XCTAssertTrue(session.pendingInstructions.isEmpty, label)
+            XCTAssertEqual(session.draftText.split(separator: "\n"), ["one", "two"], label)
+            XCTAssertEqual(session.pendingProviderPick != nil, anotherChatSwitches, label)
+
+            release.finish(())
+            await other?.value
+            await picked.running?.value
+            try await AsyncTestWait.waitUntil("the switch ends: \(label)", timeout: 10) {
+                session.selectedAgent == .antigravity && session.pendingProviderPick == nil && vm.test_handoff.providerSwitchMutation == nil
+            }
+            await vm.test_runtimeScope.messageDelivery.drain(for: ObjectIdentifier(session))
+            XCTAssertEqual(session.draftText.split(separator: "\n"), ["one", "two"], label)
+            XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["Start working"], label)
+            XCTAssertFalse(fixture.scheduler.hasPrompt(2), label)
+        }
+    }
+
+    /// Another agent's message that a failed start left behind was never typed here. It stays where it is, and the pick
+    /// is refused.
+    func testAPickNeverPutsAnotherAgentsMessageInTheComposer() async throws {
+        struct StartFailure: Error {}
+        for picksBeforeTheFailure in [true, false] {
+            let label = "picks before the failure: \(picksBeforeTheFailure)"
+            let release = AgentSessionLinkStopSignal<Void>()
+            addTeardownBlock { await AgentSessionActor.run { release.finish(()) } }
+            let fixture = try await makeRealFixture(coldStart: {
+                await release.value()
+                throw StartFailure()
+            })
+            let vm = fixture.viewModel, session = fixture.session, tabID = session.tabID
+            let model = await MainActor.run { vm.defaultModelRaw(for: .antigravity) }
+            await vm.submitUserTurn(text: "Start working", tabID: tabID)
+            try await AsyncTestWait.waitUntil("the provider starts: \(label)") { session.runState == .running }
+            XCTAssertNil(session.acpController, label)
+            let steered = await vm.submitUserTurn(text: "from the parent", tabID: tabID, isLocalComposerInput: false)
+            XCTAssertEqual(steered, .submitted, label)
+            let left = try XCTUnwrap(session.pendingInstructions.first, label)
+            XCTAssertNil(left.queuedTurn, label)
+            XCTAssertEqual(left.localDraftText, "from the parent", label)
+
+            func pick() -> AgentSessionHandoffRuntime.PickResult {
+                vm.test_handoff.applyPick(
+                    .init(agent: .antigravity, modelRaw: model), tabID: tabID, binding: session.currentRestorationBindingToken
+                ).result
+            }
+            if picksBeforeTheFailure { XCTAssertEqual(pick(), .settled, label) }
+            release.finish(())
+            try await AsyncTestWait.waitUntil("the start fails: \(label)", timeout: 4) {
+                session.runState == .failed && !session.terminalCommitInProgress && session.pendingProviderPick == nil
+            }
+            if !picksBeforeTheFailure { XCTAssertEqual(pick(), .notReady, label) }
+            await vm.test_runtimeScope.messageDelivery.drain(for: ObjectIdentifier(session))
+            XCTAssertEqual(session.pendingInstructions, [left], label)
+            XCTAssertFalse(session.draftText.contains("from the parent"), label)
+            XCTAssertEqual(session.selectedAgent, .openCode, label)
+            XCTAssertNil(vm.test_handoff.providerSwitchMutation, label)
+            XCTAssertEqual(session.items.count { $0.recoveryDiagnostic?.reason == "providerSwitch" }, picksBeforeTheFailure ? 1 : 0, label)
+        }
+    }
+
+    /// The note waits for the next message, and a waiting pick would hold that message. Neither may wait for the other.
+    func testAParkedCompactionNoteRefusesThePickAndGoesOutWithTheNextMessage() async throws {
+        for parksFirst in [true, false] {
+            let label = "parks first: \(parksFirst)"
+            let fixture = try await makeRealFixture()
+            let vm = fixture.viewModel, session = fixture.session, tabID = session.tabID
+            let model = await MainActor.run { vm.defaultModelRaw(for: .antigravity) }
+            await vm.submitUserTurn(text: "Start working", tabID: tabID)
+            _ = try await fixture.scheduler.waitForPrompt(1)
+            let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
+            let owner = try AgentSelfCompactOwner(
+                windowID: 1, workspaceID: XCTUnwrap(binding.workspaceID), tabID: tabID, sessionID: binding.sessionID,
+                persistentBindingGeneration: binding.generation, bindingTransitionGeneration: session.bindingTransitionGeneration,
+                runID: XCTUnwrap(session.runID), runAttemptID: XCTUnwrap(session.activeRunAttemptID)
+            )
+            fixture.scheduler.complete(1, stopReason: "end_turn")
+            try await AsyncTestWait.waitUntil("the turn ends: \(label)", timeout: 4) {
+                session.runState == .completed && !session.terminalCommitInProgress
+            }
+            let note = "carry on after the compaction"
+            var state = AgentSelfCompactState()
+            _ = state.reserve(
+                note: note, idempotencyKey: "pick", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes,
+                owner: owner
+            )
+            state.active?.phase = parksFirst ? .parked : .awaitingCompactTurn
+            session.selfCompactState = state
+
+            let picked = vm.test_handoff.applyPick(
+                .init(agent: .antigravity, modelRaw: model), tabID: tabID, binding: session.currentRestorationBindingToken
+            )
+            XCTAssertEqual(picked.result, parksFirst ? .notReady : .settled, label)
+            XCTAssertNil(picked.running, label)
+            XCTAssertEqual(session.pendingProviderPick != nil, !parksFirst, label)
+            if parksFirst {
+                await vm.submitUserTurn(text: "next message", tabID: tabID)
+            } else {
+                let queued = await pressReturn("next message", in: fixture)
+                XCTAssertEqual(queued, .queued, label)
+                XCTAssertFalse(fixture.scheduler.hasPrompt(2), label)
+                state.active?.phase = .parked
+                session.selfCompactState = state
+            }
+
+            let prompt = try await fixture.scheduler.waitForPrompt(2)
+            XCTAssertEqual(prompt.text.components(separatedBy: note).count, 2, label)
+            XCTAssertEqual(prompt.text.components(separatedBy: "next message").count, 2, label)
+            XCTAssertEqual(session.selectedAgent, .openCode, label)
+            XCTAssertNil(session.pendingProviderPick, label)
+            fixture.scheduler.complete(2, stopReason: "end_turn")
+            try await AsyncTestWait.waitUntil("the next turn ends: \(label)", timeout: 4) {
+                session.runState == .completed && !session.terminalCommitInProgress
+            }
+            XCTAssertNil(session.selfCompactState.active, label)
+            XCTAssertEqual(session.items.count { $0.kind == .user && $0.text == "next message" }, 1, label)
+            XCTAssertEqual(session.items.count { $0.recoveryDiagnostic?.reason == "providerSwitch" }, parksFirst ? 0 : 1, label)
+            XCTAssertEqual(session.draftText, "", label)
+            XCTAssertFalse(fixture.scheduler.hasPrompt(3), label)
+        }
+    }
+
+    /// A second chat in the same window that has never run.
+    private func idleSibling(of fixture: RealFixture) async throws -> AgentTabSession {
+        let vm = fixture.viewModel, tabID = UUID()
+        await MainActor.run {
+            fixture.manager.workspaces[0].composeTabs.append(ComposeTabState(id: tabID))
+            fixture.manager.activeWorkspace = fixture.manager.workspaces[0]
+        }
+        await vm.test_syncWorkspaceInputsToRuntime()
+        let sibling = await vm.session(for: tabID)
+        sibling.selectedAgent = .openCode
+        sibling.selectedModelRaw = "model-a"
+        sibling.hasLoadedPersistedState = true
+        let binding = await vm.test_installPersistentSessionBinding(sessionID: UUID(), on: sibling, updateWorkspaceMetadata: true)
+        _ = try XCTUnwrap(binding)
+        sibling.recordRestorationAuthoritative(.persistedPayloadApplied)
+        return sibling
     }
 
     func testAntigravitySecondAndThirdMidTurnSteersDeliverWithoutWaitingForTurnEnd() async throws {

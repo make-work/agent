@@ -973,17 +973,26 @@ extension AgentSessionRuntimeHost {
 
     private func w25CanEditQueue(_ session: AgentTabSession) -> Bool {
         guard !scope.isRetiring, !scope.hasReleasedWriterClaims else { return false }
-        // A handover keeps its marker until the new provider accepts the first prompt. Input can wait behind it.
-        let handover = session.pendingHandoff.providerSwitchDelivery
+        // A handover keeps its marker until the new provider accepts the first prompt. Input can wait behind it, and a
+        // message that waited for the switch starts that prompt.
         return !session.isComposerSubmissionInFlight && !session.terminalCommitInProgress
             && !session.mcpFollowUpRunPending && !session.isPreparingInitialWorktree
             && !session.isChangingExecutionLocation && !session.bindingTransitionInProgress
             && !session.stopState.isStopping(binding: session.persistentSessionBindingIdentity)
             && session.operationAdmissionFailureMessage == nil
-            && (handover == nil || (handover == .sending && session.runState.isActive))
+            && (session.pendingHandoff.providerSwitchDelivery != .ready || !session.runState.isActive)
+    }
+
+    /// No turn will take this input. The provider switch that waits or runs here starts it.
+    private func w25SwitchTakesInput(for session: AgentTabSession) -> Bool {
+        !scope.isRetiring && !scope.hasReleasedWriterClaims && (
+            scope.handoff.switchHoldsComposer(of: session)
+                || (session.pendingProviderPick?.pick != nil && !session.runState.isActive)
+        )
     }
 
     func w25CanQueueComposerMessage(for session: AgentTabSession) -> Bool {
+        if w25SwitchTakesInput(for: session) { return true }
         guard w25CanEditQueue(session), session.runState.isActive else { return false }
         if session.runState == .waitingForUser {
             guard scope.linkExecution?.inputRouting(
@@ -999,8 +1008,12 @@ extension AgentSessionRuntimeHost {
 
     /// Return goes straight to the agent unless it cannot be delivered now or would overtake a waiting message.
     func w25ReturnMustWait(for session: AgentTabSession) -> Bool {
+        if w25SwitchTakesInput(for: session) { return true }
         guard session.runState.isActive, let links = scope.linkExecution else { return false }
-        switch links.inputRouting(for: session, hasImages: !session.pendingFileAttachments.isEmpty).composer {
+        let route = links.inputRouting(for: session, hasImages: !session.pendingFileAttachments.isEmpty).composer
+        // The message is meant for the picked provider. Only an answer still goes to this one.
+        if session.pendingProviderPick?.pick != nil { return route != .waitingInstruction }
+        switch route {
         case .followUp: return true
         case .steer:
             return session.acpSteerSlotIsTaken || session.pendingHandoff.providerSwitchDelivery == .sending
@@ -1010,7 +1023,7 @@ extension AgentSessionRuntimeHost {
     }
 
     func w25CanPromoteQueuedComposerMessage(_ turn: AgentQueuedComposerTurn, for session: AgentTabSession) -> Bool {
-        guard w25CanEditQueue(session), session.pendingHandoff.providerSwitchDelivery == nil,
+        guard w25CanEditQueue(session), session.pendingHandoff.providerSwitchDelivery == nil || !session.runState.isActive,
               !scope.continuation.hasPendingStarts(for: session),
               let links = scope.linkExecution else { return false }
         switch links.inputRouting(for: session, hasImages: !turn.attachments.isEmpty).composer {
@@ -1179,6 +1192,12 @@ extension AgentSessionRuntimeHost {
         if session.hasDraftIntake {
             return .refused(message: "Wait for the attachment to finish importing before queueing this message.")
         }
+        // A Stop that outlived its deadline would hold the message for good.
+        if w25SwitchTakesInput(for: session), session.stopState.isStopping(binding: session.persistentSessionBindingIdentity),
+           !AgentSessionRunStartRuntime.retireTimedOutManagedStop(for: session)
+        {
+            return .refused(message: "Stopping this run…")
+        }
         guard w25CanQueueComposerMessage(for: session) else {
             return keepsDraft ? .refused(message: "Cannot queue this message right now. Your draft is unchanged.") : .notEligible
         }
@@ -1219,9 +1238,10 @@ extension AgentSessionRuntimeHost {
         )
         let workflowGeneration = session.userWorkflowSelectionMutationGeneration
 
+        let awaitsProvider = session.pendingProviderPick?.pick != nil || w25SwitchTakesInput(for: session)
         let turn = AgentQueuedComposerTurn(
             displayText: trimmedText, attachments: files, tags: taggedFiles, workflow: activeWorkflow,
-            workflowGeneration: workflowGeneration, delivery: delivery
+            workflowGeneration: workflowGeneration, delivery: awaitsProvider ? .afterTurn : delivery
         )
         let instruction = AgentRunPendingInstruction(
             providerText: composedBaseText, localDraftText: rawDraft, stopFence: AgentRunStartStopFence(session: session),
@@ -1266,16 +1286,53 @@ extension AgentSessionRuntimeHost {
     /// and generation-matched workflow back into the composer.
     @discardableResult
     func w25CancelQueuedComposerMessage(tabID: UUID, id: UUID, publishWorkflow: @Sendable (UUID, AgentWorkflowDefinition?) -> Void) -> Bool {
-        guard let session = scope.sessions[tabID], w25CanEditQueue(session),
+        guard let session = scope.sessions[tabID], w25CanEditQueue(session) || w25SwitchTakesInput(for: session),
               scope.drafts.cancelQueuedComposerInstruction(id, for: session) else { return false }
         publishWorkflow(tabID, session.selectedWorkflow)
         w25PublishQueueChange(session)
         return true
     }
 
+    /// Starts the first message that waited for a provider switch. The rest follow it as after any other turn. No turn end
+    /// is left to start them, so if the first one is refused, all of them return to the composer.
+    func w25StartQueuedMessages(in session: AgentTabSession, admission: W25QueueAdmission?) {
+        guard scope.sessions[session.tabID] === session, !scope.isRetiring, !session.runState.isActive,
+              let turn = session.pendingInstructions.lazy.compactMap(\.queuedTurn).first else { return }
+        guard let admission = admission ?? w25CanonicalQueueAdmission() else { return w25ReturnQueuedMessages(in: session) }
+        let result = w25PromoteQueuedComposerMessageToSteer(
+            tabID: session.tabID, id: turn.id, mayInterrupt: true, admission: admission,
+            onRefused: { [weak self] in self?.w25ReturnQueuedMessages(in: session) }
+        )
+        if case .blocked = result { w25ReturnQueuedMessages(in: session) }
+    }
+
+    /// Each one goes above the text already there, so the last goes back first. A closing chat keeps its queue by itself.
+    func w25ReturnQueuedMessages(in session: AgentTabSession) {
+        let ownBinding = session.persistentSessionBindingIdentity
+        let isOwn: (AgentRunPendingInstruction) -> Bool = {
+            $0.stopFence?.binding == ownBinding && ($0.queuedTurn != nil || $0.peerOrigin != nil)
+        }
+        let own = session.pendingInstructions.filter(isOwn)
+        guard !scope.isRetiring, !own.isEmpty else { return }
+        for id in own.compactMap(\.queuedTurn?.id).reversed() {
+            _ = scope.drafts.cancelQueuedComposerInstruction(id, for: session)
+        }
+        // The rest go back to the window that sent them. Any other message in the queue may be another agent's, so it stays.
+        let texts = scope.drafts.takeLocalDrafts(
+            AgentSessionDraftRuntime.restoreLocalFollowUpInputs(session, where: isOwn), for: session
+        )
+        session.pendingInstructions.removeAll(where: isOwn)
+        if !texts.isEmpty {
+            let text = texts.joined(separator: "\n")
+            scope.drafts.restore(tabID: session.tabID, text: text, message: "Returned queued message to the composer", strategy: .prependAlways)
+        }
+        w25PublishQueueChange(session)
+    }
+
     /// Send the captured input through the same steering route as Return, without consuming a newer draft.
     func w25PromoteQueuedComposerMessageToSteer(
-        tabID: UUID, id: UUID, mayInterrupt: Bool, admission: W25QueueAdmission, onAccepted: (@AgentSessionActor () -> Void)? = nil
+        tabID: UUID, id: UUID, mayInterrupt: Bool, admission: W25QueueAdmission,
+        onRefused: (@AgentSessionActor () -> Void)? = nil, onAccepted: (@AgentSessionActor () -> Void)? = nil
     ) -> W25TurnSubmissionResult {
         guard let session = scope.sessions[tabID],
               let instruction = session.pendingInstructions.first(where: { $0.queuedTurn?.id == id }),
@@ -1330,6 +1387,7 @@ extension AgentSessionRuntimeHost {
             _ = claim.scope.submissions.release(claim)
             guard bindingIsCurrent() else { return }
             if case .blocked = result, !scope.drafts.recoverRetiringTurn(instruction, for: session) {
+                onRefused?()
                 scope.drafts.restoreRejectedSubmission(
                     session: session,
                     draftText: claim.cancellation.didRestoreDraft ? "" : turn.restorationText(for: session, draft: raw),

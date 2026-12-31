@@ -316,37 +316,55 @@ extension AgentModeViewModel {
     @discardableResult
     func requestProviderSwitchSelection(agent: AgentProviderKind, model: String, tabID: UUID?, cursorParameterIntent: ProviderSwitchCursorParameterIntent? = nil) -> Bool {
         guard let tabID, let session = sessions[tabID], currentTabID == tabID else { return false }
-        // Consume repeat clicks, including ones that would otherwise write a model directly.
-        guard providerSwitchMutation?.tabID != tabID, providerSwitchPreview?.tabID != tabID,
-              providerSwitchPreparation?.tabID != tabID else { return true }
-        guard providerSwitchPickerRequiresPreview(agent, session: session) else { return false }
+        guard providerSwitchPreview?.tabID != tabID else { return true }
         let host = runtimeHost
-        guard providerSwitchMutation == nil, providerSwitchPreview == nil,
-              let cache = host.w25_cachedProviderSwitchTab(for: tabID),
-              cache.sessionObjectID == ObjectIdentifier(session) else { return true }
+        let cache = host.w25_cachedProviderSwitchTab(for: tabID)
+        let isSwitching = providerSwitchMutation?.tabID == tabID || providerSwitchPreparation?.tabID == tabID
+        let isCurrent = session.liveProjectionMirror()?.selectedAgent == agent
+        guard providerSwitchPickerRequiresPreview(agent, session: session) || (isSwitching && !isCurrent) else {
+            // A pick that still waits is taken back.
+            if let cache {
+                let pick = AgentProviderPick(agent: agent, modelRaw: model, cursorParameter: cursorParameterIntent)
+                let settings = model.isEmpty || ui.composer.props.areModelControlsDisabled ? nil : modelSelectionOwner(for: tabID)
+                host.w25EnqueueDraftOp { host in
+                    host.scope.handoff.withdrawPick(for: pick, tabID: tabID, binding: cache.binding, settings: settings)
+                }
+            }
+            // A running switch owns the model until it has ended.
+            return isSwitching
+        }
+        guard providerSwitchPreview == nil, let cache, cache.sessionObjectID == ObjectIdentifier(session) else { return true }
         let target = ProviderSwitchTarget(tabID: tabID, sessionObjectID: cache.sessionObjectID, binding: cache.binding, destination: agent)
         let pick = AgentProviderPick(
             agent: agent, modelRaw: model.isEmpty ? defaultModelRaw(for: agent) : model, cursorParameter: cursorParameterIntent
         )
         #if DEBUG
             let overrides = AgentSessionHandoffRuntime.SwitchOverrides(
-                idleProbe: test_providerSwitchIdleProbe, retirement: test_providerSwitchRetirement, beforeSave: test_providerSwitchBeforeSave
+                idleProbe: test_providerSwitchIdleProbe, idleExpiry: test_providerSwitchDeadlineGates[.idleProbe],
+                retirement: test_providerSwitchRetirement, beforeSave: test_providerSwitchBeforeSave
             )
         #else
             let overrides = AgentSessionHandoffRuntime.SwitchOverrides()
         #endif
         providerSwitchBackgroundOutcome = nil
         providerSwitchPreparation = target
-        Task { @MainActor [weak self] in
-            #if DEBUG
-                await self?.test_beforeProviderSwitchSelectionBuild?()
-            #endif
-            let result = await host.scope.handoff.applyPick(pick, tabID: tabID, binding: target.binding, overrides: overrides)
-            guard let self, providerSwitchPreparation?.id == target.id else { return }
-            providerSwitchPreparation = nil
-            guard result == .notReady, runtimeHost === host, currentTabID == tabID, providerSwitchPreview == nil,
-                  let latest = host.w25_cachedProviderSwitchTab(for: tabID), target.matches(latest) else { return }
-            await openProviderSwitchPreview(agent: agent, model: model, tabID: tabID, cursorParameterIntent: cursorParameterIntent)
+        let admission = w25MakeQueueAdmission(for: tabID)
+        // In the order of the clicks and key presses. Only the switch itself runs outside it.
+        host.w25EnqueueDraftOp { [weak self] host in
+            let applied = host.scope.handoff.applyPick(
+                pick, tabID: tabID, binding: target.binding, overrides: overrides, admission: admission
+            )
+            Task { @MainActor [weak self] in
+                await applied.running?.value
+                guard let self, providerSwitchPreparation?.id == target.id else { return }
+                providerSwitchPreparation = nil
+                guard applied.result == .notReady, runtimeHost === host, currentTabID == tabID,
+                      providerSwitchPreview == nil, providerSwitchMutation == nil,
+                      let latest = host.w25_cachedProviderSwitchTab(for: tabID), target.matches(latest) else { return }
+                await openProviderSwitchPreview(
+                    agent: agent, model: model, tabID: tabID, cursorParameterIntent: cursorParameterIntent
+                )
+            }
         }
         return true
     }

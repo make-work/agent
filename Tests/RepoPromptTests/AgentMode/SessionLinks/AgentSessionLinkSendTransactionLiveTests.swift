@@ -654,7 +654,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
                 $0.selfCompactState = .init(latest: .malformedRecovery())
             }),
             // Sendable, so `target_not_idle` and its `wait` advice would loop.
-            ("provider_switch_blocked", "finishing a compaction", {
+            ("provider_switch_blocked", "Send it a message first.", {
                 $0.selfCompactState = .init(active: .init(idempotencyKey: "parked", note: "Keep going.", phase: .parked))
             })
         ]
@@ -744,11 +744,12 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             defer { AgentModelCatalogRuntime.shared.invalidate(.claudeCode) }
             let refused = await setModel(fixture, modelID: modelID)
             XCTAssertEqual(switchCode(refused), "provider_switch_blocked", "\(refused)")
-            let result = try await fixture.viewModel.test_handoff.applyPick(
+            let picked = try await fixture.viewModel.test_handoff.applyPick(
                 .init(agent: .claudeCode, modelRaw: XCTUnwrap(AgentModelSelectionID.parse(modelID)).modelRaw),
                 tabID: fixture.tabID, binding: fixture.session.currentRestorationBindingToken
             )
-            XCTAssertEqual(result, .settled)
+            await picked.running?.value
+            XCTAssertEqual(picked.result, .settled)
             XCTAssertEqual(fixture.session.selectedAgent, .claudeCode)
             XCTAssertEqual(fixture.session.permissionProfile, .userConfigured)
         }

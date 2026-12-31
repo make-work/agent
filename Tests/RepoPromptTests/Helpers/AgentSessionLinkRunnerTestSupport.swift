@@ -686,7 +686,8 @@ actor AgentSessionLinkCapturingHeadlessProvider: HeadlessAgentProvider {
 /// Records the `AgentMessage` the real `ACPAgentSessionController` passes to `buildPromptBlocks`,
 /// which is exactly the message that reached `controller.prompt`.
 final class AgentSessionLinkCapturingACPProvider: ACPAgentProvider, @unchecked Sendable {
-    private let scriptedProviderID: ACPProviderID
+    /// Changed only while no controller runs, to script a second provider.
+    var scriptedProviderID: ACPProviderID
     private var providerIDHold: (@Sendable () -> Void)?
     var providerID: ACPProviderID {
         guard !Thread.isMainThread else { return scriptedProviderID }

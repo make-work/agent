@@ -416,6 +416,12 @@ package final class AgentRunTerminalCommitBarrier {
             revision: revision,
             publicationResult: lifecycle.lastTerminalPublicationResult
         )
+        // A provider turn that is already arriving still goes before a held queue. It clears the flag when it settles.
+        if request.terminalState == .completed, successorKind == nil, case .accepted = publicationResult,
+           binding.hooks.holdsFollowUps(), binding.hooks.deferQueuedFollowUp(revision)
+        {
+            binding.setFollowUpPending(true)
+        }
         if let providerSuccessor,
            let publicationResult = lifecycle.lastTerminalPublicationResult
         {
@@ -527,8 +533,9 @@ package final class AgentRunTerminalCommitBarrier {
         }
         // Neither a duplicate callback nor a fresh binding can take the next sibling
         // or clear a reservation transferred to another producer during publication.
+        let first = binding.queuedFollowUp
         binding.lifecycle.invalidateQueuedFollowUpReservation()
-        guard let first = binding.queuedFollowUp, first.queuedTurn?.id == reservation.composerTurnID else {
+        guard let first, first.queuedTurn?.id == reservation.composerTurnID else {
             binding.setFollowUpPending(false)
             return nil
         }

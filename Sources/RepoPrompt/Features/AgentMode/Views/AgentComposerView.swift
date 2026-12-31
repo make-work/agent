@@ -239,7 +239,7 @@ struct AgentComposerView: View, Equatable {
         else { return nil }
         if let viewModel {
             guard subject.isCurrent ? viewModel.currentTabID == target.tabID : subject == .tab(target.tabID), let session = viewModel.sessions[target.tabID],
-                  viewModel.makeComposerSubmitTarget(tabID: target.tabID, session: session) == target else { return nil }
+                  viewModel.makeComposerSubmitTarget(tabID: target.tabID, session: session, forEditor: true) == target else { return nil }
         }
         return target
     }
@@ -247,8 +247,8 @@ struct AgentComposerView: View, Equatable {
     var isSubmissionPending: Bool {
         if let viewModel, let tabID = currentTabID {
             // A tab snapshot can outlive the claim. Cancel also unpublishes it before the backend settles.
-            return pendingSubmissionStore.hasPendingSubmission(tabID: tabID)
-                || viewModel.sessions[tabID]?.liveProjectionMirror()?.hasActiveComposerSubmitAttempt == true
+            return pendingSubmissionStore.hasPendingSubmission(tabID: tabID) || viewModel.sessions[tabID]?.liveProjectionMirror()
+                .map { $0.hasActiveComposerSubmitAttempt && !$0.providerSwitchHoldsComposer } == true
         }
         return submissionLatch.isLatched(for: currentTabID)
             || pendingSubmissionStore.hasPendingSubmission(tabID: currentTabID)

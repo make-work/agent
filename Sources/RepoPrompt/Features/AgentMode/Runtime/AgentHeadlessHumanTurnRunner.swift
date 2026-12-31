@@ -144,7 +144,8 @@ enum AgentHeadlessHumanTurnRunner {
 
         var handover: AgentProviderSwitchSendPreparation?
         if session.pendingHandoff.providerSwitchDelivery != nil,
-           !AgentSessionLinkExecutionRuntime.providerSwitchIsInFlightOnActiveRun(session)
+           !AgentSessionLinkExecutionRuntime.providerSwitchIsInFlightOnActiveRun(session),
+           scope.linkExecution?.composerInputFollowsSwitch(session) != true
         {
             guard let links = scope.linkExecution else {
                 return .blocked(message: AgentSessionComposerSubmitRuntime.staleTargetMessage)

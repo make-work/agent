@@ -331,7 +331,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     if !additionalWindow { await captureComposerLayoutsIfRequested(fixture: fixture, regular: makeInput) }
                     XCTAssertNil(window.attachedSheet)
                     let gate = SwitchGate()
-                    vm.test_beforeProviderSwitchSelectionBuild = { await gate.wait() }
+                    vm.test_providerSwitchIdleProbe = { _ in await gate.wait() }
                     vm.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("picker.json") }
                     let observation = vm.$providerSwitchPreview.sink { XCTAssertNil($0) }
                     defer {
@@ -2454,9 +2454,9 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     XCTAssertEqual(result, .submitted, label)
                     try await AsyncTestWait.waitUntil("\(label) starts") { !starts.all.isEmpty }
                     XCTAssertEqual(starts.all.count, 1, label)
-                    XCTAssertTrue(starts.all[0].user.hasPrefix("<repoprompt_provider_handover "), label)
-                    XCTAssertTrue(starts.all[0].user.hasSuffix("/compact"), label)
-                    XCTAssertNil(starts.all[0].thread, label)
+                    XCTAssertTrue(starts.first.user.hasPrefix("<repoprompt_provider_handover "), label)
+                    XCTAssertTrue(starts.first.user.hasSuffix("/compact"), label)
+                    XCTAssertNil(starts.first.thread, label)
                 }
             }
         }
@@ -2580,7 +2580,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     let result = await submitFromComposer(fixture, "new message")
                     XCTAssertEqual(result, .submitted, shape)
                     try await AsyncTestWait.waitUntil("\(shape) starts") { !starts.all.isEmpty }
-                    assertWarnsOnce(starts.all[0].user, history: shape == "summary" ? "saved summary" : "uncertain message", input: "new message", shape)
+                    assertWarnsOnce(starts.first.user, history: shape == "summary" ? "saved summary" : "uncertain message", input: "new message", shape)
                 }
             }
         }
@@ -2652,8 +2652,8 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     let result = await submitFromComposer(fixture, "new input")
                     XCTAssertEqual(result, .submitted, shape)
                     try await AsyncTestWait.waitUntil("\(shape) starts") { !starts.all.isEmpty }
-                    XCTAssertFalse(starts.all[0].user.contains("SAVED"), shape)
-                    XCTAssertTrue(starts.all[0].user.hasSuffix("new input"), shape)
+                    XCTAssertFalse(starts.first.user.contains("SAVED"), shape)
+                    XCTAssertTrue(starts.first.user.hasSuffix("new input"), shape)
                 }
             }
         }
@@ -2679,7 +2679,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     let result = await submitFromComposer(fixture, "new input")
                     XCTAssertEqual(result, .submitted, label)
                     try await AsyncTestWait.waitUntil("\(label) starts") { !starts.all.isEmpty }
-                    let sent = starts.all[0].user
+                    let sent = starts.first.user
                     XCTAssertTrue(sent.contains("<model_summary>saved summary</model_summary>"), label)
                     XCTAssertFalse(sent.contains(foreign.uuidString), label)
                     XCTAssertEqual(sent.contains("session_id=\"\(sessionID.uuidString)\"") || sent.contains("session_id=&quot;\(sessionID.uuidString)&quot;"), historyIsOn, label)
@@ -2690,6 +2690,12 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
 
         private final class RecordedStarts {
             var all: [(user: String, thread: String?)] = []
+            var providers: [(agent: AgentProviderKind, model: String)] = []
+
+            /// Empty when nothing started, so a failed test never stops the others.
+            var first: (user: String, thread: String?) {
+                all.first ?? ("", nil)
+            }
         }
 
         private func recordStarts(_ fixture: Fixture) -> RecordedStarts {
@@ -2697,7 +2703,11 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             fixture.viewModel.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("recorded.json") }
             fixture.viewModel.test_providerSwitchStart = { outgoing, user, _ in
                 let thread = outgoing.providerSessionID
-                await MainActor.run { starts.all.append((user, thread)) }
+                let provider = (agent: outgoing.selectedAgent, model: outgoing.selectedModelRaw)
+                await MainActor.run {
+                    starts.all.append((user, thread))
+                    starts.providers.append(provider)
+                }
             }
             return starts
         }
@@ -3950,7 +3960,6 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 XCTAssertTrue(vm.providerSwitchIsCompletingInBackground(session))
                 XCTAssertEqual(vm.providerSwitchBannerProjection(forTabID: session.tabID)?.switchingTo, AgentProviderKind.openCode.displayName)
                 XCTAssertNil(vm.providerSwitchMutation)
-                XCTAssertTrue(vm.requestProviderSwitchSelection(agent: .codexExec, model: "duplicate", tabID: session.tabID))
                 try await AsyncTestWait.waitUntil("picker retirement") { tail.entered }
                 XCTAssertTrue(vm.providerSwitchIsCompletingInBackground(session))
                 XCTAssertEqual(vm.providerSwitchMutation?.phase, .detached)
@@ -3997,45 +4006,6 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
-        func testRunningPickerReviewsStreamingDeltaDuringCaptureWithoutStopping() async throws {
-            try await withFixture { fixture in
-                let vm = fixture.viewModel
-                let session = fixture.sourceSession
-                let originalRevision = await AgentSessionActor.run {
-                    session.runState = .running
-                    vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
-                    return session.sourceItemsRevision
-                }
-                let gate = SwitchGate()
-                defer { gate.open() }
-                vm.test_beforeProviderSwitchSelectionBuild = { await gate.wait() }
-                vm.test_providerSwitchForceStop = { _ in XCTFail("Streaming cannot authorize Stop") }
-                XCTAssertTrue(vm.requestProviderSwitchSelection(agent: .openCode, model: "unknown-window", tabID: session.tabID))
-                try await AsyncTestWait.waitUntil("running picker capturing source") { gate.entered }
-                let revision = await AgentSessionActor.run {
-                    session.appendItem(.assistant("streamed during capture", sequenceIndex: session.nextSequenceIndex))
-                    vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
-                    return session.sourceItemsRevision
-                }
-                XCTAssertNotEqual(revision, originalRevision)
-                gate.open()
-                try await AsyncTestWait.waitUntil("streaming review built") { vm.providerSwitchPreview?.building == false }
-                let preview = try XCTUnwrap(vm.providerSwitchPreview)
-                XCTAssertEqual(preview.sourceRevision, revision)
-                XCTAssertEqual(vm.providerSwitchPreviewAdmission(preview), .forceable(.running))
-                let payload = await vm.providerSwitchPayload(preview.id, mode: .history)
-                XCTAssertTrue(payload?.contains("streamed during capture") == true)
-                XCTAssertNil(vm.providerSwitchBackgroundOutcome)
-                vm.cancelProviderSwitchPreview()
-                await AgentSessionActor.run {
-                    XCTAssertEqual(session.runState, .running)
-                    XCTAssertNil(session.activeComposerSubmitAttempt)
-                    XCTAssertNil(session.pendingHandoff.payload)
-                    session.runState = .idle
-                }
-            }
-        }
-
         func testPendingHandoverBannerShowsSavedScopeOnlyForConfirmedDelivery() async throws {
             try await withFixture { fixture in
                 let vm = fixture.viewModel
@@ -4061,39 +4031,922 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
-        func testPickerStillAsksWhenRunningBlockedOrArmed() async throws {
-            for reason in ["running", "blocked", "armed"] {
+        func testPickerStillAsksWhileComputerUseIsArmed() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel, session = fixture.sourceSession
+                let slot = await AgentSessionActor.run {
+                    session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
+                    vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
+                    return session.pendingHandoff
+                }
+                vm.test_providerSwitchForceStop = { _ in XCTFail("The picker cannot stop a turn") }
+                vm.test_providerSwitchRetirement = { _ in XCTFail("The picker must wait for a decision") }
+                XCTAssertTrue(vm.requestProviderSwitchSelection(agent: .openCode, model: "unknown-window", tabID: session.tabID))
+                try await AsyncTestWait.waitUntil("picker offered review") { vm.providerSwitchPreview?.building == false }
+                let preview = try XCTUnwrap(vm.providerSwitchPreview)
+                XCTAssertEqual(vm.providerSwitchPreviewAdmission(preview), .hard("computer_use_armed"))
+                vm.cancelProviderSwitchPreview()
+                await AgentSessionActor.run {
+                    XCTAssertNil(session.pendingProviderPick)
+                    XCTAssertEqual(session.pendingHandoff, slot)
+                    XCTAssertNil(session.activeComposerSubmitAttempt)
+                    session.pendingCodexComputerUseActivation = nil
+                }
+            }
+        }
+
+        // MARK: A pick while the chat is busy
+
+        private static let heldText = "held message"
+
+        /// A Claude chat with every provider connected. Starts are recorded instead of launched.
+        private func prepareClaudeChat(_ fixture: Fixture, runs: Bool) async throws -> RecordedStarts {
+            let vm = fixture.viewModel, session = fixture.sourceSession
+            let settings = fixture.window.promptManager.apiSettingsViewModel
+            settings?.isClaudeCodeConnected = true
+            settings?.isCodexConnected = true
+            settings?.isOpenCodeConnected = true
+            try await AsyncTestWait.waitUntil("provider availability") {
+                vm.agentAvailabilityContext.claudeCodeAvailable && vm.agentAvailabilityContext.openCodeAvailable
+            }
+            let model = vm.defaultModelRaw(for: .claudeCode)
+            let starts = recordStarts(fixture)
+            await AgentSessionActor.run {
+                session.selectedAgent = .claudeCode
+                session.selectedModelRaw = model
+                if runs { session.installRunID(UUID()) }
+                session.runState = runs ? .running : .completed
+                vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
+            }
+            vm.updateBindingsFromSession(session)
+            vm.test_providerSwitchForceStop = { _ in XCTFail("A pick cannot stop a turn") }
+            return starts
+        }
+
+        /// Marks GLM as set up without touching a stored key.
+        private func connectGLM(_ fixture: Fixture) async throws {
+            let store = ClaudeCodeCompatibleBackendStore.shared, defaults = UserDefaults.standard
+            let keys = [store.configuredDefaultsKey(for: .glmZAI), ClaudeCodeGLMIntegration.configuredDefaultsKey]
+            let previous = keys.map { defaults.object(forKey: $0) }
+            addTeardownBlock { @MainActor in
+                for (key, value) in zip(keys, previous) {
+                    defaults.set(value, forKey: key)
+                }
+            }
+            store.setConfigured(true, for: .glmZAI)
+            let settings = try XCTUnwrap(fixture.window.promptManager.apiSettingsViewModel)
+            settings.compatibleBackendConfigs[.glmZAI] = ClaudeCodeCompatibleBackendID.glmZAI.defaultPreset
+            settings.compatibleBackendSecretPresence[.glmZAI] = true
+            settings.refreshAgentAvailability()
+            try await AsyncTestWait.waitUntil("GLM is available") { fixture.viewModel.agentAvailabilityContext.zaiConfigured }
+        }
+
+        /// Picks OpenCode during a Claude turn, then presses Return with each message.
+        private func pickDuringATurn(
+            _ fixture: Fixture, messages: [String] = [heldText]
+        ) async throws -> RecordedStarts {
+            let vm = fixture.viewModel, session = fixture.sourceSession
+            let starts = try await prepareClaudeChat(fixture, runs: true)
+            try await pick(.openCode, in: fixture)
+            for message in messages {
+                let sent = await vm.enqueueComposerMessage(
+                    tabID: session.tabID, rawDraftSnapshot: message, delivery: .steerWhenReady
+                )
+                XCTAssertEqual(sent, .queued)
+            }
+            XCTAssertTrue(starts.all.isEmpty)
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.selectedAgent, .claudeCode)
+                XCTAssertEqual(session.pendingInstructions.compactMap(\.queuedTurn?.displayText), messages)
+                XCTAssertFalse(session.items.contains { messages.contains($0.text) })
+            }
+            return starts
+        }
+
+        /// A pick that has to wait returns at once.
+        private func pick(_ agent: AgentProviderKind, in fixture: Fixture) async throws {
+            let vm = fixture.viewModel, session = fixture.sourceSession
+            XCTAssertTrue(vm.requestProviderSwitchSelection(agent: agent, model: vm.defaultModelRaw(for: agent), tabID: session.tabID))
+            try await AsyncTestWait.waitUntil("the pick reaches the chat") {
+                await AgentSessionActor.run { session.pendingProviderPick?.pick?.agent == agent }
+            }
+            XCTAssertNil(vm.providerSwitchPreview)
+        }
+
+        /// The last step of a turn's end.
+        private func endTurn(_ fixture: Fixture, _ state: AgentSessionRunState = .completed) async {
+            await AgentSessionActor.run {
+                fixture.sourceSession.runState = state
+                fixture.viewModel.test_handoff.turnSettled(fixture.sourceSession, state: state)
+            }
+        }
+
+        private func waitForSwitch(_ fixture: Fixture, starts: RecordedStarts, count: Int) async throws {
+            let vm = fixture.viewModel, session = fixture.sourceSession
+            try await AsyncTestWait.waitUntil("the switch settles after \(count) starts", timeout: 10) {
+                guard starts.all.count == count else { return false }
+                return await AgentSessionActor.run {
+                    vm.test_handoff.providerSwitchMutation == nil && session.pendingProviderPick == nil
+                        && session.activeComposerSubmitAttempt == nil
+                }
+            }
+            // Whatever is still on its way could start a message after this.
+            await onSessionActor {
+                await vm.test_linkExecution.drainPendingSendEffects(for: session)
+                await vm.test_runtimeScope.messageDelivery.drain(for: ObjectIdentifier(session))
+            }
+            XCTAssertEqual(starts.all.count, count)
+        }
+
+        /// A finished switch writes a row too, with another outcome.
+        private nonisolated static func explainsFailedSwitch(_ item: AgentChatItem) -> Bool {
+            item.recoveryDiagnostic?.reason == "providerSwitch" && item.recoveryDiagnostic?.outcome == "failed"
+        }
+
+        /// The held message either started once or is back in the composer once, and only one provider is selected.
+        private func assertHeldMessage(
+            _ fixture: Fixture, _ starts: RecordedStarts, started: Bool, on agent: AgentProviderKind,
+            reasons: Int = 0, _ label: String = ""
+        ) async throws {
+            try await waitForSwitch(fixture, starts: starts, count: started ? 1 : 0)
+            if started { XCTAssertTrue(starts.first.user.hasSuffix(Self.heldText), label) }
+            let session = fixture.sourceSession
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.selectedAgent, agent, label)
+                XCTAssertTrue(session.pendingInstructions.isEmpty, label)
+                XCTAssertTrue(session.composerState.dispatchingFiles.isEmpty, label)
+                XCTAssertEqual(session.draftText, started ? "" : Self.heldText, label)
+                XCTAssertEqual(session.items.count { $0.kind == .user && $0.text == Self.heldText }, started ? 1 : 0, label)
+                XCTAssertEqual(session.items.count { Self.explainsFailedSwitch($0) }, reasons, label)
+            }
+        }
+
+        func testAPickDuringATurnSendsTheQueuedMessageToTheNewProviderOnce() async throws {
+            try await withFixture { fixture in
+                let session = fixture.sourceSession
+                let starts = try await pickDuringATurn(fixture, messages: [Self.heldText, "later message"])
+                await AgentSessionActor.run {
+                    session.appendItem(.assistant("written after the pick", sequenceIndex: session.nextSequenceIndex))
+                }
+                await endTurn(fixture)
+                try await waitForSwitch(fixture, starts: starts, count: 1)
+                XCTAssertTrue(starts.first.user.contains("written after the pick"))
+                XCTAssertTrue(starts.first.user.hasSuffix(Self.heldText))
+                XCTAssertFalse(starts.first.user.contains("later message"))
+                await AgentSessionActor.run {
+                    XCTAssertEqual(session.selectedAgent, .openCode)
+                    XCTAssertEqual(session.pendingInstructions.compactMap(\.queuedTurn?.displayText), ["later message"])
+                    XCTAssertEqual(session.draftText, "")
+                }
+            }
+        }
+
+        /// Location work ends without a turn end, so the pick must hear about it by itself.
+        func testAPickWaitsForAChangingLocationThenApplies() async throws {
+            try await withFixture { fixture in
+                let session = fixture.sourceSession
+                let starts = try await pickDuringATurn(fixture)
+                await AgentSessionActor.run { session.isChangingExecutionLocation = true }
+                await endTurn(fixture)
+                await AgentSessionActor.run {
+                    XCTAssertNotNil(session.pendingProviderPick)
+                    XCTAssertEqual(session.selectedAgent, .claudeCode)
+                    session.isChangingExecutionLocation = false
+                }
+                try await assertHeldMessage(fixture, starts, started: true, on: .openCode)
+            }
+        }
+
+        // MARK: Every exit of a switch with a held message
+
+        func testRefusedSwitchStartsTheHeldMessageOnTheOldProvider() async throws {
+            let settings = GlobalSettingsStore.shared
+            let wasEnabled = settings.optionalFeatures().isOn(.openCode)
+            defer { settings.setFeatures([.openCode: wasEnabled]) }
+            settings.setFeatures([.openCode: true])
+            try await withFixture { fixture in
+                fixture.viewModel.test_providerSwitchRetirement = { _ in XCTFail("A refused switch must not retire the source") }
+                let starts = try await pickDuringATurn(fixture)
+                settings.setFeatures([.openCode: false])
+                await endTurn(fixture)
+                try await assertHeldMessage(fixture, starts, started: true, on: .claudeCode, reasons: 1)
+            }
+        }
+
+        func testRolledBackSwitchStartsTheHeldMessageOnTheOldProvider() async throws {
+            try await withFixture { fixture in
+                let session = fixture.sourceSession
+                fixture.viewModel.test_providerSwitchBeforeSave = { $0.isInstallingHandoffWorktreeBindings = true }
+                let starts = try await pickDuringATurn(fixture)
+                await AgentSessionActor.run {
+                    let previous = session.onSourceItemsChanged
+                    session.onSourceItemsChanged = { session, change in
+                        previous?(session, change)
+                        // The save works again by the time the failure is written down.
+                        if session.items.last.map(Self.explainsFailedSwitch) == true {
+                            session.isInstallingHandoffWorktreeBindings = false
+                        }
+                    }
+                }
+                await endTurn(fixture)
+                try await assertHeldMessage(fixture, starts, started: true, on: .claudeCode, reasons: 1)
+            }
+        }
+
+        /// The new provider may or may not be saved, so nothing is sent to it without the person.
+        func testUnknownSaveReturnsTheHeldMessage() async throws {
+            struct SaveFailure: Error {}
+            try await withFixture { fixture in
+                let starts = try await pickDuringATurn(fixture)
+                fixture.viewModel.test_setAgentSessionSaver { saved, _, _ in
+                    if saved.agentKind == AgentProviderKind.openCode.rawValue { throw SaveFailure() }
+                    return fixture.rootURL.appendingPathComponent("unknown.json")
+                }
+                await endTurn(fixture)
+                try await assertHeldMessage(fixture, starts, started: false, on: .openCode, reasons: 1)
+            }
+        }
+
+        func testStopDuringASwitchReturnsTheHeldMessageAndKeepsTheOldProvider() async throws {
+            for whileRetiring in [false, true] {
+                try await withFixture { fixture in
+                    let vm = fixture.viewModel, session = fixture.sourceSession
+                    let gate = SwitchGate()
+                    defer { gate.open() }
+                    if whileRetiring {
+                        vm.test_providerSwitchRetirement = { _ in await gate.wait() }
+                    } else {
+                        vm.test_providerSwitchIdleProbe = { _ in await gate.wait() }
+                    }
+                    let starts = try await pickDuringATurn(fixture)
+                    await endTurn(fixture)
+                    try await AsyncTestWait.waitUntil("the switch runs") { gate.entered }
+                    let generation = await AgentSessionActor.run { session.stopState.cancellationGeneration }
+                    let stop = Task { await vm.cancelAgentRun(tabID: session.tabID) }
+                    try await AsyncTestWait.waitUntil("Stop reaches the chat") {
+                        await AgentSessionActor.run { session.stopState.cancellationGeneration != generation }
+                    }
+                    gate.open()
+                    await stop.value
+                    try await assertHeldMessage(fixture, starts, started: false, on: .claudeCode, "retiring: \(whileRetiring)")
+                }
+            }
+        }
+
+        /// The new provider is on disk, and the app has not heard so yet. A restart finds what the person sees.
+        func testStopAfterTheNewProviderIsSavedKeepsItAndReturnsTheHeldMessage() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel, session = fixture.sourceSession
+                let gate = SwitchGate()
+                defer { gate.open() }
+                let unsentID = UUID(), root = fixture.rootURL
+                let locate: AgentUnsentTextStore.Locate = {
+                    WorkspaceSessionLocation(
+                        AgentSessionWorkspaceDescriptor(id: unsentID, name: "Unsent", customStoragePath: root), root: root
+                    )
+                }
+                await onSessionActor {
+                    vm.test_drafts.unsentTextStore = AgentUnsentTextStore()
+                    await vm.test_drafts.openUnsentText(in: unsentID, workflow: { _ in nil }, locate: locate)?.value
+                }
+                let starts = try await pickDuringATurn(fixture)
+                vm.test_setAgentSessionSaver { saved, workspace, _ in
+                    let url = try await AgentSessionDataService.shared.saveAgentSession(saved, for: workspace)
+                    if saved.agentKind == AgentProviderKind.openCode.rawValue { await gate.wait() }
+                    return url
+                }
+                await endTurn(fixture)
+                try await AsyncTestWait.waitUntil("the new provider is saved") { gate.entered }
+                let generation = await AgentSessionActor.run { session.stopState.cancellationGeneration }
+                let stop = Task { await vm.cancelAgentRun(tabID: session.tabID) }
+                try await AsyncTestWait.waitUntil("Stop reaches the chat") {
+                    await AgentSessionActor.run { session.stopState.cancellationGeneration != generation }
+                }
+                gate.open()
+                await stop.value
+                try await assertHeldMessage(fixture, starts, started: false, on: .openCode)
+
+                let sessionID = try await onSessionActor {
+                    session.isDirty = true
+                    await vm.test_persistence.flushSave(for: session.tabID)
+                    await vm.test_drafts.unsentTextStore.flushAll()
+                    return try XCTUnwrap(session.activeAgentSessionID)
+                }
+                let loaded = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: fixture.workspace)
+                let saved = try XCTUnwrap(loaded)
+                XCTAssertEqual(saved.agentKind, AgentProviderKind.openCode.rawValue)
+                // A finished chat save takes the text over from the other file, so the two together have it once.
+                let file = root.appendingPathComponent(AgentUnsentTextStore.filename)
+                let unsent = FileManager.default.fileExists(atPath: file.path)
+                    ? try JSONDecoder().decode([String: [AgentQueuedDraft]].self, from: Data(contentsOf: file)) : [:]
+                let copies = (saved.pendingComposerQueueRecovery ?? []) + unsent.values.joined()
+                XCTAssertEqual(copies.map(\.text), [Self.heldText])
+
+                // Reading them back as a restarted app does gives one draft to edit, and starts nothing.
+                let workspace = fixture.workspace, tabID = session.tabID
+                try await onSessionActor {
+                    let prepared = try await AgentSessionDataService.shared.preparePersistedHydration(.init(
+                        workspace: workspace, tabID: tabID, sessionID: sessionID, resolvedDisplayName: "Reopened",
+                        hasPendingQuestionUI: false, isCompressedHistoryRevealed: false, initialPerformanceSnapshot: .empty
+                    ))
+                    let payload = try XCTUnwrap(prepared)
+                    let scope = AgentSessionRuntimeStore().makeScope()
+                    let reopened = scope.makeSession(tabID: tabID)
+                    reopened.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspace.id))
+                    scope.installSession(reopened)
+                    scope.drafts.unsentTextStore = AgentUnsentTextStore()
+                    await scope.drafts.openUnsentText(in: unsentID, workflow: { _ in nil }, locate: locate)?.value
+                    let attempt = try XCTUnwrap(AgentSessionHydrationRuntime.Attempt.capture(
+                        reopened, in: scope, transition: reopened.persistentBindingTransitionToken()
+                    ))
+                    let applied = try XCTUnwrap(AgentSessionHydrationRuntime.apply(
+                        payload, attempt: attempt,
+                        selection: AgentSessionHydrationRuntime.selection(for: payload, availability: .current, codexDynamicModels: nil),
+                        codexPolicy: .init(options: [], defaultEffort: nil, lastUsed: nil), indexedPlacement: nil, usage: scope.usage
+                    ))
+                    XCTAssertTrue(applied.commitReadiness())
+                    XCTAssertEqual(reopened.selectedAgent, .openCode)
+                    XCTAssertEqual(reopened.draftText, Self.heldText)
+                    XCTAssertTrue(reopened.pendingInstructions.isEmpty)
+                }
+            }
+        }
+
+        func testPassedDeadlineStartsTheHeldMessageOnTheOldProvider() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel
+                let probe = SwitchGate(), deadline = SwitchGate()
+                defer {
+                    probe.open()
+                    deadline.open()
+                }
+                vm.test_providerSwitchIdleProbe = { _ in await probe.wait() }
+                vm.test_providerSwitchDeadlineGates[.idleProbe] = { await deadline.wait() }
+                vm.test_providerSwitchRetirement = { _ in XCTFail("An unconfirmed idle provider must not be retired") }
+                let starts = try await pickDuringATurn(fixture)
+                await endTurn(fixture)
+                try await AsyncTestWait.waitUntil("the switch waits for an idle provider") { probe.entered && deadline.entered }
+                deadline.open()
+                try await assertHeldMessage(fixture, starts, started: true, on: .claudeCode, reasons: 1)
+                probe.open()
+                try await AsyncTestWait.waitUntil("the late answer arrives") { probe.returned }
+                try await assertHeldMessage(fixture, starts, started: true, on: .claudeCode, reasons: 1, "late answer")
+            }
+        }
+
+        func testPickTakenBackDuringTheTurnLeavesTheQueueToTheTurnEnd() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel, session = fixture.sourceSession
+                let starts = try await pickDuringATurn(fixture)
+                _ = vm.requestProviderSwitchSelection(agent: .claudeCode, model: "", tabID: session.tabID)
+                try await AsyncTestWait.waitUntil("the pick is gone") {
+                    await AgentSessionActor.run { session.pendingProviderPick == nil }
+                }
+                await AgentSessionActor.run {
+                    XCTAssertFalse(session.queueWaitsForProviderPick)
+                    XCTAssertEqual(session.pendingInstructions.compactMap(\.queuedTurn?.displayText), [Self.heldText])
+                    XCTAssertEqual(session.selectedAgent, .claudeCode)
+                }
+                XCTAssertTrue(starts.all.isEmpty)
+            }
+        }
+
+        /// The turn has ended without starting the queue, so taking the pick back must start it.
+        func testPickTakenBackAfterTheTurnStartsTheHeldMessageOnTheOldProvider() async throws {
+            for duringSwitch in [false, true] {
+                try await withFixture { fixture in
+                    let vm = fixture.viewModel, session = fixture.sourceSession
+                    let gate = SwitchGate()
+                    defer { gate.open() }
+                    vm.test_providerSwitchIdleProbe = { _ in await gate.wait() }
+                    vm.test_providerSwitchRetirement = { _ in XCTFail("A pick taken back must not retire the source") }
+                    let starts = try await pickDuringATurn(fixture)
+                    if !duringSwitch { await AgentSessionActor.run { session.isChangingExecutionLocation = true } }
+                    await endTurn(fixture)
+                    if duringSwitch { try await AsyncTestWait.waitUntil("the switch runs") { gate.entered } }
+                    _ = vm.requestProviderSwitchSelection(agent: .claudeCode, model: "", tabID: session.tabID)
+                    try await AsyncTestWait.waitUntil("the pick is taken back") {
+                        await AgentSessionActor.run {
+                            duringSwitch ? vm.test_handoff.providerSwitchMutation?.phase == .cancelled
+                                : session.pendingProviderPick.map { $0.pick == nil } == true
+                        }
+                    }
+                    await AgentSessionActor.run { session.isChangingExecutionLocation = false }
+                    gate.open()
+                    try await assertHeldMessage(fixture, starts, started: true, on: .claudeCode, "during the switch: \(duringSwitch)")
+                }
+            }
+        }
+
+        /// Another model of the current provider is a choice too, so the held message must start with it.
+        func testAnotherModelOfTheCurrentProviderTakesThePickBackAndIsKept() async throws {
+            for duringSwitch in [false, true] {
+                try await withFixture { fixture in
+                    let vm = fixture.viewModel, session = fixture.sourceSession
+                    let gate = SwitchGate()
+                    defer { gate.open() }
+                    vm.test_providerSwitchIdleProbe = { _ in await gate.wait() }
+                    vm.test_providerSwitchRetirement = { _ in XCTFail("A pick taken back must not retire the source") }
+                    let starts = try await pickDuringATurn(fixture)
+                    if !duringSwitch { await AgentSessionActor.run { session.isChangingExecutionLocation = true } }
+                    await endTurn(fixture)
+                    if duringSwitch { try await AsyncTestWait.waitUntil("the switch runs") { gate.entered } }
+                    let current = await AgentSessionActor.run { session.selectedModelRaw }
+                    let other = try XCTUnwrap(
+                        [AgentModel.claudeOpus55, .claudeSonnet55].map(\.rawValue).first { $0 != current }
+                    )
+                    _ = vm.requestProviderSwitchSelection(agent: .claudeCode, model: other, tabID: session.tabID)
+                    try await AsyncTestWait.waitUntil("the other model is selected") {
+                        await AgentSessionActor.run { session.selectedModelRaw == other }
+                    }
+                    XCTAssertTrue(starts.all.isEmpty)
+                    await AgentSessionActor.run { session.isChangingExecutionLocation = false }
+                    gate.open()
+                    try await assertHeldMessage(fixture, starts, started: true, on: .claudeCode, "during the switch: \(duringSwitch)")
+                    await AgentSessionActor.run { XCTAssertEqual(session.selectedModelRaw, other) }
+                }
+            }
+        }
+
+        /// Nothing announces that a Stop gave up. Until its deadline the text stays with the person, and after it Return works.
+        func testReturnAfterATimedOutStopLetsTheWaitingPickGoOn() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel, session = fixture.sourceSession
+                let starts = try await pickDuringATurn(fixture, messages: [])
+                try await AgentSessionActor.run {
+                    let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
+                    let stopID = UUID()
+                    XCTAssertTrue(session.stopState.claimManagedStop(id: stopID, binding: binding))
+                    session.stopState.markCleanupStarted(id: stopID, binding: binding)
+                }
+                await endTurn(fixture, .cancelled)
+                let early = await vm.enqueueComposerMessage(
+                    tabID: session.tabID, rawDraftSnapshot: Self.heldText, delivery: .steerWhenReady
+                )
+                XCTAssertEqual(early, .refused(message: "Stopping this run…"))
+                await AgentSessionActor.run {
+                    XCTAssertNotNil(session.pendingProviderPick)
+                    XCTAssertTrue(session.pendingInstructions.isEmpty)
+                    XCTAssertEqual(session.selectedAgent, .claudeCode)
+                    session.stopState.test_ageManagedStopClaim(by: AgentRunStopState.managedStopDeadlineSeconds + 1)
+                }
+                let sent = await vm.enqueueComposerMessage(
+                    tabID: session.tabID, rawDraftSnapshot: Self.heldText, delivery: .steerWhenReady
+                )
+                XCTAssertEqual(sent, .queued)
+                try await assertHeldMessage(fixture, starts, started: true, on: .openCode)
+            }
+        }
+
+        /// Claude Code and GLM share a runtime, so without a switch the picker changes between them directly. While a switch
+        /// runs, GLM is still another choice and must replace the first one.
+        func testAnotherClaudeProviderReplacesARunningSwitch() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel, session = fixture.sourceSession
+                let gate = SwitchGate()
+                defer { gate.open() }
+                vm.test_providerSwitchRetirement = { _ in await gate.wait() }
+                let starts = try await pickDuringATurn(fixture)
+                await endTurn(fixture)
+                try await AsyncTestWait.waitUntil("the first switch runs") { gate.entered }
+                XCTAssertTrue(vm.canSelectAgentInCurrentChat(.claudeCodeGLM))
+                let model = vm.defaultModelRaw(for: .claudeCodeGLM)
+                XCTAssertTrue(vm.requestProviderSwitchSelection(agent: .claudeCodeGLM, model: model, tabID: session.tabID))
+                try await AsyncTestWait.waitUntil("GLM replaces the first pick") {
+                    await AgentSessionActor.run { session.pendingProviderPick?.pick?.agent == .claudeCodeGLM }
+                }
+                gate.open()
+                try await assertHeldMessage(fixture, starts, started: true, on: .claudeCodeGLM)
+                XCTAssertEqual(starts.providers.map(\.agent), [.claudeCodeGLM])
+                XCTAssertEqual(starts.providers.map(\.model), [model])
+            }
+        }
+
+        func testReplacedPickStartsTheHeldMessageOnlyOnTheLastProvider() async throws {
+            for duringSwitch in [false, true] {
                 try await withFixture { fixture in
                     let vm = fixture.viewModel
+                    let gate = SwitchGate()
+                    defer { gate.open() }
+                    vm.test_providerSwitchRetirement = { _ in await gate.wait() }
+                    try await connectGLM(fixture)
+                    let starts = try await pickDuringATurn(fixture)
+                    if duringSwitch {
+                        await endTurn(fixture)
+                        try await AsyncTestWait.waitUntil("the first switch runs") { gate.entered }
+                    }
+                    try await pick(.codexExec, in: fixture)
+                    if !duringSwitch { await endTurn(fixture) }
+                    gate.open()
+                    try await assertHeldMessage(fixture, starts, started: true, on: .codexExec, "during the switch: \(duringSwitch)")
+                    XCTAssertEqual(gate.entries, duringSwitch ? 2 : 1)
+                }
+            }
+        }
+
+        func testClosingDuringASwitchKeepsTheHeldMessageForTheNextLaunch() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel, session = fixture.sourceSession
+                let gate = SwitchGate()
+                defer { gate.open() }
+                vm.test_providerSwitchRetirement = { _ in await gate.wait() }
+                let starts = try await pickDuringATurn(fixture)
+                await endTurn(fixture)
+                try await AsyncTestWait.waitUntil("the switch runs") { gate.entered }
+                await AgentSessionActor.run { vm.test_runtimeScope.beginRetirement() }
+                gate.open()
+                try await AsyncTestWait.waitUntil("the switch ends") {
+                    await AgentSessionActor.run { vm.test_handoff.providerSwitchMutation == nil }
+                }
+                XCTAssertTrue(starts.all.isEmpty)
+                await AgentSessionActor.run {
+                    XCTAssertEqual(AgentSessionPayloadBuilder.queuedDrafts(session)?.map(\.text), [Self.heldText])
+                    XCTAssertFalse(session.items.contains { $0.text == Self.heldText })
+                }
+            }
+        }
+
+        /// Another chat now uses this tab. The held text belongs to the first one.
+        func testReplacedChatNeverGetsTheHeldMessage() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel, session = fixture.sourceSession
+                let gate = SwitchGate()
+                defer { gate.open() }
+                vm.test_providerSwitchRetirement = { _ in await gate.wait() }
+                let starts = try await pickDuringATurn(fixture)
+                await endTurn(fixture)
+                try await AsyncTestWait.waitUntil("the switch runs") { gate.entered }
+                let rows = await AgentSessionActor.run {
+                    session.testInstallPersistentSessionBinding(sessionID: UUID())
+                    return session.items.count
+                }
+                gate.open()
+                try await waitForSwitch(fixture, starts: starts, count: 0)
+                await AgentSessionActor.run {
+                    XCTAssertEqual(session.draftText, "")
+                    XCTAssertEqual(session.items.count, rows)
+                    XCTAssertEqual(session.selectedAgent, .claudeCode)
+                }
+            }
+        }
+
+        /// A turn that ends through the real barrier, whatever happens to its result.
+        func testEveryTerminalPublicationStillStartsTheHeldMessageOnce() async throws {
+            for (label, publication) in [
+                ("accepted", AgentRunTerminalPublicationResult.accepted(successorEpoch: nil)),
+                ("stale", .stale), ("rejected", .rejected(reason: "test"))
+            ] {
+                try await withFixture { fixture in
+                    let starts = try await pickDuringATurn(fixture)
+                    let committed = try await commitTurn(fixture, publication: publication)
+                    XCTAssertNil(try XCTUnwrap(committed, label).successorKind, label)
+                    try await assertHeldMessage(fixture, starts, started: true, on: .openCode, label)
+                }
+            }
+        }
+
+        /// Claude can start another turn by itself. The switch waits for that one too.
+        func testAnArrivingProviderTurnGoesBeforeTheSwitch() async throws {
+            try await withFixture { fixture in
+                let session = fixture.sourceSession
+                let starts = try await pickDuringATurn(fixture)
+                try await commitTurn(fixture, publication: .accepted(successorEpoch: nil), providerTurnArrives: true)
+                await AgentSessionActor.run {
+                    XCTAssertTrue(session.mcpFollowUpRunPending)
+                    XCTAssertNotNil(session.pendingProviderPick)
+                    XCTAssertEqual(session.pendingInstructions.count, 1)
+                    session.runState = .running
+                    session.mcpFollowUpRunPending = false
+                }
+                XCTAssertTrue(starts.all.isEmpty)
+                await endTurn(fixture)
+                try await assertHeldMessage(fixture, starts, started: true, on: .openCode)
+            }
+        }
+
+        @discardableResult
+        private func commitTurn(
+            _ fixture: Fixture, publication: AgentRunTerminalPublicationResult, providerTurnArrives: Bool = false
+        ) async throws -> AgentRunTerminalCommitRevision? {
+            let vm = fixture.viewModel, session = fixture.sourceSession
+            return try await onSessionActor {
+                let execution = try XCTUnwrap(vm.test_execution)
+                vm.test_mcp.test_terminalPublicationOverride = { _, _, _ in publication }
+                defer { vm.test_mcp.test_terminalPublicationOverride = nil }
+                let ownership = session.beginRunAttempt(source: "test.pick")
+                var binding = execution.hooks.bindTerminalSession(session)
+                if providerTurnArrives { binding.hooks.deferQueuedFollowUp = { _ in true } }
+                return await AgentRunTerminalCommitBarrier().commit(.init(
+                    binding: binding, ownership: ownership, expectedRunID: session.runID, terminalState: .completed,
+                    source: "test.pick", attachmentDisposition: .deleteFiles, finalizeNonCodexUsage: false,
+                    supportsFollowUp: true, notifyTurnComplete: false,
+                    providerDrainGeneration: session.providerTerminalDrainGeneration
+                ))
+            }
+        }
+
+        // MARK: The queue around a switch
+
+        /// Messages written for a turn that failed or was stopped go back, but the choice of provider stays.
+        func testFailedOrStoppedTurnReturnsTheQueueAndStillSwitches() async throws {
+            for state in [AgentSessionRunState.failed, .cancelled] {
+                try await withFixture { fixture in
                     let session = fixture.sourceSession
-                    let slot = await AgentSessionActor.run {
-                        switch reason {
-                        case "running": session.runState = .running
-                        case "blocked": session.isChangingExecutionLocation = true
-                        default: session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
-                        }
-                        vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
-                        return session.pendingHandoff
-                    }
-                    vm.test_providerSwitchForceStop = { _ in XCTFail("The picker cannot stop a turn") }
-                    vm.test_providerSwitchRetirement = { _ in XCTFail("The picker must wait for a decision") }
-                    XCTAssertTrue(vm.requestProviderSwitchSelection(agent: .openCode, model: "unknown-window", tabID: session.tabID))
-                    try await AsyncTestWait.waitUntil("picker offered review for \(reason)") { vm.providerSwitchPreview?.building == false }
-                    let preview = try XCTUnwrap(vm.providerSwitchPreview)
-                    XCTAssertFalse(vm.providerSwitchIsCompletingInBackground(session))
-                    switch reason {
-                    case "running": XCTAssertEqual(vm.providerSwitchPreviewAdmission(preview), .forceable(.running))
-                    case "blocked": XCTAssertEqual(vm.providerSwitchPreviewAdmission(preview), .hard(AgentSessionLinkSendFailure.targetNotIdle.message))
-                    default: XCTAssertEqual(vm.providerSwitchPreviewAdmission(preview), .hard("computer_use_armed"))
-                    }
-                    vm.cancelProviderSwitchPreview()
+                    let starts = try await pickDuringATurn(fixture, messages: ["one", "two"])
+                    await endTurn(fixture, state)
+                    try await waitForSwitch(fixture, starts: starts, count: 0)
                     await AgentSessionActor.run {
-                        XCTAssertEqual(session.pendingHandoff, slot)
-                        XCTAssertNil(session.activeComposerSubmitAttempt)
-                        session.runState = .idle
-                        session.isChangingExecutionLocation = false
-                        session.pendingCodexComputerUseActivation = nil
+                        XCTAssertEqual(session.selectedAgent, .openCode, "\(state)")
+                        XCTAssertEqual(session.draftText.split(separator: "\n"), ["one", "two"], "\(state)")
+                        XCTAssertTrue(session.pendingInstructions.isEmpty, "\(state)")
                     }
+                }
+            }
+        }
+
+        func testQueueChangedDuringASwitchStartsWhateverIsFirstAtTheEnd() async throws {
+            enum Change: CaseIterable { case removeFirst, removeAll, editFirst }
+            for change in Change.allCases {
+                try await withFixture { fixture in
+                    let vm = fixture.viewModel, session = fixture.sourceSession, tab = session.tabID
+                    let gate = SwitchGate()
+                    defer { gate.open() }
+                    vm.test_providerSwitchRetirement = { _ in await gate.wait() }
+                    let messages = change == .editFirst ? ["first"] : ["first", "second"]
+                    let starts = try await pickDuringATurn(fixture, messages: messages)
+                    await endTurn(fixture)
+                    try await AsyncTestWait.waitUntil("the switch runs") { gate.entered }
+                    let ids = await AgentSessionActor.run { session.pendingInstructions.compactMap(\.queuedTurn?.id) }
+                    for id in change == .removeAll ? ids : Array(ids.prefix(1)) {
+                        let removed = await vm.cancelQueuedComposerMessage(tabID: tab, id: id)
+                        XCTAssertTrue(removed, "\(change)")
+                    }
+                    if change == .editFirst {
+                        let text = await AgentSessionActor.run { session.draftText }
+                        XCTAssertEqual(text, "first")
+                        let sent = await vm.enqueueComposerMessage(tabID: tab, rawDraftSnapshot: "first, edited", delivery: .steerWhenReady)
+                        XCTAssertEqual(sent, .queued)
+                    }
+                    gate.open()
+                    let expected: String? = switch change {
+                    case .removeFirst: "second"
+                    case .removeAll: nil
+                    case .editFirst: "first, edited"
+                    }
+                    try await waitForSwitch(fixture, starts: starts, count: expected == nil ? 0 : 1)
+                    if let expected { XCTAssertTrue(starts.first.user.hasSuffix("\n\n" + expected), "\(change)") }
+                    await AgentSessionActor.run {
+                        XCTAssertEqual(session.selectedAgent, .openCode, "\(change)")
+                        XCTAssertTrue(session.pendingInstructions.isEmpty, "\(change)")
+                        XCTAssertFalse(session.items.contains { $0.kind == .user && $0.text == "first" }, "\(change)")
+                    }
+                }
+            }
+        }
+
+        func testReturnDuringASwitchJoinsTheQueueAndStartsOnTheNewProvider() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel, session = fixture.sourceSession
+                let gate = SwitchGate()
+                defer { gate.open() }
+                vm.test_providerSwitchRetirement = { _ in await gate.wait() }
+                let starts = try await pickDuringATurn(fixture, messages: [])
+                await endTurn(fixture)
+                try await AsyncTestWait.waitUntil("the switch runs") { gate.entered }
+                await AgentSessionActor.run { XCTAssertTrue(vm.test_runtimeHost.w25ReturnMustWait(for: session)) }
+                vm.storeDraftText(for: session.tabID, Self.heldText)
+                let sent = await vm.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: Self.heldText, delivery: .steerWhenReady)
+                XCTAssertEqual(sent, .queued)
+                await AgentSessionActor.run {
+                    let rows = session.userQueuedComposerMessages(canPromote: { _ in false })
+                    XCTAssertEqual(rows.count, 1, "The person sees it waiting")
+                    XCTAssertEqual(session.draftText, "")
+                }
+                gate.open()
+                try await assertHeldMessage(fixture, starts, started: true, on: .openCode)
+            }
+        }
+
+        /// The view latches while a message is sent. A switch sends nothing, so Return, Queue and the row's button still work.
+        func testReturnQueueAndCancelWorkInTheRenderedComposerDuringASwitch() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel, session = fixture.sourceSession
+                let gate = SwitchGate()
+                defer { gate.open() }
+                vm.test_providerSwitchRetirement = { _ in await gate.wait() }
+                let starts = try await pickDuringATurn(fixture, messages: [])
+                await endTurn(fixture)
+                try await AsyncTestWait.waitUntil("the switch runs") { gate.entered }
+                try await withRenderedComposer(fixture) { host, editor in
+                    func waitForQueue(_ expected: [String], _ text: String) async throws {
+                        try await AsyncTestWait.waitUntil("the queue is \(expected) and the editor has “\(text)”") { @MainActor in
+                            host.layoutSubtreeIfNeeded()
+                            guard editor.string == text, !vm.ui.composer.hasPendingSubmission(tabID: session.tabID),
+                                  self.cancelButtons(in: host).count == expected.count else { return false }
+                            return await AgentSessionActor.run {
+                                session.pendingInstructions.compactMap(\.queuedTurn?.displayText) == expected && session.draftText == text
+                            }
+                        }
+                    }
+                    try await AsyncTestWait.waitUntil("the composer can queue") {
+                        host.layoutSubtreeIfNeeded()
+                        return vm.ui.composer.props.canQueueWhileRunning
+                    }
+                    editor.insertText("by Return", replacementRange: NSRange(location: 0, length: 0))
+                    XCTAssertTrue(pressReturn(in: editor))
+                    try await waitForQueue(["by Return"], "")
+
+                    editor.insertText("by Queue", replacementRange: NSRange(location: 0, length: 0))
+                    XCTAssertTrue(try XCTUnwrap(editor.queueReturnHandler)())
+                    editor.insertText("still typing", replacementRange: NSRange(location: 0, length: 0))
+                    try await waitForQueue(["by Return", "by Queue"], "still typing")
+
+                    let cancel = try XCTUnwrap(cancelButtons(in: host).first)
+                    XCTAssertEqual(cancel.accessibilityPerformPress?(), true)
+                    try await waitForQueue(["by Queue"], "by Return\nstill typing")
+                }
+                XCTAssertTrue(starts.all.isEmpty)
+                gate.open()
+                try await waitForSwitch(fixture, starts: starts, count: 1)
+                XCTAssertTrue(starts.first.user.hasSuffix("by Queue"))
+                await AgentSessionActor.run {
+                    XCTAssertEqual(session.selectedAgent, .openCode)
+                    XCTAssertTrue(session.pendingInstructions.isEmpty)
+                    XCTAssertEqual(session.draftText, "by Return\nstill typing")
+                }
+            }
+        }
+
+        /// The key press follows the click before the view has drawn anything new, either at once or when the switch already
+        /// has the composer. The message is for the picked provider.
+        func testReturnRightAfterAPickWaitsForThePickedProvider() async throws {
+            for afterTheSwitchStarts in [false, true] {
+                try await assertReturnWaitsForThePickedProvider(afterTheSwitchStarts: afterTheSwitchStarts)
+            }
+        }
+
+        private func assertReturnWaitsForThePickedProvider(afterTheSwitchStarts: Bool) async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel, session = fixture.sourceSession
+                let gate = SwitchGate()
+                defer { gate.open() }
+                vm.test_providerSwitchRetirement = { _ in await gate.wait() }
+                let starts = try await prepareClaudeChat(fixture, runs: false)
+                try await withRenderedComposer(fixture) { host, editor in
+                    try await AsyncTestWait.waitUntil("the composer can send") {
+                        host.layoutSubtreeIfNeeded()
+                        return vm.ui.composer.props.canSendWithCurrentProvider && vm.ui.composer.props.selectedAgent == .claudeCode
+                    }
+                    editor.insertText(Self.heldText, replacementRange: NSRange(location: 0, length: 0))
+                    XCTAssertTrue(vm.requestProviderSwitchSelection(
+                        agent: .openCode, model: vm.defaultModelRaw(for: .openCode), tabID: session.tabID
+                    ))
+                    if afterTheSwitchStarts {
+                        // Holding the main thread here keeps the view from drawing until the key press.
+                        let deadline = Date().addingTimeInterval(5)
+                        while session.liveProjectionMirror()?.providerSwitchHoldsComposer != true, Date() < deadline {
+                            usleep(1000)
+                        }
+                        XCTAssertEqual(session.liveProjectionMirror()?.providerSwitchHoldsComposer, true)
+                        XCTAssertFalse(vm.ui.composer.props.returnMustWait, "The view must still show the chat before the switch")
+                    }
+                    XCTAssertTrue(pressReturn(in: editor))
+                    try await AsyncTestWait.waitUntil("the message waits for the switch") {
+                        guard gate.entered else { return false }
+                        return await AgentSessionActor.run {
+                            session.pendingInstructions.compactMap(\.queuedTurn?.displayText) == [Self.heldText]
+                        }
+                    }
+                }
+                XCTAssertTrue(starts.all.isEmpty)
+                gate.open()
+                try await assertHeldMessage(fixture, starts, started: true, on: .openCode)
+            }
+        }
+
+        /// SwiftUI builds the accessibility tree only for a window that looks active.
+        private final class ActiveWindow: NSWindow {
+            override var isKeyWindow: Bool {
+                true
+            }
+
+            override var isMainWindow: Bool {
+                true
+            }
+        }
+
+        /// The chat window's own input bar, off screen.
+        private func withRenderedComposer(
+            _ fixture: Fixture, _ body: @MainActor (NSView, AttachmentAwareTextView) async throws -> Void
+        ) async throws {
+            let vm = fixture.viewModel, tabID = fixture.sourceTabID
+            let app = NSApplication.shared
+            let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+            let previous = app.accessibilityAttributeValue(enhanced) as? Bool ?? false
+            app.accessibilitySetValue(true, forAttribute: enhanced)
+            defer { app.accessibilitySetValue(previous, forAttribute: enhanced) }
+            let window = ActiveWindow(
+                contentRect: NSRect(x: -10000, y: -10000, width: 900, height: 700), styleMask: [.titled], backing: .buffered, defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.animationBehavior = .none
+            let host = NSHostingView(rootView: PickerResetBacking { resetTrigger in
+                AgentInputBar(
+                    agentModeVM: vm, composerUI: vm.ui.composer, statusPillsUI: vm.ui.statusPills,
+                    oracleViewModel: fixture.window.oracleViewModel,
+                    promptManager: fixture.window.promptManager, workspaceSearchService: fixture.window.workspaceSearchService,
+                    selectionCoordinator: fixture.window.selectionCoordinator, runtimeVM: AgentRuntimeSidebarViewModel(),
+                    windowID: fixture.window.windowID, currentTabID: tabID,
+                    resetTextFieldTrigger: resetTrigger, composerBottomInset: .constant(0), transcriptBottomClearance: .constant(0)
+                )
+            }.environment(\.agentModePerfRecorder, AppAgentModePerfRecorder()))
+            window.contentView = host
+            window.orderFront(nil)
+            defer {
+                window.orderOut(nil)
+                window.contentView = nil
+                window.close()
+            }
+            try await AsyncTestWait.waitUntil("the composer is on screen") {
+                host.layoutSubtreeIfNeeded()
+                return self.findPickerEditor(in: host)?.window === window
+            }
+            let editor = try XCTUnwrap(findPickerEditor(in: host))
+            XCTAssertTrue(window.makeFirstResponder(editor))
+            try await body(host, editor)
+        }
+
+        private func pressReturn(in editor: AttachmentAwareTextView) -> Bool {
+            editor.delegate?.textView?(editor, doCommandBy: #selector(NSResponder.insertNewline(_:))) == true
+        }
+
+        /// One for each queued message, in order.
+        private func cancelButtons(in host: NSView) -> [AnyObject] {
+            func descendants(_ parent: AnyObject) -> [AnyObject] {
+                (parent.accessibilityChildren?() ?? []).map { $0 as AnyObject }.flatMap { [$0] + descendants($0) }
+            }
+            return descendants(host).filter { $0.accessibilityLabel?() == "Cancel" }
+        }
+
+        func testHeldMessageStartsBeforeALinkedOne() async throws {
+            try await withFixture { fixture in
+                let session = fixture.sourceSession
+                let starts = try await pickDuringATurn(fixture)
+                let linked = RecordedStarts()
+                let isQueued = await AgentSessionActor.run {
+                    session.enqueueDirectFollowUp(.user("linked message")) {
+                        await MainActor.run { linked.all = starts.all }
+                    }
+                }
+                XCTAssertTrue(isQueued)
+                await endTurn(fixture)
+                try await assertHeldMessage(fixture, starts, started: true, on: .openCode)
+                await AgentSessionActor.run {
+                    XCTAssertTrue(session.hasDirectFollowUps, "The turn carrying the handover comes first")
+                    // The recorded start never ends its turn.
+                    session.pendingHandoff = .init()
+                    session.noteMonitorObservationInputsChanged()
+                }
+                try await AsyncTestWait.waitUntil("the linked message goes on") {
+                    await AgentSessionActor.run { !session.hasDirectFollowUps }
+                }
+                XCTAssertEqual(linked.all.count, 1, "The held message had already started")
+            }
+        }
+
+        /// The steer was accepted for the old provider, so the old provider must get it first.
+        func testASwitchWaitsWhileASteerIsQueued() async throws {
+            try await withFixture { fixture in
+                let session = fixture.sourceSession
+                let starts = try await pickDuringATurn(fixture)
+                await AgentSessionActor.run {
+                    session.pendingClaudeSteeringInstructions = [.init(
+                        id: UUID(), targetRunID: nil, targetRunAttemptID: nil, providerText: "steer", attachments: [],
+                        taggedFileAttachments: [], draftText: "steer", optimisticUserItemID: nil, createdAt: Date()
+                    )]
+                }
+                await endTurn(fixture)
+                await AgentSessionActor.run {
+                    XCTAssertNotNil(session.pendingProviderPick)
+                    XCTAssertNil(fixture.viewModel.test_handoff.providerSwitchMutation)
+                    XCTAssertEqual(session.selectedAgent, .claudeCode)
+                }
+                XCTAssertTrue(starts.all.isEmpty)
+                await AgentSessionActor.run { session.pendingClaudeSteeringInstructions = [] }
+                try await assertHeldMessage(fixture, starts, started: true, on: .openCode)
+            }
+        }
+
+        func testArmingComputerUseTakesTheWaitingPickBack() async throws {
+            try await withFixture { fixture in
+                let session = fixture.sourceSession
+                _ = try await pickDuringATurn(fixture)
+                await AgentSessionActor.run {
+                    session.codexComputerUseArmingRequestID = UUID()
+                    XCTAssertNil(session.pendingProviderPick)
+                    XCTAssertFalse(session.queueWaitsForProviderPick)
+                    XCTAssertEqual(session.pendingInstructions.count, 1)
+                    session.codexComputerUseArmingRequestID = nil
                 }
             }
         }
@@ -6004,8 +6857,8 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 XCTAssertEqual(sent, .submitted)
                 try await AsyncTestWait.waitUntil("the next message starts") { !starts.all.isEmpty }
                 XCTAssertEqual(starts.all.count, 1)
-                XCTAssertTrue(starts.all[0].user.hasSuffix("\n\ntyped next"))
-                XCTAssertFalse(starts.all[0].user.contains("held request"))
+                XCTAssertTrue(starts.first.user.hasSuffix("\n\ntyped next"))
+                XCTAssertFalse(starts.first.user.contains("held request"))
             }
         }
 
@@ -7496,9 +8349,11 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
                     }
                     let admission = vm.providerSwitchTransitionAdmission(session)
-                    XCTAssertEqual(admission, .forceable(.compaction), phase.rawValue)
+                    XCTAssertEqual(admission, .forceable(phase == .parked ? .parkedNote : .compaction), phase.rawValue)
                     XCTAssertFalse(admission.isAdmissible(forcing: false), phase.rawValue)
-                    XCTAssertEqual(admission.message(provider: provider), "\(provider) is still finishing a compaction.", phase.rawValue)
+                    let reason = phase == .parked
+                        ? "still has a compaction note for its next turn. Send it a message first." : "is still finishing a compaction."
+                    XCTAssertEqual(admission.message(provider: provider), "\(provider) \(reason)", phase.rawValue)
                     await AgentSessionActor.run {
                         XCTAssertEqual(session.selfCompactState.active?.note, "Keep going.", phase.rawValue)
                     }

@@ -26,6 +26,8 @@ extension AgentModeViewModel {
         )
         ui.composer.pendingSubmissions[attempt.id] = pending
         if presentationStore !== ui.composer { presentationStore.pendingSubmissions[attempt.id] = pending }
+        // A pick that was just made may not have reached the chat yet.
+        let waits = waits || providerSwitchPreparation?.tabID == target.tabID
         let queueAdmission = waits ? w25MakeQueueAdmission(for: target.tabID) : nil
         let presentationRejection = submitTargetRejectionReason(target, session: sessions[target.tabID])
         let activeWorkspaceID = workspaceManager?.activeWorkspaceID
