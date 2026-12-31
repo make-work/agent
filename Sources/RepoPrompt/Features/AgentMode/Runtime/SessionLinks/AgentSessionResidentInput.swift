@@ -145,8 +145,6 @@ struct AgentSessionResidentInput {
         }
         if let refusal = Self.agentsMapProviderRefusal(session.selectedAgent) { return refusal }
         switch residentAdmission(session, direct: true) {
-        case .blocked(.providerSwitchUnconfirmed), .blocked(.providerHandoverNeedsReview):
-            return (.needsApproval, .providerReview)
         case .blocked:
             if case .blocked = residentAdmission(session, direct: true, when: .afterTurn) {
                 return (.busy, .notSendable)
@@ -251,8 +249,6 @@ struct AgentSessionResidentInput {
             case .persistenceFailed: return result(.error, reason: .init(.persistenceFailed), admitted: true)
             case .persistenceIndeterminate:
                 return result(.error, reason: .init(.outcomeUnknown, acceptanceUnknown: true), itemID: itemID, admitted: true)
-            case .providerSwitchUnconfirmed, .providerHandoverDoesNotFit, .providerHandoverNeedsReview:
-                return result(.needsApproval, reason: .init(.providerReview))
             default:
                 if !targetIsCurrent() || !writer.isCurrent {
                     return result(.closedOrMissing, reason: .init(.targetChanged))
@@ -420,7 +416,7 @@ struct AgentSessionResidentInput {
             switch failure {
             case .providerSwitchUnconfirmed, .providerHandoverNeedsReview:
                 return .refused(
-                    .needsApproval, .providerReview,
+                    .busy, .notSendable,
                     legacy: "Task input not submitted: provider switch pending. \(failure.message)"
                 )
             default: return busy

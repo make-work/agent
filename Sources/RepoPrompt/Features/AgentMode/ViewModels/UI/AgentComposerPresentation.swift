@@ -103,8 +103,6 @@ enum AgentComposerProjection {
             selectedReasoningEffortDisplayName: current ? (vm?.selectedReasoningEffortDisplayName ?? "") : (effort.flatMap { CodexReasoningEffort.parse($0)?.displayName } ?? effort ?? ""),
             acpModelParameterControls: acp,
             availableAgents: vm?.availableAgents ?? AgentProviderKind.allCases.filter { AgentModelCatalog.isAgentAvailable($0, availability: availability) },
-            isProviderPickerLockedForCurrentTab: vm?.isProviderPickerLocked(tabID: tabID) ?? false,
-            lockedAgentSelectionMessage: !current && state.isActive ? "Wait for this run to settle before changing model settings." : vm?.lockedAgentSelectionMessage(tabID: tabID),
             autoEditEnabled: current ? (vm?.autoEditEnabled ?? false) : (sessionSnapshot?.autoEditEnabled ?? false),
             stagedSlashCommand: vm?.stagedSlashCommandProps(tabID: tabID),
             draftRestorationEvent: vm?.draftRestorationEvent.flatMap { event in
@@ -123,7 +121,11 @@ enum AgentComposerProjection {
             canQueueWhileRunning: sessionSnapshot?.canQueueWhileRunning ?? false,
             returnMustWait: sessionSnapshot?.returnMustWait ?? false,
             hasSelectedWorkflow: current ? (vm?.selectedWorkflow != nil) : (sessionSnapshot?.hasSelectedWorkflow ?? false),
-            queuedMessages: sessionSnapshot?.queuedMessages ?? []
+            queuedMessages: sessionSnapshot?.queuedMessages ?? [],
+            shownPick: sessionSnapshot?.shownPick,
+            shownPickModelDisplayName: sessionSnapshot?.shownPick.map {
+                vm?.inputBarModelDisplayName(rawModel: $0.modelRaw, agentKind: $0.agent) ?? $0.modelRaw
+            }
         )
     }
 }

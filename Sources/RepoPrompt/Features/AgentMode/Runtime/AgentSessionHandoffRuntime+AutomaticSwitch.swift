@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -8,8 +9,6 @@ import RepoPromptDomainRuntime
 extension AgentSessionHandoffRuntime {
     /// An agent may not widen its access by switching. A person may.
     enum SwitchOrigin { case user, agent }
-
-    enum PickResult { case settled, notReady }
 
     /// Replacements for provider work that tests cannot run.
     struct SwitchOverrides {
@@ -22,40 +21,46 @@ extension AgentSessionHandoffRuntime {
 
     /// A person's choice in the picker. A busy chat keeps the pick until its turn ends, and messages queued for it wait too.
     /// A newer pick replaces one that still waits or runs. A failed switch explains itself in the chat it was made in.
-    /// The chat has the pick when this returns, so a Return pressed next can't overtake it. `running` ends with the switch.
+    /// The chat has the pick when this returns, so a Return pressed next can't overtake it. The task ends with the switch.
     func applyPick(
         _ pick: AgentProviderPick, tabID: UUID, binding: AgentSessionRestorationBindingToken?,
         overrides: SwitchOverrides = .init(), admission: AgentSessionRuntimeHost.W25QueueAdmission? = nil
-    ) -> (result: PickResult, running: Task<Void, Never>?) {
+    ) -> Task<Void, Never>? {
         guard let owner = scope, let session = owner.sessions[tabID], session.currentRestorationBindingToken == binding,
-              (try? owner.admit(session: session)) != nil else { return (.settled, nil) }
+              (try? owner.admit(session: session)) != nil else { return nil }
         _ = AgentSessionRunStartRuntime.retireTimedOutManagedStop(for: session)
         if !isBusy(session), session.pendingProviderPick == nil {
             // A failed turn left these behind. No turn will take them, and they were not written for this provider.
             owner.executableHost?.w25ReturnQueuedMessages(in: session)
         }
-        if pickReadiness(session) == .refused { return (.notReady, nil) }
+        if case let .refused(reason) = pickReadiness(session) {
+            explain(reason, of: pick, in: session)
+            return nil
+        }
         cancelSwitch(in: session)
         session.pendingProviderPick = .init(pick: pick, binding: binding) { [weak self] session in
             self?.applyWaitingPick(session, overrides: overrides, admission: admission)
         }
         owner.presentation.bindingChanged(session)
-        return (.settled, applyWaitingPick(session, overrides: overrides, admission: admission))
+        return applyWaitingPick(session, overrides: overrides, admission: admission)
     }
 
     /// The person chose the current provider again. Another model or setting is an ordinary change, made here because
-    /// the messages that waited go on next. `settings` is nil if the picker can't change them now.
+    /// the messages that waited go on next.
     func withdrawPick(
-        for pick: AgentProviderPick, tabID: UUID, binding: AgentSessionRestorationBindingToken?,
-        settings: AgentModeViewModel.ModelSelectionOwner?
+        for pick: AgentProviderPick, tabID: UUID, binding: AgentSessionRestorationBindingToken?, appliesSettings: Bool,
+        overrides: SwitchOverrides = .init(), admission: AgentSessionRuntimeHost.W25QueueAdmission? = nil
     ) {
-        guard let owner = scope, let session = owner.sessions[tabID], session.currentRestorationBindingToken == binding,
-              switchHoldsComposer(of: session) || session.pendingProviderPick != nil else { return }
+        guard let owner = scope, let session = owner.sessions[tabID], session.currentRestorationBindingToken == binding else { return }
+        guard session.selectedAgent == pick.agent else {
+            // The switch was made before this arrived, so going back is a switch too.
+            _ = applyPick(pick, tabID: tabID, binding: binding, overrides: overrides, admission: admission)
+            return
+        }
+        guard switchHoldsComposer(of: session) || session.pendingProviderPick != nil else { return }
         cancelSwitch(in: session)
         session.withdrawProviderPick()
-        if let settings, session.selectedAgent == pick.agent {
-            owner.executableHost?.w25ApplyPickedSettings(pick, to: session, owner: settings)
-        }
+        if appliesSettings { owner.executableHost?.w25ApplyPickedSettings(pick, to: session) }
         owner.presentation.bindingChanged(session)
     }
 
@@ -66,7 +71,17 @@ extension AgentSessionHandoffRuntime {
         if !session.isComposerSubmissionInFlight { waiting.apply(session) }
     }
 
-    private enum PickReadiness { case ready, wait, refused }
+    /// What this chat's picker shows until the new provider is selected.
+    func shownPick(for session: AgentTabSession) -> AgentShownProviderPick? {
+        if let pick = session.pendingProviderPick?.pick {
+            return .init(agent: pick.agent, modelRaw: pick.modelRaw, waitsForTurn: isBusy(session))
+        }
+        guard let mutation = providerSwitchMutation, mutation.sessionObjectID == ObjectIdentifier(session),
+              mutation.phase == .preparing || mutation.phase == .detached else { return nil }
+        return .init(agent: mutation.pick.agent, modelRaw: mutation.pick.modelRaw, waitsForTurn: false)
+    }
+
+    private enum PickReadiness: Equatable { case ready, wait, refused(String) }
 
     /// This chat alone: something still goes on in it, and its end is announced. A parked compaction note only waits for
     /// the next message, which the pick would hold.
@@ -83,16 +98,20 @@ extension AgentSessionHandoffRuntime {
 
     /// Waits only for work whose end is announced, so a pick can't be forgotten. Anything else refuses it.
     private func pickReadiness(_ session: AgentTabSession) -> PickReadiness {
+        let provider = session.selectedAgent.displayName
+        if hasParkedNote(session) { return .refused(ProviderSwitchAdmission.BusyCause.parkedNote.message(provider: provider)) }
         guard let host = scope?.executableHost, session.codexComputerUseArmingRequestID == nil,
-              host.computerUseAllowsProviderDetach(session), !hasParkedNote(session) else { return .refused }
+              host.computerUseAllowsProviderDetach(session) else { return .refused(Self.reasonForPerson("computer_use_armed")) }
         if isBusy(session) || providerSwitchMutation != nil { return .wait }
-        return switch switchAdmission(session, ownsClaim: false, isPick: true) {
+        switch switchAdmission(session, ownsClaim: false, isPick: true) {
         // The switch itself waits for the last turn's cleanup, with a deadline.
-        case .clear, .forceable(.finishingTurn): .ready
-        case .hard, .forceable(.sessionTransfer): .refused
-        // Only a turn takes these, and none is coming.
-        case .forceable(.workInFlight) where session.pendingInstructions.contains(where: { $0.queuedTurn == nil }): .refused
-        case .forceable: .wait
+        case .clear, .busy(.finishingTurn): return .ready
+        case let .hard(reason): return .refused(Self.reasonForPerson(reason))
+        case let .busy(cause):
+            // Only a turn takes work queued without the composer, and none is coming.
+            let isStuck = cause == .sessionTransfer
+                || cause == .workInFlight && session.pendingInstructions.contains { $0.queuedTurn == nil }
+            return isStuck ? .refused(cause.message(provider: provider)) : .wait
         }
     }
 
@@ -107,6 +126,13 @@ extension AgentSessionHandoffRuntime {
         // Another chat has this tab now, and its queue is its own.
         guard waiting.binding == session.currentRestorationBindingToken else { return nil }
         guard let pick = waiting.pick, let command = try? owner.admit(session: session) else {
+            owner.executableHost?.w25StartQueuedMessages(in: session, admission: admission)
+            return nil
+        }
+        if pick.agent == session.selectedAgent, session.pendingHandoff.providerSwitchDelivery == nil {
+            // The provider has its thread by now, so this is an ordinary change.
+            owner.executableHost?.w25ApplyPickedSettings(pick, to: session)
+            owner.presentation.bindingChanged(session)
             owner.executableHost?.w25StartQueuedMessages(in: session, admission: admission)
             return nil
         }
@@ -130,15 +156,42 @@ extension AgentSessionHandoffRuntime {
     }
 
     private func explain(_ outcome: AgentSessionLinkModelOutcome, of pick: AgentProviderPick, in session: AgentTabSession) {
-        let text: String
         switch outcome {
         case let .accepted(receipt):
             guard receipt.providerSwitch?.isSaved == false else { return }
-            text = "The switch to \(pick.agent.displayName) may not have been saved."
-        case let .blocked(failure): text = "Couldn't switch to \(pick.agent.displayName). \(failure.message)"
-        case let .invalid(detail), let .refused(_, detail, _), let .switchRefused(_, detail, _):
-            text = "Couldn't switch to \(pick.agent.displayName). \(detail)"
+            appendSwitchFailure("The switch to \(pick.agent.displayName) may not have been saved.", to: session)
+        // Nobody can revoke a person's pick, so the chat itself is what changed.
+        case .blocked: explain("The chat is busy or has changed. Try again.", of: pick, in: session)
+        case let .invalid(detail), let .refused(_, detail, _), let .switchRefused(_, detail, _): explain(detail, of: pick, in: session)
         }
+    }
+
+    private func explain(_ reason: String, of pick: AgentProviderPick, in session: AgentTabSession) {
+        appendSwitchFailure("Couldn't switch to \(pick.agent.displayName). \(reason)", to: session)
+    }
+
+    /// Managers read the codes. A person reads what to do.
+    private static func reasonForPerson(_ reason: String) -> String {
+        switch reason {
+        case "computer_use_armed": "Turn off Computer Use first."
+        case "pending_self_compact":
+            "The last compaction may not have finished. Send a message and wait for the reply first."
+        case AgentSessionLinkSendFailure.targetNotIdle.message, AgentSessionLinkSendFailure.targetLoading.message,
+             AgentSessionLinkSendFailure.targetBusy.message, AgentSessionLinkSendFailure.endpointInvalidated.message,
+             "changing_execution_location":
+            "The chat is busy or has changed. Try again."
+        default: reason
+        }
+    }
+
+    /// The cause in the error's own words. A person gets a short reason in the chat instead.
+    static func logSwitchFailure(_ cause: String) {
+        switchLogger.error("Provider switch failed: \(cause, privacy: .private)")
+    }
+
+    private static let switchLogger = Logger(subsystem: "com.repoprompt.agents", category: "ProviderSwitch")
+
+    private func appendSwitchFailure(_ text: String, to session: AgentTabSession) {
         session.appendItem(.system(
             text, sequenceIndex: session.nextSequenceIndex,
             recoveryDiagnostic: .init(reason: "providerSwitch", outcome: "failed", text: text)
@@ -193,7 +246,7 @@ extension AgentSessionHandoffRuntime {
                   ),
                   command: command, allowsPendingStartWithdrawal: false
               ) else { return .refused(.blocked(.targetNotIdle)) }
-        guard let mutation = beginProviderSwitchMutation(command: command, previewID: claim.attempt.id) else {
+        guard let mutation = beginProviderSwitchMutation(command: command, pick: pick, attemptID: claim.attempt.id) else {
             owner.submissions.release(claim)
             return .refused(.blocked(.endpointInvalidated))
         }
@@ -213,6 +266,8 @@ extension AgentSessionHandoffRuntime {
         let owner = command.writer.scope
         /// Nothing here may suspend: the messages that waited must be started or returned before anything else can start.
         func finish(_ outcome: AgentSessionLinkModelOutcome) -> AgentSessionLinkModelOutcome {
+            // A choice or a message made before now still counts.
+            owner.executableHost?.w25DrainPendingDraftOps()
             var isSaved: Bool?
             if case let .accepted(receipt) = outcome { isSaved = receipt.providerSwitch?.isSaved }
             // The person who stopped or replaced a switch needs no reason.
@@ -229,6 +284,8 @@ extension AgentSessionHandoffRuntime {
             } else {
                 owner.executableHost?.w25StartQueuedMessages(in: session, admission: admission)
             }
+            // The picker goes back to the provider that is selected.
+            if command.isCurrent { owner.presentation.bindingChanged(session) }
             return outcome
         }
 
@@ -269,8 +326,9 @@ extension AgentSessionHandoffRuntime {
         guard isIdle else {
             return finish(.switchRefused(
                 code: Self.switchBlockedCode,
-                detail: "The current provider has not confirmed it is idle. Nothing changed."
-                    + (origin == .agent ? " Read the session before trying again." : "")
+                detail: origin == .user
+                    ? ProviderSwitchAdmission.BusyCause.finishingTurn.message(provider: session.selectedAgent.displayName)
+                    : "The current provider has not confirmed it is idle. Nothing changed. Read the session before trying again."
             ))
         }
         let authorization = await reauthorize()
@@ -292,8 +350,11 @@ extension AgentSessionHandoffRuntime {
             let handover: Handover?
             await overrides.beforeHandover?()
             do { handover = try await self.handover(session, to: pick.agent, links: links) } catch {
+                Self.logSwitchFailure("\(error)")
                 return finish(.switchRefused(
-                    code: Self.switchBlockedCode, detail: "The handover could not be prepared. \(error.localizedDescription)"
+                    code: Self.switchBlockedCode,
+                    detail: origin == .user ? "The conversation couldn't be prepared. Try again."
+                        : "The handover could not be prepared. \(error.localizedDescription)"
                 ))
             }
             // Stopping the old provider and building the handover can take long enough for the grant to be
@@ -301,27 +362,27 @@ extension AgentSessionHandoffRuntime {
             // thread IDs, so the next turn resumes the original thread.
             let authorization = await reauthorize()
             guard authorization == .committed else { return finish(.blocked(authorization.refusal)) }
+            owner.executableHost?.w25DrainPendingDraftOps()
             if let refusal = refusal() { return finish(refusal) }
             let destinationName = AgentModelCatalog.displayName(
                 for: pick.modelRaw, agentKind: pick.agent,
                 availability: links.commands.modelAvailability() ?? .none, includeEffortSuffix: false
             )
             let result = await commitProviderSwitch(
-                .replace(.init(
+                .init(
                     agent: pick.agent, model: pick.modelRaw, payload: handover?.payload,
                     cutoff: handover?.cutoff, parameters: parameters(), reasoningEffortRaw: pick.reasoningEffortRaw
-                )),
+                ),
                 claim: claim, mutationID: mutation.id, rollback: rollback,
                 message: "Provider changed from \(sourceName) to \(pick.agent.displayName) / \(destinationName).",
-                // The result reports it to the caller; the transcript needs no second error row.
-                presentFailure: { _ in true }, beforeSave: overrides.beforeSave
+                beforeSave: overrides.beforeSave
             )
-            return finish(Self.switchOutcome(result, pick: pick, handover: handover))
+            return finish(Self.switchOutcome(result, pick: pick, origin: origin, handover: handover))
         }.value
     }
 
     private static func switchOutcome(
-        _ result: ProviderSwitchCommitResult, pick: AgentProviderPick, handover: Handover?
+        _ result: ProviderSwitchCommitResult, pick: AgentProviderPick, origin: SwitchOrigin, handover: Handover?
     ) -> AgentSessionLinkModelOutcome {
         let isSaved: Bool
         switch result {
@@ -329,7 +390,8 @@ extension AgentSessionHandoffRuntime {
         case let .rolledBack(message):
             return .switchRefused(
                 code: AgentSessionLinkSendFailure.persistenceFailed.rawValue,
-                detail: "The switch could not be saved, so the original provider and thread were restored. \(message)"
+                detail: origin == .user ? "The change couldn't be saved. Try again."
+                    : "The switch could not be saved, so the original provider and thread were restored. \(message)"
             )
         case .saved: isSaved = true
         case .unconfirmed: isSaved = false
@@ -370,12 +432,16 @@ extension AgentSessionHandoffRuntime {
         guard session.codexComputerUseArmingRequestID == nil else { return .blocked(.targetNotIdle) }
         switch switchAdmission(session, ownsClaim: ownsClaim, isPick: origin == .user) {
         case .clear: break
-        case .forceable(.finishingTurn) where origin == .user && !ownsClaim: break // It waits for this first.
-        case let .forceable(cause):
-            let detail = "Nothing changed. Blocked by: \(cause.message(provider: session.selectedAgent.displayName))"
-            return origin == .user ? .switchRefused(code: Self.switchBlockedCode, detail: detail)
-                : notIdle(session, ownsClaim: ownsClaim, detail: detail)
-        case let .hard(message): return .switchRefused(code: Self.switchBlockedCode, detail: "Nothing changed. Blocked by: \(message)")
+        case .busy(.finishingTurn) where origin == .user && !ownsClaim: break // It waits for this first.
+        case let .busy(cause):
+            let reason = cause.message(provider: session.selectedAgent.displayName)
+            return origin == .user ? .switchRefused(code: Self.switchBlockedCode, detail: reason)
+                : notIdle(session, ownsClaim: ownsClaim, detail: "Nothing changed. Blocked by: \(reason)")
+        case let .hard(reason):
+            return .switchRefused(
+                code: Self.switchBlockedCode,
+                detail: origin == .user ? Self.reasonForPerson(reason) : "Nothing changed. Blocked by: \(reason)"
+            )
         }
         guard let host = scope?.executableHost else { return .blocked(.endpointHost) }
         return origin == .user ? nil : accessRefusal(session, to: agent, host: host)

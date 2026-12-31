@@ -486,6 +486,8 @@ final class AgentSessionRunStartRuntime {
                 guard inputIsCurrent() else { return nil }
                 AgentSessionProviderInputRuntime.recordTaggedFileFailures(taggedFileFailures, session: session, scope: owner)
                 startOutcome?.recordAccepted()
+                // The replaced start stands in for the provider's write as well.
+                startOutcome?.dispatchObservation?.confirmDispatch()
                 return nil
             }
         #endif

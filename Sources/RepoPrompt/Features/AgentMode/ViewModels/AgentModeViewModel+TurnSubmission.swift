@@ -293,7 +293,7 @@ extension AgentModeViewModel {
             unavailableMessage: { agent in
                 if let message = agent.switchedOffMessage { return message }
                 if hasAvailable {
-                    return "\(agent.displayName) is not connected. Fork or start a new chat to switch providers, or connect it in Settings."
+                    return "\(agent.displayName) is not connected. Choose another provider, or connect it in Settings."
                 }
                 return "Connect a CLI provider in Settings before starting Agent Mode."
             },

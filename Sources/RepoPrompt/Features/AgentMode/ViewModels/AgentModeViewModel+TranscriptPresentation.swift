@@ -1462,13 +1462,7 @@ extension AgentModeViewModel {
         }
     }
 
-    private func prepareUpdateBindingsForActiveTab(
-        _ session: TabSession,
-        triggerProviderSwitchCheck: Bool = true
-    ) -> UUID? {
-        if triggerProviderSwitchCheck {
-            providerSwitchPreviewDidChange(session)
-        }
+    private func prepareUpdateBindingsForActiveTab(_ session: TabSession) -> UUID? {
         let resolvedTabID = w25TabID(for: session)
         #if DEBUG
             test_updateBindingsCallCount += 1
@@ -1516,8 +1510,7 @@ extension AgentModeViewModel {
     }
 
     func updateBindingsFromSessionAsync(_ session: TabSession, rebuildsTranscript: Bool = true) async {
-        await providerSwitchPreviewDidChangeAsync(session)
-        guard let tabID = prepareUpdateBindingsForActiveTab(session, triggerProviderSwitchCheck: false) else { return }
+        guard let tabID = prepareUpdateBindingsForActiveTab(session) else { return }
         await applyAsyncUpdateBindingsFromSession(
             session,
             tabID: tabID,
@@ -1596,9 +1589,6 @@ extension AgentModeViewModel {
                 selectedWorkflow = workflow
                 syncComposerUIState(tabID: tabID)
                 ui.statusPills.update(makeStatusPillsSnapshot())
-            }
-            if let session = outcome.session {
-                await providerSwitchPreviewDidChangeAsync(session)
             }
         }
     }

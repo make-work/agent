@@ -1400,6 +1400,25 @@ final class AgentComposerQueueTests: XCTestCase {
     #endif
 }
 
+extension AgentModeViewModel {
+    func makeComposerSubmitTargetAsync(tabID: UUID?, session: TabSession?) async -> AgentComposerSubmitTarget? {
+        let activationAllowsSubmission = refusedWorkspaceActivationOwner == nil
+            && (canonicalWorkspaceHostPreparation == nil || !isAwaitingWorkspaceAdoption)
+        guard let tabID, activationAllowsSubmission else { return nil }
+        let carrierSessionID = explicitActiveSessionID(for: tabID)
+        let targetTabID = session?.tabID ?? tabID
+        if runtimeHost.w25_cachedTabSnapshot(for: targetTabID) == nil,
+           session == nil,
+           isAgentModeActive || canonicalWorkspaceHostPreparation == nil,
+           carrierSessionID == nil
+        {
+            _ = await self.session(for: tabID)
+        }
+        _ = await runtimeHost.w25RefreshTabSnapshot(for: targetTabID, session: session)
+        return makeComposerSubmitTarget(tabID: tabID, session: session)
+    }
+}
+
 /// One restorable session in a window without a workspace manager. No provider can start.
 @AgentSessionActor
 final class AgentComposerTestFixture {

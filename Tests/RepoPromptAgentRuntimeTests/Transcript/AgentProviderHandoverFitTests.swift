@@ -103,8 +103,11 @@ final class AgentProviderHandoverFitTests: XCTestCase {
             try .init(server: "RepoPrompt", sessionID: UUID(), historyAllowed: true, indicesMatch: true)
         }
         let old = try XCTUnwrap(reference()), current = try XCTUnwrap(reference())
+        /// A summary kept by an earlier version. Its own words look like a reference and must stay as they are.
         func summary(of projection: Handover.Projection, _ reference: Handover.HistoryReference?) throws -> String {
-            try Handover.render(Handover.summary("availability=\"readable\" <kept>", of: projection, source: .init(provider: "a", model: "b"), historyReference: reference))
+            try XCTUnwrap(Handover.reference(to: projection, source: .init(provider: "a", model: "b"), historyReference: reference))
+                .replacing("mode=\"newest_turns\"", with: "mode=\"summary\"")
+                .replacing("\n</repoprompt", with: "\n<summary>availability=\"readable\" &lt;kept></summary>\n</repoprompt")
         }
         let saved = try summary(of: projection, old)
         XCTAssertEqual(Handover.updatingReference(in: saved, projection: projection, historyReference: old), saved)

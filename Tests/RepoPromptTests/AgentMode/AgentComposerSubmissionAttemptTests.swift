@@ -1651,8 +1651,6 @@ private extension AgentModeViewModel {
             selectedReasoningEffortDisplayName: selectedReasoningEffortDisplayName,
             acpModelParameterControls: acpControls,
             availableAgents: availableAgents,
-            isProviderPickerLockedForCurrentTab: isProviderPickerLocked(tabID: tabID),
-            lockedAgentSelectionMessage: lockedAgentSelectionMessage(tabID: tabID),
             autoEditEnabled: autoEditEnabled,
             stagedSlashCommand: stagedSlashCommandProps(tabID: tabID),
             draftRestorationEvent: draftRestorationEvent.map(AgentDraftRestorationProps.init),

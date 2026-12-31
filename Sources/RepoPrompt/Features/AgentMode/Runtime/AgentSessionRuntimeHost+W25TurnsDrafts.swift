@@ -183,7 +183,8 @@ extension AgentSessionRuntimeHost {
             claudeEffortLevel: claudeCoordinator.displayedClaudeEffortLevel(for: session),
             canQueueWhileRunning: w25CanQueueComposerMessage(for: session),
             returnMustWait: w25ReturnMustWait(for: session),
-            queuedMessages: session.userQueuedComposerMessages { w25CanPromoteQueuedComposerMessage($0, for: session) }
+            queuedMessages: session.userQueuedComposerMessages { w25CanPromoteQueuedComposerMessage($0, for: session) },
+            shownPick: scope.handoff.shownPick(for: session)
         )
     }
 
@@ -798,17 +799,6 @@ extension AgentSessionRuntimeHost {
         return W25ResolvedSlashCommand(command: command, token: token, argumentsText: argumentsText)
     }
 
-    func w25ComposeProviderSwitchPreviewDraft(_ composition: W25ProviderSwitchComposition, destination: AgentProviderKind, session: AgentTabSession) -> String {
-        let invocation = w25ResolvedNativeSlashCommand(in: composition.draft, session: session, destination: destination)
-        let native = invocation.flatMap { $0.command.behavior == .userTurnWrapper ? w25PrepareNativeSlashPreparedUserTurn($0) : nil }
-        return w25ComposeOrdinaryUserTurnText(
-            native?.providerText ?? composition.draft,
-            computerUseArmed: native == nil && composition.computerUseArmed,
-            includesInterview: composition.includesInterview,
-            workflow: composition.workflow, includeBuiltInCleanupGuidance: composition.includeCleanupGuidance
-        )
-    }
-
     func w25PrepareNativeSlashPreparedUserTurn(
         _ invocation: W25ResolvedSlashCommand
     ) -> W25PreparedSlashTurn {
@@ -1211,11 +1201,15 @@ extension AgentSessionRuntimeHost {
         guard !trimmedText.isEmpty || !files.isEmpty || !taggedFiles.isEmpty || session.selectedWorkflow != nil else {
             return .notEligible
         }
-        if let nativeSlash = AgentSessionProviderInputRuntime.nativeCodexCommand(in: trimmedText, provider: session.selectedAgent) {
-            if isReturn, !keepsDraft { return .notEligible }
-            return .refused(
-                message: "Run /\(nativeSlash.0.rawValue) after the current turn finishes."
-            )
+        let awaitsProvider = session.pendingProviderPick?.pick != nil || w25SwitchTakesInput(for: session)
+        let destination = awaitsProvider ? scope.handoff.shownPick(for: session)?.agent ?? session.selectedAgent : session.selectedAgent
+        // A new provider has nothing to compact, so `/compact` would become its first message.
+        let isEarlyCompact = awaitsProvider && trimmedText == "/compact" && files.isEmpty && taggedFiles.isEmpty
+        if let command = AgentSessionProviderInputRuntime.nativeCodexCommand(in: trimmedText, provider: destination)?.command.rawValue
+            ?? (isEarlyCompact ? "compact" : nil)
+        {
+            if isReturn, !keepsDraft, !awaitsProvider { return .notEligible }
+            return .refused(message: "Run /\(command) after the \(awaitsProvider ? "switch" : "current turn finishes").")
         }
         let activeWorkflow = session.selectedWorkflow
         if let activeWorkflow, case let .unavailable(reason) = AgentWorkflowAvailability.current(
@@ -1224,7 +1218,7 @@ extension AgentSessionRuntimeHost {
             return .refused(message: reason.message)
         }
         if let message = w25SlashSkillUsageFailure(
-            in: trimmedText, activeWorkflow: activeWorkflow, agentKind: session.selectedAgent, input: admission.input()
+            in: trimmedText, activeWorkflow: activeWorkflow, agentKind: destination, input: admission.input()
         ) {
             return .refused(message: message)
         }
@@ -1238,7 +1232,6 @@ extension AgentSessionRuntimeHost {
         )
         let workflowGeneration = session.userWorkflowSelectionMutationGeneration
 
-        let awaitsProvider = session.pendingProviderPick?.pick != nil || w25SwitchTakesInput(for: session)
         let turn = AgentQueuedComposerTurn(
             displayText: trimmedText, attachments: files, tags: taggedFiles, workflow: activeWorkflow,
             workflowGeneration: workflowGeneration, delivery: awaitsProvider ? .afterTurn : delivery
@@ -1298,7 +1291,12 @@ extension AgentSessionRuntimeHost {
     func w25StartQueuedMessages(in session: AgentTabSession, admission: W25QueueAdmission?) {
         guard scope.sessions[session.tabID] === session, !scope.isRetiring, !session.runState.isActive,
               let turn = session.pendingInstructions.lazy.compactMap(\.queuedTurn).first else { return }
-        guard let admission = admission ?? w25CanonicalQueueAdmission() else { return w25ReturnQueuedMessages(in: session) }
+        // Queued before the pick, `/compact` was meant for the old conversation.
+        let isEarlyCompact = turn.displayText == "/compact" && turn.attachments.isEmpty && turn.tags.isEmpty
+            && session.pendingHandoff.providerSwitchDelivery != nil
+        guard !isEarlyCompact, let admission = admission ?? w25CanonicalQueueAdmission() else {
+            return w25ReturnQueuedMessages(in: session)
+        }
         let result = w25PromoteQueuedComposerMessageToSteer(
             tabID: session.tabID, id: turn.id, mayInterrupt: true, admission: admission,
             onRefused: { [weak self] in self?.w25ReturnQueuedMessages(in: session) }
@@ -1553,7 +1551,6 @@ typealias W25MCPDeliveryTiming = AgentModeViewModel.MCPActiveInstructionDelivery
 typealias W25ActiveSteeringRoute = AgentModeViewModel.ActiveProviderSteeringRoute
 typealias W25ResolvedSlashCommand = AgentModeViewModel.ResolvedNativeSlashCommand
 typealias W25PreparedSlashTurn = AgentModeViewModel.NativeSlashPreparedUserTurn
-typealias W25ProviderSwitchComposition = AgentModeViewModel.ProviderSwitchComposition
 typealias W25PendingTurnState = AgentModeViewModel.PendingUserTurnState
 typealias W25TurnSubmissionResult = AgentModeViewModel.UserTurnSubmissionResult
 

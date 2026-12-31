@@ -228,37 +228,6 @@ enum AgentMCPCanonicalSessionResolver {
         return title.isEmpty ? fallback : title
     }
 
-    static func isExactProviderSwitchOwner(
-        _ session: AgentTabSession,
-        allowDebugCensusFallback: Bool
-    ) -> Bool {
-        guard let id = session.activeAgentSessionID else { return false }
-        if let binding = session.persistentSessionBindingIdentity,
-           case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
-               sessionID: id,
-               expectedWorkspaceID: binding.workspaceID
-           ),
-           let host = writer.scope.executableHost,
-           let activation = host.workspaceActivation
-        {
-            return writer.session === session && writer.isCurrent
-                && activation.owns(scope: writer.scope, route: host.route)
-        }
-        #if DEBUG
-            guard allowDebugCensusFallback else { return false }
-            let census = AgentSessionCarrierResolver.capture(
-                windows: SessionAdminWindows.liveWindows(nil),
-                sessionIDs: [id],
-                includeRuntimeOwners: true
-            )
-            return census.isCurrent() && !census.ambiguousSessionIDs.contains(id)
-                && !census.placementConflictSessionIDs.contains(id)
-                && census.uniqueRuntimeOwners[id]?.session === session
-        #else
-            return false
-        #endif
-    }
-
     static func submitPresentedWindowTurn(
         window: WindowState,
         identity: AgentSessionRuntimeStore.WriterIdentity,

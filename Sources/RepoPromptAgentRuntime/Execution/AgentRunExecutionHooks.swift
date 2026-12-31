@@ -130,14 +130,9 @@ package struct AgentRunAttachmentLifecycleHooks {
 /// authoritative for run lifecycle decisions.
 package struct AgentRunBindingObservationHooks {
     package let updateBindings: @AgentSessionActor (AgentTabSession) -> Void
-    package let providerResolvedDefaultModel: @AgentSessionActor (_ session: AgentTabSession, _ sourceRowID: UUID, _ previousModel: String, _ ownership: AgentRunOwnership) -> Void
 
-    package init(
-        updateBindings: @escaping @AgentSessionActor (AgentTabSession) -> Void,
-        providerResolvedDefaultModel: @escaping @AgentSessionActor (_ session: AgentTabSession, _ sourceRowID: UUID, _ previousModel: String, _ ownership: AgentRunOwnership) -> Void
-    ) {
+    package init(updateBindings: @escaping @AgentSessionActor (AgentTabSession) -> Void) {
         self.updateBindings = updateBindings
-        self.providerResolvedDefaultModel = providerResolvedDefaultModel
     }
 }
 

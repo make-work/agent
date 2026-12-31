@@ -1541,9 +1541,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             await input.correction("SWITCH-READ-PROOF-CORRECTION")
             let request = AgentChatItem.user("retained source history", sequenceIndex: 0)
             let turn = AgentTranscriptTurn(request: .init(from: request), responseSpans: [], conclusionActivityID: nil, terminalState: .completed, startedAt: request.timestamp, completedAt: request.timestamp)
-            let projection = try AgentProviderHandover.project(AgentTranscript(turns: [turn]))
-            let source = try AgentProviderHandover.Source(provider: "source", model: "source-model")
-            let payload = AgentProviderHandover.render(AgentProviderHandover.history(projection, source: source, historyReference: nil))
+            let payload = try SavedProviderHandover.history(of: AgentTranscript(turns: [turn]))
             session.pendingHandoff = .init(payload: payload, createdAt: Date(), providerSwitchDelivery: .ready)
             await installSessionSaver(on: vm) { _, _, _ in
                 FileManager.default.temporaryDirectory.appendingPathComponent("switch-read-proof-\(UUID()).json")
@@ -1594,7 +1592,6 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
                 XCTAssertTrue(fixture.startedTurns.isEmpty, "No controller transport may follow postacquisition composition drift")
                 XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .sending)
                 XCTAssertEqual(session.pendingHandoff.payload, payload)
-                XCTAssertFalse(session.items.contains { $0.recoveryDiagnostic?.outcome == "sent" })
             } else {
                 XCTAssertEqual(outcome, .sent, "Links that change during the send must not stop it")
                 let bindingUpdatesAfterAcceptance = await MainActor.run { vm.test_updateBindingsCallCount }
@@ -1602,7 +1599,6 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
                 XCTAssertEqual(fixture.startedTurns.count, 1)
                 XCTAssertTrue(try XCTUnwrap(fixture.startedTurns.first).contains("ordinary switched input"))
                 XCTAssertEqual(session.pendingHandoff, .init())
-                XCTAssertEqual(session.items.count(where: { $0.recoveryDiagnostic?.reason == "providerSwitch" && $0.recoveryDiagnostic?.outcome == "sent" }), 1)
                 if drift == "none" {
                     XCTAssertTrue(try XCTUnwrap(fixture.startedTurns.first).contains("SWITCH-READ-PROOF-CORRECTION"))
                     try input.assertConsumed()
@@ -3133,9 +3129,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         session.selectedModelRaw = await MainActor.run { fixture.viewModel.defaultModelRaw(for: .codexExec) }
         let request = AgentChatItem.user("retained source history", sequenceIndex: 0)
         let turn = AgentTranscriptTurn(request: .init(from: request), responseSpans: [], conclusionActivityID: nil, terminalState: .completed, startedAt: request.timestamp, completedAt: request.timestamp)
-        let projection = try AgentProviderHandover.project(AgentTranscript(turns: [turn]))
-        let source = try AgentProviderHandover.Source(provider: "source", model: "source-model")
-        let payload = AgentProviderHandover.render(AgentProviderHandover.history(projection, source: source, historyReference: nil))
+        let payload = try SavedProviderHandover.history(of: AgentTranscript(turns: [turn]))
         session.pendingHandoff = .init(payload: payload, createdAt: Date(), providerSwitchDelivery: .ready)
         let savedDeliveries = OSAllocatedUnfairLock<[AgentProviderSwitchDelivery?]>(initialState: [])
         let saveURL = FileManager.default.temporaryDirectory.appendingPathComponent("provider-switch-auth-\(UUID().uuidString).json")
@@ -3151,7 +3145,6 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         XCTAssertEqual(savedDeliveries.withLock { $0 }, [.sending], "Sending must be saved before either physical attempt")
         XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .sending)
         XCTAssertTrue(session.pendingHandoff.isStagedForSend)
-        XCTAssertFalse(session.items.contains { $0.recoveryDiagnostic?.outcome == "sent" })
         session.beginRunAttempt(source: "test.providerSwitch.auth.firstStartRejected")
 
         let outcome = await fixture.coordinator.test_sendCodexNativeMessage(session: session, ownership: session.activeRunOwnership ?? session.beginRunAttempt(source: "test.codex.send"), text: text, attachments: [])
@@ -3174,18 +3167,10 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             savedDeliveries.withLock { $0.contains { $0 == nil } }
         }
         XCTAssertEqual(session.pendingHandoff, .init())
-        let selectedModelRaw = session.selectedModelRaw
-        let selectedAgent = session.selectedAgent
-        let modelDisplayName = await MainActor.run {
-            fixture.viewModel.inputBarModelDisplayName(rawModel: selectedModelRaw, agentKind: selectedAgent)
-        }
-        let expectedConfirmation = "Handover sent to \(session.selectedAgent.displayName) / \(modelDisplayName)."
-        let confirmations = session.items.filter { $0.recoveryDiagnostic?.reason == "providerSwitch" && $0.recoveryDiagnostic?.outcome == "sent" }
-        XCTAssertEqual(confirmations.map(\.text), [expectedConfirmation], "Only the positive replay may confirm and clear the carrier")
+        XCTAssertFalse(session.items.contains { $0.recoveryDiagnostic?.reason == "providerSwitch" }, "Delivery adds nothing to the chat")
         guard case .success(nil) = await fixture.viewModel.test_linkExecution.providerSwitchSendAdmission(session: session, input: "next ordinary input") else {
             return XCTFail("Positive native replay must remove the handover's next-input blocker")
         }
-        XCTAssertEqual(session.items.count(where: { $0.recoveryDiagnostic?.outcome == "sent" }), 1)
     }
 
     func testAuthRecoveryReplayOfSettledAutoWakeUsesExactAcceptedEnvelope() async throws {
@@ -3299,9 +3284,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         // Stage a ready provider-switch handover.
         let request = AgentChatItem.user("retained source history", sequenceIndex: 0)
         let turn = AgentTranscriptTurn(request: .init(from: request), responseSpans: [], conclusionActivityID: nil, terminalState: .completed, startedAt: request.timestamp, completedAt: request.timestamp)
-        let projection = try AgentProviderHandover.project(AgentTranscript(turns: [turn]))
-        let source = try AgentProviderHandover.Source(provider: "source", model: "source-model")
-        let payload = AgentProviderHandover.render(AgentProviderHandover.history(projection, source: source, historyReference: nil))
+        let payload = try SavedProviderHandover.history(of: AgentTranscript(turns: [turn]))
         session.pendingHandoff = .init(payload: payload, createdAt: Date(), providerSwitchDelivery: .ready)
         let saveURL = FileManager.default.temporaryDirectory.appendingPathComponent("provider-switch-msg-\(UUID().uuidString).json")
         await installSessionSaver(on: fixture.viewModel) { _, _, _ in saveURL }

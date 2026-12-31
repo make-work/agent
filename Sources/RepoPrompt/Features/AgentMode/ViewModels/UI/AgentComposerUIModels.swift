@@ -121,6 +121,7 @@ struct AgentComposerSessionSnapshot: Equatable {
     let canQueueWhileRunning: Bool
     var returnMustWait: Bool = false
     let queuedMessages: [AgentQueuedComposerMessageProps]
+    var shownPick: AgentShownProviderPick?
 }
 
 /// A locally admitted message waiting for session preparation, not yet provider-dispatched.
@@ -335,8 +336,6 @@ struct AgentComposerProps: Equatable {
     var selectedReasoningEffortDisplayName: String
     var acpModelParameterControls: [AgentComposerModelParameterControlProps]
     let availableAgents: [AgentProviderKind]
-    let isProviderPickerLockedForCurrentTab: Bool
-    let lockedAgentSelectionMessage: String?
     let autoEditEnabled: Bool
     let stagedSlashCommand: AgentStagedSlashCommandProps?
     let draftRestorationEvent: AgentDraftRestorationProps?
@@ -347,6 +346,21 @@ struct AgentComposerProps: Equatable {
     var returnMustWait: Bool = false
     var hasSelectedWorkflow: Bool = false
     var queuedMessages: [AgentQueuedComposerMessageProps] = []
+    var shownPick: AgentShownProviderPick?
+    var shownPickModelDisplayName: String?
+
+    /// The picker shows a new choice at once. Everything else follows the provider that is selected.
+    var shownAgent: AgentProviderKind {
+        shownPick?.agent ?? selectedAgent
+    }
+
+    var shownModelRaw: String {
+        shownPick?.modelRaw ?? selectedModelRaw
+    }
+
+    var shownModelDisplayName: String {
+        shownPickModelDisplayName ?? selectedModelDisplayName
+    }
 
     func backgroundStopTarget(inputText: String) -> OracleBackgroundCancelTarget? {
         guard cancelTarget == nil,
@@ -383,8 +397,6 @@ struct AgentComposerProps: Equatable {
         selectedReasoningEffortDisplayName: "",
         acpModelParameterControls: [],
         availableAgents: [],
-        isProviderPickerLockedForCurrentTab: false,
-        lockedAgentSelectionMessage: nil,
         autoEditEnabled: ApplyEditsApprovalStore.globalDefaultAutoEditEnabled(),
         stagedSlashCommand: nil,
         draftRestorationEvent: nil,

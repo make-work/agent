@@ -1417,10 +1417,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         let session = fixture.session
         let apiValue = await MainActor.run { fixture.workspaceManager.promptViewModel.apiSettingsViewModel }
         let api = try XCTUnwrap(apiValue)
-        await MainActor.run {
-            api.isCodexConnected = true
-            vm.providerSwitchExactOwnerProbe = { [weak session] candidate in candidate === session }
-        }
+        await MainActor.run { api.isCodexConnected = true }
         session.selectedAgent = .claudeCode
         session.providerSessionID = "prior-claude-conversation"
         session.runState = .completed
@@ -1430,15 +1427,12 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         let historyIDs = session.items.map(\.id)
         let text = "Retry this local composer message"
         vm.test_runtimeHost.w25StoreDraftText(tabID: session.tabID, text: text, acknowledgingThrough: 0, publish: { _, _ in })
-        let opened = await vm.openProviderSwitchPreview(agent: .codexExec, model: AgentModel.gpt61SolMedium.rawValue, tabID: session.tabID)
-        let previewID = try XCTUnwrap(opened)
-        await MainActor.run { vm.selectProviderSwitchChoice(.newestTurns, previewID: previewID) }
-        guard await vm.applyProviderSwitch(previewID) else {
-            let failure = await MainActor.run { vm.providerSwitchPreview?.failure }
-            return XCTFail(failure ?? "Switch refused")
-        }
+        await vm.test_handoff.applyPick(
+            .init(agent: .codexExec, modelRaw: AgentModel.gpt61SolMedium.rawValue), tabID: session.tabID,
+            binding: session.currentRestorationBindingToken
+        )?.value
+        guard session.selectedAgent == .codexExec else { return XCTFail(session.items.last?.text ?? "Switch refused") }
         let payload = try XCTUnwrap(session.pendingHandoff.payload)
-        XCTAssertTrue(payload.contains(history))
 
         final class SwitchSaveRecorder: @unchecked Sendable {
             private let lock = NSLock()

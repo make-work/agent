@@ -27,6 +27,19 @@ package struct AgentProviderPick {
     }
 }
 
+/// A provider that was picked but is not selected yet.
+package struct AgentShownProviderPick: Equatable {
+    package let agent: AgentProviderKind
+    package let modelRaw: String
+    package let waitsForTurn: Bool
+
+    package init(agent: AgentProviderKind, modelRaw: String, waitsForTurn: Bool) {
+        self.agent = agent
+        self.modelRaw = modelRaw
+        self.waitsForTurn = waitsForTurn
+    }
+}
+
 /// A pick made while the chat was busy.
 package struct AgentPendingProviderPick {
     /// Nil once taken back. The messages that waited for it still have to go on.

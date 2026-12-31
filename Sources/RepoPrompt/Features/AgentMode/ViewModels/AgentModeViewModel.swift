@@ -306,20 +306,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     nonisolated static let lastUsedAgentKey = "agentMode.lastUsedAgent"
     nonisolated static let lastUsedModelsByAgentKey = "agentMode.lastUsedModelsByAgent"
 
-    @Published var providerSwitchPreview: ProviderSwitchPreview? {
-        didSet {
-            runtimeHost.w25_setOpenProviderSwitchPreviewTargetSync(
-                providerSwitchPreview.map { ($0.tabID, $0.destination) }
-            )
-        }
-    }
-
     var providerSwitchMutation: AgentSessionHandoffRuntime.ProviderSwitchMutation? {
         runtimeHost.w25_cachedProviderSwitchMutation()
     }
 
-    @Published var providerSwitchPreparation: ProviderSwitchTarget?
-    @Published var providerSwitchBackgroundOutcome: ProviderSwitchTarget?
+    /// A pick on its way to the chat. A Return pressed next must wait for it.
+    var providerPickUnderway: (id: UUID, tabID: UUID)?
     #if DEBUG
         var test_providerSwitchRetirement: (@AgentSessionActor (TabSession) async -> Void)?
         var test_beforeExactStashWorktreeRelease: (@MainActor (UUID) async -> Void)?
@@ -328,21 +320,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
 
         var test_providerSwitchIdleProbe: (@AgentSessionActor (TabSession) async throws -> Void)?
-        var test_providerSwitchDeadlineGates: [ProviderSwitchDeadline: @Sendable () async -> Void] = [:]
-        var test_providerSwitchGeneration: (@AgentSessionActor (TabSession, UUID, String) async -> Void)?
-        var test_providerSwitchGenerationStart: (@AgentSessionActor (TabSession, String, AgentRunStartOutcomeRecorder) async -> Void)?
-        var test_providerSwitchGenerationRebuildDidFinish: W25MainAction?
+        var test_providerSwitchIdleExpiry: (@Sendable () async -> Void)?
         var test_providerSwitchBeforeSave: (@AgentSessionActor (TabSession) -> Void)?
         var test_providerSwitchStart: (@AgentSessionActor (TabSession, String, String) async -> Void)? {
             didSet { runtimeHost.w25_setProviderSwitchStartOverrideSync(test_providerSwitchStart) }
         }
 
-        var test_beforeProviderSwitchBannerAction: (@Sendable () async -> Void)?
         var test_beforeProviderSwitchScheduledAdmission: W25SessionRetirementOverride?
         var test_afterExplicitTaggedFilePreparation: W25SessionRetirementOverride?
-        var test_beforeProviderSwitchPreviewRefresh: W25SessionRetirementOverride?
-        var test_providerSwitchForceStop: (@AgentSessionActor (TabSession) async -> Void)?
-        var test_providerSwitchStopDeadlineSeconds: TimeInterval = AgentRunStopState.managedStopDeadlineSeconds
     #endif
 
     struct ModelSelectionOwner: Equatable {
@@ -541,10 +526,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             ?? CodexReasoningEffort.medium.displayName
     }
 
-    var isProviderPickerLockedForCurrentTab: Bool {
-        isProviderPickerLocked(tabID: currentTabID)
-    }
-
     func isProviderPickerLocked(tabID: UUID?) -> Bool {
         guard let tabID else { return false }
         return w25_tabSessionSnapshotsByTabID[tabID]?.isProviderSelectionLocked ?? false
@@ -555,26 +536,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
               let snapshot = w25_tabSessionSnapshotsByTabID[tabID]
         else { return true }
         return w25_canSelectAgent(candidate, snapshot: snapshot)
-    }
-
-    var lockedAgentSelectionMessage: String? {
-        lockedAgentSelectionMessage(tabID: currentTabID)
-    }
-
-    func lockedAgentSelectionMessage(tabID: UUID?) -> String? {
-        guard let tabID,
-              let snapshot = w25_tabSessionSnapshotsByTabID[tabID]
-        else { return nil }
-        return lockedAgentSelectionMessage(snapshot: snapshot)
-    }
-
-    private func lockedAgentSelectionMessage(snapshot: W25TabSessionSnapshot) -> String? {
-        guard snapshot.isProviderSelectionLocked else { return nil }
-        if snapshot.isCodexComputerUseArmed { return "Turn off Computer Use before switching providers." }
-        if snapshot.selectedAgent.usesClaudeNativeRuntime {
-            return "Fork (⑂) or start a new chat to switch agent kinds."
-        }
-        return "Fork (⑂) or start a new chat to switch from \(snapshot.selectedAgent.displayName)."
     }
 
     func w25_canSelectModel(_ rawModel: String, snapshot: W25TabSessionSnapshot) -> Bool {
@@ -1416,12 +1377,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     weak var preparedSessionRuntimes: (any PreparedAgentSessionRuntimeRegistry)?
     /// Tabs a link is opening. Their saved chat must name the same tab before any of it is shown.
     var tabIDsOpeningFromLink: Set<UUID> = []
-    var providerSwitchExactOwnerProbe: (@AgentSessionActor @Sendable (TabSession) -> Bool)? {
-        didSet {
-            runtimeHost.w25_setProviderSwitchExactOwnerProbeSync(providerSwitchExactOwnerProbe)
-            Task { [runtimeHost] in _ = await runtimeHost.w25_refreshAllSnapshotCaches() }
-        }
-    }
 
     let windowCloseState = WindowCloseState()
     /// The restore service has already loaded and projected all metadata before

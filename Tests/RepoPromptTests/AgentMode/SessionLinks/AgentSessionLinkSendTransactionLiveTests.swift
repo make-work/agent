@@ -331,33 +331,28 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         }
     }
 
-    func testPendingProviderSummaryPreventsComputerUseArmingBeforePreflight() async throws {
+    func testRunningProviderSwitchPreventsComputerUseArmingBeforePreflight() async throws {
         let fixture = try await makeFixture()
+        defer { fixture.session.saveDebounceTask?.cancel() }
         seedSwitchSource(fixture, agent: .codexExec)
         let host = fixture.viewModel.test_runtimeHost
         let session = fixture.session
-        let command = try host.scope.admit(session: session)
         XCTAssertFalse(host.scope.handoff.hasPendingProviderSwitch(for: session))
-        let result = await host.scope.handoff.generateProviderSwitchSummary(
-            .init(
-                rowID: UUID(),
-                destination: .openCode,
-                model: "other",
-                wordLimit: 100,
-                stopFence: AgentRunStartStopFence(session: session),
-                context: nil
-            ),
-            command: command, testGenerate: { source, _, _ in
+        let switching = host.scope.handoff.applyPick(
+            .init(agent: .openCode, modelRaw: "other"), tabID: session.tabID, binding: session.currentRestorationBindingToken,
+            overrides: .init(idleProbe: { source in
                 XCTAssertTrue(host.scope.handoff.hasPendingProviderSwitch(for: source))
                 let prep = await host.w25_prepareComputerUseArming(
                     tabID: source.tabID, expectedSessionIdentity: ObjectIdentifier(source),
                     expectedAttachment: host.scope.presentation.admissionAttachment(for: source)
                 )
-                guard case .busy = prep.outcome else { return XCTFail("Arming crossed an unsettled provider summary") }
+                guard case .busy = prep.outcome else { return XCTFail("Arming crossed a running switch") }
                 XCTAssertNil(source.codexComputerUseArmingRequestID)
-            }
+            }, retirement: { _ in })
         )
-        guard case .started = result else { return XCTFail("Summary did not enter the generation callback") }
+        XCTAssertNotNil(switching)
+        await switching?.value
+        XCTAssertEqual(session.selectedAgent, .openCode)
     }
 
     func testArmedCodexRefusesPreSendProviderWritesBeforeTeardown() async throws {
@@ -744,12 +739,11 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             defer { AgentModelCatalogRuntime.shared.invalidate(.claudeCode) }
             let refused = await setModel(fixture, modelID: modelID)
             XCTAssertEqual(switchCode(refused), "provider_switch_blocked", "\(refused)")
-            let picked = try await fixture.viewModel.test_handoff.applyPick(
+            let switching = try await fixture.viewModel.test_handoff.applyPick(
                 .init(agent: .claudeCode, modelRaw: XCTUnwrap(AgentModelSelectionID.parse(modelID)).modelRaw),
                 tabID: fixture.tabID, binding: fixture.session.currentRestorationBindingToken
             )
-            await picked.running?.value
-            XCTAssertEqual(picked.result, .settled)
+            await switching?.value
             XCTAssertEqual(fixture.session.selectedAgent, .claudeCode)
             XCTAssertEqual(fixture.session.permissionProfile, .userConfigured)
         }
@@ -1310,17 +1304,15 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
                     await MainActor.run { fixture.viewModel.selectedAgent == .codexExec }
                 }
             }
-            let (currentTab, preview, vmAgent, vmModel) = await MainActor.run {
+            let (currentTab, vmAgent, vmModel) = await MainActor.run {
                 (
                     fixture.viewModel.currentTabID,
-                    fixture.viewModel.providerSwitchPreview,
                     fixture.viewModel.selectedAgent,
                     fixture.viewModel.selectedModelRaw
                 )
             }
             XCTAssertEqual(currentTab, tabID)
             XCTAssertEqual(lastUsed(), defaults, "An overseer's choice is not the user's")
-            XCTAssertNil(preview)
             if isVisible {
                 XCTAssertEqual(vmAgent, .codexExec)
             } else {

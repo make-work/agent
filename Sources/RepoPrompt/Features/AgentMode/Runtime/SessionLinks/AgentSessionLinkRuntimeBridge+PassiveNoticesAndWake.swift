@@ -638,10 +638,9 @@ extension AgentSessionLinkRuntimeBridge {
     }
 
     static func providerSwitchSupplement(
-        _ context: AgentSessionLinkPromptContext, excludingMessages: Bool, includeOwedContent: Bool,
-        requiredOverseerMessageOccurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? = nil
+        _ context: AgentSessionLinkPromptContext, excludingMessages: Bool
     ) -> String {
-        let offeredPassive: AgentSessionLinkPassiveStatusNotices.Snapshot? = if includeOwedContent, let passive = context.passiveNotices {
+        let offeredPassive: AgentSessionLinkPassiveStatusNotices.Snapshot? = if let passive = context.passiveNotices {
             excludingMessages
                 ? AgentSessionLinkPassiveStatusNotices.Snapshot(
                     observerEndpoint: passive.observerEndpoint,
@@ -668,12 +667,11 @@ extension AgentSessionLinkRuntimeBridge {
             membershipKind: context.inventory.hasAnyMembership ? .inventory : nil,
             inventory: context.inventory,
             passiveNotices: offeredPassive,
-            toolReference: context.epoch.toolReference,
-            requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence
+            toolReference: context.epoch.toolReference
         ))
-        return includeOwedContent ? (shared.localInputDecoration(
+        return shared.localInputDecoration(
             observer: context.epoch.endpoint, inventory: context.inventory, baseline: baseline
-        )?.fragment ?? baseline.fragment) : baseline.fragment
+        )?.fragment ?? baseline.fragment
     }
 
     /// Claim-time pull over baseline-selected status entries only. No transcript/global census.

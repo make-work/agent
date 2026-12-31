@@ -3609,11 +3609,10 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         await fulfillment(of: [held], timeout: 3)
         XCTAssertFalse(session.pendingACPSteeringInstructions.isEmpty)
 
-        let picked = vm.test_handoff.applyPick(
+        let switching = vm.test_handoff.applyPick(
             .init(agent: .antigravity, modelRaw: model), tabID: tabID, binding: session.currentRestorationBindingToken
         )
-        XCTAssertEqual(picked.result, .settled)
-        XCTAssertNil(picked.running)
+        XCTAssertNil(switching)
         XCTAssertNotNil(session.pendingProviderPick)
         XCTAssertNil(vm.test_handoff.providerSwitchMutation)
 
@@ -3705,10 +3704,10 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
                 other = vm.test_handoff.applyPick(
                     .init(agent: .antigravity, modelRaw: model), tabID: sibling.tabID, binding: sibling.currentRestorationBindingToken,
                     overrides: .init(idleProbe: { _ in await release.value() }, retirement: { _ in })
-                ).running
+                )
                 XCTAssertEqual(vm.test_handoff.providerSwitchMutation?.tabID, sibling.tabID, label)
             }
-            let picked = vm.test_handoff.applyPick(
+            let switching = vm.test_handoff.applyPick(
                 .init(agent: .antigravity, modelRaw: model), tabID: tabID, binding: session.currentRestorationBindingToken
             )
             XCTAssertTrue(session.pendingInstructions.isEmpty, label)
@@ -3717,7 +3716,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
 
             release.finish(())
             await other?.value
-            await picked.running?.value
+            await switching?.value
             try await AsyncTestWait.waitUntil("the switch ends: \(label)", timeout: 10) {
                 session.selectedAgent == .antigravity && session.pendingProviderPick == nil && vm.test_handoff.providerSwitchMutation == nil
             }
@@ -3751,23 +3750,23 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             XCTAssertNil(left.queuedTurn, label)
             XCTAssertEqual(left.localDraftText, "from the parent", label)
 
-            func pick() -> AgentSessionHandoffRuntime.PickResult {
+            func pick() -> Task<Void, Never>? {
                 vm.test_handoff.applyPick(
                     .init(agent: .antigravity, modelRaw: model), tabID: tabID, binding: session.currentRestorationBindingToken
-                ).result
+                )
             }
-            if picksBeforeTheFailure { XCTAssertEqual(pick(), .settled, label) }
+            if picksBeforeTheFailure { XCTAssertNil(pick(), label) }
             release.finish(())
             try await AsyncTestWait.waitUntil("the start fails: \(label)", timeout: 4) {
                 session.runState == .failed && !session.terminalCommitInProgress && session.pendingProviderPick == nil
             }
-            if !picksBeforeTheFailure { XCTAssertEqual(pick(), .notReady, label) }
+            if !picksBeforeTheFailure { XCTAssertNil(pick(), label) }
             await vm.test_runtimeScope.messageDelivery.drain(for: ObjectIdentifier(session))
             XCTAssertEqual(session.pendingInstructions, [left], label)
             XCTAssertFalse(session.draftText.contains("from the parent"), label)
             XCTAssertEqual(session.selectedAgent, .openCode, label)
             XCTAssertNil(vm.test_handoff.providerSwitchMutation, label)
-            XCTAssertEqual(session.items.count { $0.recoveryDiagnostic?.reason == "providerSwitch" }, picksBeforeTheFailure ? 1 : 0, label)
+            XCTAssertEqual(session.items.count { $0.recoveryDiagnostic?.reason == "providerSwitch" }, 1, label)
         }
     }
 
@@ -3777,7 +3776,9 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             let label = "parks first: \(parksFirst)"
             let fixture = try await makeRealFixture()
             let vm = fixture.viewModel, session = fixture.session, tabID = session.tabID
-            let model = await MainActor.run { vm.defaultModelRaw(for: .antigravity) }
+            let (model, admission) = await MainActor.run {
+                (vm.defaultModelRaw(for: .antigravity), vm.w25MakeQueueAdmission(for: tabID))
+            }
             await vm.submitUserTurn(text: "Start working", tabID: tabID)
             _ = try await fixture.scheduler.waitForPrompt(1)
             let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
@@ -3799,11 +3800,11 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             state.active?.phase = parksFirst ? .parked : .awaitingCompactTurn
             session.selfCompactState = state
 
-            let picked = vm.test_handoff.applyPick(
-                .init(agent: .antigravity, modelRaw: model), tabID: tabID, binding: session.currentRestorationBindingToken
+            let switching = vm.test_handoff.applyPick(
+                .init(agent: .antigravity, modelRaw: model), tabID: tabID, binding: session.currentRestorationBindingToken,
+                admission: admission
             )
-            XCTAssertEqual(picked.result, parksFirst ? .notReady : .settled, label)
-            XCTAssertNil(picked.running, label)
+            XCTAssertNil(switching, label)
             XCTAssertEqual(session.pendingProviderPick != nil, !parksFirst, label)
             if parksFirst {
                 await vm.submitUserTurn(text: "next message", tabID: tabID)
@@ -3826,7 +3827,13 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             }
             XCTAssertNil(session.selfCompactState.active, label)
             XCTAssertEqual(session.items.count { $0.kind == .user && $0.text == "next message" }, 1, label)
-            XCTAssertEqual(session.items.count { $0.recoveryDiagnostic?.reason == "providerSwitch" }, parksFirst ? 0 : 1, label)
+            XCTAssertEqual(
+                session.items.filter { $0.recoveryDiagnostic?.reason == "providerSwitch" }.map(\.text),
+                [
+                    "Couldn't switch to \(AgentProviderKind.antigravity.displayName). \(AgentProviderKind.openCode.displayName) "
+                        + "still has a compaction note for its next turn. Send it a message first."
+                ], label
+            )
             XCTAssertEqual(session.draftText, "", label)
             XCTAssertFalse(fixture.scheduler.hasPrompt(3), label)
         }

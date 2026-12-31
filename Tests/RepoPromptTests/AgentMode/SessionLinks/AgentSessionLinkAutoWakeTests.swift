@@ -846,53 +846,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
     }
 
-    func testCanonicalProviderSwitchSummarySettlesWithoutPresenter() async throws {
-        let (host, fixture, _, provider, _, _, _) = try await hostStartupFixture(
-            canonicalWorkspace: true, boundCanonicalCarrier: true, canonicalInput: true
-        )
-        let session = fixture.session
-        let reply = "Summary of the originating session."
-        provider.environment["ACP_ASSISTANT_TEXT_ON_PROMPT"] = reply
-        provider.usesDefaultNormalizer = true
-        let command = try host.scope.admit(session: session)
-        XCTAssertFalse(host.scope.presentation.hasPresenter(for: session))
-        let rowID = UUID()
-        let sourceModel = session.selectedModelRaw
-        let handoffRevision = session.pendingHandoffRevision
-        let context = AgentSessionHandoffRuntime.ProviderSwitchSummaryContext(
-            interviewPreference: false, includeCleanupGuidance: false,
-            computerUseArmed: false, images: [], taggedFiles: []
-        )
-        let result = await host.scope.handoff.generateProviderSwitchSummary(
-            .init(
-                rowID: rowID, destination: .codexExec, model: "destination-model",
-                wordLimit: 100, stopFence: AgentRunStartStopFence(session: session), context: context
-            ), command: command
-        )
-        guard case .started = result else { return XCTFail("The original host must start the summary") }
-        let producer = try XCTUnwrap(session.agentTask)
-        try await routeScriptedHostProvider(session)
-        await producer.value
-        guard case let .generated(text, revision)? = host.scope.handoff.providerSwitchSummary(for: session)?.outcome else {
-            let receipt = host.scope.handoff.providerSwitchSummary(for: session)
-            let turn = session.transcript.turns.first { $0.request?.id == rowID }
-            let terminal = session.lastTerminalCommitRevision?.terminalState.rawValue ?? "missing"
-            XCTFail("Expected terminal Summary. Receipt: \(receipt != nil). Provider model current: \(session.selectedModelRaw == sourceModel). Handover revision current: \(session.pendingHandoffRevision == handoffRevision). Terminal: \(terminal). Row found: \(turn != nil). Row completed: \(turn?.completedAt != nil).")
-            return
-        }
-        XCTAssertEqual(text, reply)
-        let reusable = host.scope.handoff.reusableProviderSwitchSummary(for: session, context: context)
-        guard case let .generated(reusableText, _)? = reusable?.outcome else {
-            return XCTFail("A later presenter must be able to read the completed Summary")
-        }
-        XCTAssertEqual(reusableText, reply)
-        XCTAssertEqual(revision, session.sourceItemsRevision)
-        XCTAssertNotEqual(session.selectedModelRaw, sourceModel, "The scripted ACP handshake must resolve the selected default model")
-        XCTAssertEqual(provider.promptedMessages.count, 1)
-        XCTAssertNil(session.pendingHandoff.payload)
-    }
-
-    func testDetachedSubscriptionRefusesProviderSwitchBeforePublishingSummary() async throws {
+    func testDetachedSubscriptionRefusesAProviderSwitch() async throws {
         let (host, fixture, _, provider, _, _, _) = try await hostStartupFixture(
             canonicalWorkspace: true, boundCanonicalCarrier: true, canonicalInput: true
         )
@@ -900,24 +854,18 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let command = try host.scope.admit(session: session)
         session.subscriptionAccountBinding = .detached
         let handoff = host.scope.handoff
-        let originalItems = session.items
-        let originalHandoff = session.pendingHandoff
+        let (agent, slot) = (session.selectedAgent, session.pendingHandoff)
+        let pick = AgentProviderPick(agent: .codexExec, modelRaw: "destination-model")
 
         XCTAssertEqual(
             handoff.providerSwitchTransitionAdmission(session),
             .hard(AgentSessionSubscriptionBinding.notRunnableMessage)
         )
-        XCTAssertNil(handoff.beginProviderSwitchMutation(command: command, previewID: UUID()))
-        let summary = await handoff.generateProviderSwitchSummary(
-            .init(
-                rowID: UUID(), destination: .codexExec, model: "destination-model", wordLimit: 100,
-                stopFence: AgentRunStartStopFence(session: session), context: nil
-            ), command: command
-        )
-        guard case .refused = summary else { return XCTFail("A detached subscription must refuse Summary") }
-        XCTAssertEqual(session.items, originalItems)
-        XCTAssertEqual(session.pendingHandoff, originalHandoff)
-        XCTAssertNil(handoff.providerSwitchSummary(for: session))
+        XCTAssertNil(handoff.beginProviderSwitchMutation(command: command, pick: pick, attemptID: UUID()))
+        XCTAssertNil(handoff.applyPick(pick, tabID: session.tabID, binding: session.currentRestorationBindingToken))
+        XCTAssertNil(session.pendingProviderPick)
+        XCTAssertEqual(session.selectedAgent, agent)
+        XCTAssertEqual(session.pendingHandoff, slot)
         XCTAssertTrue(provider.promptedMessages.isEmpty)
     }
 
@@ -946,9 +894,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             request: .init(from: sourceRow), responseSpans: [], conclusionActivityID: nil,
             terminalState: .completed, startedAt: sourceRow.timestamp, completedAt: sourceRow.timestamp
         )
-        let projection = try AgentProviderHandover.project(AgentTranscript(turns: [turn]))
-        let source = try AgentProviderHandover.Source(provider: "Source", model: "Source model")
-        let carrier = AgentProviderHandover.render(AgentProviderHandover.history(projection, source: source, historyReference: nil))
+        let carrier = try SavedProviderHandover.history(of: AgentTranscript(turns: [turn]))
         session.pendingHandoff = .init(payload: carrier, createdAt: Date(), providerSwitchDelivery: .ready)
 
         let persistence = host.scope.persistence
@@ -1058,10 +1004,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             session.selectedModelRaw = "model-a"
             provider.environment["ACP_TEST_ANTIGRAVITY_PROMPT"] = "1"
         }
-        let source = try AgentProviderHandover.Source(provider: "Source", model: "Source model")
-        let history = try AgentProviderHandover.project(AgentTranscript(turns: []))
         session.pendingHandoff = .init(
-            payload: AgentProviderHandover.render(AgentProviderHandover.history(history, source: source, historyReference: nil)),
+            payload: SavedProviderHandover.history(padding: 0),
             createdAt: Date(), sourceItemID: session.items.last?.id, providerSwitchDelivery: .ready
         )
         let writer = try host.scope.admit(session: session).writer
@@ -1114,7 +1058,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         _ = try await routeScriptedHostProvider(session)
         _ = try await old.waitForPrompt(1)
 
-        let picked = host.scope.handoff.applyPick(
+        let switching = host.scope.handoff.applyPick(
             destination, tabID: session.tabID, binding: session.currentRestorationBindingToken,
             overrides: .init(beforeHandover: {
                 XCTAssertNil(session.acpController)
@@ -1123,7 +1067,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 provider.environment = ["ACP_DEFER_PROMPTS": "1", "ACP_CONTROL_FIFO": next.fifoPath]
             })
         )
-        XCTAssertEqual(picked.result, .settled)
+        XCTAssertNil(switching)
         XCTAssertNotNil(session.pendingProviderPick)
         XCTAssertEqual(session.selectedAgent, .antigravity)
         return .init(host: host, fixture: fixture, old: old, next: next, oldRunID: session.runID)
@@ -1305,19 +1249,17 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             XCTAssertEqual(sent, .submitted, label)
             XCTAssertEqual(session.pendingInstructions.count { $0.queuedTurn == nil }, 1, label)
 
-            func pick() -> (result: AgentSessionHandoffRuntime.PickResult, running: Task<Void, Never>?) {
+            func pick() -> Task<Void, Never>? {
                 host.scope.handoff.applyPick(
                     .init(agent: .antigravity, modelRaw: "model-a"), tabID: session.tabID, binding: session.currentRestorationBindingToken
                 )
             }
-            let early = picksBeforeTheFailure ? pick() : nil
+            if picksBeforeTheFailure { XCTAssertNil(pick(), label) }
             scheduler.fail(1, message: "transport failure")
             try await AsyncTestWait.waitUntil("the turn fails: \(label)", timeout: 4) {
                 !session.runState.isActive && !session.terminalCommitInProgress
             }
-            let picked = early ?? pick()
-            await picked.running?.value
-            XCTAssertEqual(picked.result, .settled, label)
+            if !picksBeforeTheFailure { await pick()?.value }
             try await AsyncTestWait.waitUntil("the switch ends: \(label)", timeout: 10) {
                 session.selectedAgent == .antigravity && session.pendingProviderPick == nil && host.scope.handoff.providerSwitchMutation == nil
             }
@@ -11335,10 +11277,8 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             index.isMultiple(of: 2) ? .user("request \(index) " + String(repeating: "x", count: 20000), sequenceIndex: index)
                 : .assistant("reply \(index)", sequenceIndex: index)
         }, reason: .persistedSessionHydration)
-        let source = try AgentProviderHandover.Source(provider: "source", model: "source-model")
-        let empty = try AgentProviderHandover.project(AgentTranscript(turns: []))
         session.pendingHandoff = .init(
-            payload: AgentProviderHandover.render(AgentProviderHandover.history(empty, source: source, historyReference: nil)),
+            payload: SavedProviderHandover.history(padding: 0),
             createdAt: Date(), sourceItemID: session.items.last?.id, providerSwitchDelivery: .ready
         )
         let result = await runtime.providerSwitchSendAdmission(
@@ -13275,9 +13215,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         try publishInventory(fixture, revision: 1)
         let request = AgentChatItem.user("retained history", sequenceIndex: 0)
         let turn = AgentTranscriptTurn(request: .init(from: request), responseSpans: [], conclusionActivityID: nil, terminalState: .completed, startedAt: request.timestamp, completedAt: request.timestamp)
-        let projection = try AgentProviderHandover.project(AgentTranscript(turns: [turn]))
-        let source = try AgentProviderHandover.Source(provider: "source", model: "source-model")
-        let payload = AgentProviderHandover.render(AgentProviderHandover.history(projection, source: source, historyReference: nil))
+        let payload = try SavedProviderHandover.history(of: AgentTranscript(turns: [turn]))
         session.pendingHandoff = .init(payload: payload, createdAt: Date(), providerSwitchDelivery: .ready)
         await MainActor.run { vm.test_setAgentSessionSaver { _, _, _ in FileManager.default.temporaryDirectory.appendingPathComponent("wake-switch-\(UUID()).json") } }
         guard case let .success(.some(preparation)) = await vm.test_linkExecution.providerSwitchSendAdmission(session: session, input: "new task") else {
@@ -13331,7 +13269,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         XCTAssertEqual(response.origin, .laneUpdateAutoWake(wakeID: wake.wakeID))
         XCTAssertEqual(session.items.count(where: { $0.id == wake.wakeID && $0.kind == .system }), 1)
         XCTAssertEqual(session.items.count(where: { $0.kind == .user }), userRowsBefore)
-        XCTAssertFalse(session.items.contains { $0.recoveryDiagnostic?.reason == "providerSwitch" && $0.recoveryDiagnostic?.outcome == "sent" })
+        XCTAssertFalse(session.items.contains { $0.recoveryDiagnostic?.reason == "providerSwitch" })
     }
 
     func testQueuedInstructionOmitsOperatorPresenceAndAcceptsOversightClaim() async throws {

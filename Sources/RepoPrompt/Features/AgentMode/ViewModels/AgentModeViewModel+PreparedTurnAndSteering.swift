@@ -114,17 +114,6 @@ extension AgentModeViewModel {
         AgentSessionLinkExecutionRuntime.agentSessionLinkManagedSteerOutcome(for: state)
     }
 
-    /// Non-mutating ordinary text composition, shared by submission and destination preview.
-    func composeOrdinaryUserTurnText(
-        _ text: String, computerUseArmed: Bool, includesInterview: Bool, workflow: AgentWorkflowDefinition?,
-        includeBuiltInCleanupGuidance: Bool
-    ) async -> String {
-        await runtimeHost.w25ComposeOrdinaryUserTurnText(
-            text, computerUseArmed: computerUseArmed, includesInterview: includesInterview, workflow: workflow,
-            includeBuiltInCleanupGuidance: includeBuiltInCleanupGuidance
-        )
-    }
-
     var w25PreparedTurnBridge: AgentSessionRuntimeHost.W25PreparedTurnBridge {
         let host = runtimeHost
         let initialWorkspaceID = workspaceManager?.activeWorkspaceID
@@ -349,10 +338,6 @@ extension AgentModeViewModel {
         in text: String, session: TabSession, destination: AgentProviderKind? = nil
     ) async -> ResolvedNativeSlashCommand? {
         await runtimeHost.w25ResolvedNativeSlashCommand(in: text, session: session, destination: destination)
-    }
-
-    func composeProviderSwitchPreviewDraft(_ composition: ProviderSwitchComposition, destination: AgentProviderKind, session: TabSession) async -> String {
-        await runtimeHost.w25ComposeProviderSwitchPreviewDraft(composition, destination: destination, session: session)
     }
 
     func prepareNativeSlashPreparedUserTurn(_ invocation: ResolvedNativeSlashCommand) async -> NativeSlashPreparedUserTurn {

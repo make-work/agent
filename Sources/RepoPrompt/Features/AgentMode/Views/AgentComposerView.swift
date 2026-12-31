@@ -660,9 +660,12 @@ struct AgentComposerView: View, Equatable {
                     }
                     if props.hasAvailableAgentProviders {
                         agentProviderModelPicker
-                        acpModelParameterPickers
-                        reasoningEffortPicker
-                        claudeEffortPicker
+                        // These belong to the provider that is on its way out.
+                        if props.shownPick == nil {
+                            acpModelParameterPickers
+                            reasoningEffortPicker
+                            claudeEffortPicker
+                        }
                         codexToolsButton
                         claudeToolsButton
                     } else {

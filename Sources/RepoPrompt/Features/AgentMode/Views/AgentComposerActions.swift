@@ -249,9 +249,9 @@ extension AgentComposerActions {
                 AgentModelCatalog.updateLastUsedEffortIfEncoded(agentKind: agent, rawModel: rawModel)
                 agentModeVM.selectAgentModel(agent, rawModel: rawModel)
             },
-            reviewAgentModel: { agent, model, intent in
+            switchAgentModel: { agent, model, cursorParameter in
                 guard canUseModelMenu() else { return false }
-                return agentModeVM.requestProviderSwitchSelection(agent: agent, model: model, tabID: currentTabID, cursorParameterIntent: intent)
+                return agentModeVM.requestProviderSwitchSelection(agent: agent, model: model, tabID: currentTabID, cursorParameter: cursorParameter)
             },
             reasoningEffortOptionsForCurrentSelection: {
                 if active {

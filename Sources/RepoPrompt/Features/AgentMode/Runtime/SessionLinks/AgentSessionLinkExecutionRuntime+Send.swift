@@ -41,7 +41,7 @@ extension AgentSessionLinkExecutionRuntime {
         let agent = session.selectedAgent
         let model = session.selectedModelRaw
         let computerUseArmed = session.isCodexComputerUseArmed
-        let instructions = providerSwitchInstructionStrings(session, includeSupplement: false)
+        let instructions = providerSwitchInstructionStrings(session)
         let composerAttemptID = session.activeComposerSubmitAttempt?.id
         let stopFence = AgentRunStartStopFence(session: session)
         var inputSources: [AgentSessionProviderInputRuntime.WorkspaceSource] = []
@@ -102,7 +102,7 @@ extension AgentSessionLinkExecutionRuntime {
               session.pendingHandoff == handoff,
               session.selectedAgent == agent, session.selectedModelRaw == model,
               session.isCodexComputerUseArmed == computerUseArmed,
-              providerSwitchInstructionStrings(session, includeSupplement: false) == instructions,
+              providerSwitchInstructionStrings(session) == instructions,
               !Self.providerSwitchNeedsReview(session, cutoff: .some(handover.cutoff))
         else { return .failure(.providerHandoverNeedsReview) }
         return .success(ProviderSwitchSendPreparation(
@@ -123,28 +123,15 @@ extension AgentSessionLinkExecutionRuntime {
         return AgentModel.resolvedModel(forRaw: model, agentKind: agent)?.contextWindowTokens
     }
 
-    func providerSwitchInstructionStrings(
-        _ session: TabSession,
-        includeSupplement: Bool = true,
-        destination: AgentProviderKind? = nil,
-        includeOwedContent: Bool = true
-    ) -> [String] {
-        let agent = destination ?? session.selectedAgent
+    /// The fixed parts of the first prompt after a switch: the system prompt and any parked note.
+    func providerSwitchInstructionStrings(_ session: TabSession) -> [String] {
+        let agent = session.selectedAgent
         let prompt = SystemPromptService.agentModePrompt(
             agentKind: agent, taskLabelKind: session.mcpControlContext?.taskLabelKind
         )
         let packagedPrompt = agent.usesClaudeNativeRuntime
             ? ClaudeCompatiblePluginBridge.providerBoundUserMessage("", instructions: prompt, delivery: ClaudeAgentToolPreferences.agentModePromptDelivery()) : ""
-        var strings = [packagedPrompt.isEmpty ? prompt : packagedPrompt]
-        if includeOwedContent, let note = session.selfCompactState.parkedNote { strings.append(note.frame) }
-        var supplement = ""
-        if includeSupplement, let context = agentSessionLinkPromptContext(for: session), context.epoch.allowsAnySupplement {
-            supplement = AgentSessionLinkRuntimeBridge.providerSwitchSupplement(
-                context, excludingMessages: session.isExcludedFromOverseerMessages, includeOwedContent: includeOwedContent
-            )
-        }
-        strings.append(supplement)
-        return strings
+        return [packagedPrompt.isEmpty ? prompt : packagedPrompt] + (session.selfCompactState.parkedNote.map { [$0.frame] } ?? [])
     }
 
     /// A selected status entry can establish a missing local-input frontier even without a switch.
@@ -152,7 +139,7 @@ extension AgentSessionLinkExecutionRuntime {
         guard let id = session.activeAgentSessionID, agentSessionLinkPassiveNoticesBySessionID[id]?.entries.isEmpty == false,
               let context = agentSessionLinkPromptContext(for: session), context.epoch.allowsAnySupplement else { return }
         _ = AgentSessionLinkRuntimeBridge.providerSwitchSupplement(
-            context, excludingMessages: session.isExcludedFromOverseerMessages, includeOwedContent: true
+            context, excludingMessages: session.isExcludedFromOverseerMessages
         )
     }
 
@@ -230,7 +217,7 @@ extension AgentSessionLinkExecutionRuntime {
               !session.runState.isActive, session.activeRunOwnership == nil,
               session.selectedAgent == preparation.agent, session.selectedModelRaw == preparation.model,
               session.isCodexComputerUseArmed == preparation.computerUseArmed,
-              providerSwitchInstructionStrings(session, includeSupplement: false) == preparation.instructions
+              providerSwitchInstructionStrings(session) == preparation.instructions
         else {
             // Only this runtime path proves the runner has not been invoked. An unacknowledged
             // re-save restores sending; controller-specific failures never enter this path.
@@ -250,7 +237,7 @@ extension AgentSessionLinkExecutionRuntime {
             && session.pendingHandoff == preparation.handoff
             && session.isCodexComputerUseArmed == preparation.computerUseArmed
             && !Self.providerSwitchNeedsReview(session, excluding: preparation.acceptedInputID, cutoff: .some(preparation.cutoff))
-            && providerSwitchInstructionStrings(session, includeSupplement: false) == preparation.instructions
+            && providerSwitchInstructionStrings(session) == preparation.instructions
     }
 
     private func providerSwitchReturnUnsentBeforeDispatch(
@@ -287,7 +274,7 @@ extension AgentSessionLinkExecutionRuntime {
         else { return }
         agentSessionLinkMarkAcquiredWakeUnwritten(session: session, effectiveID: effectiveID)
         // If the chat or its workflow has changed, the rollback leaves the original row.
-        // The retained input makes the ready carrier stale and requires review.
+        // The retained input makes the ready carrier stale, so the next send builds it again.
         restoreComposer()
         guard writer.isCurrent, proof.stopFence.permitsStart(of: session), session.pendingHandoff == sending else { return }
         await providerSwitchSaveUnsent(writer: writer, sending: sending)
@@ -304,7 +291,7 @@ extension AgentSessionLinkExecutionRuntime {
               proof.stopFence.permitsStart(of: session), let runID = session.runID,
               session.isCurrentRunAttempt(ownership, expectedRunID: runID),
               let writer = providerSwitchWriter(for: session, proof: proof) else { return }
-        // A changed chat or workflow can prevent rollback. The retained input then requires review before retry.
+        // A changed chat or workflow can prevent rollback. The retained input then makes the next send build the handover again.
         let revision = session.pendingHandoffRevision
         restoreComposer()
         guard writer.isCurrent, proof.stopFence.permitsStart(of: session),
@@ -370,7 +357,7 @@ extension AgentSessionLinkExecutionRuntime {
               staged.admission.agent == session.selectedAgent, staged.admission.model == session.selectedModelRaw,
               staged.admission.computerUseArmed == session.isCodexComputerUseArmed,
               staged.admission.instructionsDigest == ProviderSwitchAdmissionEvidence.digest(
-                  providerSwitchInstructionStrings(session, includeSupplement: false)
+                  providerSwitchInstructionStrings(session)
               )
         else { return false }
         if let boundID = staged.dispatchID { return boundID == effectiveID && staged.runID == runID }
@@ -401,11 +388,6 @@ extension AgentSessionLinkExecutionRuntime {
         // Physical acceptance acknowledges an already-dispatched effect. Retirement blocks a new
         // dispatch, not this originating acknowledgement or its final durable clear.
         session.pendingHandoff.clearAfterSend()
-        let model = commands.modelDisplayName(session)
-        let text = "Handover sent to \(session.selectedAgent.displayName) / \(model)."
-        session.appendItem(.system(text, sequenceIndex: session.nextSequenceIndex, recoveryDiagnostic: .init(
-            reason: "providerSwitch", outcome: "sent", text: text
-        )))
         session.isDirty = true
         updateBindingsFromSession(session)
         let effectID = UUID()
@@ -417,7 +399,7 @@ extension AgentSessionLinkExecutionRuntime {
             // Admission and the scheduled write are separate actor turns. Do not let a replaced
             // claim persist this acknowledgement through the successor's tab slot.
             guard writer.isCurrent else { return }
-            // The provider acknowledgement is final. The cleared handover and notice are already
+            // The provider acknowledgement is final. The cleared handover is already
             // part of this writer's dirty payload. A failed write transfers only persistence to
             // the existing owner; neither a prewrite rejection nor a possible write licenses replay.
             if case .failure = await flushSaveRequired(writer: writer), writer.isCurrent, session.isDirty {
@@ -434,23 +416,6 @@ extension AgentSessionLinkExecutionRuntime {
             return !MCPIntegrationHelper.claudeDisallowedTools(for: .agentRun).contains("mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__history")
         }
         return true
-    }
-
-    func providerSwitchReadReferenceIsCurrent(_ descriptor: ProviderSwitchCarrierDescriptor, session: TabSession, destination: AgentProviderKind? = nil) -> Bool {
-        guard !descriptor.readableMarkers.isEmpty else { return true }
-        guard let sessionID = session.activeAgentSessionID,
-              providerSwitchHistoryToolAllowed(session, destination: destination)
-        else { return false }
-        scope?.observation.catchUpDerivedTranscriptIfNeeded(for: session, reason: .liveMutation)
-        let server = (destination ?? session.selectedAgent) == .grokBuild
-            ? RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName : MCPIntegrationHelper.repoPromptMCPServerName
-        return descriptor.readableMarkers.allSatisfy { marker in
-            guard let first = Int(marker.attributes["first"] ?? ""), let last = Int(marker.attributes["last"] ?? ""),
-                  first >= 0, last >= first, last < session.transcript.turns.count else { return false }
-            guard let reference = try? AgentProviderHandover.HistoryReference(server: server, sessionID: sessionID, historyAllowed: true, indicesMatch: true) else { return false }
-            let expected = AgentProviderHandover.readableHistoryInstruction(first ... last, reference: reference)
-            return marker.text.trimmingCharacters(in: .whitespacesAndNewlines) == expected
-        }
     }
 
     typealias SendCommand = AgentSessionLinkSendCommand
@@ -1143,16 +1108,9 @@ extension AgentSessionLinkExecutionRuntime {
 
 /// Parse persisted M1 as data, never instructions. No external entity/network resolution.
 final class ProviderSwitchCarrierDescriptor: NSObject, XMLParserDelegate {
-    struct Marker {
-        let attributes: [String: String]
-        var text: String
-    }
-
     private(set) var mode = ""
     private(set) var sourceProvider = ""
     private(set) var sourceModel = ""
-    private(set) var readableMarkers: [Marker] = []
-    private(set) var omissions: [String] = []
     /// Older turns the saved handover left out must stay out. A bare reference carries no turns and sets no limit.
     var firstCarriedTurn: Int {
         carriesTurns ? lastOmittedTurn.map { min($0, .max - 1) + 1 } ?? 0 : 0
@@ -1161,7 +1119,6 @@ final class ProviderSwitchCarrierDescriptor: NSObject, XMLParserDelegate {
     private var carriesTurns = false
     private var lastOmittedTurn: Int?
     private var depth = 0
-    private var markerDepth: Int?
     private var validRoot = false
 
     init?(_ payload: String) {
@@ -1185,38 +1142,16 @@ final class ProviderSwitchCarrierDescriptor: NSObject, XMLParserDelegate {
                 && (try? AgentProviderHandover.Source(provider: sourceProvider, model: sourceModel)) != nil
         }
         if depth == 2, elementName == "turn" { carriesTurns = true }
-        if elementName == "omitted" {
-            switch attributes["kind"] {
-            case "older_turns":
-                guard let first = Int(attributes["first"] ?? ""), let last = Int(attributes["last"] ?? ""), first >= 0, last >= first else {
-                    parser.abortParsing()
-                    return
-                }
-                let (difference, differenceOverflow) = last.subtractingReportingOverflow(first)
-                let (count, countOverflow) = difference.addingReportingOverflow(1)
-                guard !differenceOverflow, !countOverflow, count > 0 else {
-                    parser.abortParsing()
-                    return
-                }
-                omissions.append("\(count) older turns")
-                lastOmittedTurn = last
-            case "tool_output": omissions.append("tool outputs")
-            case "image": omissions.append("images")
-            default: break
+        if elementName == "omitted", attributes["kind"] == "older_turns" {
+            guard let first = Int(attributes["first"] ?? ""), let last = Int(attributes["last"] ?? ""), first >= 0, last >= first else {
+                parser.abortParsing()
+                return
             }
+            lastOmittedTurn = last
         }
-        if elementName == "omitted", attributes["availability"] == "readable" {
-            readableMarkers.append(.init(attributes: attributes, text: ""))
-            markerDepth = depth
-        }
-    }
-
-    func parser(_ parser: XMLParser, foundCharacters string: String) {
-        if markerDepth != nil, !readableMarkers.isEmpty { readableMarkers[readableMarkers.count - 1].text += string }
     }
 
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName: String?) {
-        if markerDepth == depth { markerDepth = nil }
         depth -= 1
     }
 }

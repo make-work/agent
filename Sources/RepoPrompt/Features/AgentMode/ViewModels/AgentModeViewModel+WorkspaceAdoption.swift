@@ -428,10 +428,6 @@ extension AgentModeViewModel {
             if bypassesAgentSessionPersistenceSuppressionForTesting {
                 destination.w25_setBypassesPersistenceSuppressionOverrideSync(true)
             }
-            destination.w25_setProviderSwitchExactOwnerProbeSync(providerSwitchExactOwnerProbe)
-            destination.w25_setOpenProviderSwitchPreviewTargetSync(
-                providerSwitchPreview.map { ($0.tabID, $0.destination) }
-            )
             #if DEBUG
                 if let providerSwitchStart = test_providerSwitchStart {
                     destination.w25_setProviderSwitchStartOverrideSync(providerSwitchStart)
@@ -481,10 +477,6 @@ extension AgentModeViewModel {
                         }
                     }
                 }
-            }
-            if destination !== outgoing {
-                providerSwitchPreview = nil
-                providerSwitchBackgroundOutcome = nil
             }
             if preservesOrigin, outgoing !== destination { retireEmptyDetachedHost(outgoing) }
             finishDestructiveWorkspaceAdoption(owner)

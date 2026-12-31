@@ -180,12 +180,15 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
 
             let fixture = try await makeFixture(root: root, workspace: workspace)
             let restored = await fixture.vm.ensureSessionReady(tabID: tabID)
-            let (isAuthoritative, restoredSelfCompact) = await AgentSessionActor.run {
-                (restored.qualifiedRestorationReadiness.isAuthoritative, restored.selfCompactState)
+            let (isAuthoritative, restoredSelfCompact, admission) = await AgentSessionActor.run {
+                (
+                    restored.qualifiedRestorationReadiness.isAuthoritative, restored.selfCompactState,
+                    fixture.vm.test_handoff.providerSwitchTransitionAdmission(restored)
+                )
             }
             XCTAssertTrue(isAuthoritative)
             XCTAssertEqual(
-                fixture.vm.providerSwitchTransitionAdmission(restored),
+                admission,
                 history.answeredSince ? .clear : .hard(AgentModeViewModel.SendBlocker.pendingSelfCompact.rawValue),
                 history.name
             )

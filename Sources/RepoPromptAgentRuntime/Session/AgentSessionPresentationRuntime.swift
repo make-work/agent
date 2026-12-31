@@ -151,7 +151,6 @@ package final class AgentSessionPresentationRuntime {
         package typealias SessionOptionalStringAction = @AgentSessionActor (AgentTabSession, String?) -> Void
         package typealias SessionAssistantDeltaAction = @AgentSessionActor (AgentTabSession, Int, UInt64) -> Void
         package typealias SessionUUIDAction = @AgentSessionActor (AgentTabSession, UUID) -> Void
-        package typealias UUIDAction = @AgentSessionActor (UUID) -> Void
         package typealias SessionStringAction = @AgentSessionActor (AgentTabSession, String) -> Void
         package typealias SessionDraftRestoredAction = @AgentSessionActor (AgentTabSession, AgentComposerDraftRestorationEvent) -> Void
         package typealias SessionModelConfigAction = @AgentSessionActor (AgentTabSession, AgentModelCatalogSelection) -> Void
@@ -179,7 +178,6 @@ package final class AgentSessionPresentationRuntime {
         package var oversightProjection: SessionAction?
         package var oversightPolicy: SessionAction?
         package var permissions: SessionAction?
-        package var providerSwitchSummary: UUIDAction?
         package var worktreeOperations: SessionAction?
         package var draftChanged: SessionStringAction?
         package var draftRestored: SessionDraftRestoredAction?
@@ -214,7 +212,6 @@ package final class AgentSessionPresentationRuntime {
             oversightProjection: SessionAction? = nil,
             oversightPolicy: SessionAction? = nil,
             permissions: SessionAction? = nil,
-            providerSwitchSummary: UUIDAction? = nil,
             worktreeOperations: SessionAction? = nil,
             draftChanged: SessionStringAction? = nil,
             draftRestored: SessionDraftRestoredAction? = nil,
@@ -248,7 +245,6 @@ package final class AgentSessionPresentationRuntime {
             self.oversightProjection = oversightProjection
             self.oversightPolicy = oversightPolicy
             self.permissions = permissions
-            self.providerSwitchSummary = providerSwitchSummary
             self.worktreeOperations = worktreeOperations
             self.draftChanged = draftChanged
             self.draftRestored = draftRestored
@@ -359,7 +355,6 @@ package final class AgentSessionPresentationRuntime {
         case oversightProjection(SessionEventSnapshot)
         case oversightPolicy(SessionEventSnapshot)
         case permissions(SessionEventSnapshot)
-        case providerSwitchSummary(tabID: UUID)
         case worktreeOperations(SessionEventSnapshot)
         case draftChanged(SessionEventSnapshot, previousText: String)
         case draftRestored(SessionEventSnapshot, eventID: UUID, tabID: UUID, text: String, message: String)
@@ -951,11 +946,6 @@ package final class AgentSessionPresentationRuntime {
     package func elapsedTimeChanged(_ session: AgentTabSession) {
         sink(for: session)?.elapsedTime?(session)
         emitEvent(.elapsedTime(Self.eventSnapshot(for: session)), for: session)
-    }
-
-    package func providerSwitchSummaryChanged(_ session: AgentTabSession) {
-        sink(for: session)?.providerSwitchSummary?(session.tabID)
-        emitEvent(.providerSwitchSummary(tabID: session.tabID), for: session)
     }
 
     package func bindingChanged(_ session: AgentTabSession) {

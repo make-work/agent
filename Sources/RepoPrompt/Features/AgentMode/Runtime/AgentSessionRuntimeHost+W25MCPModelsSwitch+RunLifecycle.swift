@@ -955,10 +955,6 @@ extension AgentSessionRuntimeHost {
         await scope.persistence.saveSessionCore(for: tabID, creationSave: creationSave)
     }
 
-    func w25_draftText(forTabID tabID: UUID) -> String {
-        scope.drafts.text(for: tabID)
-    }
-
     func w25_handleStreamResult(
         _ result: AIStreamResult,
         session: AgentTabSession,

@@ -98,6 +98,7 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
         let providerDisplayName: String
         let modelDisplayName: String
         let effortDisplayName: String?
+        let modelWaitsForTurn: Bool
         let turn: AgentSharedTurnTarget
         let isStopping: Bool
         let isMCPControlled: Bool

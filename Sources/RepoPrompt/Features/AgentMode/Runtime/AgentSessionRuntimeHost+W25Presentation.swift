@@ -175,9 +175,11 @@ extension AgentSessionRuntimeStore {
         let hidden = session.quietLedger.hiddenSourceIDs
         let host = writer.currentCanonicalHost
         let activation = host?.workspaceActivation
+        let shownPick = writer.scope.handoff.shownPick(for: session)
+        let shownAgent = shownPick?.agent ?? session.selectedAgent
         let modelDisplayName = AgentModelCatalog.displayName(
-            for: session.selectedModelRaw,
-            agentKind: session.selectedAgent,
+            for: shownPick?.modelRaw ?? session.selectedModelRaw,
+            agentKind: shownAgent,
             availability: activation?.modelAvailability ?? .current,
             includeEffortSuffix: false
         )
@@ -196,9 +198,10 @@ extension AgentSessionRuntimeStore {
             runState: session.runState,
             runningStatusText: runningStatus?.isEmpty == false ? runningStatus : nil,
             selectedAgent: session.selectedAgent,
-            providerDisplayName: session.selectedAgent.displayName,
+            providerDisplayName: shownAgent.displayName,
             modelDisplayName: modelDisplayName,
-            effortDisplayName: w25EffortLabel(for: session),
+            effortDisplayName: shownPick == nil ? w25EffortLabel(for: session) : nil,
+            modelWaitsForTurn: shownPick?.waitsForTurn == true,
             turn: AgentSharedTurnTarget(session),
             isStopping: session.stopState.isStopping(binding: session.persistentSessionBindingIdentity),
             isMCPControlled: session.mcpControlContext != nil || host?.retainedControlRegistration != nil,

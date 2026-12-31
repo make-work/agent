@@ -41,7 +41,8 @@ final class AgentSessionHandoffRuntime {
         let sessionObjectID: ObjectIdentifier
         let binding: AgentSessionRestorationBindingToken?
         let writer: AgentSessionRuntimeStore.WriterIdentity
-        let previewID: UUID
+        let attemptID: UUID
+        let pick: AgentProviderPick
         let saveGenerationAtEntry: UInt64
         var phase: Phase = .preparing
 
@@ -57,7 +58,7 @@ final class AgentSessionHandoffRuntime {
     var onProviderSwitchMutationChanged: (@AgentSessionActor (ProviderSwitchMutation?) -> Void)?
 
     func beginProviderSwitchMutation(
-        command: AgentSessionRuntimeStore.Command, previewID: UUID
+        command: AgentSessionRuntimeStore.Command, pick: AgentProviderPick, attemptID: UUID
     ) -> ProviderSwitchMutation? {
         guard providerSwitchMutation == nil, command.writer.scope === scope, command.isCurrent else { return nil }
         let session = command.writer.session
@@ -65,7 +66,7 @@ final class AgentSessionHandoffRuntime {
         let mutation = ProviderSwitchMutation(
             id: UUID(), tabID: session.tabID, sessionObjectID: ObjectIdentifier(session),
             binding: session.currentRestorationBindingToken, writer: command.identity,
-            previewID: previewID, saveGenerationAtEntry: session.saveRequestGeneration
+            attemptID: attemptID, pick: pick, saveGenerationAtEntry: session.saveRequestGeneration
         )
         providerSwitchMutation = mutation
         return mutation
@@ -96,10 +97,10 @@ final class AgentSessionHandoffRuntime {
         }
     }
 
-    /// The automatic switch, not the review sheet, holds this chat's composer.
+    /// This chat's composer belongs to its switch.
     func switchHoldsComposer(of session: AgentTabSession) -> Bool {
         guard let mutation = providerSwitchMutation, mutation.sessionObjectID == ObjectIdentifier(session) else { return false }
-        return session.activeComposerSubmitAttempt?.id == mutation.previewID
+        return session.activeComposerSubmitAttempt?.id == mutation.attemptID
     }
 
     /// Too late once the new provider is selected. Going back is then an ordinary switch.
@@ -115,257 +116,8 @@ final class AgentSessionHandoffRuntime {
         return scope?.originatingWriter(identity: mutation.writer, session: session)?.isCurrent == true
     }
 
-    struct ProviderSwitchSummary {
-        enum Outcome {
-            case generated(String, sourceRevision: Int)
-            case unavailable(String)
-        }
-
-        let requestRowID: UUID
-        let destination: AgentProviderKind
-        let model: String
-        let outcome: Outcome?
-    }
-
-    private struct SummaryGeneration {
-        let writer: AgentSessionRuntimeStore.WriterIdentity
-        let sourceAgent: AgentProviderKind
-        var sourceModel: String
-        let sourceReasoningEffort: String?
-        let sourceClaudeEffort: String?
-        let sourceParameters: [ACPModelParameterSelection]
-        let sourceInstructions: [String]
-        let context: ProviderSwitchSummaryContext?
-        let handoffRevision: UInt64
-        let rowID: UUID
-        let destination: AgentProviderKind
-        let model: String
-        var outcome: ProviderSwitchSummary.Outcome?
-
-        var projection: ProviderSwitchSummary {
-            .init(requestRowID: rowID, destination: destination, model: model, outcome: outcome)
-        }
-
-        @AgentSessionActor
-        func matchesSource(_ session: AgentTabSession, expectedModel: String? = nil) -> Bool {
-            session.selectedAgent == sourceAgent
-                && (expectedModel ?? session.selectedModelRaw) == sourceModel
-                && session.pendingHandoffRevision == handoffRevision
-        }
-    }
-
-    private var summaryBySessionID: [UUID: SummaryGeneration] = [:]
-
-    struct ProviderSwitchSummaryContext: Equatable {
-        let interviewPreference: Bool
-        let includeCleanupGuidance: Bool
-        let computerUseArmed: Bool
-        let images: [AgentFileAttachment]
-        let taggedFiles: [AgentTaggedFileAttachment]
-    }
-
-    struct ProviderSwitchSummaryRequest {
-        let rowID: UUID
-        let destination: AgentProviderKind
-        let model: String
-        let wordLimit: Int
-        let stopFence: AgentRunStartStopFence
-        var context: ProviderSwitchSummaryContext?
-    }
-
-    enum ProviderSwitchSummaryStart {
-        case started
-        case refused
-        case failed(String)
-    }
-
-    /// Generate through the exact source writer. The request row, startup save and provider
-    /// launch belong to this runtime even if the originating sheet is dismissed.
-    func generateProviderSwitchSummary(
-        _ request: ProviderSwitchSummaryRequest, command: AgentSessionRuntimeStore.Command,
-        existingClaim: AgentSessionComposerSubmitClaim? = nil,
-        testGenerate: (@AgentSessionActor (AgentTabSession, UUID, String) async -> Void)? = nil,
-        testStart: (@AgentSessionActor (AgentTabSession, String, AgentRunStartOutcomeRecorder) async -> Void)? = nil
-    ) async -> ProviderSwitchSummaryStart {
-        guard let owner = scope, command.writer.scope === owner, command.isCurrent,
-              let links = owner.linkExecution,
-              let text = AgentProviderHandover.summaryRequest(wordLimit: request.wordLimit)
-        else { return .refused }
-        let session = command.writer.session
-        let claim: AgentSessionComposerSubmitClaim
-        if let existingClaim {
-            guard owner.submissions.isCurrent(existingClaim), existingClaim.command?.identity == command.identity
-            else { return .refused }
-            claim = existingClaim
-        } else {
-            guard let target = owner.submissions.programmaticTarget(command),
-                  case let .claimed(admitted) = owner.submissions.claim(
-                      .init(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: ""),
-                      command: command, allowsPendingStartWithdrawal: false
-                  ) else { return .refused }
-            claim = admitted
-        }
-        defer { if existingClaim == nil { owner.submissions.release(claim) } }
-        guard request.stopFence.permitsStart(of: session), !session.items.contains(where: { $0.id == request.rowID }),
-              registerProviderSwitchSummary(
-                  command: command, request: request, links: links
-              )
-        else { return .refused }
-        let row = AgentChatItem(id: request.rowID, kind: .user, text: text, sequenceIndex: session.nextSequenceIndex)
-        session.appendItem(row)
-        session.isDirty = true
-        let work = owner.retainMessageEffect(for: session) { [self] () -> ProviderSwitchSummaryStart in
-            guard case .success = await owner.persistence.flushSaveRequired(writer: command.writer),
-                  command.isCurrent, request.stopFence.permitsStart(of: session),
-                  providerSwitchSummary(for: session)?.requestRowID == request.rowID
-            else {
-                let message = AgentSessionLinkSendFailure.persistenceIndeterminate.message
-                failProviderSwitchSummary(session, rowID: request.rowID, message: message)
-                return .failed(message)
-            }
-            if let testGenerate {
-                await testGenerate(session, request.rowID, text)
-                settleProviderSwitchSummary(session)
-                return .started
-            }
-            let recorder = AgentRunStartOutcomeRecorder()
-            // Nobody typed this request, so it never goes to the composer.
-            recorder.refusedInputOwner = .caller
-            if let testStart {
-                await testStart(session, text, recorder)
-            } else {
-                _ = await links.startAgentRun(
-                    command: command, initialMessage: text,
-                    directStartOptions: .init(ignoresPendingHandoff: true, stopFence: request.stopFence, initialUserItemID: request.rowID),
-                    startOutcome: recorder, providerSwitchPreparation: nil
-                )
-            }
-            guard recorder.outcome.didStart else {
-                let message = AgentSessionLinkSendFailure.targetNotIdle.message
-                failProviderSwitchSummary(session, rowID: request.rowID, message: message)
-                return .failed(message)
-            }
-            session.clearAgentSessionLinkWaitingOnAfterAcceptedTurn()
-            return .started
-        }
-        return await work.value
-    }
-
-    private func registerProviderSwitchSummary(
-        command: AgentSessionRuntimeStore.Command, request: ProviderSwitchSummaryRequest,
-        links: AgentSessionLinkExecutionRuntime
-    ) -> Bool {
-        guard command.writer.scope === scope, command.isCurrent, command.writer.session.codexComputerUseArmingRequestID == nil,
-              providerSwitchTransitionAdmission(command.writer.session, ownsComposerClaim: true).isAdmissible(forcing: false)
-        else { return false }
-        let session = command.writer.session
-        if let current = currentSummaryGeneration(for: session), current.outcome == nil { return false }
-        summaryBySessionID[command.identity.sessionID] = .init(
-            writer: command.identity, sourceAgent: session.selectedAgent, sourceModel: session.selectedModelRaw,
-            sourceReasoningEffort: session.selectedReasoningEffortRaw, sourceClaudeEffort: session.selectedClaudeEffortRaw,
-            sourceParameters: session.acpModelParameterSelections,
-            sourceInstructions: links.providerSwitchInstructionStrings(session, destination: request.destination, includeOwedContent: false),
-            context: request.context, handoffRevision: session.pendingHandoffRevision,
-            rowID: request.rowID, destination: request.destination, model: request.model
-        )
-        return true
-    }
-
     func hasPendingProviderSwitch(for session: AgentTabSession) -> Bool {
-        if session.pendingHandoff != .init() || providerSwitchMutation?.tabID == session.tabID { return true }
-        guard let summary = providerSwitchSummary(for: session) else { return false }
-        return summary.outcome == nil
-    }
-
-    func providerSwitchSummary(for session: AgentTabSession) -> ProviderSwitchSummary? {
-        currentSummaryGeneration(for: session)?.projection
-    }
-
-    /// A later presenter can render a completed result when the source configuration and
-    /// request context still match. Draft and workflow edits are measured when the carrier fits.
-    func reusableProviderSwitchSummary(
-        for session: AgentTabSession, context: ProviderSwitchSummaryContext
-    ) -> ProviderSwitchSummary? {
-        guard let generation = currentSummaryGeneration(for: session),
-              generation.context == context,
-              generation.sourceReasoningEffort == session.selectedReasoningEffortRaw,
-              generation.sourceClaudeEffort == session.selectedClaudeEffortRaw,
-              generation.sourceParameters == session.acpModelParameterSelections,
-              let links = scope?.linkExecution,
-              generation.sourceInstructions == links.providerSwitchInstructionStrings(
-                  session, destination: generation.destination, includeOwedContent: false
-              ) else { return nil }
-        return generation.projection
-    }
-
-    /// ACP can resolve the default model while starting the Summary's original provider
-    /// attempt. Carry that runtime transition forward under the existing writer and row.
-    func providerSwitchSummaryResolvedSourceModel(
-        _ session: AgentTabSession, rowID: UUID, previousModel: String, ownership: AgentRunOwnership
-    ) {
-        guard session.isCurrentRunAttemptForCurrentBinding(ownership),
-              let generation = currentSummaryGeneration(for: session, expectedSourceModel: previousModel),
-              generation.rowID == rowID, generation.outcome == nil
-        else { return }
-        summaryBySessionID[generation.writer.sessionID]?.sourceModel = session.selectedModelRaw
-    }
-
-    private func failProviderSwitchSummary(_ session: AgentTabSession, rowID: UUID, message: String) {
-        guard let generation = summaryGenerationForSettlement(session, expectedRowID: rowID) else { return }
-        recordProviderSwitchSummary(.unavailable(message), generation: generation, session: session)
-    }
-
-    /// A current writer may discard its own drifted request and wake a reopened preview.
-    /// Startup failures must also match the admitted row before touching the record.
-    private func summaryGenerationForSettlement(_ session: AgentTabSession, expectedRowID: UUID? = nil) -> SummaryGeneration? {
-        guard let generation = ownedSummaryGeneration(for: session), generation.outcome == nil,
-              expectedRowID == nil || generation.rowID == expectedRowID else { return nil }
-        guard generation.matchesSource(session) else {
-            summaryBySessionID.removeValue(forKey: generation.writer.sessionID)
-            scope?.presentation.providerSwitchSummaryChanged(session)
-            return nil
-        }
-        return generation
-    }
-
-    /// Terminal events settle the original generation even when the session has no presentation.
-    func settleProviderSwitchSummary(_ session: AgentTabSession) {
-        guard let generation = summaryGenerationForSettlement(session) else { return }
-        AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session)
-        guard let turn = session.transcript.turns.first(where: { $0.request?.id == generation.rowID }),
-              turn.completedAt != nil, !(turn.terminalState?.isActive ?? false) else { return }
-        let conclusion = turn.allActivities.first { $0.id == turn.conclusionActivityID }?.text
-        let outcome: ProviderSwitchSummary.Outcome = if !AgentProviderHandover.isZeroEffectfulToolControlTurn(turn) {
-            .unavailable("the model used tools")
-        } else if turn.terminalState == .completed, let conclusion, !conclusion.isEmpty {
-            .generated(conclusion, sourceRevision: session.sourceItemsRevision)
-        } else {
-            .unavailable(session.items.last(where: { $0.kind == .error })?.text ?? AgentSessionLinkSendFailure.targetNotIdle.message)
-        }
-        recordProviderSwitchSummary(outcome, generation: generation, session: session)
-    }
-
-    private func recordProviderSwitchSummary(
-        _ outcome: ProviderSwitchSummary.Outcome, generation: SummaryGeneration, session: AgentTabSession
-    ) {
-        guard currentSummaryGeneration(for: session)?.rowID == generation.rowID else { return }
-        summaryBySessionID[generation.writer.sessionID]?.outcome = outcome
-        scope?.presentation.providerSwitchSummaryChanged(session)
-    }
-
-    private func currentSummaryGeneration(
-        for session: AgentTabSession, expectedSourceModel: String? = nil
-    ) -> SummaryGeneration? {
-        guard let generation = ownedSummaryGeneration(for: session),
-              generation.matchesSource(session, expectedModel: expectedSourceModel) else { return nil }
-        return generation
-    }
-
-    private func ownedSummaryGeneration(for session: AgentTabSession) -> SummaryGeneration? {
-        guard let scope, let id = session.activeAgentSessionID, let generation = summaryBySessionID[id],
-              let writer = scope.originatingWriter(identity: generation.writer, session: session), writer.isCurrent
-        else { return nil }
-        return generation
+        session.pendingHandoff != .init() || providerSwitchMutation?.tabID == session.tabID
     }
 
     weak var scope: AgentSessionRuntimeStore.Scope?
@@ -488,11 +240,10 @@ final class AgentSessionHandoffRuntime {
         }
     }
 
-    /// Switch admission separates hard blockers (integrity or a real pending handover) from
-    /// forceable causes (the source session's own live state, which a confirmed Stop may end).
-    /// Derived from existing state only; nothing here is persisted.
+    /// Separates hard blockers (integrity or a real pending handover) from the session's own live
+    /// work. Derived from existing state only; nothing here is persisted.
     enum ProviderSwitchAdmission: Equatable {
-        enum ForceableCause: Equatable {
+        enum BusyCause: Equatable {
             case running
             case waitingForInput
             case compaction
@@ -518,23 +269,7 @@ final class AgentSessionHandoffRuntime {
 
         case clear
         case hard(String)
-        case forceable(ForceableCause)
-
-        func message(provider: String) -> String? {
-            switch self {
-            case .clear: nil
-            case let .hard(message): message
-            case let .forceable(cause): cause.message(provider: provider)
-            }
-        }
-
-        func isAdmissible(forcing: Bool) -> Bool {
-            switch self {
-            case .clear: true
-            case .hard: false
-            case .forceable: forcing
-            }
-        }
+        case busy(BusyCause)
     }
 
     func providerSwitchTransitionAdmission(
@@ -548,7 +283,7 @@ final class AgentSessionHandoffRuntime {
         )
     }
 
-    /// Shared by switching and reconnecting the same provider. Only a switch can force a stop.
+    /// Shared by switching and reconnecting the same provider.
     /// `held` names the queued messages that wait for this switch. Every other queued message still blocks it.
     func providerTransitionReadiness(
         _ session: AgentTabSession, ownsComposerClaim: Bool, resolvingHandoff: AgentPendingHandoffState? = nil,
@@ -559,8 +294,7 @@ final class AgentSessionHandoffRuntime {
         else {
             return .hard(AgentSessionLinkSendFailure.endpointInvalidated.message)
         }
-        // Every integrity guard is evaluated before any source-liveness classification, so a
-        // force can never run its quiesce while a protected state holds.
+        // Every integrity guard comes before any live work, which only has to end.
         // A worktree relocation mutates bindings, not provider state; it stays uninterruptible.
         if !session.composerState.dispatchingFiles.isEmpty || scope.attachments.hasUnsettledFiles(for: session) {
             return .hard(AgentSessionLinkSendFailure.targetBusy.message)
@@ -604,33 +338,32 @@ final class AgentSessionHandoffRuntime {
             return .hard(AgentSessionLinkSendFailure.targetBusy.message)
         }
         // An unresolved compact failure is integrity state (a failed required save or an unconfirmed
-        // delivery), not live work — it stays hard until a later turn gets its reply. Only a
-        // compact still in flight is forceable.
+        // delivery), not live work — it stays hard until a later turn gets its reply.
         if session.selfCompactState.hasUnresolvedSettlement(in: session.transcript) {
             return .hard("pending_self_compact")
         }
-        if host.claudeCoordinator.hasPendingResumeTransfer(for: session) { return .forceable(.sessionTransfer) }
-        if let active = session.selfCompactState.active { return .forceable(active.phase == .parked ? .parkedNote : .compaction) }
+        if host.claudeCoordinator.hasPendingResumeTransfer(for: session) { return .busy(.sessionTransfer) }
+        if let active = session.selfCompactState.active { return .busy(active.phase == .parked ? .parkedNote : .compaction) }
         if case .blocked(.targetNotIdle) = evaluation {
             if snapshot.hasWaitingPrompt || snapshot.hasPendingAskUser || snapshot.hasPendingUserInputRequest
                 || snapshot.hasPendingApproval || snapshot.hasPendingPermissionsRequest
                 || snapshot.hasPendingMCPElicitationRequest || snapshot.hasPendingApplyEditsReview
                 || snapshot.hasPendingWorktreeMergeReview
             {
-                return .forceable(.waitingForInput)
+                return .busy(.waitingForInput)
             }
-            if snapshot.stopInProgress { return .forceable(.stopping) }
-            if snapshot.pendingSelfCompact || snapshot.backgroundCompactionSettling { return .forceable(.compaction) }
-            if snapshot.terminalCommitInProgress { return .forceable(.finishingTurn) }
-            if snapshot.runStateIsActive { return .forceable(.running) }
-            return .forceable(.workInFlight)
+            if snapshot.stopInProgress { return .busy(.stopping) }
+            if snapshot.pendingSelfCompact || snapshot.backgroundCompactionSettling { return .busy(.compaction) }
+            if snapshot.terminalCommitInProgress { return .busy(.finishingTurn) }
+            if snapshot.runStateIsActive { return .busy(.running) }
+            return .busy(.workInFlight)
         }
-        if !execution.providerSwitchTerminalIsSettled(session, holding: held) { return .forceable(.finishingTurn) }
+        if !execution.providerSwitchTerminalIsSettled(session, holding: held) { return .busy(.finishingTurn) }
         return .clear
     }
 
     /// Recognize only the existing app-authored recovery shape. Fork/unknown legacy slots remain
-    /// protected. Item 3 may replace this slot through its ordinary claimed Review/apply transaction.
+    /// protected. A switch may replace this slot.
     private func providerSwitchCanReplaceResumeRecovery(_ session: AgentTabSession) -> Bool {
         guard session.pendingHandoff.providerSwitchDelivery == nil,
               !session.pendingHandoff.defersProviderLockUntilSend,
