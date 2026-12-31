@@ -89,6 +89,10 @@ struct DomainWorkspaceAuthorityClient {
         await store.agentCarrierPlacement(context, sessionID: sessionID)
     }
 
+    func contextWasRemoved(_ context: DomainContextIdentity, after workspaceRevision: UInt64) async -> Bool {
+        await store.contextWasRemoved(context, after: workspaceRevision)
+    }
+
     func withCanonicalWorkspacePublication(
         _ workspaceID: UUID,
         validate: @Sendable () async -> Bool,

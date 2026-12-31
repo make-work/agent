@@ -362,6 +362,10 @@ package struct DomainWorkspaceStore {
         await authority.agentCarrierPlacement(context, sessionID: sessionID)
     }
 
+    package func contextWasRemoved(_ context: DomainContextIdentity, after workspaceRevision: UInt64) async -> Bool {
+        await authority.contextWasRemoved(context, after: workspaceRevision)
+    }
+
     /// Dormant windows have no presentation bridge to join initial catalog loading.
     package func readyCanonicalWorkspaceSnapshot(_ workspaceID: UUID) async -> DomainWorkspaceSnapshot? {
         await authority.bootstrap()
@@ -864,6 +868,12 @@ actor DomainWorkspaceContextAuthority {
                 }
         }
         return (isClaimedElsewhere ? .ambiguous : placement, record.revisions.workingRevision)
+    }
+
+    /// Finds a removal that no snapshot shows, because the context was added and removed between two reads.
+    func contextWasRemoved(_ context: DomainContextIdentity, after workspaceRevision: UInt64) -> Bool {
+        guard let removal = records[context.workspaceID]?.contextTombstones[context.contextID] else { return false }
+        return removal > workspaceRevision
     }
 
     private var dormantObservation: (ids: Set<UUID>, fence: DomainWorkspacePublicationFence, changes: AsyncStream<Void>.Continuation)?
