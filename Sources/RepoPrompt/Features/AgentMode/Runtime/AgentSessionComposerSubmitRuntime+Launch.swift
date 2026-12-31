@@ -100,6 +100,21 @@ extension AgentSessionComposerSubmitRuntime {
         }
     }
 
+    /// Before its first message, the new provider has no conversation to compact. Answering here keeps
+    /// the command from becoming that first message, and leaves the handover for the real one.
+    static func answersCompactBeforeFirstMessage(
+        _ text: String, in session: AgentTabSession, scope: AgentSessionRuntimeStore.Scope
+    ) -> Bool {
+        guard text == "/compact", session.pendingHandoff.providerSwitchDelivery != nil,
+              !session.runState.isActive, session.activeRunOwnership == nil, !session.terminalCommitInProgress,
+              session.operationAdmissionFailureMessage == nil else { return false }
+        session.appendItem(.system("Nothing to compact yet.", sequenceIndex: session.nextSequenceIndex))
+        scope.presentation.bindingChanged(session)
+        scope.persistence.scheduleSave(for: session.tabID)
+        scope.presentation.requestUIRefresh(for: session, urgent: true)
+        return true
+    }
+
     struct NativeControlProgressRestoreState {
         let id: UUID
         let tabID: UUID

@@ -166,6 +166,20 @@ extension AgentSessionRuntimeHost {
         guard !trimmedText.isEmpty || !attachmentsToSend.isEmpty || !taggedFilesToSend.isEmpty else {
             return .blocked(message: "")
         }
+        if trimmedText == "/compact", isLocalComposerInput, codexAttemptID == nil, attachmentsToSend.isEmpty, taggedFilesToSend.isEmpty {
+            let owner = originatingHost?.scope ?? scope
+            // Only the loaded session knows whether a switch is waiting.
+            if session.activeAgentSessionID != nil, !session.hasLoadedPersistedState {
+                await bridge.hydrate(tabID, session)
+                guard await bridge.prepared.presenterIsCurrent(), owner.sessions[tabID] === session,
+                      providerSwitchClaim?.ownsInput(to: session) != false, stopFence?.permitsStart(of: session) != false
+                else { return .blocked(message: bridge.prepared.staleMessage) }
+            }
+            if AgentSessionComposerSubmitRuntime.answersCompactBeforeFirstMessage(trimmedText, in: session, scope: owner) {
+                bridge.prepared.recordResult(.submitted, providerSwitchClaim)
+                return .submitted
+            }
+        }
         let nativeSlashCommand = w25ResolvedNativeSlashCommand(in: trimmedText, session: session)
         // A control command sends no message, so it cannot start the empty thread this needs.
         if nativeSlashCommand?.command.behavior == .controlPlane, AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) {

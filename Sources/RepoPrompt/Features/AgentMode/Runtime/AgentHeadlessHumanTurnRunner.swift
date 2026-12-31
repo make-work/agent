@@ -100,6 +100,9 @@ enum AgentHeadlessHumanTurnRunner {
         guard session.hasLoadedPersistedState, !session.terminalCommitInProgress else {
             return .blocked(message: "Session is still loading. Try again in a moment.")
         }
+        if session.activeComposerSubmitAttempt == nil,
+           AgentSessionComposerSubmitRuntime.answersCompactBeforeFirstMessage(trimmedText, in: session, scope: scope)
+        { return .submitted }
         if let refusal = await refusal(for: session, text: trimmedText, host: host) {
             return .blocked(message: refusal)
         }

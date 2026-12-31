@@ -290,6 +290,43 @@ final class AgentSessionLinkCompactTransactionTests: XCTestCase {
         return outcome
     }
 
+    // MARK: - Typed by the user
+
+    func testTypedCompactReachesClaudeAloneWhileOversightTextIsOwed() async throws {
+        let fixture = try await makeFixture()
+        // The recording controller's live conversation, so the run keeps the same one.
+        fixture.session.providerSessionID = "compact-recording"
+        let sessionID = try XCTUnwrap(fixture.session.activeAgentSessionID)
+        let inventory = MonitorInventoryPublisher(viewModel: fixture.viewModel, observerSessionID: sessionID, tabID: fixture.tabID)
+        inventory.publish(revision: 1, targetCount: 1)
+        // A routed provider, so an ordinary message would carry the oversight text.
+        _ = await fixture.viewModel.test_initializeRunService(
+            connectionPolicyInstaller: { _, _, _, _, _, _, _, runID, _, _, _, _, _ in
+                if let runID { await MCPRoutingWaiter.notifyRouted(runID: runID) }
+            },
+            expectedPIDPolicyArmer: { _ in true }
+        )
+        let endpoint = fixture.candidate.domainEndpoint
+        let connectionID = UUID()
+        fixture.viewModel.test_linkExecution.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { runID, _, _ in
+            .init(
+                runID: runID, observerEndpoint: endpoint, connectionID: connectionID,
+                routingAuthorityGeneration: 1, connectionLifecycleGeneration: 1
+            )
+        }
+        fixture.viewModel.test_linkExecution.test_agentSessionLinkCurrentRunCatalogRouteToken = { token, _ in
+            token.connectionID == connectionID
+        }
+
+        let result = await fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID, composerOrigin: .localComposer)
+
+        XCTAssertEqual(result, .submitted)
+        try await AsyncTestWait.waitUntil("the command reaches Claude") { await !fixture.claude.sentMessages.isEmpty }
+        let sent = await fixture.claude.sentMessages
+        XCTAssertEqual(sent, ["/compact"], "Claude runs the command only when it is the whole message")
+        XCTAssertEqual(fixture.session.items.count { $0.kind == .user && $0.text == "/compact" }, 1)
+    }
+
     // MARK: - Support
 
     func testOnlyClaudeCodeAndCodexWithAProviderConversationAreSupported() async throws {

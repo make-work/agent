@@ -10623,6 +10623,14 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 childSession.pendingHandoff = .init(payload: nil, createdAt: Date(), providerSwitchDelivery: .sending)
                 childSession.providerSessionID = "old-thread"
             }
+            // The new provider has nothing to compact before its first message.
+            let compact = await reopened.send("/compact")
+            XCTAssertEqual(compact, .submitted)
+            await AgentSessionActor.run {
+                XCTAssertEqual(childSession.items.last?.text, "Nothing to compact yet.")
+                XCTAssertFalse(childSession.items.contains { $0.kind == .user && $0.text == "/compact" })
+                XCTAssertEqual(childSession.pendingHandoff.providerSwitchDelivery, .sending)
+            }
             let sendResult = await reopened.send("start a fresh turn")
             XCTAssertEqual(sendResult, .submitted)
             await AgentSessionActor.run {

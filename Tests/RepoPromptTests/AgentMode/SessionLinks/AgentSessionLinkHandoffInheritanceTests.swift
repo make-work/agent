@@ -2390,6 +2390,59 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
+        func testCompactBeforeTheFirstMessageAfterASwitchKeepsTheHandover() async throws {
+            for agent in [AgentProviderKind.openCode, .claudeCode, .codexExec] {
+                for reloads in [false, true] {
+                    try await withFixture { fixture in
+                        let label = "\(agent) reloads=\(reloads)"
+                        let vm = fixture.viewModel
+                        let session = fixture.sourceSession
+                        fixture.window.promptManager.apiSettingsViewModel?.isOpenCodeConnected = true
+                        fixture.window.promptManager.apiSettingsViewModel?.isCodexConnected = true
+                        fixture.window.promptManager.apiSettingsViewModel?.isClaudeCodeConnected = true
+                        try await AsyncTestWait.waitUntil("provider availability") { vm.agentAvailabilityContext.claudeCodeAvailable }
+                        let model = agent == .openCode ? "unknown-window" : vm.defaultModelRaw(for: agent)
+                        await AgentSessionActor.run {
+                            session.selectedAgent = agent
+                            session.selectedModelRaw = model
+                        }
+                        try await installSwitch(fixture)
+                        if reloads {
+                            try await onSessionActor {
+                                session.isDirty = true
+                                try await vm.test_persistence.flushSaveRequired(for: session.tabID, workspaceID: fixture.workspace.id).get()
+                                session.hasLoadedPersistedState = false
+                            }
+                        }
+                        let payload = await AgentSessionActor.run { session.pendingHandoff.payload }
+                        var starts: [String] = []
+                        vm.test_providerSwitchStart = { _, user, _ in await MainActor.run { starts.append(user) } }
+
+                        let result = await vm.submitUserTurn(text: "/compact", tabID: session.tabID)
+                        XCTAssertEqual(result, .submitted, label)
+                        await AgentSessionActor.run {
+                            XCTAssertEqual(session.items.last?.kind, .system, label)
+                            XCTAssertEqual(session.items.last?.text, "Nothing to compact yet.", label)
+                            XCTAssertFalse(session.items.contains { $0.kind == .user && $0.text == "/compact" }, label)
+                            XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .ready, label)
+                            XCTAssertEqual(session.pendingHandoff.payload, payload, label)
+                            XCTAssertFalse(session.runState.isActive, label)
+                        }
+                        XCTAssertEqual(starts, [], label)
+
+                        var pending: Task<AgentModeViewModel.UserTurnSubmissionResult, Never>?
+                        _ = await vm.submitUserTurn(text: "carry on", tabID: session.tabID, scheduledProviderSwitchSubmission: { pending = $0 })
+                        let sent = await pending?.value
+                        XCTAssertEqual(sent, .submitted, label)
+                        try await AsyncTestWait.waitUntil("\(label) starts") { !starts.isEmpty }
+                        XCTAssertEqual(starts.count, 1, label)
+                        XCTAssertTrue(starts[0].hasPrefix("<repoprompt_provider_handover "), label)
+                        XCTAssertTrue(starts[0].hasSuffix("carry on"), label)
+                    }
+                }
+            }
+        }
+
         func testInputThatIsNotANewMessageWaitsForAnUnconfirmedSwitch() async throws {
             try await withFixture { fixture in
                 let vm = fixture.viewModel
