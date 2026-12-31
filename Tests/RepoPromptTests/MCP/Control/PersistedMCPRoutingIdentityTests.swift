@@ -855,29 +855,67 @@ import RepoPromptSettingsCore
             XCTAssertEqual(restored.map(\.sessionKey), [sessionKey])
         }
 
-        /// A command that retries its first connection keeps its token, so the old connection may close last.
+        /// The new connection is still without a window here, so the record names the old one.
+        func testRetriedCommandIsStillRefusedWhenItsOldConnectionClosesFirst() async throws {
+            try await checkRecordLastsUntilBothConnectionsClose(newerHasWindow: false, closingNewerFirst: false)
+        }
+
         func testClosingAReplacedCommandConnectionKeepsTheNewerRecord() async throws {
+            try await checkRecordLastsUntilBothConnectionsClose(newerHasWindow: true, closingNewerFirst: false)
+        }
+
+        func testCommandIsStillRefusedWhenANewerConnectionWithItsTokenCloses() async throws {
+            try await checkRecordLastsUntilBothConnectionsClose(newerHasWindow: true, closingNewerFirst: true)
+        }
+
+        /// A command that retries its first connection keeps its token, so both connections share one record.
+        /// It must keep refusing other windows for the connection that is left, and go with the last one.
+        private func checkRecordLastsUntilBothConnectionsClose(newerHasWindow: Bool, closingNewerFirst: Bool) async throws {
             _ = try installRoutingFile(records: [:])
             let manager = ServerNetworkManager()
             let token = UUID().uuidString
             var connections: [Issue862ProductionMCPConnection] = []
-            for _ in 0 ..< 2 {
+            for hasWindow in [true, newerHasWindow] {
                 let connection = try await makeProductionMCPConnection(
                     networkManager: manager, clientName: execName, sessionToken: token
                 )
-                await manager.updateRoutingRecordForConnection(connection.connectionID, clientID: execName)
                 connections.append(connection)
+                guard hasWindow else { continue }
+                // No open window has this ID, as when the command's window has closed.
+                await manager.setConnectionWindowMapping(connection.connectionID, windowID: 17, schedulePersistence: false)
+                await manager.updateRoutingRecordForConnection(connection.connectionID, clientID: execName)
+            }
+            let closingOrder = closingNewerFirst ? connections.reversed() : connections
+
+            await manager.debugRemoveConnection(closingOrder[0].connectionID)
+            let resolution = await manager.persistedRoutingResolution(for: closingOrder[1].connectionID)
+            guard case .unresolved = resolution else {
+                return XCTFail("The command must be refused, not sent to another window: \(resolution)")
             }
 
-            await manager.debugRemoveConnection(connections[0].connectionID)
-            let kept = await manager.debugRoutingRecordsForTesting(clientName: execKey)
-            XCTAssertEqual(kept.map(\.lastConnectionUUID), [connections[1].connectionID])
-            await manager.debugRemoveConnection(connections[1].connectionID)
+            await manager.debugRemoveConnection(closingOrder[1].connectionID)
             let remaining = await manager.debugRoutingRecordsForTesting(clientName: execKey)
             XCTAssertTrue(remaining.isEmpty)
             for connection in connections.reversed() {
                 await connection.cleanup()
             }
+        }
+
+        /// The window is remembered at once and the record follows, so a command can close in between.
+        func testCommandThatClosesBeforeItsRecordIsMadeLeavesNoWindowBehind() async throws {
+            _ = try installRoutingFile(records: [:])
+            let manager = ServerNetworkManager()
+            let connection = try await makeProductionMCPConnection(
+                networkManager: manager, clientName: execName, sessionToken: UUID().uuidString
+            )
+            await manager.setConnectionWindowMapping(connection.connectionID, windowID: 17, schedulePersistence: false)
+            let whileConnected = await manager.lastWindowByClientSession[execKey]
+            XCTAssertEqual(whileConnected?.count, 1)
+
+            await manager.debugRemoveConnection(connection.connectionID)
+            let afterClosing = await manager.lastWindowByClientSession[execKey]
+            XCTAssertNil(afterClosing)
+            await connection.cleanup()
         }
 
         /// The record of a connected command is what stops the app from guessing another window.
@@ -895,8 +933,10 @@ import RepoPromptSettingsCore
             let enabled = await staying.mcpServer.setWindowToolsEnabled(true)
             XCTAssertTrue(enabled)
             let manager = ServerNetworkManager.shared
-            let previousHandler = await manager.connectionApprovalHandler
-            addTeardownBlock { await manager.setConnectionApprovalHandler(previousHandler ?? { _, _ in false }) }
+            // Creating the first window makes the app install its handler in a task of its own. Waiting for it
+            // keeps it from replacing the test's handler, and gives the teardown the right one to put back.
+            let appHandler = try await waitFor { await manager.connectionApprovalHandler }
+            addTeardownBlock { await manager.setConnectionApprovalHandler(appHandler) }
             // Stands in for the user's approval only.
             await manager.setConnectionApprovalHandler { id, client in
                 await manager.tryReserveConnectionSlot(connectionID: id, clientID: client.name)
@@ -905,7 +945,11 @@ import RepoPromptSettingsCore
                 networkManager: manager, clientName: execName, sessionToken: UUID().uuidString,
                 registeringLikeTheApp: true
             )
-            addTeardownBlock { await connection.cleanup() }
+            addTeardownBlock {
+                await connection.cleanup()
+                let isRunning = await manager.isRunning()
+                XCTAssertEqual(isRunning, connection.wasNetworkManagerRunning, "Later tests share this manager")
+            }
 
             _ = try await connection.client.callTool(
                 name: "get_file_tree",
@@ -914,14 +958,10 @@ import RepoPromptSettingsCore
             let assigned = await manager.selectedWindow(for: connection.connectionID)
             XCTAssertEqual(assigned, closing.windowID)
             // The app writes the record in a task of its own right after it assigns the window.
-            var records = await manager.debugRoutingRecordsForTesting(clientName: execKey)
-            let deadline = ContinuousClock.now + .seconds(5)
-            while records.isEmpty, ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(5))
-                records = await manager.debugRoutingRecordsForTesting(clientName: execKey)
-            }
-            XCTAssertEqual(records.map(\.lastConnectionUUID), [connection.connectionID])
-            XCTAssertEqual(records.first?.lastWorkspaceID, closing.workspaceManager.activeWorkspace?.id)
+            let key = execKey
+            let record = try await waitFor { await manager.debugRoutingRecordsForTesting(clientName: key).first }
+            XCTAssertEqual(record.lastConnectionUUID, connection.connectionID)
+            XCTAssertEqual(record.lastWorkspaceID, closing.workspaceManager.activeWorkspace?.id)
 
             closing.beginClose()
             WindowStatesManager.shared.allWindows = [staying]
@@ -984,6 +1024,16 @@ import RepoPromptSettingsCore
             }
 
             var records: [String: [Record]]
+        }
+
+        /// Waits for something the app does in a task of its own.
+        private func waitFor<Value: Sendable>(_ read: @Sendable () async -> Value?) async throws -> Value {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while ContinuousClock.now < deadline {
+                if let value = await read() { return value }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            throw XCTestError(.timeoutWhileWaiting)
         }
 
         private var execName: String {

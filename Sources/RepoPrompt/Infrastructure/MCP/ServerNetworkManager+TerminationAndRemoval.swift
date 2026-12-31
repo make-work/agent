@@ -1071,7 +1071,7 @@ extension ServerNetworkManager {
         // Clean up routing metadata before any bounded drain wait so the disconnected
         // connection cannot remain discoverable while an active owner ignores cancellation.
         unbindSessionToken(sessionToken, forConnectionID: id)
-        discardUnpersistedRoutingRecord(connectionID: id)
+        discardUnpersistedRouting(sessionToken: sessionToken)
         terminalRecordClaimsByConnectionID.removeValue(forKey: id)
         transportTerminalConnections.remove(id)
 

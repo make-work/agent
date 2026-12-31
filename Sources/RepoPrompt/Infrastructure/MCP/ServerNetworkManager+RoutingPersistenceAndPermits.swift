@@ -213,16 +213,19 @@ extension ServerNetworkManager {
         saveRoutingState()
     }
 
-    /// Drops a closed connection's record if the file never keeps it. A command that retries its first
-    /// connection reuses the token, and the record then belongs to the newer connection.
-    func discardUnpersistedRoutingRecord(connectionID: UUID) {
-        for (key, var records) in routingState.records where !MCPRoutingStateStore.isPersisted(clientKey: key) {
-            guard let index = records.firstIndex(where: { $0.lastConnectionUUID == connectionID }) else { continue }
-            if let sessionKey = records.remove(at: index).sessionKey {
-                lastWindowByClientSession[key]?[sessionKey] = nil
-            }
-            routingState.records[key] = records.isEmpty ? nil : records
-        }
+    /// A command that retries its first connection reuses the token, so two connections can share one record.
+    private func hasConnection(sessionToken: String) -> Bool {
+        connections.contains { ($0.value.capabilityToken ?? capabilityTokenByConnection[$0.key]) == sessionToken }
+    }
+
+    /// Drops what is remembered for a one-off command once the last connection with its token has closed.
+    func discardUnpersistedRouting(sessionToken: String?) {
+        guard let sessionToken, !hasConnection(sessionToken: sessionToken) else { return }
+        let key = Self.clientStorageKey(MCPFilesystemConstants.identity.cliExecClientName)
+        routingState.records[key]?.removeAll { $0.sessionKey == sessionToken }
+        if routingState.records[key]?.isEmpty == true { routingState.records[key] = nil }
+        lastWindowByClientSession[key]?[sessionToken] = nil
+        if lastWindowByClientSession[key]?.isEmpty == true { lastWindowByClientSession[key] = nil }
     }
 
     /// Updates the routing record for a connection after window assignment.
@@ -244,8 +247,8 @@ extension ServerNetworkManager {
         } else {
             await runIDForConnection(connectionID)
         }
-        // The connection may have closed during the lookup, and nothing would remove the record later.
-        guard connections[connectionID] != nil || MCPRoutingStateStore.isPersisted(clientKey: clientID) else { return }
+        // The last connection may have closed during the lookup, and nothing would remove the record later.
+        guard hasConnection(sessionToken: sessionKey) || MCPRoutingStateStore.isPersisted(clientKey: clientID) else { return }
         let runPurpose = runID.flatMap { runPolicyStateByRunID[$0]?.purpose } ?? runPurposeByConnection[connectionID]
         updateLiveRunAffinity(
             clientName: clientID,
