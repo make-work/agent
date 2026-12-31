@@ -417,6 +417,56 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
         XCTAssertTrue(models.aliasVersions.isEmpty)
     }
 
+    // MARK: Windows
+
+    private func windows(_ store: ClaudeDiscoveredModelStore, _ models: [String]) -> [Int?] {
+        bind(store) { models.map { AgentModel.contextWindowTokens(forRaw: $0, agentKind: .claudeCode) } }
+    }
+
+    func testAliasHasTheWindowOfTheModelClaudeCodeNames() {
+        let aliases = ["opus", "opus:high", "haiku", "sonnet", "fable"]
+        XCTAssertEqual(
+            windows(populatedStore(), aliases), [1_000_000, 1_000_000, 200_000, nil, nil],
+            "The list has no Sonnet, and the app knows no window for its Fable"
+        )
+        XCTAssertEqual(windows(emptyStore(), aliases), [nil, nil, nil, nil, nil], "Without a list, no window is better than a wrong one")
+
+        let store = emptyStore()
+        store.accept(modelsJSON: #"""
+        [{"value": "opus", "resolvedModel": "claude-opus-4-5-20251101"}, {"value": "sonnet", "resolvedModel": "claude-sonnet-4-5[1m]"},
+         {"value": "haiku", "resolvedModel": "claude-haiku-99"}]
+        """#)
+        XCTAssertEqual(windows(store, ["opus", "sonnet", "haiku"]), [200_000, 1_000_000, nil], "The app knows no window for the last one")
+    }
+
+    func testDatedAndLongContextIDsHaveAWindowWithoutAList() {
+        XCTAssertEqual(
+            windows(emptyStore(), ["claude-haiku-4-5-20251001", "claude-opus-5-6-20261101:high", "sonnet[1m]", "opus[1m]:xhigh", "claude-unlisted-model"]),
+            [200_000, 1_000_000, 1_000_000, 1_000_000, nil]
+        )
+    }
+
+    func testContextMeterAndModelListUseTheModelBehindAnAlias() throws {
+        func listed() throws -> [Int?] {
+            let options = AgentModelCatalog.options(for: .claudeCode, availability: availability)
+            let models = AgentModelCatalog.claudeDiscoveryModels(from: options, agent: .claudeCode, defaultModelRaw: "")
+            let opus = try XCTUnwrap(models.first { $0.id == "opus" })
+            XCTAssertFalse(opus.startTargets.isEmpty)
+            return Set([opus.contextWindowTokens] + opus.startTargets.map(\.contextWindowTokens)).map(\.self)
+        }
+        func meter() -> Int? {
+            AgentRuntimeSidebarViewModel.ContextSnapshot(selectedAgent: .claudeCode, selectedModelRaw: "opus:high").effectiveContextWindowTokens
+        }
+        try bind(populatedStore()) {
+            XCTAssertEqual(try listed(), [1_000_000])
+            XCTAssertEqual(meter(), 1_000_000)
+        }
+        try bind(emptyStore()) {
+            XCTAssertEqual(try listed(), [nil])
+            XCTAssertNil(meter())
+        }
+    }
+
     // MARK: Persistence
 
     func testLastGoodListSurvivesRelaunchAndUnusableLists() {

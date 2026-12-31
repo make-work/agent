@@ -116,11 +116,8 @@ extension AgentSessionLinkExecutionRuntime {
     }
 
     func providerSwitchCatalogWindow(agent: AgentProviderKind, model: String) -> Int? {
-        if agent.usesClaudeNativeRuntime {
-            return ClaudeCompatibleModelCatalogAdapter.contextWindowTokens(forRequestedModelRaw: model, agentKind: agent)
-                ?? AgentModel.resolvedModel(forRaw: model, agentKind: agent)?.contextWindowTokens
-        }
-        return AgentModel.resolvedModel(forRaw: model, agentKind: agent)?.contextWindowTokens
+        ClaudeCompatibleModelCatalogAdapter.contextWindowTokens(forRequestedModelRaw: model, agentKind: agent)
+            ?? AgentModel.contextWindowTokens(forRaw: model, agentKind: agent)
     }
 
     /// The fixed parts of the first prompt after a switch: the system prompt and any parked note.

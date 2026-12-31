@@ -231,7 +231,7 @@ final class AgentRuntimeSidebarViewModelTests: XCTestCase {
             codexUsage: nil,
             liveSelectedFileCount: nil,
             selectedAgent: .claudeCode,
-            selectedModelRaw: "sonnet:high"
+            selectedModelRaw: "claude-sonnet-4-6:high"
         )
         XCTAssertEqual(store.runtimeVM.snapshot.effectiveContextWindowTokens, 200_000)
     }
@@ -553,7 +553,7 @@ final class ClaudeContextWindowResolutionTests: XCTestCase {
 
     func testAutoCompactWindowAboveTheModelWindowUsesTheModelWindow() async {
         let estimator = makeEstimator()
-        let session = makeSession(model: "sonnet", autoCompactWindow: 1_000_000)
+        let session = makeSession(model: "claude-sonnet-4-6", autoCompactWindow: 1_000_000)
         _ = estimator.ingestUsageSignal(promptTokens: nil, completionTokens: nil, contextUsedTokens: nil, modelContextWindow: nil, session: session)
         XCTAssertEqual(session.codexContextUsage?.modelContextWindow, 200_000)
     }
@@ -766,7 +766,7 @@ final class ClaudeContextWindowCapLifecycleTests: XCTestCase {
         XCTAssertEqual(initialWindow, 400_000)
 
         // A 1M model capped at 400K switches to a 200K model: 150K is 75% of it, not 38% of 400K.
-        session.selectedModelRaw = "sonnet"
+        session.selectedModelRaw = "claude-sonnet-4-6"
         let sonnetWindow = await sidebarWindow(session)
         XCTAssertEqual(sonnetWindow, 200_000)
         XCTAssertEqual(session.contextUsageSnapshot?.window, 200_000)
@@ -979,7 +979,7 @@ final class ClaudeContextWindowCapLifecycleTests: XCTestCase {
                 startedAt: request.timestamp,
                 completedAt: request.timestamp
             )], nextSequenceIndex: 1)
-            // Restore resolves this session to `opus` (a 200K catalog window), so the numbers follow it.
+            // Restore resolves this session to `opus`. No model list names the model behind it here.
             let model = "opus"
             let viewModel = window.agentModeViewModel
             func save(_ rows: [AgentTokenUsagePersist], capacity: AgentContextWindowCapacity?) async throws -> UUID {
@@ -1017,11 +1017,13 @@ final class ClaudeContextWindowCapLifecycleTests: XCTestCase {
                 XCTAssertNil(legacy.codexContextUsage?.modelContextWindow, "An uncapped process does not keep the legacy cap")
                 return (legacy.selectedAgent, legacy.selectedModelRaw, legacy.codexContextUsage?.modelContextWindow)
             }
-            XCTAssertEqual(
-                sidebarWindow(agent: legacyState.0, modelRaw: legacyState.1, contextWindowTokens: legacyState.2),
-                200_000,
-                "The sidebar falls back to the model's catalog window"
-            )
+            let noModelList = try ClaudeDiscoveredModelStore(defaults: XCTUnwrap(UserDefaults(suiteName: "NoModelList.\(UUID().uuidString)")))
+            await ClaudeDiscoveredModelStore.$current.withValue(noModelList) {
+                XCTAssertNil(
+                    sidebarWindow(agent: legacyState.0, modelRaw: legacyState.1, contextWindowTokens: legacyState.2),
+                    "The window stays unknown until Claude Code reports it"
+                )
+            }
 
             // Current: the stored capacity bounds restored rows, and each init re-derives the window.
             let capacity = AgentContextWindowCapacity(tokens: 200_000, agentRaw: AgentProviderKind.claudeCode.rawValue, modelRaw: AgentContextWindowCapacity.modelKey(forRaw: model))

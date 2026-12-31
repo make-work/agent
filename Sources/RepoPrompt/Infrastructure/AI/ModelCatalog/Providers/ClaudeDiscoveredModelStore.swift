@@ -3,7 +3,7 @@ import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 
 /// What native Claude Code's own model list adds to the built-in catalog: concrete models the app
-/// does not ship, and the version each "Latest" alias currently resolves to.
+/// does not ship, and the model each "Latest" alias currently means.
 struct ClaudeDiscoveredModels: Equatable {
     struct Entry: Equatable {
         let id: String
@@ -14,6 +14,8 @@ struct ClaudeDiscoveredModels: Equatable {
 
     private(set) var entries: [Entry] = []
     private(set) var aliasVersions: [String: String] = [:]
+    /// The exact model behind each alias, with its `[1m]` suffix.
+    private var aliasModels: [String: String] = [:]
 
     init() {}
 
@@ -28,11 +30,14 @@ struct ClaudeDiscoveredModels: Equatable {
         for case let row as [String: Any] in rows {
             // Claude Code marks models the account can see but not select.
             guard row["disabled"] as? Bool != true, let value = Self.normalized(row["value"]) else { continue }
-            let resolved = Self.normalized(row["resolvedModel"]).map(Self.strippingLongContext)
-            guard let id = [value, resolved].compactMap(\.self).first(where: Self.isConcreteID) else { continue }
+            let resolved = Self.normalized(row["resolvedModel"])
+            guard let id = [value, resolved.map(Self.strippingLongContext)].compactMap(\.self).first(where: Self.isConcreteID) else { continue }
 
-            if id != value, let parsed = Self.familyAndVersion(id), parsed.family == Self.strippingLongContext(value) {
-                aliasVersions[value] = parsed.version
+            if id != value {
+                aliasModels[value] = resolved
+                if let parsed = Self.familyAndVersion(id), parsed.family == Self.strippingLongContext(value) {
+                    aliasVersions[value] = parsed.version
+                }
             }
             guard seen.insert(id).inserted, Self.isUnknownConcreteID(id) else { continue }
             let efforts = Set((row["supportedEffortLevels"] as? [Any] ?? []).compactMap { ClaudeCodeEffortLevel.parse($0 as? String) })
@@ -48,6 +53,18 @@ struct ClaudeDiscoveredModels: Equatable {
 
     func entry(for baseModelRaw: String) -> Entry? {
         entries.first { $0.id.caseInsensitiveCompare(baseModelRaw) == .orderedSame }
+    }
+
+    /// Nil if the model's window is unknown. An alias has had models of different sizes, so only Claude Code's list can
+    /// say which one it means now.
+    func contextWindowTokens(forBaseModelRaw raw: String) -> Int? {
+        let id = raw.lowercased(), model = aliasModels[id] ?? id
+        if id.hasSuffix("[1m]") || model.hasSuffix("[1m]") { return 1_000_000 }
+        let known = AgentModel.resolvedModel(forRaw: Self.strippingDate(model), agentKind: .claudeCode)
+        return switch known {
+        case .claudeFable, .claudeOpus, .claudeSonnet, .claudeHaiku: nil
+        default: known?.contextWindowTokens
+        }
     }
 
     /// "Opus Latest High" becomes "Opus Latest (5.6) High" once the alias has a known version.
