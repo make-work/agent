@@ -154,6 +154,12 @@ extension AgentSessionRuntimeHost {
                 else {
                     throw AgentHostWorkspaceResources.Failure.contextUnavailable
                 }
+                // The draft can be published and removed between two reads. Neither read shows it.
+                if await authority.contextWasRemoved(
+                    .init(workspaceID: workspaceID, contextID: session.tabID), after: snapshot.revisions.workingRevision
+                ) {
+                    draftMayBeInserted = false
+                }
                 try requireOrigin()
                 currentSnapshot = latest
                 (currentWorkspace, currentIndex) = try insertingDraftIfNeeded(in: latestWorkspace)

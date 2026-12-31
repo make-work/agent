@@ -967,6 +967,48 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         )
     }
 
+    func testDraftPublishedAndRemovedDuringFirstSendIsNotAddedBack() async throws {
+        for removedDuringSend in [true, false] {
+            let gate = PinRaceGate()
+            let harness = try await makeHarness(
+                boundCanonicalCarrier: false,
+                commandWillExecute: { envelope in
+                    if case .replaceWorkingDocument = envelope.command { await gate.pauseOnce() }
+                }
+            )
+            let draft = try await canonicalDraft(in: harness)
+            // The send starts from a draft that is not in the workspace. This earlier removal must not refuse it.
+            try await mutateCanonicalWorkspace(in: harness) { $0.composeTabs.removeAll { $0.id == draft.id } }
+            let submission = try claimFreshSubmission(in: harness)
+            defer { _ = harness.host.scope.submissions.release(submission) }
+            harness.session.initializeUnboundConversation(isForegroundDraft: true)
+            let pending = Task {
+                try await harness.host.prepareFreshCreation(submission: submission, draftCarrier: draft)
+            }
+            await gate.waitUntilEntered()
+            if removedDuringSend {
+                try await mutateCanonicalWorkspace(in: harness) { $0.composeTabs.append(draft) }
+                try await mutateCanonicalWorkspace(in: harness) { $0.composeTabs.removeAll { $0.id == draft.id } }
+            } else {
+                try await mutateCanonicalWorkspace(in: harness) { try Self.editAnotherChat(in: &$0, besides: draft.id) }
+            }
+            await gate.open()
+
+            do {
+                let prepared = try await pending.value
+                XCTAssertFalse(removedDuringSend, "A removed draft must not come back")
+                XCTAssertTrue(prepared.command.isCurrent)
+            } catch AgentHostWorkspaceResources.Failure.contextUnavailable {
+                XCTAssertTrue(removedDuringSend, "Another chat's edit must not refuse an unpublished draft")
+                XCTAssertNil(harness.session.activeAgentSessionID)
+                XCTAssertTrue(harness.session.isUnsentForegroundComposer, "The draft must stay ready to send")
+            }
+            let latest = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
+            let workspace = try JSONDecoder().decode(WorkspaceModel.self, from: XCTUnwrap(latest).document.documentBytes)
+            XCTAssertEqual(workspace.composeTabs.contains { $0.id == draft.id }, !removedDuringSend)
+        }
+    }
+
     func testAnotherChatsEditDuringHostSetupKeepsTheFolderLease() async throws {
         try await assertAnotherChatsEditKeepsTheLease { try await $0.retainHostFileResources(rootIDs: []) }
     }
@@ -1092,6 +1134,12 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
             ])
         }
         return submission
+    }
+
+    private func canonicalDraft(in harness: Harness) async throws -> ComposeTabState {
+        let snapshot = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
+        let workspace = try JSONDecoder().decode(WorkspaceModel.self, from: XCTUnwrap(snapshot).document.documentBytes)
+        return try XCTUnwrap(workspace.composeTabs.first { $0.id == harness.tabID })
     }
 
     private func mutateCanonicalWorkspace(
