@@ -289,6 +289,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         package let hasLinkedWakeDraft: Bool
         package let hasComposerStartCancellation: Bool
         package let hasActiveComposerSubmitAttempt: Bool
+        package let providerSwitchHoldsComposer: Bool
         package let isComposerSubmissionInFlight: Bool
         package let composerSubmissionToken: UUID
         package let hasSentFirstMessage: Bool
@@ -382,6 +383,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             hasLinkedWakeDraft: hasLinkedWakeDraft,
             hasComposerStartCancellation: composerStartCancellation != nil,
             hasActiveComposerSubmitAttempt: activeComposerSubmitAttempt != nil,
+            providerSwitchHoldsComposer: activeComposerSubmitAttempt?.draftOrigin == .providerSwitch,
             isComposerSubmissionInFlight: isComposerSubmissionInFlight,
             composerSubmissionToken: composerState.composerSubmissionToken,
             hasSentFirstMessage: hasSentFirstMessage,
@@ -1099,6 +1101,18 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         notifyRestorationRecoveryNoticeIfChanged()
         if !directFollowUps.isEmpty { scheduleDirectFollowUps() }
         scheduleReadyMessageCheck()
+        if pendingProviderPick != nil, !runState.isActive, !terminalCommitInProgress {
+            // After the change that caused this has settled.
+            Task { [self] in
+                let waiting = pendingProviderPick
+                waiting?.apply(self)
+            }
+        }
+    }
+
+    /// The provider to change to once this chat is free. Never saved: after a restart the current one stays selected.
+    package var pendingProviderPick: AgentPendingProviderPick? {
+        didSet { noteMonitorObservationInputsChanged() }
     }
 
     package func notifyRestorationRecoveryNoticeIfChanged() {
@@ -1170,7 +1184,11 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     }
 
     package var codexComputerUseRevocationDepth = 0 {
-        didSet { if codexComputerUseRevocationDepth > 0, nextModel != nil { nextModel = nil } }
+        didSet {
+            guard codexComputerUseRevocationDepth > 0 else { return }
+            if nextModel != nil { nextModel = nil }
+            withdrawProviderPick()
+        }
     }
 
     /// The domain registration can change before MCP control or its next epoch becomes visible.
@@ -1320,8 +1338,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         guard !runState.isActive, !terminalCommitInProgress, activeRunOwnership == nil else { return false }
         // Wait for transient work. The submission itself checks prompts and the full target proof.
         let readiness = AgentSessionLinkDeliveryReadiness.snapshot(
-            session: self, endpointMatchesGrant: true, isClosing: false,
-            ignoresProviderSwitchStalenessAfterAcceptance: true
+            session: self, endpointMatchesGrant: true, isClosing: false
         )
         return !AgentSessionLinkDeliveryReadiness.hasPendingWork(readiness.forDirectFollowUp)
     }
@@ -2348,7 +2365,10 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     /// presence edges, not request replacement or unrelated controller negotiation.
     package var codexComputerUseArmingRequestID: UUID? {
         didSet {
-            if codexComputerUseArmingRequestID != nil, nextModel != nil { nextModel = nil }
+            if codexComputerUseArmingRequestID != nil {
+                if nextModel != nil { nextModel = nil }
+                withdrawProviderPick()
+            }
             syncLiveProjectionMirror()
             if (oldValue == nil) != (codexComputerUseArmingRequestID == nil) {
                 AgentSessionLinkCandidateReadinessSignal.didChange(sessionID: activeAgentSessionID)

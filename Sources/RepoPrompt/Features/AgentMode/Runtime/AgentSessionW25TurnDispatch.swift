@@ -50,7 +50,7 @@ extension AgentSessionRuntimeHost {
         let legacyEndpoint: @Sendable (UUID, UUID) async -> W25EndpointIdentity?
         let start: @Sendable (
             UUID, String, [AgentFileAttachment], [AgentTaggedFileAttachment], AgentTabSession.CodexFallbackSubmissionContext?,
-            AgentWorkflowDefinition?, AgentDirectRunStartOptions, AgentProviderSwitchSendPreparation?
+            AgentWorkflowDefinition?, AgentDirectRunStartOptions, AgentRunStartOutcomeRecorder?, AgentProviderSwitchSendPreparation?
         ) async -> CodexAgentModeCoordinator.NativeSendOutcome?
         let cancelForRestart: @Sendable (UUID) async -> Void
         let beforeAdmission: (@Sendable (AgentTabSession) async -> Void)?
@@ -121,6 +121,7 @@ extension AgentSessionRuntimeHost {
         activeWorkflow: AgentWorkflowDefinition?,
         nativePreparedTurn: W25PreparedSlashTurn? = nil,
         codexAttemptID: UUID? = nil,
+        steeredRun: W25MCPActiveDispatchWakeIdentity? = nil,
         rawDraftText: String? = nil,
         composerOrigin: AgentUserInputOrigin? = nil,
         restorationSelectedWorkflow: AgentWorkflowDefinition? = nil,
@@ -132,6 +133,7 @@ extension AgentSessionRuntimeHost {
         remoteInterviewFirst: Bool? = nil,
         providerSwitchPreparation: AgentProviderSwitchSendPreparation? = nil,
         providerSwitchClaim: AgentSessionComposerSubmitClaim? = nil,
+        switchStart: AgentSessionLinkStopSignal<W25TurnSubmissionResult>? = nil,
         preparedTaggedInput: String? = nil,
         consumesComposerState: Bool = true,
         rowID: UUID? = nil,
@@ -214,15 +216,18 @@ extension AgentSessionRuntimeHost {
         // Steers would cancel the ACP prompt carrying the handover (cancel + re-send), so only a
         // waiting-continuation reply may pass through while the bound dispatch is in flight;
         // everything else keeps the busy refusal until physical acceptance clears the marker.
-        let switchInFlightOnActiveRun = session.pendingHandoff.providerSwitchDelivery == .sending
-            && session.runState == .waitingForUser && session.instructionContinuation != nil
-            && AgentSessionLinkExecutionRuntime.providerSwitchHasOwnedCarryingAttempt(session)
-            && session.pendingHandoff.providerSwitchDispatch?.dispatchID != nil
+        let switchInFlightOnActiveRun = AgentSessionLinkExecutionRuntime.providerSwitchIsInFlightOnActiveRun(session)
         let requiresAttachmentAdmission = isLocalComposerInput && managedTurn == nil && codexAttemptID == nil
             && !taggedFilesToSend.isEmpty && preparedTaggedInput == nil
-        if (session.pendingHandoff.providerSwitchDelivery != nil && providerSwitchPreparation == nil && !switchInFlightOnActiveRun)
-            || requiresAttachmentAdmission
-        {
+        let mustCarrySwitch = session.pendingHandoff.providerSwitchDelivery != nil && providerSwitchPreparation == nil
+            && !switchInFlightOnActiveRun
+        // A steer belongs to the run it was sent to, so it never carries a switch: that run still works, or has ended.
+        // Its caller reports a steer, not a start. A Codex caller would also wait forever for one.
+        if mustCarrySwitch, let steeredRun {
+            let isWorking = w25_mcpActiveDispatchWakeIdentityMatches(steeredRun, session: session, in: scope)
+            return .blocked(message: isWorking ? AgentSessionLinkSendFailure.targetNotIdle.message : bridge.staleMessage)
+        }
+        if mustCarrySwitch || requiresAttachmentAdmission {
             let claim: AgentSessionComposerSubmitClaim
             let ownsClaim = providerSwitchClaim == nil
             if let providerSwitchClaim {
@@ -263,6 +268,7 @@ extension AgentSessionRuntimeHost {
                 guard session.isCodexComputerUseArmed == computerUseArmedAtComposition else {
                     return .blocked(message: bridge.staleMessage)
                 }
+                var expectedHandoff = capturedHandoff
                 @AgentSessionActor
                 func inputIsCurrent() -> Bool {
                     let workspaceIsCurrent = if let canonicalHost {
@@ -274,7 +280,7 @@ extension AgentSessionRuntimeHost {
                         && claim.keepsModelSelection(of: session) && capturedStop.permitsStart(of: session)
                         && workspaceIsCurrent && !Task.isCancelled
                         && session.currentRestorationBindingToken == capturedBinding
-                        && session.pendingHandoff == capturedHandoff
+                        && session.pendingHandoff == expectedHandoff
                         && session.selectedAgent == capturedAgent && session.selectedModelRaw == capturedModel
                         && session.isCodexComputerUseArmed == computerUseArmedAtComposition
                 }
@@ -326,21 +332,28 @@ extension AgentSessionRuntimeHost {
                     #endif
                     guard await presenterInputIsCurrent(), inputIsCurrent() else { return .blocked(message: bridge.staleMessage) }
                 }
-                let admission: Result<AgentProviderSwitchSendPreparation?, AgentSessionLinkSendFailure> = if switchInFlightOnActiveRun || capturedHandoff.providerSwitchDelivery == nil {
+                var renewalFailure: AgentSessionLinkSendFailure?
+                if !switchInFlightOnActiveRun, delegationDecisionBatch == nil {
+                    renewalFailure = await claim.scope.handoff.renewUnconfirmedProviderSwitch(for: session, isCurrent: inputIsCurrent)
+                    expectedHandoff = session.pendingHandoff
+                }
+                let admission: Result<AgentProviderSwitchSendPreparation?, AgentSessionLinkSendFailure> = if let renewalFailure {
+                    .failure(renewalFailure)
+                } else if switchInFlightOnActiveRun || capturedHandoff.providerSwitchDelivery == nil {
                     .success(nil)
                 } else {
                     await originatingLinks.providerSwitchSendAdmission(
                         session: session, input: preparedInput ?? wrappedText, attachments: attachmentsToSend,
                         taggedFiles: preparedInput == nil ? taggedFilesToSend : [],
                         skipsSlashExpansion: preparedInput != nil,
+                        renewed: delegationDecisionBatch == nil,
                         isCurrent: inputIsCurrent
                     )
                 }
                 guard await presenterInputIsCurrent(), inputIsCurrent() else { return .blocked(message: bridge.staleMessage) }
                 switch admission {
                 case let .failure(failure):
-                    let message = failure == .providerHandoverDoesNotFit && isLocalComposerInput
-                        ? "Too long to send with the handover." : failure.message
+                    let message = failure.message
                     // A managed steer has no caller awaiting this task; resolve its sink now or
                     // the overseer would wait out the outcome timeout for a turn never sent.
                     managedTurn?.sink.resolve(.notAccepted(message: message))
@@ -348,6 +361,10 @@ extension AgentSessionRuntimeHost {
                 case let .success(preparation):
                     guard capturedHandoff.providerSwitchDelivery == nil || switchInFlightOnActiveRun || preparation != nil
                     else { return .blocked(message: bridge.staleMessage) }
+                    // An agent is told whether its message started. The claim is held until then, so no other
+                    // message can take this one for an abandoned attempt before its handover is saved.
+                    let switchStart: AgentSessionLinkStopSignal<W25TurnSubmissionResult>? =
+                        preparation == nil || isLocalComposerInput ? nil : .init()
                     let result = w25SubmitPreparedUserTurn(
                         tabID: tabID, session: session, trimmedText: trimmedText,
                         attachmentsToSend: attachmentsToSend, taggedFilesToSend: taggedFilesToSend,
@@ -357,12 +374,24 @@ extension AgentSessionRuntimeHost {
                         restorationSelectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
                         managedTurn: managedTurn, stopFence: capturedStop, isLocalComposerInput: isLocalComposerInput,
                         remoteInterviewFirst: remoteInterviewFirst,
-                        providerSwitchPreparation: preparation, providerSwitchClaim: claim,
+                        providerSwitchPreparation: preparation, providerSwitchClaim: claim, switchStart: switchStart,
                         preparedTaggedInput: preparedInput, consumesComposerState: consumesComposerState,
                         rowID: rowID, mayStillSend: mayStillSend, bridge: bridge
                     )
                     if result == .submitted, ownsClaim, isLocalComposerInput { claim.scope.submissions.clearSubmittedDraft(claim) }
-                    return result
+                    guard result == .submitted, let switchStart else { return result }
+                    let start = await switchStart.value()
+                    if start == .submitted { return start }
+                    // An earlier save may hold the refused row, and a retry would then reach the provider beside it.
+                    let removed = await claim.scope.retainMessageEffect(for: session) {
+                        guard let writer = claim.command?.writer, writer.isCurrent,
+                              case .success = await claim.scope.persistence.flushSaveRequired(writer: writer)
+                        else { return false }
+                        return writer.isCurrent
+                    }.value
+                    if removed { return start }
+                    if claim.command?.writer.isCurrent == true, session.isDirty { claim.scope.persistence.scheduleSave(for: session) }
+                    return .blocked(message: AgentSessionLinkSendFailure.persistenceIndeterminate.message)
                 }
             }
             scheduledProviderSwitchSubmission?(task)
@@ -505,7 +534,47 @@ extension AgentSessionRuntimeHost {
         scope.presentation.bindingChanged(session)
         scope.persistence.scheduleSave(for: session)
 
+        func withdrawRow() {
+            AgentSessionComposerSubmitRuntime.withdrawPreparedInput(userItem.id, from: session)
+            guard preparedTurnIsCurrent() else { return }
+            originalScope.turnTiming.rollbackAgentTurnUserAnchor(turnRuntimeAnchorRollback, session: session)
+            originalScope.presentation.requestUIRefresh(for: session, urgent: true)
+            if preparedTurnIsCurrent() { originalScope.persistence.scheduleSave(for: session) }
+        }
+
+        var switchRunBegan = false
+        let switchOutcome = switchStart.map { start in
+            AgentRunStartOutcomeRecorder(attemptStarted: { _ in
+                switchRunBegan = true
+                start.finish(.submitted)
+            })
+        }
+        // The sender hears of a refusal, so the message never goes to the composer of the person using this chat.
+        switchOutcome?.refusedInputOwner = .caller
+        /// Before a run begins the provider has nothing, so a refused message leaves the chat and its sender is told.
+        func settleSwitchStart() {
+            guard let switchStart, let switchOutcome else { return }
+            guard !switchRunBegan, case let .startFailed(message) = switchOutcome.outcome else {
+                return switchStart.finish(.submitted)
+            }
+            if preparedTurnIsCurrent(), session.items.contains(where: { $0.id == userItem.id }) {
+                if session.pendingHandoff.providerSwitchDispatch?.acceptedInputID == userItem.id { session.pendingHandoff.returnUnsent() }
+                withdrawRow()
+            }
+            switchStart.finish(.blocked(message: message ?? bridge.staleMessage))
+        }
+
         func recoverRejectedPreparedTurn(draftText: String, message: String) {
+            settleSwitchStart()
+            // An agent waiting for this start was told it began, so the chat says what went wrong.
+            if switchStart != nil {
+                let isShown = session.items.last.map { $0.kind == .error && $0.text == message } == true
+                guard switchRunBegan, preparedTurnIsCurrent(), stopFence?.permitsStart(of: session) != false, !isShown else { return }
+                session.appendItem(.error(message, sequenceIndex: session.nextSequenceIndex))
+                originalScope.presentation.requestUIRefresh(for: session, urgent: true)
+                originalScope.persistence.scheduleSave(for: session)
+                return
+            }
             guard preparedTurnIsCurrent(), session.composerStartCancellation?.isWithdrawn != true,
                   w25RestoreRejectedManualSubmissionComposerState(
                       tabID: tabID, session: session,
@@ -517,11 +586,7 @@ extension AgentSessionRuntimeHost {
                   ),
                   preparedTurnIsCurrent()
             else { return }
-            AgentSessionComposerSubmitRuntime.withdrawPreparedInput(userItem.id, from: session)
-            guard preparedTurnIsCurrent() else { return }
-            originalScope.turnTiming.rollbackAgentTurnUserAnchor(turnRuntimeAnchorRollback, session: session)
-            originalScope.presentation.requestUIRefresh(for: session, urgent: true)
-            if preparedTurnIsCurrent() { originalScope.persistence.scheduleSave(for: session) }
+            withdrawRow()
         }
 
         if session.runState == .running,
@@ -583,6 +648,8 @@ extension AgentSessionRuntimeHost {
         case .steer: break // The steering queue can still refuse the transfer below.
         default: bridge.recordResult(.submitted, localClaim)
         }
+        // A managed turn never starts a run, so it is withdrawn below on the start route.
+        if route != .codex, route != .start || managedTurn != nil { switchStart?.finish(.submitted) }
         if route == .waitingInstruction, session.selectedAgent == .codexExec {
             dispatchWaitingInstruction()
             return .submitted
@@ -618,6 +685,7 @@ extension AgentSessionRuntimeHost {
             composerStart?.retainProducer()
             Task {
                 defer { composerStart?.releaseProducer() }
+                defer { settleSwitchStart() }
                 // This producer owns every rollback decision. Close only after those decisions,
                 // including serial-gate cancellation that deliberately retains the row.
                 defer { AgentSessionComposerSubmitRuntime.retainLocalComposerOrigin(localComposerCandidate, for: session) }
@@ -692,7 +760,7 @@ extension AgentSessionRuntimeHost {
                                 taggedFileAttachments: providerTaggedFiles,
                                 codexFallbackContext: fallbackContext,
                                 options: AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: producerStopFence),
-                                outcome: nil,
+                                outcome: switchOutcome,
                                 providerSwitchPreparation: acceptedSwitchPreparation
                             )
                         } else {
@@ -707,6 +775,7 @@ extension AgentSessionRuntimeHost {
                             fallbackContext,
                             activeWorkflow,
                             AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: producerStopFence),
+                            switchOutcome,
                             acceptedSwitchPreparation
                         )
                     } else {
@@ -792,6 +861,7 @@ extension AgentSessionRuntimeHost {
                     nil,
                     activeWorkflow,
                     AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: resumedFence, localComposerCandidate: localComposerCandidate, initialUserItemID: userItem.id, restorationDraftText: restorationDraftText),
+                    nil,
                     acceptedSwitchPreparation
                 )
             }
@@ -821,6 +891,7 @@ extension AgentSessionRuntimeHost {
             composerStart?.retainProducer()
             Task {
                 defer { composerStart?.releaseProducer() }
+                defer { settleSwitchStart() }
                 let draftText = composerStart?.didRestoreDraft == true ? "" : restorationDraftText
                 if let activation = originalHost.workspaceActivation {
                     guard preparedTurnIsCurrent(),
@@ -836,7 +907,7 @@ extension AgentSessionRuntimeHost {
                         taggedFileAttachments: providerTaggedFiles,
                         codexFallbackContext: nil,
                         options: AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: producerStopFence, localComposerCandidate: localComposerCandidate, initialUserItemID: userItem.id, restorationDraftText: restorationDraftText),
-                        outcome: nil,
+                        outcome: switchOutcome,
                         providerSwitchPreparation: acceptedSwitchPreparation
                     )
                     if case let .preDispatchRejected(message)? = outcome {
@@ -859,6 +930,7 @@ extension AgentSessionRuntimeHost {
                     nil,
                     activeWorkflow,
                     AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: producerStopFence, localComposerCandidate: localComposerCandidate, initialUserItemID: userItem.id, restorationDraftText: restorationDraftText),
+                    switchOutcome,
                     acceptedSwitchPreparation
                 )
                 if case let .preDispatchRejected(message)? = outcome, isLocalComposerInput, !attachmentsToSend.isEmpty, composerStart?.isWithdrawn != true {
@@ -989,8 +1061,7 @@ extension AgentSessionRuntimeHost {
                     && !deletion.isPermanentlyDeleted(sessionID: expectedSessionID)
                     && !deletion.isDeletionInProgress(sessionID: expectedSessionID)
                     && AgentSessionLinkDeliveryReadiness.failure(snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
-                        session: session, endpointMatchesGrant: true, isClosing: false, ignoresComposerSubmissionInFlight: true,
-                        ignoresProviderSwitchStalenessAfterAcceptance: true
+                        session: session, endpointMatchesGrant: true, isClosing: false, ignoresComposerSubmissionInFlight: true
                     )) == nil
             }
             let isCurrent: () -> Bool = {

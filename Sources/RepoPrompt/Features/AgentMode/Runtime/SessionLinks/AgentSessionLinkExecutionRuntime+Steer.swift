@@ -79,7 +79,7 @@ extension AgentSessionLinkExecutionRuntime {
                 session: session,
                 endpointMatchesGrant: liveness.targetEndpointIsLive,
                 isClosing: liveness.targetWindowIsClosing
-            ),
+            ).forNewMessage,
             runStateIsActive: session.runState.isActive,
             pendingPromptExists: pendingPromptExists,
             route: agentSessionLinkManagedSteerRoute(for: session)

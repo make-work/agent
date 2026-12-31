@@ -500,7 +500,7 @@ extension AgentSessionLinkExecutionRuntime {
                 let switchPreparation: ProviderSwitchSendPreparation?
                 switch await providerSwitchSendAdmission(
                     session: session, input: "", skipsAugmentation: true,
-                    supplementalInput: reservedClaim.fragment, autoWakeID: wakeID,
+                    autoWakeID: wakeID,
                     isCurrent: { command.isCurrent && self.agentSessionLinkAutoWakeSession(for: endpoint) === session
                         && self.linkedWakeStartIsCurrent(session, wakeID: wakeID)
                         && self.agentSessionLinkAutoWakeRoute(session) == .idleFollowUp
@@ -1650,7 +1650,7 @@ extension AgentSessionLinkExecutionRuntime {
         let switchInFlightOnActiveRun = Self.providerSwitchIsInFlightOnActiveRun(session)
         if !switchInFlightOnActiveRun, case .failure = await providerSwitchSendAdmission(
             session: session, input: claim.fragment, skipsAugmentation: true,
-            inputAlreadyIncludesSupplement: true, autoWakeID: wakeID,
+            autoWakeID: wakeID,
             isCurrent: { self.ownsInstructionWait(command: command, waitID: waitID)
                 && self.agentSessionLinkAutoWakeSession(for: endpoint) === session
                 && self.linkedWakeStartIsCurrent(session, wakeID: wakeID)

@@ -384,6 +384,23 @@ final class AgentSessionRunStartRuntime {
         }
         guard await owner.mcp.prepareWaitTrackingForRunStart(session: session, stopFence: stopFence) else { return nil }
         guard runInputIsCurrent() else { return nil }
+        // A typed `/compact` works only as the provider's whole input, so it runs as the command it is.
+        // Oversight text and other context stay owed to the next message.
+        var directStartOptions = directStartOptions
+        if initialMessage == "/compact", directStartOptions.localComposerCandidate != nil,
+           directStartOptions.providerControlCommand == nil, attachments.isEmpty, taggedFileAttachments.isEmpty,
+           session.pendingHandoff.providerSwitchDelivery == nil
+        {
+            let support = await links.agentSessionLinkCompactSupport(for: session)
+            guard runInputIsCurrent() else { return nil }
+            if support == .claudeCode || support == .acpAdvertisedCommand,
+               let conversation = session.providerSessionID, let binding = session.persistentSessionBindingIdentity
+            {
+                directStartOptions.providerControlCommand = .compact(
+                    expectedBinding: binding, expectedProviderConversation: conversation
+                )
+            }
+        }
         // A lane update has no user-authored base instruction, so every augmentation this applies —
         // skill context, tagged-file expansion, attachment rendering, staged handoff — is user-only
         // work with nothing to act on. Skipping it is what keeps the turn's only new provider input
@@ -469,6 +486,8 @@ final class AgentSessionRunStartRuntime {
                 guard inputIsCurrent() else { return nil }
                 AgentSessionProviderInputRuntime.recordTaggedFileFailures(taggedFileFailures, session: session, scope: owner)
                 startOutcome?.recordAccepted()
+                // The replaced start stands in for the provider's write as well.
+                startOutcome?.dispatchObservation?.confirmDispatch()
                 return nil
             }
         #endif

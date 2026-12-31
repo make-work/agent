@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
 /// Value-only retained-history carrier. Capture an immutable transcript and run projection off-main;
@@ -6,7 +7,6 @@ import RepoPromptDomainRuntime
 /// This helper neither admits a switch nor inserts/delivers a pending handover.
 package enum AgentProviderHandover {
     package static let maximumBytes = 1_048_576
-    package static let maximumSummaryBytes = 65536
     /// Codex counts Unicode scalars in all text input items, not UTF-8 bytes.
     package static let codexMaximumInputScalars = 1_048_576
 
@@ -88,104 +88,33 @@ package enum AgentProviderHandover {
 
     package struct Projection {
         fileprivate let turns: [Turn]
-        package let excludedControlTurnIndices: [Int]
-
-        package var turnIndices: [Int] {
-            turns.map(\.index)
-        }
 
         /// False when only switch notices remain: a new thread learns nothing from those.
         package var hasHistory: Bool {
             turns.contains { !$0.isSwitchNotice }
         }
+
+        /// The newest request has no reply or tool activity, so it may never have reached a model.
+        package var endsUnanswered: Bool {
+            turns.last { !$0.isSwitchNotice }?.isUnanswered == true
+        }
     }
 
     fileprivate struct Turn {
         let index: Int
-        let settled: Bool
         let isSwitchNotice: Bool
+        let isUnanswered: Bool
         let elements: [String]
         let hasTools: Bool
-        let hasImages: Bool
     }
 
-    /// A frozen selection; metadata/measurement does not allocate the complete rendered carrier.
-    package struct Carrier {
-        package let mode: Mode
-        package let turnIndices: [Int]
-        package let omittedOlderTurns: ClosedRange<Int>?
-        package let hasToolOutputOmission: Bool
-        package let hasImageOmission: Bool
-        package let historyReference: HistoryReference?
-        package let utf8Bytes: Int
-        package let unicodeScalarCount: Int
-        package var estimatedTokens: Double {
-            estimate(bytes: utf8Bytes)
-        }
-
-        fileprivate let source: Source
-        fileprivate let body: [String]
-    }
-
-    package struct Budget {
-        package enum WindowSource { case catalog, assumed }
-        package let window: Int
-        package let windowSource: WindowSource
-        package let instructionTokens: Double
-        package let inputTokens: Double
-        package let codexCarrierScalars: Int?
-        package let antigravityCarrierBytes: Int?
-        package var marginTokens: Double {
-            Double(window) * 0.1
-        }
-
-        package var remainingCarrierTokens: Double {
-            Double(window) - instructionTokens - inputTokens - 16384 - marginTokens
-        }
-
-        /// Only catalog/configured window metadata belongs here, never source occupancy/native usage.
-        /// Instructions are existing RP-composed strings; hidden harness/tool overhead uses the margin.
-        package init(
-            catalogWindow: Int?, instructions: [String], composedInput: String, isPreview: Bool,
-            codexCarrierScalars: Int? = nil, antigravityCarrierBytes: Int? = nil
-        ) {
-            let known = catalogWindow.flatMap { $0 > 0 ? $0 : nil }
-            window = known ?? 128_000
-            windowSource = known == nil ? .assumed : .catalog
-            instructionTokens = instructions.reduce(0) { $0 + estimate($1) }
-            inputTokens = isPreview ? max(2048, estimate(composedInput)) : estimate(composedInput)
-            self.codexCarrierScalars = codexCarrierScalars
-            self.antigravityCarrierBytes = antigravityCarrierBytes
-        }
-
-        package func fits(_ carrier: Carrier) -> Bool {
-            fits(bytes: carrier.utf8Bytes, scalars: carrier.unicodeScalarCount, mode: carrier.mode)
-        }
-
-        package func fits(payload: String, mode: Mode) -> Bool {
-            fits(bytes: payload.utf8.count, scalars: payload.unicodeScalars.count, mode: mode)
-        }
-
-        fileprivate func fits(bytes: Int, scalars: Int, mode: Mode) -> Bool {
-            bytes <= maximumBytes && (mode != .summary || bytes <= maximumSummaryBytes)
-                && estimate(bytes: bytes) <= remainingCarrierTokens
-                && (codexCarrierScalars.map { scalars <= $0 } ?? true)
-                && (antigravityCarrierBytes.map { bytes <= $0 } ?? true)
-        }
-
-        fileprivate var summaryByteAllowance: Int {
-            let bytes = max(0, remainingCarrierTokens / 1.05 * 4)
-            let providerBytes = max(0, antigravityCarrierBytes ?? maximumSummaryBytes)
-            return Int(min(Double(maximumSummaryBytes), Double(providerBytes), bytes).rounded(.down))
-        }
-    }
-
-    package static func estimate(_ text: String) -> Double {
-        estimate(bytes: text.utf8.count)
-    }
-
-    package static func estimate(bytes: Int) -> Double {
-        Double(bytes) / 4 * 1.05
+    /// A measured selection. Measuring it does not build the complete text.
+    private struct Carrier {
+        let source: Source
+        let mode: Mode
+        let body: [String]
+        let utf8Bytes: Int
+        let unicodeScalarCount: Int
     }
 
     /// Consume canonical retained turns and normalize through the persistent policy, never live
@@ -194,83 +123,104 @@ package enum AgentProviderHandover {
     package static func project(_ transcript: AgentTranscript) throws -> Projection {
         let normalized = AgentTranscriptPolicyPipeline.persistedTranscript(from: transcript).transcript
         var turns: [Turn] = []
-        var excluded: [Int] = []
-        for (index, turn) in normalized.turns.enumerated() {
-            if isZeroEffectfulToolControlTurn(turn) {
-                excluded.append(index)
-            } else {
-                try turns.append(projectTurn(turn, index: index))
-            }
+        for (index, turn) in normalized.turns.enumerated() where !isZeroEffectfulToolControlTurn(turn) {
+            try turns.append(projectTurn(turn, index: index))
         }
-        return Projection(turns: turns, excludedControlTurnIndices: excluded)
+        return Projection(turns: turns)
     }
 
-    package static func history(_ projection: Projection, source: Source, historyReference: HistoryReference?) -> Carrier {
-        makeCarrier(projection.turns, source: source, mode: .history, omitted: nil, historyReference: historyReference)
-    }
+    /// Room for the handover in one message. Text the app adds just before dispatch is reserved at
+    /// its maximum, so links or an overseer message that arrive after fitting cannot make it too long.
+    package struct SendAllowance {
+        /// Newest turns stop here; the new model can read older ones with the history tool.
+        package static let targetBytes = 131_072
+        /// Sends must never overflow, so this is higher than usual text needs.
+        private static let tokensPerByte = 1.35 / 4
+        /// Operator presence, the tab-naming cue, and the undelivered-message note with its separators.
+        private static let cueBytes = 2304
 
-    /// Never cherry-pick past a too-large or unsettled turn. Each candidate includes its own measured
-    /// omission framing, so readable-reference overhead can change the longest admissible suffix.
-    package static func newestCompleteTurns(
-        _ projection: Projection, source: Source, historyReference: HistoryReference?, budget: Budget
-    ) -> Carrier? {
-        // Measure each turn once, plus the candidate's small omission framing. Materialize only
-        // the final suffix; repeatedly prepending and serializing growing candidates is quadratic.
-        let framing = carrier(source: source, mode: .newestTurns, turns: [], omitted: nil, tools: false, images: false, reference: nil, body: []).utf8Bytes
-        let scalarFraming = carrier(source: source, mode: .newestTurns, turns: [], omitted: nil, tools: false, images: false, reference: nil, body: []).unicodeScalarCount
-        var turnBytes = 0
-        var turnScalars = 0
-        var hasTools = false
-        var selectedStart: Int?
-        for position in projection.turns.indices.reversed() {
-            let turn = projection.turns[position]
-            guard turn.settled else { break }
-            let body = turnBody(turn)
-            turnBytes += body.utf8.count
-            turnScalars += body.unicodeScalars.count
-            hasTools = hasTools || turn.hasTools
-            let omitted = position > 0 ? projection.turns[0].index ... projection.turns[position - 1].index : nil
-            let omissionBytes = omitted.map { olderMarker($0, reference: historyReference).utf8.count } ?? 0
-            let omissionScalars = omitted.map { olderMarker($0, reference: historyReference).unicodeScalars.count } ?? 0
-            let bodyCount = projection.turns.count - position + (omitted == nil ? 0 : 1) + (hasTools ? 1 : 0)
-            let bytes = framing + turnBytes + omissionBytes + (hasTools ? toolMarker.utf8.count : 0) + bodyCount - 1
-            let scalars = scalarFraming + turnScalars + omissionScalars + (hasTools ? toolMarker.unicodeScalars.count : 0) + bodyCount - 1
-            // Keep scanning older positions on a miss: size is not monotone, because reaching
-            // position 0 drops the whole omission marker, so the all-turns candidate can fit where
-            // an intermediate suffix could not. Unsettled turns still stop the scan outright.
-            guard budget.fits(bytes: bytes, scalars: scalars, mode: .newestTurns) else { continue }
-            selectedStart = position
+        fileprivate let turnBytes: Int
+        fileprivate let hardBytes: Int
+        fileprivate let hardScalars: Int
+
+        /// `instructions` are the fixed parts: the system prompt and any parked note.
+        package init(agent: AgentProviderKind, window: Int?, instructions: [String], parkedNote: String?, composedInput: String) {
+            let messageBytes = AgentSessionLinkPrompts.maximumOverseerMessageRenderedBytes
+            // The Antigravity allowance ignores the last entry, where its callers keep oversight text.
+            hardBytes = agent == .antigravity
+                ? antigravityCarrierAllowance(composedInput: composedInput, instructions: instructions + [""], pendingOverseerMessageBytes: messageBytes) - Self.cueBytes
+                : maximumBytes
+            hardScalars = agent == .codexExec
+                ? codexCarrierAllowance(composedInput: composedInput, parkedNote: parkedNote, pendingOverseerMessageScalars: messageBytes) - Self.cueBytes
+                : .max
+            let window = Double(window.flatMap { $0 > 0 ? $0 : nil } ?? 128_000)
+            let otherBytes = instructions.reduce(composedInput.utf8.count) { $0 + $1.utf8.count }
+                + AgentSessionLinkPromptBudgets.maximumRenderedBytes + AgentSessionLinkPromptBudgets.maximumLocalInputDeltaBytes
+                + messageBytes + Self.cueBytes
+            let tokenBytes = (window * 0.9 - 16384) / Self.tokensPerByte - Double(otherBytes)
+            turnBytes = min(Self.targetBytes, hardBytes, Int(max(0, tokenBytes)))
         }
-        guard let selectedStart else { return nil }
-        let omitted = selectedStart > 0 ? projection.turns[0].index ... projection.turns[selectedStart - 1].index : nil
-        return makeCarrier(Array(projection.turns[selectedStart...]), source: source, mode: .newestTurns, omitted: omitted, historyReference: historyReference)
-    }
 
-    package static func summary(
-        _ text: String, of projection: Projection, source: Source, historyReference: HistoryReference?
-    ) throws -> Carrier {
-        let omitted = projection.turns.first.flatMap { first in
-            projection.turns.last.map { first.index ... $0.index }
+        /// False when the message fills the provider's limit by itself.
+        package var hasRoom: Bool {
+            hardBytes >= 0 && hardScalars >= 0
         }
-        var body: [String] = []
-        if let omitted { body.append(olderMarker(omitted, reference: historyReference)) }
-        body.append("<model_summary>\(escaped(text))</model_summary>")
-        let images = projection.turns.contains(where: \.hasImages)
-        if images { body.append(imageMarker) }
-        return carrier(source: source, mode: .summary, turns: [], omitted: omitted, tools: false, images: images, reference: historyReference, body: body)
+
+        package func fits(_ payload: String) -> Bool {
+            payload.utf8.count <= turnBytes && payload.unicodeScalars.count <= hardScalars
+        }
     }
 
-    /// N is the remaining serialized byte allowance *after* fixed framing/markers. The returned
-    /// request is only an output-length instruction; measure the actual whole escaped result later.
-    package static func summaryWordLimit(
-        for projection: Projection, source: Source, historyReference: HistoryReference?, budget: Budget
-    ) -> Int? {
-        // Empty summary text is valid framing, and cannot introduce escaping growth.
-        guard let framing = try? summary("", of: projection, source: source, historyReference: historyReference) else { return nil }
-        let words = max(0, budget.summaryByteAllowance - framing.utf8Bytes) / 12
-        return words >= 25 ? words : nil
+    /// As many whole newest turns as fit, else only the reference to them, else nil. Turns before
+    /// `firstTurn` were left out of a saved handover and stay out. An unfinished last turn is included.
+    package static func fitted(
+        _ projection: Projection, firstTurn: Int = 0, source: Source,
+        historyReference: HistoryReference?, allowance: SendAllowance
+    ) -> String? {
+        let turns = projection.turns
+        guard projection.hasHistory, let first = turns.first else { return nil }
+        func carrier(from start: Int) -> Carrier {
+            let omitted = start > 0 ? first.index ... turns[start - 1].index : nil
+            return makeCarrier(
+                Array(turns[start...]), source: source, mode: omitted == nil ? .history : .newestTurns,
+                omitted: omitted, historyReference: historyReference
+            )
+        }
+        let reference = carrier(from: turns.count)
+        // Framing is measured with every marker present, so the chosen carrier is never larger.
+        var bytes = reference.utf8Bytes + toolMarker.utf8.count + 1
+        var scalars = reference.unicodeScalarCount + toolMarker.unicodeScalars.count + 1
+        var start = turns.count
+        while start > 0, turns[start - 1].index >= firstTurn {
+            let body = turnBody(turns[start - 1])
+            bytes += body.utf8.count + 1
+            scalars += body.unicodeScalars.count + 1
+            guard bytes <= allowance.turnBytes, scalars <= allowance.hardScalars else { break }
+            start -= 1
+        }
+        let chosen = start == turns.count ? reference : carrier(from: start)
+        guard chosen.utf8Bytes <= allowance.turnBytes, chosen.unicodeScalarCount <= allowance.hardScalars else { return nil }
+        return render(chosen)
     }
 
+    /// Saved text keeps its place, but its history reference must work for this chat and provider now.
+    package static func updatingReference(in payload: String, projection: Projection, historyReference: HistoryReference?) -> String {
+        payload.replacing(#/<omitted kind="older_turns" availability="readable" first="(\d+)" last="(\d+)">[^<]*</omitted>/#) { match in
+            guard let first = Int(match.1), let last = Int(match.2), first <= last else { return "" }
+            let isInChat = projection.turns.last.map { last <= $0.index } == true
+            return olderMarker(first ... last, reference: isInChat ? historyReference : nil)
+        }
+    }
+
+    /// A handover without turns. The send adds the newest ones that fit beside its message. Nil without history.
+    package static func reference(to projection: Projection, source: Source, historyReference: HistoryReference?) -> String? {
+        guard projection.hasHistory, let first = projection.turns.first, let last = projection.turns.last else { return nil }
+        return render(makeCarrier(
+            [], source: source, mode: .newestTurns, omitted: first.index ... last.index, historyReference: historyReference
+        ))
+    }
+
+    /// Older versions sent this in the chat. It is only recognized now, so that it stays out of the history.
     package static func summaryRequest(wordLimit: Int) -> String? {
         guard wordLimit >= 25 else { return nil }
         return """
@@ -280,7 +230,7 @@ package enum AgentProviderHandover {
         """
     }
 
-    package static func render(_ carrier: Carrier) -> String {
+    private static func render(_ carrier: Carrier) -> String {
         var writer = Writer(collectText: true)
         serialize(source: carrier.source, mode: carrier.mode, body: carrier.body, into: &writer)
         return writer.text
@@ -366,14 +316,17 @@ package enum AgentProviderHandover {
         elements += ordered.enumerated().sorted {
             $0.element.0 == $1.element.0 ? $0.offset < $1.offset : $0.element.0 < $1.element.0
         }.map(\.element.1)
-        let images = !(turn.request?.attachments.isEmpty ?? true) || activities.contains { !$0.attachments.isEmpty }
-        if images { elements.append(imageMarker) }
+        if !(turn.request?.attachments.isEmpty ?? true) || activities.contains(where: { !$0.attachments.isEmpty }) {
+            elements.append(imageMarker)
+        }
         let isSwitchNotice = turn.request == nil && representedTexts.isEmpty
             && activities.allSatisfy { $0.recoveryDiagnostic?.reason == "providerSwitch" }
             && (summary?.normalizedRecoveryDiagnostics ?? []).allSatisfy { $0.reason == "providerSwitch" }
         return Turn(
-            index: index, settled: isSettled(turn), isSwitchNotice: isSwitchNotice,
-            elements: elements, hasTools: hasTools, hasImages: images
+            index: index, isSwitchNotice: isSwitchNotice,
+            isUnanswered: turn.request != nil && !hasTools && representedTexts.isEmpty
+                && !activities.contains { $0.itemKind == .assistant || $0.itemKind == .assistantInline },
+            elements: elements, hasTools: hasTools
         )
     }
 
@@ -438,35 +391,10 @@ package enum AgentProviderHandover {
         for turn in turns {
             body.append(turnBody(turn))
         }
-        let tools = turns.contains(where: \.hasTools)
-        if tools { body.append(toolMarker) }
-        return carrier(
-            source: source,
-            mode: mode,
-            turns: turns.map(\.index),
-            omitted: omitted,
-            tools: tools,
-            images: turns.contains(where: \.hasImages),
-            reference: historyReference,
-            body: body
-        )
-    }
-
-    private static func carrier(source: Source, mode: Mode, turns: [Int], omitted: ClosedRange<Int>?, tools: Bool, images: Bool, reference: HistoryReference?, body: [String]) -> Carrier {
+        if turns.contains(where: \.hasTools) { body.append(toolMarker) }
         var writer = Writer(collectText: false)
         serialize(source: source, mode: mode, body: body, into: &writer)
-        return Carrier(
-            mode: mode,
-            turnIndices: turns,
-            omittedOlderTurns: omitted,
-            hasToolOutputOmission: tools,
-            hasImageOmission: images,
-            historyReference: omitted == nil ? nil : reference,
-            utf8Bytes: writer.bytes,
-            unicodeScalarCount: writer.scalars,
-            source: source,
-            body: body
-        )
+        return Carrier(source: source, mode: mode, body: body, utf8Bytes: writer.bytes, unicodeScalarCount: writer.scalars)
     }
 
     private struct Writer {

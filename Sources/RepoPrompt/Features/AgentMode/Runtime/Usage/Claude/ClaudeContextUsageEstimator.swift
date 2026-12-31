@@ -392,10 +392,7 @@ final class ClaudeContextUsageEstimator: ContextUsageEstimating {
     static func resolvedContextWindow(reported: Int?, session: AgentTabSession) -> Int? {
         let capacity = verifiedCapacity(reported: reported, session: session)
         guard let autoCompactWindow = session.activeClaudeAutoCompactWindowTokens else { return capacity }
-        let modelWindow = capacity ?? AgentModel.resolvedModel(
-            forRaw: session.selectedModelRaw,
-            agentKind: session.selectedAgent
-        )?.contextWindowTokens
+        let modelWindow = capacity ?? AgentModel.contextWindowTokens(forRaw: session.selectedModelRaw, agentKind: session.selectedAgent)
         return ClaudeCompatiblePluginAutoCompactWindow.effectiveWindow(modelWindow: modelWindow, autoCompactWindow: autoCompactWindow)
     }
 

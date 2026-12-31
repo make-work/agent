@@ -720,13 +720,7 @@ final class AgentSessionRuntimeHost {
             usage: scope.usage.makeRunHooks(scheduleSave: { persistence.scheduleSave(for: $0) }),
             attachments: scope.attachments.makeRunHooks(),
             presentation: scope.presentation.makeRunHooks(),
-            bindingObservation: publication.makeBindingObservationHooks(
-                providerResolvedDefaultModel: { [handoff = scope.handoff] session, rowID, previousModel, ownership in
-                    handoff.providerSwitchSummaryResolvedSourceModel(
-                        session, rowID: rowID, previousModel: previousModel, ownership: ownership
-                    )
-                }
-            ),
+            bindingObservation: publication.makeBindingObservationHooks(),
             queuedWorkRecovery: scope.drafts.makeRunHooks(),
             persistence: persistence.makeRunHooks(),
             transcript: scope.stream.makeRunHooks(),
@@ -753,10 +747,10 @@ final class AgentSessionRuntimeHost {
                         session: session, revision: revision, publication: result, teardownSettled: teardownSettled
                     )
                     links.providerSwitchRunSettled(session, revision: revision, publication: result)
-                    handoff.settleProviderSwitchSummary(session)
                     worktrees.selfWorktreeRelocationTerminalSettled(
                         session: session, revision: revision, publication: result, teardownSettled: teardownSettled
                     )
+                    handoff.turnSettled(session, state: revision.terminalState)
                 }
             ),
             continuation: scope.continuation.makeRunHooks(prepareSessionLaunch: prepareContinuation),

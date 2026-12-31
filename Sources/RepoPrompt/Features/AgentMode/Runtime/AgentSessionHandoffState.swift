@@ -15,18 +15,20 @@ struct AgentProviderSwitchSendPreparation {
     let rawInput: String
     let augmentedInput: String
     let initialThreadInput: String
+    /// Fitted history, ending in a blank line, or empty. Never saved.
+    let handoverText: String
+    /// The last row `handoverText` accounts for.
+    let cutoff: UUID?
+    /// `.sending` when an earlier message may already have reached the provider.
+    let delivery: AgentProviderSwitchDelivery
     let instructions: [String]
-    let inputAlreadyIncludesSupplement: Bool
-    let historyToolAllowed: Bool
     let computerUseArmed: Bool
-    let catalogWindow: Int?
     let composerAttemptID: UUID?
     let autoWakeID: UUID?
     let stopFence: AgentRunStartStopFence
     var acceptedInputID: UUID?
     var taggedFileFailures: [AgentSessionProviderInputRuntime.ExplicitFileFailure] = []
     var inputSources: [AgentSessionProviderInputRuntime.WorkspaceSource] = []
-    var pendingOverseerMessageBytes: Int = 0
 
     @AgentSessionActor
     func validateInputSources() async -> Bool {
@@ -45,7 +47,7 @@ struct AgentProviderSwitchSendPreparation {
            session.currentRestorationBindingToken == binding, session.pendingHandoff == handoff
         {
             copy.handoff.providerSwitchDispatch = copy.physicalDispatch
-            session.pendingHandoff.providerSwitchDispatch = copy.handoff.providerSwitchDispatch
+            session.pendingHandoff = copy.handoff
         }
         return copy
     }
@@ -53,15 +55,14 @@ struct AgentProviderSwitchSendPreparation {
     @AgentSessionActor
     var physicalDispatch: AgentProviderSwitchPhysicalDispatch {
         .init(
-            dispatchID: nil,
             binding: binding,
             admission: .init(self),
+            delivery: delivery,
+            cutoff: cutoff,
             acceptedInputID: acceptedInputID,
             composerAttemptID: composerAttemptID,
             autoWakeID: autoWakeID,
-            stopFence: stopFence,
-            runOwnership: nil,
-            runID: nil
+            stopFence: stopFence
         )
     }
 }
@@ -73,10 +74,7 @@ extension AgentProviderSwitchAdmissionEvidence {
             writerIdentity: preparation.command.writer.identity,
             agent: preparation.agent,
             model: preparation.model,
-            catalogWindow: preparation.catalogWindow,
             computerUseArmed: preparation.computerUseArmed,
-            historyToolAllowed: preparation.historyToolAllowed,
-            inputAlreadyIncludesSupplement: preparation.inputAlreadyIncludesSupplement,
             instructionsDigest: Self.digest(preparation.instructions)
         )
     }

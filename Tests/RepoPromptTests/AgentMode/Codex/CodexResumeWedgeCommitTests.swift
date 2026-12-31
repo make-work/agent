@@ -1102,6 +1102,45 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertNil(session.pendingCodexComputerUseActivation)
     }
 
+    func testRetiringCodexLeavesTheQueueAlone() async throws {
+        try await assertRetirementLeavesTheQueueAlone { session in
+            session.codexController = WedgeFakeCodexController(
+                runID: AgentModeProcessRunIdentity.startFreshProcessRun(for: session), responses: []
+            )
+        } isRetired: { $0.codexController == nil }
+    }
+
+    func testRetiringClaudeLeavesTheQueueAlone() async throws {
+        try await assertRetirementLeavesTheQueueAlone { session in
+            session.selectedAgent = .claudeCode
+            session.claudeController = MonitorFakeNativeController()
+        } isRetired: { $0.claudeController == nil }
+    }
+
+    /// A switch retires the old provider while messages wait for the new one.
+    private func assertRetirementLeavesTheQueueAlone(
+        install: (AgentTabSession) -> Void, isRetired: (AgentTabSession) -> Bool, line: UInt = #line
+    ) async throws {
+        let fixture = await makeFixture(restored: true, [], freshSession: true)
+        let host = fixture.viewModel.test_runtimeHost
+        let session = fixture.session
+        install(session)
+        XCTAssertFalse(isRetired(session), line: line)
+        session.pendingInstructions = ["first", "second"].map { text in
+            .init(
+                providerText: text, localDraftText: text, stopFence: .init(session: session),
+                queuedTurn: AgentQueuedComposerTurn(displayText: text, tags: [], workflow: nil, workflowGeneration: 0)
+            )
+        }
+        let queued = session.pendingInstructions.compactMap(\.queuedTurn?.id)
+        XCTAssertEqual(queued.count, 2, line: line)
+        let retire = host.detachProviderResourcesForRetirement(session)
+        await retire()
+        XCTAssertTrue(isRetired(session), line: line)
+        XCTAssertEqual(session.pendingInstructions.compactMap(\.queuedTurn?.id), queued, line: line)
+        XCTAssertEqual(session.draftText, "", line: line)
+    }
+
     func testArmedCodexCanReconnectButCannotSwitchProviders() async throws {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
@@ -1378,10 +1417,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         let session = fixture.session
         let apiValue = await MainActor.run { fixture.workspaceManager.promptViewModel.apiSettingsViewModel }
         let api = try XCTUnwrap(apiValue)
-        await MainActor.run {
-            api.isCodexConnected = true
-            vm.providerSwitchExactOwnerProbe = { [weak session] candidate in candidate === session }
-        }
+        await MainActor.run { api.isCodexConnected = true }
         session.selectedAgent = .claudeCode
         session.providerSessionID = "prior-claude-conversation"
         session.runState = .completed
@@ -1391,15 +1427,12 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         let historyIDs = session.items.map(\.id)
         let text = "Retry this local composer message"
         vm.test_runtimeHost.w25StoreDraftText(tabID: session.tabID, text: text, acknowledgingThrough: 0, publish: { _, _ in })
-        let opened = await vm.openProviderSwitchPreview(agent: .codexExec, model: AgentModel.gpt61SolMedium.rawValue, tabID: session.tabID)
-        let previewID = try XCTUnwrap(opened)
-        await MainActor.run { vm.selectProviderSwitchChoice(.newestTurns, previewID: previewID) }
-        guard await vm.applyProviderSwitch(previewID) else {
-            let failure = await MainActor.run { vm.providerSwitchPreview?.failure }
-            return XCTFail(failure ?? "Switch refused")
-        }
+        await vm.test_handoff.applyPick(
+            .init(agent: .codexExec, modelRaw: AgentModel.gpt61SolMedium.rawValue), tabID: session.tabID,
+            binding: session.currentRestorationBindingToken
+        )?.value
+        guard session.selectedAgent == .codexExec else { return XCTFail(session.items.last?.text ?? "Switch refused") }
         let payload = try XCTUnwrap(session.pendingHandoff.payload)
-        XCTAssertTrue(payload.contains(history))
 
         final class SwitchSaveRecorder: @unchecked Sendable {
             private let lock = NSLock()
@@ -1653,6 +1686,23 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertEqual(controller.startedTurnCount, 0)
         XCTAssertEqual(fixture.factory.controllers.count, 1)
         assertOldTuple(fixture.session)
+    }
+
+    func testLocalCompactSaysWhenTheThreadCouldNotReconnect() async {
+        for hasThread in [true, false] {
+            let fixture = await makeFixture([[.discoveryFailure]], freshSession: !hasThread, shouldManageCodexTooling: false)
+            let session = fixture.session
+            if let ownership = session.activeRunOwnership {
+                _ = session.endRunAttempt(ifCurrent: ownership, source: "local-compact-reconnect")
+            }
+            session.runState = .idle
+            session.codexNeedsReconnect = false
+            let result = await fixture.coordinator.executeNativeSlashCommand(.compact, argumentsText: "", session: session)
+            XCTAssertEqual(result, .failed(hasThread ? "Couldn't reconnect to Codex. Try again." : "Nothing to compact yet."))
+            XCTAssertEqual(fixture.factory.controllers.count, hasThread ? 1 : 0)
+            XCTAssertEqual(fixture.factory.controllers.reduce(0) { $0 + $1.compactCount }, 0)
+            await fixture.coordinator.shutdownCodexSession(session)
+        }
     }
 
     func testColdCompactionAfterRouteRevocationInstallsPolicyBeforeDiscovery() async throws {

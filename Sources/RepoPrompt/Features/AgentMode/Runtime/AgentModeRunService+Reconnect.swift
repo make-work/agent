@@ -47,7 +47,7 @@ extension AgentModeRunService {
         guard scope.execution === self, ReconnectTarget(command) == target,
               scope.handoff.providerSwitchMutation == nil,
               let host = scope.executableHost, host.modelDestinationPolicy(for: session) != .blocked,
-              scope.handoff.providerTransitionReadiness(session, ownsComposerClaim: claim != nil).isAdmissible(forcing: false),
+              scope.handoff.providerTransitionReadiness(session, ownsComposerClaim: claim != nil) == .clear,
               session.activeRunLiveness == nil, !session.hasBindingBlockingInteraction,
               session.pendingSupersedingTurnCompletions == 0, session.claudeSteeringFlushTask == nil,
               session.acpSteeringFlushTask == nil, !session.hasActiveClaudeCooperativeSettlementHolds(),

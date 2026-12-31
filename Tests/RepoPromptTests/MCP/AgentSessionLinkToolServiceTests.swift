@@ -439,17 +439,13 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertEqual(empty["persistence"], .string("unconfirmed"))
         XCTAssertEqual(empty["hint"], .string("Provider switched; not contacted yet. The next turn starts a new thread and may fail. There was no history to hand over. The save is unconfirmed: the switch may not survive a restart."))
 
-        for (code, next) in [("provider_handover_does_not_fit", Optional(list)), ("provider_switch_blocked", nil)] {
-            var expected: [String: Value] = [
+        let code = "provider_switch_blocked"
+        for retryable in [false, true] {
+            let actual = try await reply(.switchRefused(code: code, detail: "why", retryable: retryable))
+            XCTAssertEqual(actual, [
                 "result": .string("not_applied"), "code": .string(code), "subreason": .string(code), "detail": .string("why"),
-                "session_id": id, "affected": .array([id]), "retryable": .bool(false)
-            ]
-            expected["next_call"] = next
-            for retryable in [false, true] {
-                expected["retryable"] = .bool(retryable)
-                let actual = try await reply(.switchRefused(code: code, detail: "why", retryable: retryable))
-                XCTAssertEqual(actual, expected)
-            }
+                "session_id": id, "affected": .array([id]), "retryable": .bool(retryable)
+            ])
         }
     }
 

@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptSettingsCore
 
@@ -145,5 +146,28 @@ enum ACPModelParameterResolver {
             activeBaseModelRaw: selectedModelRaw,
             from: selections
         )
+    }
+}
+
+extension AgentProviderPick.CursorParameter {
+    /// Nil when the model does not offer the setting.
+    func applying(
+        to selections: [ACPModelParameterSelection], model: String
+    ) -> AgentSessionHandoffRuntime.ProviderSwitchDestination.ParameterChange? {
+        guard let parameters = ACPModelParameterResolver.parameterSet(providerID: .cursor, selectedModelRaw: model) else { return nil }
+        let base = ACPModelParameterIdentity.canonicalBaseModelRaw(model, providerID: .cursor)
+        switch self {
+        case let .select(selection):
+            guard selection.providerID == .cursor, selection.identity.canonicalBaseModelRaw == base,
+                  let definition = parameters.definition(configID: selection.configID), definition.kind == selection.kind,
+                  definition.choice(matching: selection.valueRaw) != nil else { return nil }
+            return .init(writes: [selection], selections: ACPModelParameterSelection.normalized(selections + [selection]))
+        case let .clear(identity):
+            guard identity.providerID == .cursor, identity.canonicalBaseModelRaw == base,
+                  parameters.definition(kind: identity.kind) != nil else { return nil }
+            return .init(
+                writes: selections.filter { $0.identity == identity }, selections: selections.filter { $0.identity != identity }
+            )
+        }
     }
 }

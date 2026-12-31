@@ -67,12 +67,14 @@ package struct AgentComposerSubmitAttempt: Equatable {
     /// the session composer's. Only the originating editor can consume that input.
     package enum DraftOrigin: Equatable {
         case session, peerWindow
+        /// Holds the composer without sending anything, so input can still be queued.
+        case providerSwitch
 
         /// The peer editor only supplies text and never owns the writer's staged files.
         package var usesSessionAttachments: Bool {
             switch self {
             case .session: true
-            case .peerWindow: false
+            case .peerWindow, .providerSwitch: false
             }
         }
     }
@@ -367,6 +369,13 @@ package struct AgentPendingHandoffState: Equatable {
         return !payload.isEmpty
     }
 
+    /// Undo a start that wrote nothing. A handover that was uncertain before it stays uncertain.
+    package mutating func returnUnsent() {
+        if let providerSwitchDispatch { providerSwitchDelivery = providerSwitchDispatch.delivery }
+        isStagedForSend = false
+        providerSwitchDispatch = nil
+    }
+
     package mutating func clearAfterSend() {
         payload = nil
         createdAt = nil
@@ -380,51 +389,46 @@ package struct AgentPendingHandoffState: Equatable {
 }
 
 package struct AgentProviderSwitchPhysicalDispatch: Equatable {
-    package let dispatchID: AgentSessionLinkPromptDispatchID?
+    package private(set) var dispatchID: AgentSessionLinkPromptDispatchID?
     package let binding: AgentSessionRestorationBindingToken?
     package let admission: AgentProviderSwitchAdmissionEvidence
+    /// What the handover goes back to if this attempt writes nothing.
+    package let delivery: AgentProviderSwitchDelivery
+    /// The last row the prepared text accounts for. The saved cutoff stays until a provider has the message.
+    package let cutoff: UUID?
     package let acceptedInputID: UUID?
     package let composerAttemptID: UUID?
     package let autoWakeID: UUID?
     package let stopFence: AgentRunStartStopFence
     /// Value identities only: never retains a task, session, controller, or terminal resource.
-    package let runOwnership: AgentRunOwnership?
-    package let runID: UUID?
+    package private(set) var runOwnership: AgentRunOwnership?
+    package private(set) var runID: UUID?
 
     package init(
-        dispatchID: AgentSessionLinkPromptDispatchID?,
         binding: AgentSessionRestorationBindingToken?,
         admission: AgentProviderSwitchAdmissionEvidence,
+        delivery: AgentProviderSwitchDelivery,
+        cutoff: UUID?,
         acceptedInputID: UUID?,
         composerAttemptID: UUID?,
         autoWakeID: UUID?,
-        stopFence: AgentRunStartStopFence,
-        runOwnership: AgentRunOwnership?,
-        runID: UUID?
+        stopFence: AgentRunStartStopFence
     ) {
-        self.dispatchID = dispatchID
         self.binding = binding
         self.admission = admission
+        self.delivery = delivery
+        self.cutoff = cutoff
         self.acceptedInputID = acceptedInputID
         self.composerAttemptID = composerAttemptID
         self.autoWakeID = autoWakeID
         self.stopFence = stopFence
-        self.runOwnership = runOwnership
-        self.runID = runID
     }
 
     package func bindingDispatch(_ id: AgentSessionLinkPromptDispatchID, runID: UUID) -> Self {
-        .init(
-            dispatchID: id,
-            binding: binding,
-            admission: admission,
-            acceptedInputID: acceptedInputID,
-            composerAttemptID: composerAttemptID,
-            autoWakeID: autoWakeID,
-            stopFence: stopFence,
-            runOwnership: runOwnership,
-            runID: runID
-        )
+        var copy = self
+        copy.dispatchID = id
+        copy.runID = runID
+        return copy
     }
 
     package func associatingRun(_ ownership: AgentRunOwnership) -> Self? {
@@ -435,17 +439,9 @@ package struct AgentProviderSwitchPhysicalDispatch: Equatable {
               ownership.binding.persistentBindingGeneration == binding.bindingIdentity.generation,
               ownership.binding.bindingTransitionGeneration == binding.bindingTransitionGeneration
         else { return nil }
-        return .init(
-            dispatchID: nil,
-            binding: binding,
-            admission: admission,
-            acceptedInputID: acceptedInputID,
-            composerAttemptID: composerAttemptID,
-            autoWakeID: autoWakeID,
-            stopFence: stopFence,
-            runOwnership: ownership,
-            runID: nil
-        )
+        var copy = self
+        copy.runOwnership = ownership
+        return copy
     }
 }
 
@@ -453,29 +449,20 @@ package struct AgentProviderSwitchAdmissionEvidence: Equatable {
     package let writerIdentity: AgentSessionRuntimeStore.WriterIdentity
     package let agent: AgentProviderKind
     package let model: String
-    package let catalogWindow: Int?
     package let computerUseArmed: Bool
-    package let historyToolAllowed: Bool
-    package let inputAlreadyIncludesSupplement: Bool
     package let instructionsDigest: SHA256.Digest
 
     package init(
         writerIdentity: AgentSessionRuntimeStore.WriterIdentity,
         agent: AgentProviderKind,
         model: String,
-        catalogWindow: Int?,
         computerUseArmed: Bool,
-        historyToolAllowed: Bool,
-        inputAlreadyIncludesSupplement: Bool,
         instructionsDigest: SHA256.Digest
     ) {
         self.writerIdentity = writerIdentity
         self.agent = agent
         self.model = model
-        self.catalogWindow = catalogWindow
         self.computerUseArmed = computerUseArmed
-        self.historyToolAllowed = historyToolAllowed
-        self.inputAlreadyIncludesSupplement = inputAlreadyIncludesSupplement
         self.instructionsDigest = instructionsDigest
     }
 

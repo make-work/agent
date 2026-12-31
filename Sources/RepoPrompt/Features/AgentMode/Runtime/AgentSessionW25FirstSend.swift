@@ -131,6 +131,7 @@ extension AgentSessionRuntimeHost {
         text: String,
         tabID: UUID,
         codexAttemptID: UUID? = nil,
+        steeredRun: W25MCPActiveDispatchWakeIdentity? = nil,
         rawDraftText: String? = nil,
         composerOrigin: AgentUserInputOrigin? = nil,
         isLocalComposerInput: Bool = true,
@@ -163,13 +164,28 @@ extension AgentSessionRuntimeHost {
         let usesSessionAttachments = isLocalComposerInput && codexAttemptID == nil && remoteAttachments == nil && draftOrigin.usesSessionAttachments
         let attachmentsToSend = usesSessionAttachments ? session.pendingFileAttachments : (remoteAttachments ?? [])
         let taggedFilesToSend = usesSessionAttachments ? session.pendingTaggedFileAttachments : []
-        if AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) {
-            return .blocked(message: AgentSessionLinkSendFailure.providerSwitchUnconfirmed.message)
-        }
         guard !trimmedText.isEmpty || !attachmentsToSend.isEmpty || !taggedFilesToSend.isEmpty else {
             return .blocked(message: "")
         }
+        if trimmedText == "/compact", isLocalComposerInput, codexAttemptID == nil, attachmentsToSend.isEmpty, taggedFilesToSend.isEmpty {
+            let owner = originatingHost?.scope ?? scope
+            // Only the loaded session knows whether a switch is waiting.
+            if session.activeAgentSessionID != nil, !session.hasLoadedPersistedState {
+                await bridge.hydrate(tabID, session)
+                guard await bridge.prepared.presenterIsCurrent(), owner.sessions[tabID] === session,
+                      providerSwitchClaim?.ownsInput(to: session) != false, stopFence?.permitsStart(of: session) != false
+                else { return .blocked(message: bridge.prepared.staleMessage) }
+            }
+            if AgentSessionComposerSubmitRuntime.answersCompactBeforeFirstMessage(trimmedText, in: session, scope: owner) {
+                bridge.prepared.recordResult(.submitted, providerSwitchClaim)
+                return .submitted
+            }
+        }
         let nativeSlashCommand = w25ResolvedNativeSlashCommand(in: trimmedText, session: session)
+        // A control command sends no message, so it cannot start the empty thread this needs.
+        if nativeSlashCommand?.command.behavior == .controlPlane, AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) {
+            return .blocked(message: AgentSessionLinkSendFailure.providerSwitchUnconfirmed.message)
+        }
         if remoteInterviewFirst == true, nativeSlashCommand?.command.behavior == .controlPlane {
             return .blocked(message: "Interview first requires a message that starts an agent turn.")
         }
@@ -355,6 +371,7 @@ extension AgentSessionRuntimeHost {
                     activeWorkflow: bubbleWorkflow,
                     nativePreparedTurn: nativePreparedTurn,
                     codexAttemptID: codexAttemptID,
+                    steeredRun: steeredRun,
                     rawDraftText: rawDraftText,
                     composerOrigin: composerOrigin,
                     restorationSelectedWorkflow: restorationSelectedWorkflow,
@@ -378,6 +395,7 @@ extension AgentSessionRuntimeHost {
             activeWorkflow: bubbleWorkflow,
             nativePreparedTurn: nativePreparedTurn,
             codexAttemptID: codexAttemptID,
+            steeredRun: steeredRun,
             rawDraftText: rawDraftText,
             composerOrigin: composerOrigin,
             restorationSelectedWorkflow: restorationSelectedWorkflow,
@@ -401,6 +419,7 @@ extension AgentSessionRuntimeHost {
         activeWorkflow: AgentWorkflowDefinition?,
         nativePreparedTurn: W25PreparedSlashTurn? = nil,
         codexAttemptID: UUID? = nil,
+        steeredRun: W25MCPActiveDispatchWakeIdentity? = nil,
         rawDraftText: String? = nil,
         composerOrigin: AgentUserInputOrigin? = nil,
         restorationSelectedWorkflow: AgentWorkflowDefinition? = nil,
@@ -464,6 +483,7 @@ extension AgentSessionRuntimeHost {
             activeWorkflow: activeWorkflow,
             nativePreparedTurn: nativePreparedTurn,
             codexAttemptID: codexAttemptID,
+            steeredRun: steeredRun,
             rawDraftText: rawDraftText,
             composerOrigin: composerOrigin,
             restorationSelectedWorkflow: restorationSelectedWorkflow,

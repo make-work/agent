@@ -1018,6 +1018,44 @@ final class AgentSessionLinkACPCompactTransactionTests: XCTestCase {
         XCTAssertFalse(awaitsOccupancy)
     }
 
+    func testTypedCompactReachesTheAgentAloneWhileOversightTextIsOwed() async throws {
+        let fixture = try await makeFixture()
+        let vm = fixture.viewModel
+        try await installLiveController(fixture)
+        _ = await vm.test_initializeRunService(
+            connectionPolicyInstaller: { _, _, _, _, _, _, _, runID, _, _, _, _, _ in
+                if let runID { await MCPRoutingWaiter.notifyRouted(runID: runID) }
+            },
+            expectedPIDPolicyArmer: { _ in true }
+        )
+        try await AgentSessionActor.run {
+            MonitorInventoryPublisher(viewModel: vm, observerSessionID: fixture.sessionID, tabID: fixture.tabID)
+                .publish(revision: 1, targetCount: 1)
+            let links = vm.test_linkExecution
+            let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: fixture.tabID))
+            let connectionID = UUID()
+            links.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { runID, _, _ in
+                .init(
+                    runID: runID, observerEndpoint: endpoint, connectionID: connectionID,
+                    routingAuthorityGeneration: 1, connectionLifecycleGeneration: 1
+                )
+            }
+            links.test_agentSessionLinkCurrentRunCatalogRouteToken = { token, _ in token.connectionID == connectionID }
+        }
+
+        let result = await vm.submitUserTurn(text: "/compact", tabID: fixture.tabID, composerOrigin: .localComposer)
+
+        XCTAssertEqual(result, .submitted)
+        try await AsyncTestWait.waitUntil("the command reaches the agent") {
+            (try? ACPCompactFixtures.loggedPrompts(at: fixture.promptLog))?.isEmpty == false
+        }
+        XCTAssertEqual(
+            try ACPCompactFixtures.loggedPrompts(at: fixture.promptLog), [ACPCompactFixtures.bareCompactPrompt],
+            "The agent runs the command only when it is the whole message"
+        )
+        XCTAssertTrue(fixture.provider.promptedMessages.isEmpty)
+    }
+
     func testAVouchWithdrawnForAnUnsentCompactionIsRestoredOnlyWhileStillCurrent() async throws {
         let fixture = try await makeFixture()
         await reportOccupancy(fixture, used: 900, window: 1000)

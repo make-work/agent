@@ -629,36 +629,69 @@ a cold index tells the caller to refresh `agent_manage.list_agents` in the desti
 
 ### Switching provider
 
-An exact `model_id` for another agent retires the current provider thread and stages a handover for the
-next turn. `AgentSessionHandoffRuntime.switchProviderAutomatically` owns this for `agent_session_link` and
-`session_admin`, using the same mutation, detach, and commit as the reviewed switch in the app. It sends
-nothing, never stops a run or answers a prompt, and needs no window. Role labels never change agent.
+A person changes a chat's provider by picking a model from another one. There is nothing to confirm. A
+manager does it with an exact `model_id` for another agent. Role labels never change agent.
 
-- **Handover:** full history when it fits, otherwise the newest complete turns, otherwise a refusal. Fit
-  reserves room for the largest linked message after XML escaping and any first-turn context. Send admission
-  measures the real message again. A handover still waiting to be sent, including a reviewed summary, is
-  rebuilt from the transcript and credited to its original author. A transcript holding only switch notices
-  has no history, so nothing is staged.
-- **Authority:** the lease is checked before detach and again after the old provider retires. A refusal at
-  the second check keeps the saved thread IDs, so the next turn resumes the original thread. After detach
-  the work runs as a retained message effect; cancelling the caller cannot abandon it. Each check also
-  requires the same transcript, settings, permission profile, and MCP control activation as at the start.
-- **Permissions:** the destination uses the user's level for that provider. The switch is refused if it
-  would gain Full Access or leave Codex Read Only. A session that an MCP caller controls or could resume is
-  checked under both the direct and the sub-agent policy, because control can end or resume later without
-  another check. Computer Use is never carried over.
-- **Saving:** a failure before the write restores the original thread. It restores the permission profile
-  only if MCP control and the staged profile are unchanged; otherwise current policy applies. If the write
-  may have landed, the session stays on the destination and the reply says `persistence: unconfirmed`.
-- **Previews and approval cards:** `session_admin` names the requested model and, per session, whether it
-  keeps its thread or switches provider. It never loads a session to find out, so an unloaded one is
-  described conditionally.
-  An approval card also records each loaded session's agent. If that agent has changed by the time the
-  approval is applied, the target is refused with `approval_outdated` and needs a new card.
+**In the chat**
 
-States that block a switch while the session still reads as sendable return `provider_switch_blocked`
-rather than `target_not_idle`, because waiting for `sendable` would return at once. Only another session's
-switch in the same window or host is `retryable`.
+- The pick shows at once, in every window that shows the chat. If a turn is running, the picker adds "after
+  this turn" and the switch follows that turn. A pick never stops a turn, answers a prompt or sends anything.
+- Messages sent while a switch waits or runs are queued, and normally go to the new provider. If the switch
+  can't happen, they go to the current one.
+- Picking another provider replaces the pick. Picking the current one takes it back.
+- If the turn fails or is stopped, queued messages return to the message box and the switch still runs.
+- The chat then says "Provider changed from A / model to B / model." If the switch can't happen, it says
+  "Couldn't switch to B." with the reason, and the picker returns to the current provider. Computer Use, for
+  example, must be turned off first.
+
+**What the new provider receives**
+
+- The next message carries the newest whole turns, up to 128 KiB, or less if the model or provider accepts
+  less. If the history tool is available, the new provider is told how to read older turns. A long chat never
+  blocks a switch.
+- `/compact` stays in the message box while a switch waits or runs. Straight after one, it answers "Nothing to
+  compact yet." if the new provider has that command.
+- If delivery of the last message to the old provider was never confirmed, the person and the new provider
+  are both told that it may already have been acted on. It is not sent again.
+
+**For managers**
+
+- The chat must be idle. The switch sends nothing and never stops a run or answers a prompt.
+- A linked chat that is busy returns `target_not_idle`. If it could take a message but still can't switch, the
+  reply is `provider_switch_blocked` with the reason. That is `retryable` only while another chat is switching.
+  A `session_admin` batch reports both as `target_unavailable`, with the reason in `detail`.
+- The new provider uses the access level the user set for it. The switch is refused if that would gain Full
+  Access or leave Codex Read Only. If the chat is, or could again be, controlled as a sub-agent, both its own
+  and its sub-agent level must pass. Access is checked before and after the old provider stops. Computer Use
+  is never carried over.
+- If the switch is refused or can't be saved, the chat keeps its original thread. If the save can't be
+  confirmed, the chat stays on the new provider and the reply says `persistence: unconfirmed`.
+- `handover` in the reply is `newest_turns`. It is `summary` or `history` when the chat still holds an older
+  handover of that kind, and is left out when there is no conversation to pass on.
+- Previews and approval cards name the requested model and say whether each chat keeps its thread or switches
+  provider. A chat that isn't loaded is described conditionally. If a chat's provider changes after the card
+  was shown, the reply is `approval_outdated` and a new card is needed.
+
+**Known limits**
+
+- The app waits up to 30 seconds for the last turn's cleanup, and again for the old provider to stop, then
+  goes on. No automated test covers what the old provider finishes after that. In between, a provider that
+  doesn't confirm within 30 seconds that it is idle makes the app refuse the switch.
+- A pick that still waits is forgotten when the app restarts.
+- If a Stop never finishes, the pick waits until the person sends a message or picks again.
+- While a pick waits for another chat's switch, the picker shows no "after this turn", because no turn is
+  running.
+- Each pick that can't happen adds its own line to the chat.
+- If the switch may not have been saved, queued messages return to the message box. A message with files may
+  stay in the queue instead. Renaming the chat during that save also makes it count as unconfirmed.
+- A second window can refuse messages while a switch runs.
+- Providers connected through ACP can't take a manager's steer during the first turn after a switch.
+- A manager told that its message was queued is not told if that message is later withdrawn. If the manager
+  disconnects, a message already accepted still goes ahead.
+- If saving a turn's end is refused while a queued message is about to start, a pick made at that moment may
+  wait longer than it should. This has not been reproduced.
+- After going back to Agent 88, a handover that was still waiting may name the history tool's server
+  differently.
 
 The `set_model` transport and service caller resolvers read only already-installed connection/run/context maps.
 They refuse cold, pending, displaced, ambiguous, or terminal routes actionably instead of invoking generic

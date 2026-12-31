@@ -236,7 +236,8 @@ package final class AgentSessionComposerSubmitRuntime {
         )
         session.composerStartCancellation = cancellation
         session.activeComposerSubmitAttempt = attempt
-        session.composerSubmissionToken = UUID()
+        // A provider switch sends nothing, so what the editor shows is still current.
+        if attempt.draftOrigin != .providerSwitch { session.composerSubmissionToken = UUID() }
         if publishesPresentation { scope.presentation.composerClaimChanged(session) }
         return .claimed(claim)
     }

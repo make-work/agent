@@ -204,9 +204,11 @@ enum AgentModelStableMenuItems {
 
     /// Base model → advertised effort. The owner applies the model and pin together;
     /// menu construction never synthesizes wire values or changes saved intent.
+    /// `checksParameters` is false while `selections` belong to another model than the one that is checked.
     static func cursorModelItems(
         options: [AgentModelOption],
         selectedModelRaw: String,
+        checksParameters: Bool = true,
         selections: [ACPModelParameterSelection],
         onSelectModel: @escaping (AgentModelOption) -> Void,
         onSelectParameter: @escaping (AgentModelOption, ACPModelParameterSelection) -> Void,
@@ -224,18 +226,19 @@ enum AgentModelStableMenuItems {
             }
             let identity = ACPModelParameterIdentity(providerID: .cursor, baseModelRaw: resolved.baseModelRaw, kind: .thinking)
             let saved = selections.last { $0.identity == identity }
+            let checksEffort = checksParameters && option.rawValue == selectedModelRaw
             var items: [StableMenuItem] = [.action("Select Model", isSelected: option.rawValue == selectedModelRaw) {
                 onSelectModel(option)
             }]
             if let onClearParameter {
-                items.append(.action("Use Runtime Default", isSelected: option.rawValue == selectedModelRaw && saved == nil) {
+                items.append(.action("Use Runtime Default", isSelected: checksEffort && saved == nil) {
                     onClearParameter(option, identity)
                 })
             }
             items.append(contentsOf: resolved.definition.choices.map { choice in
                 .action(
                     choice.displayName,
-                    isSelected: option.rawValue == selectedModelRaw && choice.rawValue == saved?.valueRaw
+                    isSelected: checksEffort && choice.rawValue == saved?.valueRaw
                 ) {
                     guard let current = ACPModelParameterResolver.parameterSet(providerID: .cursor, selectedModelRaw: option.rawValue)?.definition(kind: .thinking),
                           current.configID == resolved.definition.configID,
