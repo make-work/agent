@@ -615,7 +615,7 @@ final class VCSServiceSharedWorktreeListingTests: XCTestCase {
 
     /// Each case compares with the answer taken from a complete listing, which is what a refresh used before.
     func testContextMatchesACompleteListingForEveryKindOfPath() async throws {
-        _ = try addUnusedWorktrees(count: 300)
+        let others = try addUnusedWorktrees(count: 300)
         let clock = ManualClock()
         let service = makeProductionService(clock: clock)
         let subdirectory = linkedRoot.appendingPathComponent("Sources", isDirectory: true)
@@ -646,11 +646,16 @@ final class VCSServiceSharedWorktreeListingTests: XCTestCase {
         let expectedRemoved = await contextFromCompleteListing(linkedRoot, root: linkedRoot)
         XCTAssertEqual(removed, expectedRemoved)
 
-        // A new repository at the same path must not be reported as the old repository's worktree.
-        try fixture.initializeRepository(at: linkedRoot)
+        // A new repository at a worktree's path must not be reported as the old repository's worktree. The
+        // check above made the service forget its root, so this one uses a root the service still remembers.
+        let reusedRoot = others[0]
+        let beforeReuse = await service.gitWorktreeContext(for: reusedRoot)
+        XCTAssertEqual(beforeReuse?.isMain, false)
+        try FileManager.default.removeItem(at: reusedRoot)
+        try fixture.initializeRepository(at: reusedRoot)
         clock.advance(by: 3)
-        let reused = await service.gitWorktreeContext(for: linkedRoot, resolved: resolvedGit(linkedRoot))
-        let expectedReused = await contextFromCompleteListing(linkedRoot, root: linkedRoot)
+        let reused = await service.gitWorktreeContext(for: reusedRoot, resolved: resolvedGit(reusedRoot))
+        let expectedReused = await contextFromCompleteListing(reusedRoot, root: reusedRoot)
         XCTAssertEqual(reused, expectedReused)
         XCTAssertEqual(reused?.isMain, true)
     }
