@@ -705,8 +705,15 @@ extension ACPIntegratedAgentModeRunner {
         agentKind: AgentProviderKind, session: AgentTabSession, dispatchFence: AgentDispatchFence? = nil
     ) -> Bool {
         // Late discovery cannot replace a creation's already committed provider default.
-        guard dispatchFence?.preservesModelSelection != true else { return false }
-        return Self.applyDefaultModel(for: session, agentKind: agentKind, resolvedModelSnapshot: resolvedModelSnapshot)
+        guard dispatchFence?.preservesModelSelection != true,
+              Self.applyDefaultModel(for: session, agentKind: agentKind, resolvedModelSnapshot: resolvedModelSnapshot)
+        else { return false }
+        // This run asked for the default, so a handover it carries is still for the chosen model.
+        if let ownership = session.activeRunOwnership {
+            session.pendingHandoff.providerSwitchDispatch = session.pendingHandoff.providerSwitchDispatch?
+                .resolvingDefaultModel(session.selectedModelRaw, for: ownership)
+        }
+        return true
     }
 
     @discardableResult

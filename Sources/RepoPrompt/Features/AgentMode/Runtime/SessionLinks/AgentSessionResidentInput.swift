@@ -336,6 +336,7 @@ struct AgentSessionResidentInput {
         let steerMap = originatingCommand != nil && admission == .steer(.acpQueued) && when == nil
             && externalInputMetadata?.origin == .connectedAgentsMap && !session.hasDirectFollowUps
             && session.steersWithoutInterrupting && (phase == .starting || phase == .ready)
+            && !AgentSessionLinkDeliveryReadiness.providerSwitchBlocksSteer(session, route: .acpQueued)
         let attemptID = session.activeRunAttemptID
         let directSendFence: TargetCheck? = if originatingCommand != nil {
             { [weak runtime = runtime, weak session] in
@@ -469,7 +470,7 @@ struct AgentSessionResidentInput {
                 session: session, tabID: session.tabID, workspaceID: endpoint.workspaceID,
                 claim: claim, displayText: displayText, providerMessage: payload, workflow: workflow,
                 attribution: nil, externalInputMetadata: externalInputMetadata, queuedMessageID: queuedMessageID, stopFence: stopFence,
-                attachments: attachments,
+                attachments: attachments, renewedSwitch: !drainingDirectSend,
                 revalidateBeforeDispatch: context.revalidate.map { revalidate in
                     { guard await revalidate() else { throw AgentHostWorkspaceResources.Failure.contextChanged } }
                 },
@@ -491,7 +492,7 @@ struct AgentSessionResidentInput {
                     session: session, endpointMatchesGrant: true, isClosing: false,
                     ignoresComposerSubmissionInFlight: true
                 )
-                return AgentSessionLinkDeliveryReadiness.failure(snapshot: drainingDirectSend ? readiness.forDirectFollowUp : readiness) == nil
+                return AgentSessionLinkDeliveryReadiness.failure(snapshot: drainingDirectSend ? readiness.forDirectFollowUp : readiness.forNewMessage) == nil
             }
             return .idle(outcome, itemID: itemID)
         }

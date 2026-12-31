@@ -15,7 +15,7 @@ extension AgentSessionLinkExecutionRuntime {
         AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session)
     }
 
-    static func providerSwitchNeedsReview(_ session: TabSession, excluding inputID: UUID? = nil, cutoff: UUID? = nil) -> Bool {
+    static func providerSwitchNeedsReview(_ session: TabSession, excluding inputID: UUID? = nil, cutoff: UUID?? = nil) -> Bool {
         AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session, excluding: inputID, cutoff: cutoff)
     }
 

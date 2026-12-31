@@ -699,7 +699,7 @@ extension AgentModeViewModel {
             ensureRunService: { [weak self] in
                 _ = await self?.makeRunServiceAsync()
             },
-            submitTurn: { [weak self] tabID, trimmedText, codexAttemptID in
+            submitTurn: { [weak self] tabID, trimmedText, codexAttemptID, steeredRun in
                 guard let self else {
                     return (.blocked(message: "The session changed. Retry the turn."), nil)
                 }
@@ -719,6 +719,7 @@ extension AgentModeViewModel {
                         activeWorkflow: nativePreparedTurn.bubbleWorkflow,
                         nativePreparedTurn: nativePreparedTurn,
                         codexAttemptID: codexAttemptID,
+                        steeredRun: steeredRun,
                         isLocalComposerInput: false,
                         remoteInterviewFirst: remoteInterviewFirst,
                         scheduledProviderSwitchSubmission: { pendingSwitchSubmission = $0 }
@@ -728,6 +729,7 @@ extension AgentModeViewModel {
                         text: trimmedText,
                         tabID: tabID,
                         codexAttemptID: codexAttemptID,
+                        steeredRun: steeredRun,
                         isLocalComposerInput: false,
                         remoteAttachments: remoteAttachments,
                         remoteInterviewFirst: remoteInterviewFirst,

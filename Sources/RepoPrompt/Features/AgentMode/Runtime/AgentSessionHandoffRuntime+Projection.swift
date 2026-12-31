@@ -366,7 +366,7 @@ extension AgentSessionHandoffRuntime {
     /// is left out. A saved handover is a limit, so turns it omitted are never added back.
     static func providerSwitchSendText(
         transcript: AgentTranscript, items: [AgentChatItem], nextSequence: Int,
-        state: AgentSessionRunState?, handoff: AgentPendingHandoffState, stale: Bool,
+        state: AgentSessionRunState?, handoff: AgentPendingHandoffState, stale: Bool, isUncertain: Bool = false,
         reference: AgentProviderHandover.HistoryReference?, allowance: AgentProviderHandover.SendAllowance
     ) async -> (text: String, cutoff: UUID?) {
         await Task.detached(priority: .userInitiated) {
@@ -375,11 +375,13 @@ extension AgentSessionHandoffRuntime {
                 state: state, originalSlot: handoff, stale: stale
             ) else { return ("", handoff.sourceItemID) }
             var parts: [String] = []
-            if let payload = handoff.payload {
-                let saved = ProviderSwitchCarrierDescriptor(payload)
-                let source = saved.flatMap { try? AgentProviderHandover.Source(provider: $0.sourceProvider, model: $0.sourceModel) }
-                let isSummary = saved?.mode == AgentProviderHandover.Mode.summary.rawValue
-                if !(isSummary && allowance.fits(payload)), let saved, let source, let carrier = AgentProviderHandover.fitted(
+            // Saved text that cannot be read is left out: the new model could take it for the user's words.
+            if let saved = handoff.payload.flatMap(ProviderSwitchCarrierDescriptor.init),
+               let source = try? AgentProviderHandover.Source(provider: saved.sourceProvider, model: saved.sourceModel)
+            {
+                let payload = AgentProviderHandover.updatingReference(in: handoff.payload ?? "", projection: projection, historyReference: reference)
+                let isSummary = saved.mode == AgentProviderHandover.Mode.summary.rawValue
+                if !(isSummary && allowance.fits(payload)), let carrier = AgentProviderHandover.fitted(
                     projection, firstTurn: isSummary ? .max : saved.firstCarriedTurn,
                     source: source, historyReference: reference, allowance: allowance
                 ) {
@@ -389,7 +391,8 @@ extension AgentSessionHandoffRuntime {
                     parts.append(payload)
                 }
             }
-            if stale, projection.endsUnanswered { parts.append(undeliveredNote) }
+            // An uncertain message may have been acted on even when part of its reply arrived.
+            if isUncertain || (stale && projection.endsUnanswered), allowance.hasRoom { parts.append(undeliveredNote) }
             return (parts.map { $0 + "\n\n" }.joined(), cutoff)
         }.value
     }

@@ -155,7 +155,7 @@ enum AgentHeadlessHumanTurnRunner {
             if let failure = await scope.handoff.renewUnconfirmedProviderSwitch(for: session, isCurrent: inputIsCurrent) {
                 return .blocked(message: failure.message)
             }
-            switch await links.providerSwitchSendAdmission(session: session, input: trimmedText, isCurrent: inputIsCurrent) {
+            switch await links.providerSwitchSendAdmission(session: session, input: trimmedText, renewed: true, isCurrent: inputIsCurrent) {
             case let .success(preparation): handover = preparation
             case let .failure(failure): return .blocked(message: failure.message)
             }

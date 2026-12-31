@@ -400,6 +400,9 @@ enum AgentMCPCanonicalSessionResolver {
         guard let route = executor.agentSessionLinkManagedSteerRoute(for: session) else {
             throw MCPError.invalidParams("The requested agent run cannot receive active input.")
         }
+        guard !AgentSessionLinkDeliveryReadiness.providerSwitchBlocksSteer(session, route: route) else {
+            throw MCPError.invalidParams(AgentSessionLinkSendFailure.targetBusy.message)
+        }
         if let expectedInstructionID {
             guard currentInteraction?.id == expectedInstructionID, route == .waitingInstruction else {
                 throw MCPError.invalidParams("The pending instruction prompt no longer matches interaction_id.")

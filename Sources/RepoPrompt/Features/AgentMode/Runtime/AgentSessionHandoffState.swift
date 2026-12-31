@@ -17,8 +17,10 @@ struct AgentProviderSwitchSendPreparation {
     let initialThreadInput: String
     /// Fitted history, ending in a blank line, or empty. Never saved.
     let handoverText: String
-    /// The last row `handoverText` accounts for. It replaces the saved cutoff once the message is accepted.
+    /// The last row `handoverText` accounts for.
     let cutoff: UUID?
+    /// `.sending` when an earlier message may already have reached the provider.
+    let delivery: AgentProviderSwitchDelivery
     let instructions: [String]
     let computerUseArmed: Bool
     let composerAttemptID: UUID?
@@ -45,7 +47,6 @@ struct AgentProviderSwitchSendPreparation {
            session.currentRestorationBindingToken == binding, session.pendingHandoff == handoff
         {
             copy.handoff.providerSwitchDispatch = copy.physicalDispatch
-            copy.handoff.sourceItemID = cutoff
             session.pendingHandoff = copy.handoff
         }
         return copy
@@ -54,15 +55,14 @@ struct AgentProviderSwitchSendPreparation {
     @AgentSessionActor
     var physicalDispatch: AgentProviderSwitchPhysicalDispatch {
         .init(
-            dispatchID: nil,
             binding: binding,
             admission: .init(self),
+            delivery: delivery,
+            cutoff: cutoff,
             acceptedInputID: acceptedInputID,
             composerAttemptID: composerAttemptID,
             autoWakeID: autoWakeID,
-            stopFence: stopFence,
-            runOwnership: nil,
-            runID: nil
+            stopFence: stopFence
         )
     }
 }

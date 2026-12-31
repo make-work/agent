@@ -205,10 +205,10 @@ extension AgentModeViewModel {
             legacyEndpoint: { [weak self] tabID, sessionID in
                 await self?.w25LegacyEndpoint(tabID: tabID, sessionID: sessionID)
             },
-            start: { [weak self] tabID, text, files, tags, codex, workflow, options, preparation in
+            start: { [weak self] tabID, text, files, tags, codex, workflow, options, outcome, preparation in
                 await self?.startAgentRun(
                     tabID: tabID, initialMessage: text, attachments: files, taggedFileAttachments: tags, codexFallbackContext: codex,
-                    appliedWorkflow: workflow, directStartOptions: options, providerSwitchPreparation: preparation
+                    appliedWorkflow: workflow, directStartOptions: options, startOutcome: outcome, providerSwitchPreparation: preparation
                 )
             },
             cancelForRestart: { [weak self] in await self?.cancelAgentRun(tabID: $0, origin: .internalLifecycle) },
@@ -271,6 +271,7 @@ extension AgentModeViewModel {
         activeWorkflow: AgentWorkflowDefinition?,
         nativePreparedTurn: NativeSlashPreparedUserTurn? = nil,
         codexAttemptID: UUID? = nil,
+        steeredRun: AgentSessionRuntimeHost.W25MCPActiveDispatchWakeIdentity? = nil,
         rawDraftText: String? = nil,
         composerOrigin: AgentUserInputOrigin? = nil,
         restorationSelectedWorkflow: AgentWorkflowDefinition? = nil,
@@ -291,7 +292,7 @@ extension AgentModeViewModel {
         await runtimeHost.w25SubmitPreparedUserTurn(
             tabID: tabID, session: session, trimmedText: trimmedText,
             attachmentsToSend: attachmentsToSend, taggedFilesToSend: taggedFilesToSend, activeWorkflow: activeWorkflow,
-            nativePreparedTurn: nativePreparedTurn, codexAttemptID: codexAttemptID, rawDraftText: rawDraftText,
+            nativePreparedTurn: nativePreparedTurn, codexAttemptID: codexAttemptID, steeredRun: steeredRun, rawDraftText: rawDraftText,
             composerOrigin: composerOrigin, restorationSelectedWorkflow: restorationSelectedWorkflow, restorationSelectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
             managedTurn: managedTurn, delegationDecisionBatch: delegationDecisionBatch, stopFence: stopFence,
             isLocalComposerInput: isLocalComposerInput, remoteInterviewFirst: remoteInterviewFirst, providerSwitchPreparation: providerSwitchPreparation,

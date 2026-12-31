@@ -66,11 +66,41 @@ final class AgentProviderHandoverFitTests: XCTestCase {
         for input in [2, 40000] {
             let text = try XCTUnwrap(fit(turns, agent: .antigravity, input: String(repeating: "i", count: input)))
             let late = AgentSessionLinkPrompts.maximumOverseerMessageRenderedBytes + AgentSessionLinkPromptBudgets.maximumRenderedBytes
-            XCTAssertLessThan(text.utf8.count + input + late, Handover.antigravityMaximumPromptBytes)
+            XCTAssertLessThan(text.utf8.count + input + late + 256, Handover.antigravityMaximumPromptBytes)
         }
         // A message that fills the prompt by itself still goes, without any history.
         XCTAssertNil(try fit(turns, agent: .antigravity, input: String(repeating: "i", count: 180_000)))
         XCTAssertNil(try fit(turns, agent: .codexExec, input: String(repeating: "i", count: Handover.codexMaximumInputScalars)))
+    }
+
+    func testAMessageThatFillsTheLimitLeavesNoRoomForANote() {
+        func allowance(_ input: Int, _ agent: AgentProviderKind) -> Handover.SendAllowance {
+            .init(agent: agent, window: nil, instructions: ["system"], parkedNote: nil, composedInput: String(repeating: "i", count: input))
+        }
+        XCTAssertTrue(allowance(40000, .antigravity).hasRoom)
+        XCTAssertFalse(allowance(180_000, .antigravity).hasRoom)
+        XCTAssertFalse(allowance(Handover.codexMaximumInputScalars, .codexExec).hasRoom)
+        XCTAssertTrue(allowance(Handover.codexMaximumInputScalars, .claudeCode).hasRoom, "No fixed limit applies")
+    }
+
+    func testSavedReferenceFollowsTheChatItIsSentFrom() throws {
+        let projection = try Handover.project(AgentTranscript(turns: (0 ..< 3).map { turn($0) }))
+        func reference() throws -> Handover.HistoryReference? {
+            try .init(server: "RepoPrompt", sessionID: UUID(), historyAllowed: true, indicesMatch: true)
+        }
+        let old = try XCTUnwrap(reference()), current = try XCTUnwrap(reference())
+        func summary(of projection: Handover.Projection, _ reference: Handover.HistoryReference?) throws -> String {
+            try Handover.render(Handover.summary("availability=\"readable\" <kept>", of: projection, source: .init(provider: "a", model: "b"), historyReference: reference))
+        }
+        let saved = try summary(of: projection, old)
+        XCTAssertEqual(Handover.updatingReference(in: saved, projection: projection, historyReference: old), saved)
+        XCTAssertEqual(Handover.updatingReference(in: saved, projection: projection, historyReference: current), try summary(of: projection, current))
+        XCTAssertEqual(Handover.updatingReference(in: saved, projection: projection, historyReference: nil), try summary(of: projection, nil))
+        let shorter = try Handover.project(AgentTranscript(turns: [turn(0)]))
+        XCTAssertEqual(
+            Handover.updatingReference(in: saved, projection: shorter, historyReference: current), try summary(of: projection, nil),
+            "Turns this chat does not have cannot be read"
+        )
     }
 
     func testSmallWindowCarriesLess() throws {
@@ -78,6 +108,12 @@ final class AgentProviderHandoverFitTests: XCTestCase {
         let small = try XCTUnwrap(fit(turns, window: 90000)), large = try XCTUnwrap(fit(turns))
         XCTAssertLessThan(small.utf8.count, large.utf8.count)
         XCTAssertTrue(small.contains("turn-499-"))
+    }
+
+    func testAWindowFilledByOtherInputCarriesNothing() throws {
+        XCTAssertNil(try fit([turn(0)], window: 20000), "The history reference needs room too")
+        let allowance = Handover.SendAllowance(agent: .claudeCode, window: 20000, instructions: ["system"], parkedNote: nil, composedInput: "go")
+        XCTAssertTrue(allowance.hasRoom, "A window estimate never drops the warning about an undelivered message")
     }
 
     func testOnlyAnUnansweredLastRequestIsReportedAsUndelivered() throws {

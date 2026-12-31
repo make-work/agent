@@ -151,22 +151,22 @@ extension AgentSessionHandoffRuntime {
 
     /// A restart, Stop or failed save can leave it unknown whether the last message reached the new provider.
     /// That message is never sent again. A newly sent one starts an empty thread, because the old one may hold it.
-    /// The caller holds the composer claim and checks its input again afterwards. One save clears the thread and makes the handover ready, so it is
-    /// never ready beside a thread that may have received it.
+    /// The caller holds the composer claim and checks its input again afterwards. The handover stays unconfirmed
+    /// until that message carries it, so a refusal or a restart in between leaves nothing for other input to send.
     func renewUnconfirmedProviderSwitch(
         for session: AgentTabSession, isCurrent: @AgentSessionActor () -> Bool
     ) async -> AgentSessionLinkSendFailure? {
         guard AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) else { return nil }
         guard let owner = scope, let command = try? owner.admit(session: session) else { return .targetStopped }
-        let rollback = ProviderSwitchRollback(session)
+        guard let host = owner.executableHost, let links = owner.linkExecution else { return .providerSwitchUnconfirmed }
+        let handoff = session.pendingHandoff
         func refusal() -> AgentSessionLinkSendFailure? {
-            guard command.isCurrent, isCurrent(), !Task.isCancelled, session.pendingHandoff == rollback.handoff else { return .targetStopped }
-            return session.runState.isActive || session.activeRunOwnership != nil ? .targetNotIdle : nil
+            guard command.isCurrent, isCurrent(), !Task.isCancelled, session.pendingHandoff == handoff else { return .targetStopped }
+            guard !session.runState.isActive, session.activeRunOwnership == nil else { return .targetNotIdle }
+            return session.subscriptionAccountBinding.blocksProviderOperations || !host.computerUseAllowsProviderDetach(session)
+                ? .providerSwitchUnconfirmed : nil
         }
         if let refusal = refusal() { return refusal }
-        guard let host = owner.executableHost, let links = owner.linkExecution,
-              !session.subscriptionAccountBinding.blocksProviderOperations,
-              host.computerUseAllowsProviderDetach(session) else { return .providerSwitchUnconfirmed }
         let retire = host.detachProviderResourcesForRetirement(session)
         _ = await Self.awaitProviderSwitchDeadline { await retire()
             return true
@@ -175,25 +175,17 @@ extension AgentSessionHandoffRuntime {
 
         host.clearProviderContextForProviderSwitch(session)
         links.agentSessionLinkReoweSupplementForRebuiltProviderContext(for: session)
-        session.pendingHandoff.providerSwitchDelivery = .ready
         session.pendingHandoff.isStagedForSend = false
         session.pendingHandoff.providerSwitchDispatch = nil
-        let renewed = session.pendingHandoff
-        let text = "Delivery of the previous message was not confirmed. It may already have been acted on."
-        let notice = AgentChatItem.system(
-            text, sequenceIndex: session.nextSequenceIndex,
-            recoveryDiagnostic: .init(reason: "providerSwitch", outcome: "unconfirmed", text: text)
-        )
-        session.appendItem(notice)
-        session.isDirty = true
-        let saved = await owner.persistence.flushSaveRequired(writer: command.writer)
-        guard command.writer.isCurrent, session.pendingHandoff == renewed else { return .targetStopped }
-        defer { owner.presentation.bindingChanged(session) }
-        if case .failure = saved {
-            rollback.restore(session)
-            removeProviderSwitchNotice(noticeID: notice.id, from: session)
-            return .persistenceFailed
+        if session.items.last?.recoveryDiagnostic?.outcome != "unconfirmed" {
+            let text = "Delivery of the previous message was not confirmed. It may already have been acted on."
+            session.appendItem(.system(
+                text, sequenceIndex: session.nextSequenceIndex,
+                recoveryDiagnostic: .init(reason: "providerSwitch", outcome: "unconfirmed", text: text)
+            ))
         }
+        session.isDirty = true
+        owner.presentation.bindingChanged(session)
         return nil
     }
 

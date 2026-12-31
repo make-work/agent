@@ -19,15 +19,18 @@ extension AgentSessionLinkExecutionRuntime {
         skipsAugmentation: Bool = false,
         skipsSlashExpansion: Bool = false,
         autoWakeID: UUID? = nil,
+        // The caller has just run `renewUnconfirmedProviderSwitch` for this input.
+        renewed: Bool = false,
         isCurrent: @AgentSessionActor () -> Bool = { !Task.isCancelled }
     ) async -> Result<ProviderSwitchSendPreparation?, AgentSessionLinkSendFailure> {
         guard let owner = scope, !owner.hasReleasedWriterClaims else { return .failure(.targetStopped) }
         defer { withExtendedLifetime(owner) {} }
         guard commands.isAvailable(), owner.sessions[session.tabID] === session else { return .failure(.targetStopped) }
         guard let delivery = Self.providerSwitchDelivery(session) else { return .success(nil) }
-        guard delivery == .ready else {
-            guard Self.providerSwitchHasOwnedCarryingAttempt(session) else { return .failure(.providerSwitchUnconfirmed) }
-            return .failure(.targetNotIdle)
+        let isUncertain = delivery == .sending
+        if isUncertain {
+            guard !Self.providerSwitchHasOwnedCarryingAttempt(session) else { return .failure(.targetNotIdle) }
+            guard renewed else { return .failure(.providerSwitchUnconfirmed) }
         }
         guard !session.runState.isActive, session.activeRunOwnership == nil else { return .failure(.targetNotIdle) }
         guard let command = try? owner.admit(session: session) else { return .failure(.targetStopped) }
@@ -85,7 +88,8 @@ extension AgentSessionLinkExecutionRuntime {
         // quit between saving its row and starting the provider. It becomes history here, never a replay.
         let handover = await AgentSessionHandoffRuntime.providerSwitchSendText(
             transcript: session.transcript, items: session.items, nextSequence: session.nextSequenceIndex,
-            state: session.runState, handoff: handoff, stale: Self.providerSwitchNeedsReview(session),
+            state: session.runState, handoff: handoff,
+            stale: isUncertain || Self.providerSwitchNeedsReview(session), isUncertain: isUncertain,
             reference: providerSwitchHistoryReference(session, destination: agent),
             allowance: .init(
                 agent: agent, window: providerSwitchCatalogWindow(agent: agent, model: model),
@@ -99,11 +103,12 @@ extension AgentSessionLinkExecutionRuntime {
               session.selectedAgent == agent, session.selectedModelRaw == model,
               session.isCodexComputerUseArmed == computerUseArmed,
               providerSwitchInstructionStrings(session, includeSupplement: false) == instructions,
-              !Self.providerSwitchNeedsReview(session, cutoff: handover.cutoff)
+              !Self.providerSwitchNeedsReview(session, cutoff: .some(handover.cutoff))
         else { return .failure(.providerHandoverNeedsReview) }
         return .success(ProviderSwitchSendPreparation(
             command: command, binding: binding, handoff: handoff, agent: agent, model: model, rawInput: input,
-            augmentedInput: augmented, initialThreadInput: initial, handoverText: handover.text, cutoff: handover.cutoff,
+            augmentedInput: augmented, initialThreadInput: initial, handoverText: handover.text,
+            cutoff: handover.cutoff, delivery: delivery,
             instructions: instructions, computerUseArmed: computerUseArmed,
             composerAttemptID: composerAttemptID, autoWakeID: autoWakeID, stopFence: stopFence,
             taggedFileFailures: taggedFileFailures, inputSources: inputSources
@@ -181,11 +186,9 @@ extension AgentSessionLinkExecutionRuntime {
             {
                 switch sendingSavePhase {
                 case .beforeWrite:
-                    // Storage was never written, so disk still holds `.ready`. Revert only the
-                    // in-memory staging mutation without inventing a fresh disk write.
-                    session.pendingHandoff.providerSwitchDelivery = .ready
-                    session.pendingHandoff.isStagedForSend = false
-                    session.pendingHandoff.providerSwitchDispatch = nil
+                    // Storage was never written, so disk still holds the earlier delivery. Revert only
+                    // the in-memory staging mutation without inventing a fresh disk write.
+                    session.pendingHandoff.returnUnsent()
                     if !wasDirty,
                        session.persistenceMutationGeneration == stagedMutationGeneration,
                        session.sourceItemsRevision == beforeItemsRevision
@@ -195,7 +198,7 @@ extension AgentSessionLinkExecutionRuntime {
                 case .writeReturned, .durablySaved:
                     // This runtime has not released input to a runner. A known returned write may re-save
                     // ready, but never authorizes dispatch or replay of the accepted input.
-                    await providerSwitchRestoreReadyBeforeDispatch(writer: writer, sending: sending)
+                    await providerSwitchReturnUnsentBeforeDispatch(writer: writer, sending: sending)
                 case .writeMayHaveCommitted:
                     break
                 }
@@ -229,9 +232,9 @@ extension AgentSessionLinkExecutionRuntime {
               session.isCodexComputerUseArmed == preparation.computerUseArmed,
               providerSwitchInstructionStrings(session, includeSupplement: false) == preparation.instructions
         else {
-            // Only this runtime path proves the runner has not been invoked. An unacknowledged ready
+            // Only this runtime path proves the runner has not been invoked. An unacknowledged
             // re-save restores sending; controller-specific failures never enter this path.
-            await providerSwitchRestoreReadyBeforeDispatch(writer: writer, sending: sending)
+            await providerSwitchReturnUnsentBeforeDispatch(writer: writer, sending: sending)
             return nil
         }
         return (preparation.handoverText + preparation.augmentedInput, preparation.handoverText + preparation.initialThreadInput)
@@ -246,11 +249,11 @@ extension AgentSessionLinkExecutionRuntime {
             && !session.runState.isActive && session.activeRunOwnership == nil
             && session.pendingHandoff == preparation.handoff
             && session.isCodexComputerUseArmed == preparation.computerUseArmed
-            && !Self.providerSwitchNeedsReview(session, excluding: preparation.acceptedInputID, cutoff: preparation.cutoff)
+            && !Self.providerSwitchNeedsReview(session, excluding: preparation.acceptedInputID, cutoff: .some(preparation.cutoff))
             && providerSwitchInstructionStrings(session, includeSupplement: false) == preparation.instructions
     }
 
-    private func providerSwitchRestoreReadyBeforeDispatch(
+    private func providerSwitchReturnUnsentBeforeDispatch(
         writer: AgentSessionRuntimeStore.Writer, sending: PendingHandoffState
     ) async {
         let session = writer.session
@@ -260,7 +263,7 @@ extension AgentSessionLinkExecutionRuntime {
                   proof.binding == session.currentRestorationBindingToken,
                   proof.runOwnership == nil, proof.runID == nil, proof.dispatchID == nil,
                   !session.runState.isActive, session.activeRunOwnership == nil else { return }
-            await providerSwitchPersistReady(writer: writer, sending: sending)
+            await providerSwitchSaveUnsent(writer: writer, sending: sending)
         }.value
     }
 
@@ -287,7 +290,7 @@ extension AgentSessionLinkExecutionRuntime {
         // The retained input makes the ready carrier stale and requires review.
         restoreComposer()
         guard writer.isCurrent, proof.stopFence.permitsStart(of: session), session.pendingHandoff == sending else { return }
-        await providerSwitchPersistReady(writer: writer, sending: sending)
+        await providerSwitchSaveUnsent(writer: writer, sending: sending)
     }
 
     func providerSwitchRecoverRejectedCodexStart(
@@ -306,15 +309,13 @@ extension AgentSessionLinkExecutionRuntime {
         restoreComposer()
         guard writer.isCurrent, proof.stopFence.permitsStart(of: session),
               session.isCurrentRunAttempt(ownership, expectedRunID: runID), session.pendingHandoffRevision == revision else { return }
-        await providerSwitchPersistReady(writer: writer, sending: sending)
+        await providerSwitchSaveUnsent(writer: writer, sending: sending)
     }
 
-    private func providerSwitchPersistReady(writer: AgentSessionRuntimeStore.Writer, sending: PendingHandoffState) async {
+    private func providerSwitchSaveUnsent(writer: AgentSessionRuntimeStore.Writer, sending: PendingHandoffState) async {
         let session = writer.session
         let binding = session.currentRestorationBindingToken
-        session.pendingHandoff.providerSwitchDelivery = .ready
-        session.pendingHandoff.isStagedForSend = false
-        session.pendingHandoff.providerSwitchDispatch = nil
+        session.pendingHandoff.returnUnsent()
         let ready = session.pendingHandoff
         session.isDirty = true
         var readySaverReturned = false
@@ -365,7 +366,7 @@ extension AgentSessionLinkExecutionRuntime {
               staged.stopFence.permitsStart(of: session),
               let ownership = staged.runOwnership, let runID = session.runID,
               session.isCurrentRunAttempt(ownership, expectedRunID: staged.runID),
-              !Self.providerSwitchNeedsReview(session, excluding: staged.acceptedInputID),
+              !Self.providerSwitchNeedsReview(session, excluding: staged.acceptedInputID, cutoff: .some(staged.cutoff)),
               staged.admission.agent == session.selectedAgent, staged.admission.model == session.selectedModelRaw,
               staged.admission.computerUseArmed == session.isCodexComputerUseArmed,
               staged.admission.instructionsDigest == ProviderSwitchAdmissionEvidence.digest(
@@ -518,9 +519,6 @@ extension AgentSessionLinkExecutionRuntime {
         let computerUseArmedAtAdmission = session.isCodexComputerUseArmed
         let dispatchedMessage = computerUseArmedAtAdmission
             ? CodexComputerUseWorkflow.renderProviderPrompt(userInstructions: providerMessage) : providerMessage
-        if !renewsSwitch, case let .failure(failure) = await providerSwitchSendAdmission(session: session, input: dispatchedMessage, isCurrent: {
-            command.isCurrent && stopFence.permitsStart(of: session) && liveness().permitsDelivery
-        }) { return .blocked(failure) }
 
         // 3. Local composer claim. Losing it means a local user Send won the race, which is exactly
         //    `target_not_idle` — the observer polls and retries rather than queueing behind the user.
@@ -553,7 +551,9 @@ extension AgentSessionLinkExecutionRuntime {
             return .blocked(failure)
         }
         let switchPreparation: ProviderSwitchSendPreparation?
-        switch await providerSwitchSendAdmission(session: session, input: dispatchedMessage, isCurrent: claimedInputIsCurrent) {
+        switch await providerSwitchSendAdmission(
+            session: session, input: dispatchedMessage, renewed: renewsSwitch, isCurrent: claimedInputIsCurrent
+        ) {
         case let .failure(failure):
             releaseComposerSubmitClaim(claim)
             return .blocked(failure)
@@ -580,13 +580,14 @@ extension AgentSessionLinkExecutionRuntime {
             releaseComposerSubmitClaim(claim)
             return .blocked(.endpointClaim)
         }
+        let postCommitReadiness = Self.agentSessionLinkDeliveryReadinessSnapshot(
+            session: liveSession,
+            endpointMatchesGrant: postCommitLiveness.targetEndpointIsLive,
+            isClosing: postCommitLiveness.targetWindowIsClosing,
+            ignoresComposerSubmissionInFlight: true
+        )
         if let failure = AgentSessionLinkDeliveryReadiness.failure(
-            snapshot: Self.agentSessionLinkDeliveryReadinessSnapshot(
-                session: liveSession,
-                endpointMatchesGrant: postCommitLiveness.targetEndpointIsLive,
-                isClosing: postCommitLiveness.targetWindowIsClosing,
-                ignoresComposerSubmissionInFlight: true
-            )
+            snapshot: renewsSwitch ? postCommitReadiness.forNewMessage : postCommitReadiness
         ) {
             releaseComposerSubmitClaim(claim)
             return .blocked(failure == .endpointInvalidated ? .endpointPostReadiness : failure)
@@ -625,14 +626,13 @@ extension AgentSessionLinkExecutionRuntime {
                   immutableBudgetGuard(),
                   AgentSessionLinkTurnBudgetWiring.linkIsHeld(dispatchID: request.turnBudgetDispatchID)
             else { return false }
-            return AgentSessionLinkDeliveryReadiness.failure(
-                snapshot: Self.agentSessionLinkDeliveryReadinessSnapshot(
-                    session: liveSession,
-                    endpointMatchesGrant: dispatchLiveness.targetEndpointIsLive,
-                    isClosing: dispatchLiveness.targetWindowIsClosing,
-                    ignoresComposerSubmissionInFlight: true
-                )
-            ) == nil
+            let readiness = Self.agentSessionLinkDeliveryReadinessSnapshot(
+                session: liveSession,
+                endpointMatchesGrant: dispatchLiveness.targetEndpointIsLive,
+                isClosing: dispatchLiveness.targetWindowIsClosing,
+                ignoresComposerSubmissionInFlight: true
+            )
+            return AgentSessionLinkDeliveryReadiness.failure(snapshot: renewsSwitch ? readiness.forNewMessage : readiness) == nil
         }
     }
 
@@ -657,6 +657,7 @@ extension AgentSessionLinkExecutionRuntime {
         stopFence: AgentRunStartStopFence,
         attachments: [AgentFileAttachment] = [],
         providerSwitchPreparation: ProviderSwitchSendPreparation? = nil,
+        renewedSwitch: Bool = false,
         linkReference: DomainAgentSessionLinkReference? = nil,
         directStartOptions: AgentDirectRunStartOptions? = nil,
         revalidateBeforeDispatch: (@AgentSessionActor () async throws -> Void)? = nil,
@@ -716,7 +717,7 @@ extension AgentSessionLinkExecutionRuntime {
         if liveSession.pendingHandoff.providerSwitchDelivery != nil, switchPreparation == nil {
             let input = liveSession.isCodexComputerUseArmed
                 ? CodexComputerUseWorkflow.renderProviderPrompt(userInstructions: providerMessage) : providerMessage
-            switch await providerSwitchSendAdmission(session: liveSession, input: input, attachments: attachments, isCurrent: {
+            switch await providerSwitchSendAdmission(session: liveSession, input: input, attachments: attachments, renewed: renewedSwitch, isCurrent: {
                 stopFence.permitsStart(of: liveSession) && self.composerSubmitClaimIsCurrent(claim) && dispatchIsCurrent()
             }) {
             case let .failure(failure):
@@ -768,7 +769,7 @@ extension AgentSessionLinkExecutionRuntime {
             // Losing the writer forbids compensation, but the original object must not
             // retain our unbound proof if it is later re-admitted under the same binding.
             if let proof = switchPreparation?.handoff.providerSwitchDispatch,
-               liveSession.pendingHandoff.providerSwitchDelivery == .ready,
+               !liveSession.pendingHandoff.isStagedForSend,
                liveSession.pendingHandoff.providerSwitchDispatch == proof, !writer.isCurrent
             {
                 liveSession.pendingHandoff.providerSwitchDispatch = nil
@@ -884,14 +885,14 @@ extension AgentSessionLinkExecutionRuntime {
                 return .blocked(.persistenceIndeterminate)
             }
             if handoff.providerSwitchDelivery == .sending {
-                // Confirm ready and the row removal in the same write.
-                liveSession.pendingHandoff.providerSwitchDelivery = .ready
+                // Confirm the earlier delivery and the row removal in the same write.
+                liveSession.pendingHandoff.providerSwitchDelivery = preparation.delivery
                 liveSession.pendingHandoff.isStagedForSend = false
             }
-            guard liveSession.pendingHandoff.providerSwitchDelivery == .ready else { return .blocked(.persistenceIndeterminate) }
+            guard liveSession.pendingHandoff.providerSwitchDelivery == preparation.delivery else { return .blocked(.persistenceIndeterminate) }
             if managedStart?.isRevoked == true { return await undo(.linkRevoked) }
-            // Only the prompt size check makes a started handover ready again by itself.
-            if unwrittenAttempt != nil, handoff.providerSwitchDelivery == .ready {
+            // Only the prompt size check returns a started handover unsent by itself.
+            if unwrittenAttempt != nil, handoff.providerSwitchDelivery == preparation.delivery, !handoff.isStagedForSend {
                 return await undo(.providerHandoverDoesNotFit)
             }
             return await undo(stopFence.permitsQueuedDelivery(to: liveSession) ? .targetBusy : .targetStopped)
@@ -1101,9 +1102,9 @@ extension AgentSessionLinkExecutionRuntime {
             session.finishIncrementalSourceItemsMutation(.structural)
             session.isDirty = true
         }
-        // The accepting() proof pointed at the removed row; a .ready handover must not keep it,
+        // The accepting() proof pointed at the removed row; an unstaged handover must not keep it,
         // because the proof also participates in pendingHandoff equality and ownership checks.
-        if session.pendingHandoff.providerSwitchDelivery == .ready,
+        if !session.pendingHandoff.isStagedForSend,
            session.pendingHandoff.providerSwitchDispatch?.acceptedInputID == itemID
         {
             session.pendingHandoff.providerSwitchDispatch = nil

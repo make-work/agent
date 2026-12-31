@@ -100,12 +100,17 @@ extension AgentSessionComposerSubmitRuntime {
         }
     }
 
-    /// Before its first message, the new provider has no conversation to compact. Answering here keeps
-    /// the command from becoming that first message, and leaves the handover for the real one.
+    /// Before its first message, a provider has no conversation to compact. Answering here keeps the command
+    /// from becoming that first message, and leaves a waiting handover for the real one. Where the provider's
+    /// users can define `/compact` themselves, it is an ordinary message. Codex answers without a thread by itself.
     static func answersCompactBeforeFirstMessage(
         _ text: String, in session: AgentTabSession, scope: AgentSessionRuntimeStore.Scope
     ) -> Bool {
-        guard text == "/compact", session.pendingHandoff.providerSwitchDelivery != nil,
+        let agent = session.selectedAgent
+        let hasOwnCommand = agent == .claudeCode || agent == .codexExec || AgentProviderControlCommand.acpRuntimeAdvertisesNativeCommands(agent)
+        let hasNoConversation = agent != .codexExec && session.providerSessionID?.isEmpty != false
+        guard text == "/compact", hasOwnCommand,
+              session.pendingHandoff.providerSwitchDelivery != nil || hasNoConversation,
               !session.runState.isActive, session.activeRunOwnership == nil, !session.terminalCommitInProgress,
               session.operationAdmissionFailureMessage == nil else { return false }
         session.appendItem(.system("Nothing to compact yet.", sequenceIndex: session.nextSequenceIndex))
@@ -443,7 +448,9 @@ extension AgentSessionComposerSubmitRuntime {
         // Streaming can prevent row removal even when the provider never received the input.
         guard canRemoveRow || (restoreAfterStreaming && receipt.command.writer.isCurrent)
         else { return false }
+        // A renewed handover is uncertain from the start. Only staging it means that this message was saved as sending.
         let savedHandover = turn.providerSwitchPreparation?.agent == .codexExec && session.pendingHandoff.providerSwitchDelivery == .sending
+            && (session.pendingHandoff.isStagedForSend || turn.providerSwitchPreparation?.delivery == .ready)
         let handoffRevision = session.pendingHandoffRevision
         func ownsUnsentTail() -> Bool {
             guard let proof = session.pendingHandoff.providerSwitchDispatch, proof.acceptedInputID == turn.userItemID,

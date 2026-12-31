@@ -1655,6 +1655,23 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         assertOldTuple(fixture.session)
     }
 
+    func testLocalCompactSaysWhenTheThreadCouldNotReconnect() async {
+        for hasThread in [true, false] {
+            let fixture = await makeFixture([[.discoveryFailure]], freshSession: !hasThread, shouldManageCodexTooling: false)
+            let session = fixture.session
+            if let ownership = session.activeRunOwnership {
+                _ = session.endRunAttempt(ifCurrent: ownership, source: "local-compact-reconnect")
+            }
+            session.runState = .idle
+            session.codexNeedsReconnect = false
+            let result = await fixture.coordinator.executeNativeSlashCommand(.compact, argumentsText: "", session: session)
+            XCTAssertEqual(result, .failed(hasThread ? "Couldn't reconnect to Codex. Try again." : "Nothing to compact yet."))
+            XCTAssertEqual(fixture.factory.controllers.count, hasThread ? 1 : 0)
+            XCTAssertEqual(fixture.factory.controllers.reduce(0) { $0 + $1.compactCount }, 0)
+            await fixture.coordinator.shutdownCodexSession(session)
+        }
+    }
+
     func testColdCompactionAfterRouteRevocationInstallsPolicyBeforeDiscovery() async throws {
         let fixture = await makeFixture(restored: true, [
             [.success(Self.oldThreadID)],

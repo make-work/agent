@@ -173,7 +173,7 @@ extension CodexAgentModeCoordinator {
                 return "Wait for the current Codex turn to finish before using /compact."
             }
             guard hasKnownCodexThread(session) else {
-                return "Start a Codex conversation before using /compact."
+                return "Nothing to compact yet."
             }
             return nil
         case .computerUse:
@@ -261,7 +261,7 @@ extension CodexAgentModeCoordinator {
             return .failed(
                 Self.hasBlockedOversizedResume(session)
                     ? Self.oversizedResumeFailureMessage()
-                    : "Start a Codex conversation before using /compact."
+                    : "Couldn't reconnect to Codex. Try again."
             )
         }
         beginCodexCompaction(session)

@@ -853,7 +853,7 @@ extension AgentSessionRuntimeHost {
         return identity.runID
     }
 
-    private struct W25MCPActiveDispatchWakeIdentity: Equatable {
+    struct W25MCPActiveDispatchWakeIdentity: Equatable {
         let tabID: UUID
         let sessionID: UUID
         let activationID: UUID
@@ -887,7 +887,7 @@ extension AgentSessionRuntimeHost {
         )
     }
 
-    private func w25_mcpActiveDispatchWakeIdentityMatches(
+    func w25_mcpActiveDispatchWakeIdentityMatches(
         _ identity: W25MCPActiveDispatchWakeIdentity,
         session: AgentTabSession,
         in targetScope: AgentSessionRuntimeStore.Scope
@@ -1098,7 +1098,7 @@ extension AgentSessionRuntimeHost {
         isHostCurrent: @escaping @MainActor @Sendable () async -> Bool,
         validateInitialStart: (@MainActor () async throws -> Void)?,
         ensureRunService: @escaping @MainActor @Sendable () async -> Void,
-        submitTurn: @escaping @MainActor (UUID, String, UUID?) async -> (AgentModeViewModel.UserTurnSubmissionResult, Task<AgentModeViewModel.UserTurnSubmissionResult, Never>?)
+        submitTurn: @escaping @MainActor (UUID, String, UUID?, W25MCPActiveDispatchWakeIdentity?) async -> (AgentModeViewModel.UserTurnSubmissionResult, Task<AgentModeViewModel.UserTurnSubmissionResult, Never>?)
     ) async throws -> AgentMCPInstructionDispatch {
         guard let originalWriter = scope.mcp.controlledWriter(sessionID: sessionID),
               originalWriter.ownsPersistentClaim, !originalWriter.scope.isRetiring
@@ -1170,9 +1170,9 @@ extension AgentSessionRuntimeHost {
             throw MCPError.invalidParams("Interview first is only available when starting a new chat.")
         }
 
-        let activeDispatchWakeIdentity = delivery.isActiveRunDispatch
-            ? w25_mcpActiveDispatchWakeIdentity(for: session, sessionID: sessionID)
-            : nil
+        // The run this input was meant for, including a reply to a waiting turn.
+        let steeredRun = delivery == .startedRun ? nil : w25_mcpActiveDispatchWakeIdentity(for: session, sessionID: sessionID)
+        let activeDispatchWakeIdentity = delivery.isActiveRunDispatch ? steeredRun : nil
 
         return try await withTaskCancellationHandler {
             defer {
@@ -1198,7 +1198,7 @@ extension AgentSessionRuntimeHost {
             }
             let previousSessionWorkflow = session.selectedWorkflow
             session.selectedWorkflow = workflow
-            let submitOutcome = await submitTurn(tabID, trimmedText, codexAttemptID)
+            let submitOutcome = await submitTurn(tabID, trimmedText, codexAttemptID, steeredRun)
             session.selectedWorkflow = previousSessionWorkflow
             submission = submitOutcome.0
             pendingSwitchSubmission = submitOutcome.1

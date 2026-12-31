@@ -1396,7 +1396,7 @@ extension AgentSessionRuntimeHost {
             autoSelect: { _, _, _ in }, makeTarget: makeTarget, claim: claim,
             recordResult: { _, _ in }, providerInput: { input }, workspacePaths: { [] }, workspaceSource: { _, _ in nil },
             hasMCPServer: { false }, wakeControlledWaiters: { _, _, _ in }, legacyEndpoint: { _, _ in nil },
-            start: { _, _, _, _, _, _, _, _ in .preDispatchRejected(message: AgentSessionComposerSubmitRuntime.staleTargetMessage) },
+            start: { _, _, _, _, _, _, _, _, _ in .preDispatchRejected(message: AgentSessionComposerSubmitRuntime.staleTargetMessage) },
             cancelForRestart: { _ in }, beforeAdmission: nil, afterTaggedPreparation: nil, afterAttachmentRestartStop: nil,
             attachmentRestartFinished: nil, initializeLegacyRunService: {}, codexLog: { _ in }, steeringLog: { _ in }
         )

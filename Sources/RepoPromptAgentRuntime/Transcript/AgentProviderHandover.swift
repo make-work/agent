@@ -260,8 +260,8 @@ package enum AgentProviderHandover {
         package static let targetBytes = 131_072
         /// Sends must never overflow, so this is higher than the picker's estimate.
         private static let tokensPerByte = 1.35 / 4
-        /// Operator presence and the tab-naming cue.
-        private static let cueBytes = 2048
+        /// Operator presence, the tab-naming cue, and the undelivered-message note with its separators.
+        private static let cueBytes = 2304
 
         fileprivate let turnBytes: Int
         fileprivate let hardBytes: Int
@@ -283,6 +283,11 @@ package enum AgentProviderHandover {
                 + messageBytes + Self.cueBytes
             let tokenBytes = (window * 0.9 - 16384) / Self.tokensPerByte - Double(otherBytes)
             turnBytes = min(Self.targetBytes, hardBytes, Int(max(0, tokenBytes)))
+        }
+
+        /// False when the message fills the provider's limit by itself.
+        package var hasRoom: Bool {
+            hardBytes >= 0 && hardScalars >= 0
         }
 
         package func fits(_ payload: String) -> Bool {
@@ -318,8 +323,17 @@ package enum AgentProviderHandover {
             start -= 1
         }
         let chosen = start == turns.count ? reference : carrier(from: start)
-        guard chosen.utf8Bytes <= allowance.hardBytes, chosen.unicodeScalarCount <= allowance.hardScalars else { return nil }
+        guard chosen.utf8Bytes <= allowance.turnBytes, chosen.unicodeScalarCount <= allowance.hardScalars else { return nil }
         return render(chosen)
+    }
+
+    /// Saved text keeps its place, but its history reference must work for this chat and provider now.
+    package static func updatingReference(in payload: String, projection: Projection, historyReference: HistoryReference?) -> String {
+        payload.replacing(#/<omitted kind="older_turns" availability="readable" first="(\d+)" last="(\d+)">[^<]*</omitted>/#) { match in
+            guard let first = Int(match.1), let last = Int(match.2), first <= last else { return "" }
+            let isInChat = projection.turns.last.map { last <= $0.index } == true
+            return olderMarker(first ... last, reference: isInChat ? historyReference : nil)
+        }
     }
 
     package static func summary(

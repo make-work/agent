@@ -84,7 +84,9 @@ package extension AgentTabSession {
         {
             if pendingHandoff.isStagedForSend, proof.binding == currentRestorationBindingToken,
                proof.stopFence.permitsStart(of: self),
-               !AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(self, excluding: proof.acceptedInputID),
+               !AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(
+                   self, excluding: proof.acceptedInputID, cutoff: .some(proof.cutoff)
+               ),
                let associated = proof.associatingRun(ownership)
             {
                 // Association borrows existing value identities; it owns no runtime lifetime.

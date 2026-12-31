@@ -123,6 +123,7 @@ extension AgentSessionLinkExecutionRuntime {
               environment.resourcesAreCurrent(), commands.workspaceID(session) == environment.workspaceID,
               session.operationAdmissionFailureMessage == nil,
               agentSessionLinkManagedSteerRoute(for: session) == route,
+              !AgentSessionLinkDeliveryReadiness.providerSwitchBlocksSteer(session, route: route),
               (route != .claudeInterrupt && route != .acpQueued) || owner.execution != nil else { return false }
         guard admitsWorkflow(workflow, for: session), let receipt = AgentSessionRuntimeStore.WriterReceipt(command) else { return false }
         let resourcesAreCurrent = environment.resourcesAreCurrent
