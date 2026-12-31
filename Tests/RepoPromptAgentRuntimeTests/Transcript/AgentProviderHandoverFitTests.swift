@@ -27,6 +27,20 @@ final class AgentProviderHandoverFitTests: XCTestCase {
         )
     }
 
+    func testReferenceNamesEveryTurnAndCarriesNone() throws {
+        let source = try Handover.Source(provider: "source", model: "model")
+        let history = try Handover.HistoryReference(server: "RepoPrompt", sessionID: UUID(), historyAllowed: true, indicesMatch: true)
+        let projection = try Handover.project(AgentTranscript(turns: (0 ..< 500).map { turn($0) }))
+        for (reference, availability) in [(history, "readable"), (nil, "not_in_handover")] {
+            let text = try XCTUnwrap(Handover.reference(to: projection, source: source, historyReference: reference))
+            XCTAssertTrue(text.contains("mode=\"newest_turns\""))
+            XCTAssertTrue(text.contains("availability=\"\(availability)\" first=\"0\" last=\"499\""), text)
+            XCTAssertFalse(text.contains("<turn "))
+            XCTAssertLessThan(text.utf8.count, 2048)
+        }
+        XCTAssertNil(try Handover.reference(to: Handover.project(.empty), source: source, historyReference: history))
+    }
+
     func testShortChatIsCarriedWhole() throws {
         let text = try XCTUnwrap(fit((0 ..< 3).map { turn($0) }))
         XCTAssertTrue(text.contains("mode=\"history\""))

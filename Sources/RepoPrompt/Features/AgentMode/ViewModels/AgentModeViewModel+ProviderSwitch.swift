@@ -116,28 +116,7 @@ extension AgentModeViewModel {
         }
     }
 
-    /// UI-only captured evidence. Neither its lifetime nor a completed projection authorizes a send.
-    enum ProviderSwitchCursorParameterIntent {
-        case select(ACPModelParameterSelection)
-        case clear(ACPModelParameterIdentity)
-
-        func applying(to selections: [ACPModelParameterSelection], model: String) -> [ACPModelParameterSelection]? {
-            guard let parameters = ACPModelParameterResolver.parameterSet(providerID: .cursor, selectedModelRaw: model) else { return nil }
-            switch self {
-            case let .select(selection):
-                guard selection.providerID == .cursor,
-                      selection.identity.canonicalBaseModelRaw == ACPModelParameterIdentity.canonicalBaseModelRaw(model, providerID: .cursor),
-                      let definition = parameters.definition(configID: selection.configID), definition.kind == selection.kind,
-                      definition.choice(matching: selection.valueRaw) != nil else { return nil }
-                return ACPModelParameterSelection.normalized(selections + [selection])
-            case let .clear(identity):
-                guard identity.providerID == .cursor,
-                      identity.canonicalBaseModelRaw == ACPModelParameterIdentity.canonicalBaseModelRaw(model, providerID: .cursor),
-                      parameters.definition(kind: identity.kind) != nil else { return nil }
-                return selections.filter { $0.identity != identity }
-            }
-        }
-    }
+    typealias ProviderSwitchCursorParameterIntent = AgentProviderPick.CursorParameter
 
     struct ProviderSwitchComposition: Equatable {
         let draft: String
@@ -346,76 +325,30 @@ extension AgentModeViewModel {
               let cache = host.w25_cachedProviderSwitchTab(for: tabID),
               cache.sessionObjectID == ObjectIdentifier(session) else { return true }
         let target = ProviderSwitchTarget(tabID: tabID, sessionObjectID: cache.sessionObjectID, binding: cache.binding, destination: agent)
-        let workspaceID = workspaceManager?.activeWorkspaceID
-        let clickedDraft = host.w25CachedDraftText(for: tabID)
+        let pick = AgentProviderPick(
+            agent: agent, modelRaw: model.isEmpty ? defaultModelRaw(for: agent) : model, cursorParameter: cursorParameterIntent
+        )
+        #if DEBUG
+            let overrides = AgentSessionHandoffRuntime.SwitchOverrides(
+                idleProbe: test_providerSwitchIdleProbe, retirement: test_providerSwitchRetirement, beforeSave: test_providerSwitchBeforeSave
+            )
+        #else
+            let overrides = AgentSessionHandoffRuntime.SwitchOverrides()
+        #endif
         providerSwitchBackgroundOutcome = nil
         providerSwitchPreparation = target
-        host.w25_setOpenProviderSwitchPreviewTargetSync((tabID, agent))
-        Task { @MainActor [weak self, weak host] in
+        Task { @MainActor [weak self] in
+            #if DEBUG
+                await self?.test_beforeProviderSwitchSelectionBuild?()
+            #endif
+            let result = await host.scope.handoff.applyPick(pick, tabID: tabID, binding: target.binding, overrides: overrides)
             guard let self, providerSwitchPreparation?.id == target.id else { return }
-            defer {
-                if providerSwitchPreparation?.id == target.id {
-                    providerSwitchPreparation = nil
-                    if providerSwitchPreview == nil { host?.w25_setOpenProviderSwitchPreviewTargetSync(nil) }
-                }
-            }
-            let live: ProviderSwitchLiveness = { [weak self, weak host] in
-                guard let self, let host else { return false }
-                return runtimeHost === host && workspaceManager?.activeWorkspaceID == workspaceID
-                    && currentTabID == tabID && providerSwitchPreparation?.id == target.id
-                    && providerSwitchPreview == nil && !Task.isCancelled
-            }
-            guard live() else { return }
-            await w25_drainPendingDraftWrites()
-            guard live() else { return }
-            // Include editor writes queued before the click, without retargeting a changed chat.
-            guard let drained = runtimeHost.w25_cachedProviderSwitchTab(for: tabID), target.matches(drained) else { return }
-            let source = drained.sessionSnapshot
-            if source.matchesPickerSource(cache.sessionSnapshot), source.draftText == clickedDraft,
-               source.sourceItemsRevision == cache.sourceItemsRevision || drained.defaultTransitionAdmission != .clear,
-               await performProviderSwitchSelection(cache: drained, agent: agent, model: model, cursorParameterIntent: cursorParameterIntent, live: live) { return }
-            if providerSwitchPreparation?.id == target.id, runtimeHost === host,
-               workspaceManager?.activeWorkspaceID == workspaceID,
-               let latest = runtimeHost.w25_cachedProviderSwitchTab(for: tabID), target.matches(latest)
-            {
-                providerSwitchBackgroundOutcome = target
-            }
+            providerSwitchPreparation = nil
+            guard result == .notReady, runtimeHost === host, currentTabID == tabID, providerSwitchPreview == nil,
+                  let latest = host.w25_cachedProviderSwitchTab(for: tabID), target.matches(latest) else { return }
+            await openProviderSwitchPreview(agent: agent, model: model, tabID: tabID, cursorParameterIntent: cursorParameterIntent)
         }
         return true
-    }
-
-    private func performProviderSwitchSelection(
-        cache: W25ProviderSwitchTabCache, agent: AgentProviderKind, model: String,
-        cursorParameterIntent: ProviderSwitchCursorParameterIntent?, live: @escaping ProviderSwitchLiveness
-    ) async -> Bool {
-        #if DEBUG
-            await test_beforeProviderSwitchSelectionBuild?()
-        #endif
-        guard live(), let preview = await captureProviderSwitchPreview(
-            agent: agent, model: model, tabID: cache.tabID, cursorParameterIntent: cursorParameterIntent,
-            pickerCache: cache
-        ), live() else { return false }
-        // Review may resolve an uncertain delivery. A picker click must never authorize that.
-        guard cache.defaultTransitionAdmission == .clear, providerSwitchPreviewAdmission(preview) == .clear else {
-            providerSwitchPreparation = nil
-            await presentProviderSwitchPreview(preview)
-            return true
-        }
-        guard let built = await buildProviderSwitchPreview(preview, live: live), live(),
-              await providerSwitchPreviewIsCurrentAuthoritative(built), live() else { return false }
-        guard built.failure == nil else { return false }
-        // A narrower handover is a prior content choice. Never silently expand it
-        // when its reference or budget prevents reusing the approved payload.
-        let needsRetainedPayload = built.isReview && built.originalDescriptor?.mode != AgentProviderHandover.Mode.history.rawValue
-        guard providerSwitchPreviewAdmission(built) == .clear,
-              !needsRetainedPayload || built.chosen?.retainedPayload != nil,
-              built.generationItemID == nil, built.chosen != nil,
-              Self.providerSwitchSelection(choices: built.choices, explicit: nil, retained: nil) != nil
-        else {
-            providerSwitchPreview = built
-            return true
-        }
-        return await applyProviderSwitch(built, discard: false, requiresPresentedPreview: false, pickerSource: cache.sessionSnapshot)
     }
 
     /// Capture banner intent before its task hop; a later binding or slot is not the clicked chat.
@@ -1256,15 +1189,11 @@ extension AgentModeViewModel {
         let parameters: AgentSessionHandoffRuntime.ProviderSwitchDestination.ParameterChange?
         if !discard, let intent = preview.cursorParameterIntent {
             // Discovery can replace the catalog while the composer claim is pending.
-            guard let selections = intent.applying(to: preview.sourceParameters, model: preview.model) else {
+            guard let change = intent.applying(to: preview.sourceParameters, model: preview.model) else {
                 await releaseComposerSubmitClaim(claim)
                 return false
             }
-            let writes: [ACPModelParameterSelection] = switch intent {
-            case let .select(selection): [selection]
-            case let .clear(identity): preview.sourceParameters.filter { $0.identity == identity }
-            }
-            parameters = .init(writes: writes, selections: selections)
+            parameters = change
         } else {
             parameters = nil
         }

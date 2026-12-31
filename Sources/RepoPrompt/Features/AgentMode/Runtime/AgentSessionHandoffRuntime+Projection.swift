@@ -304,7 +304,7 @@ extension AgentSessionHandoffRuntime {
     }
 
     /// Synchronous and value-only: callers run it off the actor.
-    private nonisolated static func providerSwitchProjection(
+    nonisolated static func providerSwitchProjection(
         transcript: AgentTranscript, items: [AgentChatItem], nextSequence: Int,
         state: AgentSessionRunState?, originalSlot: AgentPendingHandoffState, stale: Bool
     ) throws -> (projection: AgentProviderHandover.Projection, cutoff: UUID?) {

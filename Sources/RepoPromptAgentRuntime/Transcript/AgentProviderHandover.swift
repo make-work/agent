@@ -336,6 +336,14 @@ package enum AgentProviderHandover {
         }
     }
 
+    /// A handover without turns. The send adds the newest ones that fit beside its message. Nil without history.
+    package static func reference(to projection: Projection, source: Source, historyReference: HistoryReference?) -> String? {
+        guard projection.hasHistory, let first = projection.turns.first, let last = projection.turns.last else { return nil }
+        return render(makeCarrier(
+            [], source: source, mode: .newestTurns, omitted: first.index ... last.index, historyReference: historyReference
+        ))
+    }
+
     package static func summary(
         _ text: String, of projection: Projection, source: Source, historyReference: HistoryReference?
     ) throws -> Carrier {

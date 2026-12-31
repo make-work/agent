@@ -10619,8 +10619,19 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             XCTAssertFalse(hasControlItem)
             XCTAssertEqual(reopened.draft.text, "Only in this window")
             // An unconfirmed provider switch renews from this window too.
-            await AgentSessionActor.run {
-                childSession.pendingHandoff = .init(payload: nil, createdAt: Date(), providerSwitchDelivery: .sending)
+            try await AgentSessionActor.run {
+                childSession.appendItem(.user("Rename the parser", sequenceIndex: childSession.nextSequenceIndex))
+                childSession.appendItem(.assistant("Renamed the parser", sequenceIndex: childSession.nextSequenceIndex))
+                let history = try AgentProviderHandover.project(
+                    AgentSessionHandoffRuntime.fallbackHandoffTranscript(from: childSession.items)
+                )
+                let payload = try XCTUnwrap(AgentProviderHandover.reference(
+                    to: history, source: .init(provider: "Codex", model: "old-model"), historyReference: nil
+                ))
+                childSession.pendingHandoff = .init(
+                    payload: payload, createdAt: Date(), sourceItemID: childSession.items.last?.id, providerSwitchDelivery: .sending
+                )
+                childSession.appendItem(.user("Now rename its tests", sequenceIndex: childSession.nextSequenceIndex))
                 childSession.providerSessionID = "old-thread"
             }
             // The new provider has nothing to compact before its first message.
@@ -10641,7 +10652,13 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 await controller.sentCount == 1
             }
             let sentMessages = await controller.sentMessages
-            XCTAssertTrue(sentMessages.first?.contains("start a fresh turn") == true)
+            // The history and the uncertain message travel ahead of the new one, never as input.
+            let sentParts = try XCTUnwrap(sentMessages.first).components(separatedBy: AgentSessionHandoffRuntime.undeliveredNote)
+            XCTAssertEqual(sentParts.count, 2)
+            XCTAssertTrue(sentParts[0].contains("Renamed the parser"))
+            XCTAssertTrue(sentParts[0].contains("Now rename its tests"))
+            XCTAssertTrue(sentParts.last?.contains("start a fresh turn") == true)
+            XCTAssertFalse(sentParts.last?.contains("Now rename its tests") == true)
             XCTAssertNil(vm.sessions[childTabID])
 
             try await AsyncTestWait.waitUntil("first turn is live and visible") {
@@ -11178,7 +11195,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             XCTAssertTrue(changed)
             let ownedHostChecks = await AgentSessionActor.run { checks.count }
             XCTAssertGreaterThan(ownedHostChecks, 0)
-            XCTAssertEqual(fields["handover"], "history")
+            XCTAssertEqual(fields["handover"], "newest_turns")
             XCTAssertEqual(fields["persistence"], "saved")
             XCTAssertEqual(WindowState.windowCounter, windowCount)
             XCTAssertEqual(window.promptManager.activeComposeTabID, fixture.visible.id)
@@ -11226,7 +11243,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                     XCTAssertEqual(fencesCounter.count, 2)
                     if isDuringSave {
                         guard case let .accepted(receipt) = outcome else { return XCTFail("\(outcome)") }
-                        XCTAssertEqual(receipt.providerSwitch, .init(handover: "history", isSaved: true))
+                        XCTAssertEqual(receipt.providerSwitch, .init(handover: "newest_turns", isSaved: true))
                         XCTAssertEqual(session.selectedAgent, .codexExec)
                     } else {
                         guard case .blocked(.endpointInvalidated) = outcome else { return XCTFail("\(outcome)") }

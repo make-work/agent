@@ -3194,13 +3194,11 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     XCTAssertEqual(outgoing.providerSessionID, "uncertain-native")
                     await MainActor.run { retirements += 1 }
                 }
-                var saves = 0
                 vm.test_setAgentSessionSaver { saved, _, _ in
-                    saves += 1
                     XCTAssertNil(saved.providerSessionID)
                     XCTAssertNil(saved.codexConversationID)
                     XCTAssertNil(saved.codexRolloutPath)
-                    XCTAssertEqual(saved.pendingHandoffProviderSwitchDelivery, saves == 1 ? .ready : .sending)
+                    XCTAssertEqual(saved.pendingHandoffProviderSwitchDelivery, .sending, "Another switch does not confirm the earlier message")
                     return fixture.rootURL.appendingPathComponent("fresh.json")
                 }
                 let applied = await vm.applyProviderSwitch(review.id)
@@ -3210,13 +3208,17 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     XCTAssertEqual(session.pendingHandoff.sourceItemID, uncertain.id)
                     XCTAssertTrue(session.pendingHandoff.payload?.contains("<message role=\"user\">uncertain previous input</message>") == true)
                 }
-                let next = try await switchPreparation(fixture)
-                await onSessionActor {
-                    let payload = await vm.test_linkExecution.prepareProviderSwitchHandoverForSend(next, session: session, stopFence: .init(session: session))
-                    XCTAssertTrue(payload?.user.hasSuffix("\n\nordinary input") == true)
-                    XCTAssertFalse(payload?.user.hasSuffix("\n\nuncertain previous input") == true)
-                    XCTAssertNil(session.agentTask)
+                var starts: [(user: String, thread: String?)] = []
+                vm.test_providerSwitchStart = { outgoing, user, _ in
+                    let start = (user, outgoing.providerSessionID)
+                    await MainActor.run { starts.append(start) }
                 }
+                let result = await submitFromComposer(fixture, "ordinary input")
+                XCTAssertEqual(result, .submitted)
+                try await AsyncTestWait.waitUntil("the new message starts") { !starts.isEmpty }
+                XCTAssertEqual(starts.count, 1)
+                XCTAssertNil(starts[0].thread)
+                assertWarnsOnce(starts[0].user, history: "uncertain previous input", input: "ordinary input", "after another switch")
             }
         }
 
@@ -3413,34 +3415,6 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
-        func testAutomaticSwitchReservesInitialContextForTheNextMessage() async throws {
-            for hasPrompt in [false, true] {
-                try await withFixture(isolatedRepository: true) { fixture in
-                    let session = fixture.sourceSession
-                    fixture.viewModel.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("context.json") }
-                    await AgentSessionActor.run {
-                        session.permissionProfile = .mcpSafeDefaults
-                        // One user message and no reply: a fresh provider would also get the prompt text.
-                        session.setItemsSilently([], reason: .testOverride)
-                        session.transcript = .empty
-                        let reserve = AgentSessionLinkMessageEnvelope.renderedMaxBytes
-                        let instructions = fixture.viewModel.test_linkExecution.providerSwitchInstructionStrings(session, destination: .antigravity)
-                        let allowance = AgentProviderHandover.antigravityCarrierAllowance(
-                            composedInput: String(repeating: "x", count: reserve), instructions: instructions
-                        )
-                        session.appendItem(.user(String(repeating: "h", count: allowance - 15000), sequenceIndex: session.nextSequenceIndex))
-                    }
-                    if hasPrompt { fixture.window.promptManager.promptText = String(repeating: "p", count: 30000) }
-                    let outcome = try await automaticSwitch(fixture, to: .antigravity, model: "test-native")
-                    if hasPrompt {
-                        guard case .switchRefused("provider_handover_does_not_fit", _, _) = outcome else { return XCTFail("\(outcome)") }
-                    } else {
-                        guard case .accepted = outcome else { return XCTFail("\(outcome)") }
-                    }
-                }
-            }
-        }
-
         func testAutomaticSwitchTwiceKeepsTheOriginalSourceAndCutoff() async throws {
             try await withFixture { fixture in
                 let session = fixture.sourceSession
@@ -3462,7 +3436,81 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     XCTAssertEqual(second.sourceProvider, first.sourceProvider, "Codex never saw this history")
                     XCTAssertEqual(second.sourceModel, first.sourceModel)
                     XCTAssertEqual(session.pendingHandoff.sourceItemID, cutoff)
+                    // Build 88 reads the same fields and compares this text before it sends.
+                    let marker = try XCTUnwrap(second.readableMarkers.first)
+                    let last = try XCTUnwrap(marker.attributes["last"].flatMap(Int.init))
+                    XCTAssertEqual(second.mode, "newest_turns")
+                    XCTAssertEqual(second.readableMarkers.count, 1)
+                    XCTAssertEqual(marker.attributes["first"], "0")
+                    XCTAssertLessThan(last, session.transcript.turns.count)
+                    let reference = try XCTUnwrap(fixture.viewModel.test_linkExecution.providerSwitchHistoryReference(session, destination: .openCode))
+                    XCTAssertEqual(
+                        marker.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                        AgentProviderHandover.readableHistoryInstruction(0 ... last, reference: reference)
+                    )
                 }
+            }
+        }
+
+        /// The first provider's old thread lacks the turns the second one ran, so returning must not resume it.
+        func testSwitchingAwayAndBackStartsANewThreadAfterAReload() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel, session = fixture.sourceSession
+                fixture.window.promptManager.apiSettingsViewModel?.isOpenCodeConnected = true
+                await AgentSessionActor.run {
+                    session.selectedAgent = .openCode
+                    session.selectedModelRaw = "unknown-window"
+                    session.permissionProfile = .mcpSafeDefaults
+                    session.providerSessionID = "first-thread"
+                }
+                guard case .accepted = try await automaticSwitch(fixture, to: .codexExec, model: "next") else { return XCTFail("away") }
+                await AgentSessionActor.run {
+                    XCTAssertNil(session.providerSessionID)
+                    XCTAssertNil(session.codexConversationID)
+                }
+                // The second provider accepts a message and answers it in its own thread.
+                let middle = try await switchPreparation(fixture, input: "asked in between")
+                await onSessionActor {
+                    let row = AgentChatItem.user("asked in between", sequenceIndex: session.nextSequenceIndex)
+                    let accepted = middle.accepting(row.id, session: session)
+                    session.appendItem(row)
+                    let sent = await vm.test_linkExecution.prepareProviderSwitchHandoverForSend(accepted, session: session, stopFence: .init(session: session))
+                    XCTAssertNotNil(sent)
+                    session.installRunID(UUID())
+                    let turn = session.beginRunAttempt(source: "test.switch.middle")
+                    let dispatch = AgentSessionLinkPromptDispatchID.codexNativeSend(UUID())
+                    XCTAssertTrue(vm.test_linkExecution.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: dispatch))
+                    vm.test_linkExecution.acceptAgentSessionLinkDispatch(
+                        session: session, context: AgentSessionLinkDispatchContext(session: session, dispatchID: dispatch), claim: nil
+                    )
+                    XCTAssertNil(session.pendingHandoff.providerSwitchDelivery, "Acceptance uses up the first handover")
+                    session.codexConversationID = "second-thread"
+                    session.appendItem(.assistant("answered in between", sequenceIndex: session.nextSequenceIndex))
+                    session.endRunAttempt(ifCurrent: turn, source: "test.switch.middle.end")
+                    session.runState = .completed
+                }
+                guard case .accepted = try await automaticSwitch(fixture, to: .openCode) else { return XCTFail("back") }
+                await AgentSessionActor.run {
+                    // Only what was saved may decide the next thread.
+                    session.providerSessionID = "not from disk"
+                    session.hasLoadedPersistedState = false
+                }
+                var starts: [(user: String, thread: String?, codex: String?)] = []
+                vm.test_providerSwitchStart = { outgoing, user, _ in
+                    let start = (user, outgoing.providerSessionID, outgoing.codexConversationID)
+                    await MainActor.run { starts.append(start) }
+                }
+                let result = await submitFromComposer(fixture, "back again")
+                XCTAssertEqual(result, .submitted)
+                try await AsyncTestWait.waitUntil("the message starts") { !starts.isEmpty }
+                XCTAssertEqual(starts.count, 1)
+                XCTAssertNil(starts[0].thread)
+                XCTAssertNil(starts[0].codex)
+                XCTAssertEqual(starts[0].user.components(separatedBy: "<repoprompt_provider_handover ").count, 2)
+                for text in ["Source assistant", "asked in between", "answered in between"] {
+                    XCTAssertTrue(starts[0].user.contains(text), text)
+                }
+                XCTAssertTrue(starts[0].user.hasSuffix("back again"))
             }
         }
 
@@ -3492,38 +3540,109 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
-        /// A person's reviewed summary was sized for the model it was staged for. The switch rebuilds
-        /// from the transcript, which still holds everything, and credits the original author.
-        func testAutomaticSwitchRebuildsAReviewedSummaryFromTheTranscript() async throws {
+        /// Build 88 let the user choose what a handover carried. A second switch must not undo that choice.
+        func testAutomaticSwitchKeepsASummaryChosenInAnEarlierVersion() async throws {
             try await withFixture { fixture in
                 let session = fixture.sourceSession
                 fixture.viewModel.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("summary.json") }
-                let cutoff = try await AgentSessionActor.run {
+                let staged = try await AgentSessionActor.run {
                     session.permissionProfile = .mcpSafeDefaults
-                    session.setItemsSilently([], reason: .testOverride)
-                    session.transcript = .empty
-                    session.appendItem(.user("original request", sequenceIndex: session.nextSequenceIndex))
-                    session.appendItem(.assistant("original reply", sequenceIndex: session.nextSequenceIndex))
-                    let cutoff = session.items.last?.id
                     let author = try AgentProviderHandover.Source(provider: "Original Agent", model: "original-model")
                     let summary = try AgentProviderHandover.summary(
-                        "reviewed summary", of: AgentProviderHandover.project(.empty), source: author, historyReference: nil
+                        "chosen summary", of: AgentProviderHandover.project(.empty), source: author, historyReference: nil
                     )
                     session.pendingHandoff = .init(
-                        payload: AgentProviderHandover.render(summary), createdAt: Date(), sourceItemID: cutoff, providerSwitchDelivery: .ready
+                        payload: AgentProviderHandover.render(summary), createdAt: Date(), sourceItemID: session.items.last?.id,
+                        providerSwitchDelivery: .ready
                     )
-                    return cutoff
+                    return session.pendingHandoff
                 }
                 guard case let .accepted(receipt) = try await automaticSwitch(fixture, to: .openCode) else { return XCTFail("switch") }
-                XCTAssertEqual(receipt.providerSwitch, .init(handover: "history", isSaved: true))
-                try await AgentSessionActor.run {
-                    let payload = try XCTUnwrap(session.pendingHandoff.payload)
-                    let descriptor = try XCTUnwrap(ProviderSwitchCarrierDescriptor(payload))
-                    XCTAssertEqual(descriptor.sourceProvider, "Original Agent")
-                    XCTAssertEqual(descriptor.sourceModel, "original-model")
-                    XCTAssertTrue(payload.contains("original reply"))
-                    XCTAssertFalse(payload.contains("reviewed summary"))
-                    XCTAssertEqual(session.pendingHandoff.sourceItemID, cutoff)
+                XCTAssertEqual(receipt.providerSwitch, .init(handover: "summary", isSaved: true))
+                await AgentSessionActor.run {
+                    XCTAssertEqual(session.pendingHandoff.payload, staged.payload)
+                    XCTAssertEqual(session.pendingHandoff.sourceItemID, staged.sourceItemID)
+                }
+            }
+        }
+
+        /// Damaged saved text must not turn "the last message may have been acted on" into a clean start.
+        func testSwitchingAwayKeepsTheUncertaintyWhenTheSavedHandoverIsUnusable() async throws {
+            for (label, saved, hasMessage) in [("corrupt", "corrupt", true), ("missing", nil, true), ("no history", nil, false)] as [(String, String?, Bool)] {
+                try await withFixture { fixture in
+                    let session = fixture.sourceSession
+                    var deliveries: [AgentProviderSwitchDelivery?] = []
+                    fixture.viewModel.test_setAgentSessionSaver { saved, _, _ in
+                        if saved.agentKind == AgentProviderKind.codexExec.rawValue { deliveries.append(saved.pendingHandoffProviderSwitchDelivery) }
+                        return fixture.rootURL.appendingPathComponent("unusable.json")
+                    }
+                    await AgentSessionActor.run {
+                        session.selectedAgent = .openCode
+                        session.selectedModelRaw = "unknown-window"
+                        session.permissionProfile = .mcpSafeDefaults
+                        let notice = AgentChatItem.system(
+                            "Switched.", sequenceIndex: 0, recoveryDiagnostic: .init(reason: "providerSwitch", outcome: "applied", text: "Switched.")
+                        )
+                        session.setItemsSilently([notice], reason: .testOverride)
+                        session.transcript = .empty
+                        session.pendingHandoff = .init(payload: saved, createdAt: Date(), sourceItemID: notice.id, providerSwitchDelivery: .sending)
+                        if hasMessage { session.appendItem(.user("uncertain message", sequenceIndex: session.nextSequenceIndex)) }
+                    }
+                    guard case .accepted = try await automaticSwitch(fixture, to: .codexExec, model: "next") else { return XCTFail("\(label): switch") }
+                    XCTAssertFalse(deliveries.isEmpty, label)
+                    XCTAssertTrue(deliveries.allSatisfy { $0 == .sending }, label)
+                    let admission = await onSessionActor {
+                        XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session), label)
+                        return await fixture.viewModel.test_linkExecution.providerSwitchSendAdmission(session: session, input: "new message", renewed: true)
+                    }
+                    guard case let .success(preparation) = admission else { return XCTFail("\(label): \(admission)") }
+                    let text = try XCTUnwrap(preparation?.handoverText)
+                    XCTAssertTrue(text.contains(AgentSessionHandoffRuntime.undeliveredNote), label)
+                    XCTAssertEqual(text.contains("uncertain message"), hasMessage, label)
+                }
+            }
+        }
+
+        /// The provider being left may hold the last message, so it stays history with a warning.
+        func testSwitchingAwayFromAnUnconfirmedSwitchCarriesTheUncertainMessageAsHistory() async throws {
+            for byPerson in [true, false] {
+                try await withFixture { fixture in
+                    let vm = fixture.viewModel, session = fixture.sourceSession
+                    try await installUnconfirmedSwitch(fixture)
+                    var saves: [(delivery: AgentProviderSwitchDelivery?, thread: String?)] = []
+                    vm.test_setAgentSessionSaver { saved, _, _ in
+                        if saved.agentKind == AgentProviderKind.codexExec.rawValue {
+                            saves.append((saved.pendingHandoffProviderSwitchDelivery, saved.providerSessionID))
+                        }
+                        return fixture.rootURL.appendingPathComponent("away.json")
+                    }
+                    await AgentSessionActor.run {
+                        session.permissionProfile = .mcpSafeDefaults
+                        vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
+                    }
+                    if byPerson {
+                        XCTAssertTrue(vm.requestProviderSwitchSelection(agent: .codexExec, model: "next", tabID: session.tabID))
+                        try await AsyncTestWait.waitUntil("picker finished") { vm.providerSwitchPreparation == nil }
+                        XCTAssertNil(vm.providerSwitchPreview)
+                    } else {
+                        guard case .accepted = try await automaticSwitch(fixture, to: .codexExec, model: "next") else { return XCTFail("switch") }
+                    }
+                    XCTAssertFalse(saves.isEmpty)
+                    XCTAssertTrue(saves.allSatisfy { $0.delivery == .sending && $0.thread == nil }, "The switch does not settle the message")
+                    let (agent, wake, admission) = await onSessionActor {
+                        let links = vm.test_linkExecution
+                        let wake = await links.providerSwitchSendAdmission(session: session, input: "wake")
+                        return await (
+                            session.selectedAgent, wake,
+                            links.providerSwitchSendAdmission(session: session, input: "new message", renewed: true)
+                        )
+                    }
+                    guard case .failure(.providerSwitchUnconfirmed) = wake else { return XCTFail("Only a new message may carry it") }
+                    XCTAssertEqual(agent, .codexExec)
+                    guard case let .success(preparation) = admission else { return XCTFail("\(admission)") }
+                    let text = try XCTUnwrap(preparation?.handoverText)
+                    XCTAssertTrue(text.contains("uncertain message"))
+                    XCTAssertTrue(text.contains(AgentSessionHandoffRuntime.undeliveredNote))
                 }
             }
         }
@@ -3550,7 +3669,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     let outcome = try await automaticSwitch(fixture, to: .openCode)
                     if isRecovery {
                         guard case let .accepted(receipt) = outcome else { return XCTFail("\(outcome)") }
-                        XCTAssertEqual(receipt.providerSwitch?.handover, "history")
+                        XCTAssertEqual(receipt.providerSwitch?.handover, "newest_turns")
                         await AgentSessionActor.run {
                             XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .ready)
                             XCTAssertEqual(session.pendingHandoff.payload?.contains("restarted after a native resume failed"), false)
@@ -3847,7 +3966,6 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     XCTAssertEqual(session.selectedAgent, .openCode)
                     XCTAssertEqual(session.selectedModelRaw, "first")
                     XCTAssertEqual(session.draftText, "already typed")
-                    XCTAssertTrue(session.pendingHandoff.payload?.contains("Source user") == true)
                     XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .ready)
                     XCTAssertNil(session.activeComposerSubmitAttempt)
                     return session.pendingHandoff.sourceItemID
@@ -3861,7 +3979,6 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         XCTAssertEqual(session.selectedAgent, agent)
                         XCTAssertEqual(session.selectedModelRaw, "next")
                         XCTAssertEqual(session.pendingHandoff.sourceItemID, cutoff)
-                        XCTAssertTrue(session.pendingHandoff.payload?.contains("Source user") == true)
                         XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .ready)
                         XCTAssertNil(session.activeComposerSubmitAttempt)
                     }
@@ -3877,42 +3994,6 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 XCTAssertTrue(discarded)
                 XCTAssertNil(vm.providerSwitchPreview)
                 await AgentSessionActor.run { XCTAssertNil(session.pendingHandoff.payload) }
-            }
-        }
-
-        func testPickerUsesRecentTurnsAndDoesNotExpandAnUnusableSavedSelection() async throws {
-            try await withFixture { fixture in
-                let vm = fixture.viewModel
-                let session = fixture.sourceSession
-                vm.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("recent.json") }
-                await AgentSessionActor.run {
-                    session.appendItem(.assistant(String(repeating: "x", count: AgentProviderHandover.maximumBytes + 1), sequenceIndex: session.nextSequenceIndex))
-                    session.appendItem(.user("Newest request", sequenceIndex: session.nextSequenceIndex))
-                    session.appendItem(.assistant("Newest reply", sequenceIndex: session.nextSequenceIndex))
-                    vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
-                }
-                XCTAssertTrue(vm.requestProviderSwitchSelection(agent: .openCode, model: "unknown-window", tabID: session.tabID))
-                try await AsyncTestWait.waitUntil("picker used recent turns") { vm.providerSwitchPreparation == nil }
-                XCTAssertNil(vm.providerSwitchPreview)
-                await AgentSessionActor.run {
-                    XCTAssertTrue(session.pendingHandoff.payload?.contains("mode=\"newest_turns\"") == true)
-                    XCTAssertTrue(session.pendingHandoff.payload?.contains("Newest request") == true)
-                }
-            }
-            try await withFixture { fixture in
-                let vm = fixture.viewModel
-                let session = fixture.sourceSession
-                try await installSwitch(fixture, padding: AgentProviderHandover.maximumSummaryBytes)
-                let original = await AgentSessionActor.run {
-                    session.pendingHandoff.payload = session.pendingHandoff.payload?.replacingOccurrences(of: "mode=\"history\"", with: "mode=\"summary\"")
-                    vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
-                    return session.pendingHandoff
-                }
-                XCTAssertTrue(vm.requestProviderSwitchSelection(agent: .openCode, model: "unknown-window", tabID: session.tabID))
-                try await AsyncTestWait.waitUntil("picker requested review before expanding history") { vm.providerSwitchPreview?.building == false }
-                XCTAssertEqual(vm.providerSwitchPreview?.selected, .history)
-                await AgentSessionActor.run { XCTAssertEqual(session.pendingHandoff, original) }
-                vm.cancelProviderSwitchPreview()
             }
         }
 
@@ -3980,19 +4061,16 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
-        func testPickerRequiresDecisionForRunningBlockedUnconfirmedAndOversizeHandover() async throws {
-            for reason in ["running", "blocked", "armed", "unconfirmed", "oversize"] {
+        func testPickerStillAsksWhenRunningBlockedOrArmed() async throws {
+            for reason in ["running", "blocked", "armed"] {
                 try await withFixture { fixture in
                     let vm = fixture.viewModel
                     let session = fixture.sourceSession
-                    if reason == "unconfirmed" { try await installSwitch(fixture) }
                     let slot = await AgentSessionActor.run {
                         switch reason {
                         case "running": session.runState = .running
                         case "blocked": session.isChangingExecutionLocation = true
-                        case "armed": session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
-                        case "unconfirmed": session.pendingHandoff.providerSwitchDelivery = .sending
-                        default: session.appendItem(.assistant(String(repeating: "x", count: AgentProviderHandover.maximumBytes + 1), sequenceIndex: session.nextSequenceIndex))
+                        default: session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
                         }
                         vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
                         return session.pendingHandoff
@@ -4006,11 +4084,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     switch reason {
                     case "running": XCTAssertEqual(vm.providerSwitchPreviewAdmission(preview), .forceable(.running))
                     case "blocked": XCTAssertEqual(vm.providerSwitchPreviewAdmission(preview), .hard(AgentSessionLinkSendFailure.targetNotIdle.message))
-                    case "armed": XCTAssertEqual(vm.providerSwitchPreviewAdmission(preview), .hard("computer_use_armed"))
-                    case "unconfirmed": XCTAssertTrue(preview.isReview)
-                    default:
-                        XCTAssertNil(preview.selected)
-                        XCTAssertNotNil(preview.budget)
+                    default: XCTAssertEqual(vm.providerSwitchPreviewAdmission(preview), .hard("computer_use_armed"))
                     }
                     vm.cancelProviderSwitchPreview()
                     await AgentSessionActor.run {
@@ -4061,8 +4135,8 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 XCTAssertNil(vm.providerSwitchMutation)
                 XCTAssertNil(vm.providerSwitchPreview)
                 XCTAssertFalse(vm.providerSwitchIsCompletingInBackground(session))
-                XCTAssertEqual(vm.providerSwitchBannerProjection(forTabID: session.tabID)?.showBackgroundFailureOutcome, true)
                 await AgentSessionActor.run {
+                    XCTAssertEqual(session.items.count { $0.text.hasPrefix("Couldn't switch to OpenCode.") }, 1)
                     XCTAssertNil(session.activeComposerSubmitAttempt)
                     XCTAssertEqual(session.selectedAgent, source.agent)
                     XCTAssertEqual(session.selectedModelRaw, source.model)
@@ -4071,51 +4145,51 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
-        func testPickerAbandonsTabBindingAndContentDriftWithoutLeakingClaim() async throws {
-            for drift in ["tab", "binding", "revision", "draft", "retirement"] {
+        /// The pick belongs to its chat. Only a different chat behind the same tab cancels it.
+        func testPickerFinishesDespiteDriftUnlessTheChatWasReplaced() async throws {
+            for drift in ["tab", "binding", "revision", "draft"] {
                 try await withFixture { fixture in
                     let vm = fixture.viewModel
                     let session = fixture.sourceSession
+                    vm.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("drift.json") }
                     let gate = SwitchGate()
                     defer {
                         gate.open()
                         vm.test_setCurrentTabIDOverride(nil)
                     }
-                    if drift == "retirement" {
-                        vm.test_providerSwitchRetirement = { _ in await gate.wait() }
-                    } else {
-                        vm.test_beforeProviderSwitchSelectionBuild = { await gate.wait() }
-                    }
+                    vm.test_providerSwitchRetirement = { _ in await gate.wait() }
                     XCTAssertTrue(vm.requestProviderSwitchSelection(agent: .openCode, model: "destination", tabID: session.tabID))
                     try await AsyncTestWait.waitUntil("picker paused for \(drift)") { gate.entered }
-                    XCTAssertTrue(vm.providerSwitchIsCompletingInBackground(session))
-                    if drift == "tab" {
-                        vm.test_setCurrentTabIDOverride(UUID())
-                    } else if drift == "binding" || drift == "revision" {
+                    let rows = await AgentSessionActor.run { session.items.count }
+                    switch drift {
+                    case "tab": vm.test_setCurrentTabIDOverride(UUID())
+                    case "draft":
+                        vm.storeDraftText(for: session.tabID, "changed while switching")
+                        await vm.w25_drainPendingDraftWrites()
+                    default:
                         await AgentSessionActor.run {
                             if drift == "binding" {
                                 session.testInstallPersistentSessionBinding(sessionID: UUID())
                             } else {
-                                session.appendItem(.assistant("changed while idle", sequenceIndex: session.nextSequenceIndex))
+                                session.appendItem(.assistant("late output", sequenceIndex: session.nextSequenceIndex))
                             }
-                            vm.test_runtimeHost.w25_refreshSnapshotCache(for: session)
                         }
-                    } else {
-                        vm.storeDraftText(for: session.tabID, "changed while switching")
-                        await vm.w25_drainPendingDraftWrites()
                     }
                     gate.open()
                     try await AsyncTestWait.waitUntil("picker released") { vm.providerSwitchPreparation == nil }
                     XCTAssertNil(vm.providerSwitchMutation)
                     XCTAssertNil(vm.providerSwitchPreview)
-                    XCTAssertFalse(vm.providerSwitchIsCompletingInBackground(session))
-                    if drift != "tab" {
-                        XCTAssertEqual(vm.providerSwitchBannerProjection(forTabID: session.tabID)?.showBackgroundFailureOutcome, drift != "binding")
+                    let admission = await onSessionActor {
+                        XCTAssertNil(session.activeComposerSubmitAttempt, drift)
+                        XCTAssertEqual(session.selectedAgent == .openCode, drift != "binding", drift)
+                        XCTAssertEqual(session.pendingHandoff.payload == nil, drift == "binding", drift)
+                        if drift == "binding" { XCTAssertEqual(session.items.count, rows, "Nothing is written into the other chat") }
+                        if drift == "draft" { XCTAssertEqual(session.draftText, "changed while switching") }
+                        return await vm.test_linkExecution.providerSwitchSendAdmission(session: session, input: "next")
                     }
-                    await AgentSessionActor.run {
-                        XCTAssertNil(session.activeComposerSubmitAttempt)
-                        XCTAssertNil(session.pendingHandoff.payload)
-                        XCTAssertNotEqual(session.selectedAgent, .openCode)
+                    if drift == "revision" {
+                        guard case let .success(preparation) = admission else { return XCTFail("\(admission)") }
+                        XCTAssertEqual(preparation?.handoverText.contains("late output"), true)
                     }
                 }
             }
@@ -4139,38 +4213,42 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             registry.test_reset(providerID: .cursor)
             defer { registry.test_reset(providerID: .cursor) }
             let model = "grok-4.6"
-            registry.updateDiscoveredModels(Self.cursorCatalog(model: model, efforts: ["low", "high"]), for: .cursor)
             let high = ACPModelParameterSelection(providerID: .cursor, baseModelRaw: model, kind: .thinking, configID: "effort", valueRaw: "high")
-            try await withFixture { fixture in
-                let vm = fixture.viewModel
-                let session = fixture.sourceSession
-                let source = await AgentSessionActor.run {
-                    (agent: session.selectedAgent, model: session.selectedModelRaw, parameters: session.acpModelParameterSelections, token: session.composerSubmissionToken)
-                }
-                let owner = try XCTUnwrap(vm.providerSwitchExactOwnerProbe)
-                defer { vm.providerSwitchExactOwnerProbe = owner }
-                // The exact-owner check runs inside providerSwitchClaim after picker admission.
-                vm.providerSwitchExactOwnerProbe = { candidate in
-                    guard owner(candidate) else { return false }
-                    registry.updateDiscoveredModels(Self.cursorCatalog(model: model, efforts: ["low", "medium"]), for: .cursor)
-                    return true
-                }
-                vm.test_providerSwitchRetirement = { _ in XCTFail("Invalid Cursor intent must not retire the source") }
-                XCTAssertTrue(vm.requestProviderSwitchSelection(agent: .cursor, model: model, tabID: session.tabID, cursorParameterIntent: .select(high)))
-                try await AsyncTestWait.waitUntil("invalidated Cursor choice refused") { vm.providerSwitchPreparation == nil }
-                let replacement = try XCTUnwrap(ACPModelParameterResolver.parameterSet(providerID: .cursor, selectedModelRaw: model)?.definition(configID: "effort"))
-                XCTAssertNotNil(replacement.choice(matching: "medium"))
-                XCTAssertNil(replacement.choice(matching: "high"))
-                XCTAssertNotNil(vm.providerSwitchBackgroundOutcome)
-                XCTAssertNil(vm.providerSwitchMutation)
-                XCTAssertNil(vm.providerSwitchPreview)
-                await AgentSessionActor.run {
-                    XCTAssertNotEqual(session.composerSubmissionToken, source.token, "The switch must reach claim acquisition")
-                    XCTAssertNil(session.activeComposerSubmitAttempt)
-                    XCTAssertEqual(session.selectedAgent, source.agent)
-                    XCTAssertEqual(session.selectedModelRaw, source.model)
-                    XCTAssertEqual(session.acpModelParameterSelections, source.parameters)
-                    XCTAssertNil(session.pendingHandoff.payload)
+            for afterRetirement in [false, true] {
+                registry.updateDiscoveredModels(Self.cursorCatalog(model: model, efforts: ["low", "high"]), for: .cursor)
+                try await withFixture { fixture in
+                    let vm = fixture.viewModel
+                    let session = fixture.sourceSession
+                    let source = await AgentSessionActor.run {
+                        (agent: session.selectedAgent, model: session.selectedModelRaw, parameters: session.acpModelParameterSelections, token: session.composerSubmissionToken)
+                    }
+                    vm.test_providerSwitchIdleProbe = { _ in
+                        if !afterRetirement { registry.updateDiscoveredModels(Self.cursorCatalog(model: model, efforts: ["low", "medium"]), for: .cursor) }
+                    }
+                    vm.test_providerSwitchRetirement = { _ in
+                        XCTAssertTrue(afterRetirement, "Invalid Cursor intent must not retire the source")
+                        registry.updateDiscoveredModels(Self.cursorCatalog(model: model, efforts: ["low", "medium"]), for: .cursor)
+                    }
+                    vm.test_setAgentSessionSaver { saved, _, _ in
+                        XCTAssertNotEqual(saved.agentKind, AgentProviderKind.cursor.rawValue)
+                        return fixture.rootURL.appendingPathComponent("cursor.json")
+                    }
+                    XCTAssertTrue(vm.requestProviderSwitchSelection(agent: .cursor, model: model, tabID: session.tabID, cursorParameterIntent: .select(high)))
+                    try await AsyncTestWait.waitUntil("invalidated Cursor choice refused") { vm.providerSwitchPreparation == nil }
+                    let replacement = try XCTUnwrap(ACPModelParameterResolver.parameterSet(providerID: .cursor, selectedModelRaw: model)?.definition(configID: "effort"))
+                    XCTAssertNotNil(replacement.choice(matching: "medium"))
+                    XCTAssertNil(replacement.choice(matching: "high"))
+                    XCTAssertNil(vm.providerSwitchMutation)
+                    XCTAssertNil(vm.providerSwitchPreview)
+                    await AgentSessionActor.run {
+                        XCTAssertEqual(session.items.last?.text, "Couldn't switch to Cursor. That model no longer offers this setting.")
+                        XCTAssertNotEqual(session.composerSubmissionToken, source.token, "The switch must reach claim acquisition")
+                        XCTAssertNil(session.activeComposerSubmitAttempt)
+                        XCTAssertEqual(session.selectedAgent, source.agent)
+                        XCTAssertEqual(session.selectedModelRaw, source.model)
+                        XCTAssertEqual(session.acpModelParameterSelections, source.parameters)
+                        XCTAssertNil(session.pendingHandoff.payload)
+                    }
                 }
             }
         }
@@ -4220,7 +4298,6 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                             XCTAssertTrue(vm.requestProviderSwitchSelection(agent: .cursor, model: model, tabID: session.tabID, cursorParameterIntent: intent))
                             try await AsyncTestWait.waitUntil("Cursor variant switch settled") { vm.providerSwitchPreparation == nil }
                             XCTAssertNil(vm.providerSwitchPreview)
-                            XCTAssertEqual(vm.providerSwitchBackgroundOutcome != nil, prewrite)
                             XCTAssertFalse(vm.providerSwitchIsCompletingInBackground(session))
                             XCTAssertEqual(savedTuples.count, prewrite ? 0 : 1)
                             if !prewrite {
@@ -4230,6 +4307,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                                 XCTAssertEqual(saved.acpModelParameterSelections, expected)
                             }
                             let ready = await AgentSessionActor.run {
+                                XCTAssertEqual(session.items.count { $0.recoveryDiagnostic?.outcome == "failed" }, prewrite ? 1 : 0)
                                 XCTAssertEqual(session.acpModelParameterSelections, prewrite ? [low] : expected)
                                 if prewrite {
                                     XCTAssertEqual(session.selectedAgent, sourceAgent)
@@ -9907,7 +9985,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     XCTAssertTrue(reviewed)
                     try await onSessionActor {
                         XCTAssertTrue(restored.pendingHandoff.payload?.contains("uncertain input") == true)
-                        guard case .success(.some) = await target.0.test_linkExecution.providerSwitchSendAdmission(session: restored, input: "new ordinary input") else {
+                        guard case .success(.some) = await target.0.test_linkExecution.providerSwitchSendAdmission(session: restored, input: "new ordinary input", renewed: true) else {
                             XCTFail("Reviewed carrier should admit new input")
                             throw CancellationError()
                         }

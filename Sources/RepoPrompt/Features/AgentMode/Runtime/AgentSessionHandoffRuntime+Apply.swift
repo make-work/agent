@@ -13,7 +13,7 @@ extension AgentSessionHandoffRuntime {
 
         let agent: AgentProviderKind
         let model: String
-        /// Nil when the source has no history to hand over; nothing is staged then.
+        /// Nil when the source has no history to hand over. Only an unconfirmed message is staged then.
         let payload: String?
         let cutoff: UUID?
         let parameters: ParameterChange?
@@ -68,6 +68,7 @@ extension AgentSessionHandoffRuntime {
             guard providerSwitchMutation?.phase == .detached,
                   let host = owner.executableHost, let links = owner.linkExecution else { return .refused }
             guard host.modelDestinationPolicy(for: session) == .unrestricted else { return .refused }
+            let isUnconfirmed = AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session)
             host.clearProviderContextForProviderSwitch(session)
             session.selectedAgent = destination.agent
             session.selectedModelRaw = destination.model
@@ -84,10 +85,11 @@ extension AgentSessionHandoffRuntime {
                 session.recordAcceptedACPModelParameterWrite(parameters.writes)
                 session.acpModelParameterSelections = parameters.selections
             }
-            if let payload = destination.payload {
+            if destination.payload != nil || isUnconfirmed {
                 session.pendingHandoff = .init(
-                    payload: payload, createdAt: Date(), sourceItemID: destination.cutoff,
-                    providerSwitchDelivery: .ready
+                    payload: destination.payload, createdAt: Date(), sourceItemID: destination.cutoff,
+                    // The new provider must still hear that the last message may have been acted on.
+                    providerSwitchDelivery: isUnconfirmed ? .sending : .ready
                 )
             } else {
                 // `.ready` without a payload would fail every later send as needing review.
