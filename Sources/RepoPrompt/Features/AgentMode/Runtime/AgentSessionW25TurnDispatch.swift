@@ -263,6 +263,7 @@ extension AgentSessionRuntimeHost {
                 guard session.isCodexComputerUseArmed == computerUseArmedAtComposition else {
                     return .blocked(message: bridge.staleMessage)
                 }
+                var expectedHandoff = capturedHandoff
                 @AgentSessionActor
                 func inputIsCurrent() -> Bool {
                     let workspaceIsCurrent = if let canonicalHost {
@@ -274,7 +275,7 @@ extension AgentSessionRuntimeHost {
                         && claim.keepsModelSelection(of: session) && capturedStop.permitsStart(of: session)
                         && workspaceIsCurrent && !Task.isCancelled
                         && session.currentRestorationBindingToken == capturedBinding
-                        && session.pendingHandoff == capturedHandoff
+                        && session.pendingHandoff == expectedHandoff
                         && session.selectedAgent == capturedAgent && session.selectedModelRaw == capturedModel
                         && session.isCodexComputerUseArmed == computerUseArmedAtComposition
                 }
@@ -326,7 +327,14 @@ extension AgentSessionRuntimeHost {
                     #endif
                     guard await presenterInputIsCurrent(), inputIsCurrent() else { return .blocked(message: bridge.staleMessage) }
                 }
-                let admission: Result<AgentProviderSwitchSendPreparation?, AgentSessionLinkSendFailure> = if switchInFlightOnActiveRun || capturedHandoff.providerSwitchDelivery == nil {
+                var renewalFailure: AgentSessionLinkSendFailure?
+                if !switchInFlightOnActiveRun, delegationDecisionBatch == nil {
+                    renewalFailure = await claim.scope.handoff.renewUnconfirmedProviderSwitch(for: session, isCurrent: inputIsCurrent)
+                    expectedHandoff = session.pendingHandoff
+                }
+                let admission: Result<AgentProviderSwitchSendPreparation?, AgentSessionLinkSendFailure> = if let renewalFailure {
+                    .failure(renewalFailure)
+                } else if switchInFlightOnActiveRun || capturedHandoff.providerSwitchDelivery == nil {
                     .success(nil)
                 } else {
                     await originatingLinks.providerSwitchSendAdmission(

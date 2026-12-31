@@ -146,9 +146,13 @@ enum AgentHeadlessHumanTurnRunner {
             guard let links = scope.linkExecution else {
                 return .blocked(message: AgentSessionComposerSubmitRuntime.staleTargetMessage)
             }
-            switch await links.providerSwitchSendAdmission(session: session, input: trimmedText, isCurrent: {
+            func inputIsCurrent() -> Bool {
                 scope.submissions.isCurrent(claim) && turn.permitsSubmission(to: session)
-            }) {
+            }
+            if let failure = await scope.handoff.renewUnconfirmedProviderSwitch(for: session, isCurrent: inputIsCurrent) {
+                return .blocked(message: failure.message)
+            }
+            switch await links.providerSwitchSendAdmission(session: session, input: trimmedText, isCurrent: inputIsCurrent) {
             case let .success(preparation): handover = preparation
             case let .failure(failure): return .blocked(message: failure.message)
             }
@@ -205,9 +209,6 @@ enum AgentHeadlessHumanTurnRunner {
 
     private static func refusal(for session: AgentTabSession, text: String, host: AgentSessionRuntimeHost) async -> String? {
         if let message = session.operationAdmissionFailureMessage { return message }
-        if AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) {
-            return AgentSessionLinkSendFailure.providerSwitchUnconfirmed.message
-        }
         if AgentSessionProviderInputRuntime.nativeCodexCommand(in: text, provider: session.selectedAgent) != nil {
             return "This Codex command needs the original session composer."
         }

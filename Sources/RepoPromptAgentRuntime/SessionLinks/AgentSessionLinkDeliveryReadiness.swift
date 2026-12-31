@@ -59,6 +59,14 @@ package enum AgentSessionLinkDeliveryReadiness {
             return copy
         }
 
+        /// A newly sent message renews an unconfirmed switch itself, once the chat is idle.
+        package var forNewMessage: Self {
+            guard !runStateIsActive else { return self }
+            var copy = self
+            copy.providerSwitchUnconfirmed = false
+            return copy
+        }
+
         // Target queues
         package var hasDirectFollowUps: Bool
         package var pendingInstructionCount: Int

@@ -2335,42 +2335,162 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
-        func testUnconfirmedSwitchRefusesEveryIngressBeforeAcceptance() async throws {
+        func testNewMessageAfterAnUnconfirmedSwitchStartsAnEmptyThread() async throws {
+            for ingress in ["composer", "manager", "steer", "resident"] {
+                try await withFixture { fixture in
+                    let vm = fixture.viewModel
+                    let session = fixture.sourceSession
+                    try await installUnconfirmedSwitch(fixture)
+                    var saves: [(AgentProviderSwitchDelivery?, String?)] = []
+                    vm.test_setAgentSessionSaver { saved, _, _ in
+                        saves.append((saved.pendingHandoffProviderSwitchDelivery, saved.providerSessionID))
+                        return fixture.rootURL.appendingPathComponent("renewed.json")
+                    }
+                    var starts: [(user: String, thread: String?)] = []
+                    vm.test_providerSwitchStart = { outgoing, user, _ in
+                        let thread = outgoing.providerSessionID
+                        await MainActor.run { starts.append((user, thread)) }
+                    }
+                    switch ingress {
+                    case "composer":
+                        var pending: Task<AgentModeViewModel.UserTurnSubmissionResult, Never>?
+                        let scheduled = await vm.submitUserTurn(text: "new message", tabID: session.tabID, scheduledProviderSwitchSubmission: { pending = $0 })
+                        XCTAssertEqual(scheduled, .submitted, ingress)
+                        let result = await pending?.value
+                        XCTAssertEqual(result, .submitted, ingress)
+                    case "resident":
+                        let sessionID = try await AgentSessionActor.run { try XCTUnwrap(session.activeAgentSessionID) }
+                        let resolved = try await vm.mcpResidentTarget(sessionID: sessionID, requiringLoadedState: true)
+                        let result = try await vm.mcpSubmitResidentTask(XCTUnwrap(resolved), text: "new message", workflow: nil, windowIsAvailable: { true })
+                        XCTAssertEqual(result, .startedRun, ingress)
+                    default:
+                        let result = try await sendFromLink(fixture, "new message", framing: .management, steers: ingress == "steer")
+                        guard case let .delivered(delivery) = result else { return XCTFail("\(ingress): \(result)") }
+                        XCTAssertEqual(delivery.deliveryState, .runStarted, ingress)
+                    }
+                    try await AsyncTestWait.waitUntil("\(ingress) starts") { !starts.isEmpty }
+                    XCTAssertEqual(starts.count, 1, ingress)
+                    let start = try XCTUnwrap(starts.first, ingress)
+                    XCTAssertNil(start.thread, "\(ingress): the old thread may already hold the uncertain message")
+                    XCTAssertTrue(start.user.hasPrefix("<repoprompt_provider_handover "), ingress)
+                    // The uncertain message is history with a warning, never input.
+                    let parts = start.user.components(separatedBy: AgentSessionHandoffRuntime.undeliveredNote)
+                    XCTAssertEqual(parts.count, 2, ingress)
+                    XCTAssertTrue(parts[0].contains("uncertain message"), ingress)
+                    XCTAssertTrue(parts[1].contains("new message"), ingress)
+                    XCTAssertFalse(parts[1].contains("uncertain message"), ingress)
+                    XCTAssertFalse(saves.contains { $0.0 == .ready && $0.1 != nil }, "\(ingress): ready must never be saved beside the old thread")
+                    await AgentSessionActor.run {
+                        let notices = session.items.indices.filter { session.items[$0].recoveryDiagnostic?.outcome == "unconfirmed" }
+                        XCTAssertEqual(notices.count, 1, ingress)
+                        XCTAssertEqual(session.items.firstIndex { $0.kind == .user && $0.text == "new message" }, notices.first.map { $0 + 1 }, ingress)
+                        XCTAssertEqual(session.items.count { $0.text == "uncertain message" }, 1, ingress)
+                    }
+                }
+            }
+        }
+
+        func testInputThatIsNotANewMessageWaitsForAnUnconfirmedSwitch() async throws {
             try await withFixture { fixture in
+                let vm = fixture.viewModel
                 let session = fixture.sourceSession
-                try await installSwitch(fixture)
-                let (endpoint, rows) = try await AgentSessionActor.run {
-                    try (
-                        XCTUnwrap(fixture.viewModel.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: session.tabID)),
-                        session.items.map(\.id)
-                    )
+                try await installUnconfirmedSwitch(fixture)
+                vm.storeDraftText(for: session.tabID, "retained")
+                vm.test_providerSwitchStart = { _, _, _ in XCTFail("Nothing may start") }
+                let (rows, handoff, sessionID, fence) = try await AgentSessionActor.run {
+                    try (session.items.map(\.id), session.pendingHandoff, XCTUnwrap(session.activeAgentSessionID), AgentRunStartStopFence(session: session))
                 }
-                let candidate = try XCTUnwrap(fixture.viewModel.agentSessionLinkCandidate(tabID: session.tabID, sessionID: endpoint.sessionID, tabName: "Target", isWindowClosing: false))
-                let request = AgentSessionLinkSendRequest(linkID: UUID(), linkGeneration: 1, observerEndpoint: endpoint, observerDisplayName: "Observer", message: "assigned task", workflow: nil)
-                var commits = 0
-                await AgentSessionActor.run { session.pendingHandoff.providerSwitchDelivery = .sending }
-                fixture.viewModel.storeDraftText(for: session.tabID, "retained")
-                let blocked = await fixture.viewModel.submitUserTurn(text: "retained", tabID: session.tabID)
-                XCTAssertEqual(blocked, .blocked(message: AgentSessionLinkSendFailure.providerSwitchUnconfirmed.message))
+                let coordination = try await sendFromLink(fixture, "coordination", framing: .coordination)
+                XCTAssertEqual(coordination, .blocked(.providerSwitchUnconfirmed))
+                let queued = try await sendFromLink(fixture, "queued earlier", framing: .management, queuedFence: fence)
+                XCTAssertEqual(queued, .blocked(.providerSwitchUnconfirmed))
+                let decision = await vm.submitDelegationDecision(
+                    .init(decisions: [.init(outcome: "granted", targetSessionID: nil, text: "decision")]),
+                    tabID: session.tabID, expectedSessionID: sessionID, stopFence: fence
+                )
+                XCTAssertNotEqual(decision, .submitted)
                 let recorder = await AgentSessionActor.run { AgentRunStartOutcomeRecorder() }
-                _ = await fixture.viewModel.startAgentRun(tabID: session.tabID, initialMessage: "forbidden", startOutcome: recorder)
-                await AgentSessionActor.run { XCTAssertFalse(recorder.outcome.didStart) }
-                let orphan = await onSessionActor {
-                    await fixture.viewModel.test_linkExecution.agentSessionLinkPerformSend(to: candidate, request: request, liveness: {
-                        .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false)
-                    }, commitAuthorization: {
-                        await MainActor.run { commits += 1 }
-                        return .committed
-                    })
+                _ = await vm.startAgentRun(tabID: session.tabID, initialMessage: "forbidden", startOutcome: recorder)
+                let wake = await onSessionActor {
+                    await vm.test_linkExecution.providerSwitchSendAdmission(session: session, input: "wake")
                 }
-                XCTAssertEqual(orphan, .blocked(.providerSwitchUnconfirmed))
-                XCTAssertEqual(commits, 0)
+                guard case .failure(.providerSwitchUnconfirmed) = wake else { return XCTFail("A wake must wait") }
                 await AgentSessionActor.run {
+                    XCTAssertFalse(recorder.outcome.didStart)
                     XCTAssertEqual(session.items.map(\.id), rows)
+                    XCTAssertEqual(session.pendingHandoff, handoff)
+                    XCTAssertEqual(session.providerSessionID, "old-thread")
                     XCTAssertEqual(session.draftText, "retained")
                     XCTAssertNil(session.agentTask)
-                    XCTAssertNil(session.claudeController)
                 }
+            }
+        }
+
+        func testUnconfirmedSwitchStaysUnconfirmedWhenItsRenewalCannotBeSaved() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel
+                let session = fixture.sourceSession
+                try await installUnconfirmedSwitch(fixture)
+                var starts = 0
+                vm.test_providerSwitchStart = { _, _, _ in await MainActor.run { starts += 1 } }
+                vm.test_setAgentSessionSaver { _, _, _ in throw CocoaError(.fileWriteUnknown) }
+                let (rows, handoff) = await AgentSessionActor.run { (session.items.map(\.id), session.pendingHandoff) }
+                let failed = try await sendFromLink(fixture, "first try", framing: .management)
+                XCTAssertEqual(failed, .blocked(.persistenceFailed))
+                await AgentSessionActor.run {
+                    XCTAssertEqual(session.items.map(\.id), rows)
+                    XCTAssertEqual(session.pendingHandoff, handoff)
+                    XCTAssertEqual(session.providerSessionID, "old-thread")
+                    XCTAssertNil(session.activeComposerSubmitAttempt)
+                }
+                XCTAssertEqual(starts, 0)
+                vm.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("second.json") }
+                let retried = try await sendFromLink(fixture, "second try", framing: .management)
+                guard case .delivered = retried else { return XCTFail("\(retried)") }
+                XCTAssertEqual(starts, 1)
+                await AgentSessionActor.run {
+                    XCTAssertEqual(session.items.count { $0.recoveryDiagnostic?.outcome == "unconfirmed" }, 1)
+                }
+            }
+        }
+
+        /// A switch whose first message was saved, with no record of whether the provider received it.
+        private func installUnconfirmedSwitch(_ fixture: Fixture) async throws {
+            let session = fixture.sourceSession
+            await AgentSessionActor.run {
+                session.selectedAgent = .openCode
+                session.selectedModelRaw = "unknown-window"
+            }
+            try await installSwitch(fixture)
+            await AgentSessionActor.run {
+                session.appendItem(.user("uncertain message", sequenceIndex: session.nextSequenceIndex))
+                session.pendingHandoff.providerSwitchDelivery = .sending
+                session.providerSessionID = "old-thread"
+            }
+        }
+
+        private func sendFromLink(
+            _ fixture: Fixture, _ text: String, framing: AgentSessionLinkMessageFraming,
+            queuedFence: AgentRunStartStopFence? = nil, steers: Bool = false
+        ) async throws -> AgentSessionLinkSendTransactionOutcome {
+            let vm = fixture.viewModel
+            let tabID = fixture.sourceSession.tabID
+            let endpoint = try await AgentSessionActor.run { try XCTUnwrap(vm.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: tabID)) }
+            let candidate = try XCTUnwrap(vm.agentSessionLinkCandidate(tabID: tabID, sessionID: endpoint.sessionID, tabName: "Target", isWindowClosing: false))
+            var request = AgentSessionLinkSendRequest(
+                linkID: UUID(), linkGeneration: 1, observerEndpoint: endpoint, observerDisplayName: "Observer",
+                message: text, workflow: nil, framing: framing
+            )
+            request.startStopFence = queuedFence
+            let sent = request
+            let liveness: AgentSessionLinkSendLivenessProbe = {
+                .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false)
+            }
+            return await onSessionActor {
+                if steers {
+                    return await vm.test_linkExecution.agentSessionLinkPerformSteer(to: candidate, request: sent, liveness: liveness, commitAuthorization: { .committed })
+                }
+                return await vm.test_linkExecution.agentSessionLinkPerformSend(to: candidate, request: sent, liveness: liveness, commitAuthorization: { .committed })
             }
         }
 
@@ -5175,37 +5295,27 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
-        func testResidentSubmissionSurfacesProviderSwitchRefusalsInsteadOfBusyOrRecorded() async throws {
-            // It may not fall back to the generic busy or "input was recorded" errors: nothing was recorded.
-            for (delivery, padding, expected) in [
-                (AgentProviderSwitchDelivery.sending, 0, AgentSessionLinkSendFailure.providerSwitchUnconfirmed.message)
-            ] {
-                let expected = "Task input not submitted: provider switch pending. \(expected)"
-                try await withFixture { fixture in
-                    let vm = fixture.viewModel
-                    let session = fixture.sourceSession
-                    await AgentSessionActor.run {
-                        session.selectedAgent = .openCode
-                        session.selectedModelRaw = "unknown-window"
-                    }
-                    try await installSwitch(fixture, padding: padding)
-                    let (rows, sessionID) = try await AgentSessionActor.run {
-                        session.pendingHandoff.providerSwitchDelivery = delivery
-                        return try (session.items.count, XCTUnwrap(session.activeAgentSessionID))
-                    }
-                    let resolvedTarget = try await vm.mcpResidentTarget(sessionID: sessionID, requiringLoadedState: true)
-                    let target = try XCTUnwrap(resolvedTarget)
-                    do {
-                        _ = try await vm.mcpSubmitResidentTask(target, text: "resident task", workflow: nil, windowIsAvailable: { true })
-                        XCTFail("A pending provider switch must refuse resident input")
-                    } catch let MCPError.invalidParams(message) {
-                        XCTAssertEqual(message, expected)
-                    }
-                    await AgentSessionActor.run {
-                        XCTAssertEqual(session.items.count, rows, "Refused input must not leave a transcript row")
-                        XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, delivery, "A refused send must not consume or mutate the handover")
-                        XCTAssertNil(session.activeComposerSubmitAttempt, "The submit claim must be released for the next input")
-                    }
+        func testResidentSubmissionLeavesNothingBehindWhenAnUnconfirmedSwitchCannotBeRenewed() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel
+                let session = fixture.sourceSession
+                try await installUnconfirmedSwitch(fixture)
+                vm.test_setAgentSessionSaver { _, _, _ in throw CocoaError(.fileWriteUnknown) }
+                let (rows, handoff, sessionID) = try await AgentSessionActor.run {
+                    try (session.items.map(\.id), session.pendingHandoff, XCTUnwrap(session.activeAgentSessionID))
+                }
+                let resolvedTarget = try await vm.mcpResidentTarget(sessionID: sessionID, requiringLoadedState: true)
+                let target = try XCTUnwrap(resolvedTarget)
+                do {
+                    _ = try await vm.mcpSubmitResidentTask(target, text: "resident task", workflow: nil, windowIsAvailable: { true })
+                    XCTFail("Nothing may be sent when the renewal is not saved")
+                } catch let MCPError.invalidParams(message) {
+                    XCTAssertTrue(message?.contains("not dispatched because its transcript could not be saved") == true, message ?? "")
+                }
+                await AgentSessionActor.run {
+                    XCTAssertEqual(session.items.map(\.id), rows)
+                    XCTAssertEqual(session.pendingHandoff, handoff)
+                    XCTAssertNil(session.activeComposerSubmitAttempt, "The submit claim must be released for the next input")
                 }
             }
         }
@@ -7106,10 +7216,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
-        func testRestoredPendingSwitchRefusalIsAwaitedAndPreservesLocalOrMCPInputState() async throws {
+        func testFirstMessageAfterARestartRenewsAnUnconfirmedSwitchOrKeepsTheInput() async throws {
             for ingress in ["localDeferred", "localClaimed", "controlled"] {
                 let controlled = ingress == "controlled"
-                for kind in ["sending"] {
+                for savable in [true, false] {
                     try await withFixture { fixture in
                         let vm = fixture.viewModel
                         let session = fixture.sourceSession
@@ -7118,12 +7228,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         try await onSessionActor {
                             try await vm.test_persistence.flushSaveRequired(for: session.tabID, workspaceID: fixture.workspace.id).get()
                         }
-                        let (sessionID, lastItemID, nextSeq, existingItems) = try await AgentSessionActor.run {
+                        let (sessionID, lastItemID) = try await AgentSessionActor.run {
                             try (
                                 XCTUnwrap(session.activeAgentSessionID),
-                                session.items.last?.id,
-                                session.nextSequenceIndex,
-                                session.items
+                                session.items.last?.id
                             )
                         }
                         let loaded = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: fixture.workspace)
@@ -7133,7 +7241,8 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         saved.pendingHandoffPayload = try switchCarrier()
                         saved.pendingHandoffCreatedAt = Date()
                         saved.pendingHandoffSourceItemID = lastItemID
-                        saved.pendingHandoffProviderSwitchDelivery = kind == "sending" ? .sending : .ready
+                        saved.pendingHandoffProviderSwitchDelivery = .sending
+                        saved.providerSessionID = "old-thread"
                         _ = try await AgentSessionDataService.shared.saveAgentSession(saved, for: fixture.workspace, durability: .requireOwnCommit)
                         fixture.window.promptManager.apiSettingsViewModel?.isOpenCodeConnected = true
                         await AgentSessionActor.run {
@@ -7147,9 +7256,14 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         try await AsyncTestWait.waitUntil("retained workflow applied") {
                             await AgentSessionActor.run { session.selectedWorkflow == workflow }
                         }
-                        var starts = 0
-                        vm.test_providerSwitchStart = { _, _, _ in await MainActor.run { starts += 1 } }
-                        let expected = AgentSessionLinkSendFailure.providerSwitchUnconfirmed.message
+                        var starts: [String?] = []
+                        vm.test_providerSwitchStart = { outgoing, _, _ in
+                            let thread = outgoing.providerSessionID
+                            await MainActor.run { starts.append(thread) }
+                        }
+                        if !savable { vm.test_setAgentSessionSaver { _, _, _ in throw CocoaError(.fileWriteUnknown) } }
+                        let expected = AgentSessionLinkSendFailure.persistenceFailed.message
+                        let refusal = AgentModeViewModel.UserTurnSubmissionResult.blocked(message: expected)
                         if controlled {
                             let registration = await AgentRunSessionStore.register(sessionID: sessionID)
                             try await AgentSessionActor.run {
@@ -7158,20 +7272,19 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                             vm.test_setMCPControlledTabIDs([session.tabID])
                             do {
                                 _ = try await vm.mcpDispatchInstruction(sessionID: sessionID, text: "MCP retained request", allowStartingRun: true)
-                                XCTFail("The actual controlled MCP call must await and surface the restored refusal")
-                            } catch { XCTAssertTrue(String(describing: error).contains(expected), "\(error)") }
+                                XCTAssertTrue(savable, "The actual controlled MCP call must await and surface the refusal")
+                            } catch { XCTAssertTrue(!savable && String(describing: error).contains(expected), "\(error)") }
                         } else if ingress == "localClaimed" {
                             let target = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: session.tabID, session: session))
                             let result = await vm.submitUserTurnCreatingSessionIfNeeded(text: "retained local draft", target: target)
-                            XCTAssertEqual(result, .blocked(message: expected))
+                            XCTAssertEqual(result, savable ? .submitted : refusal)
                         } else {
                             var pending: Task<AgentModeViewModel.UserTurnSubmissionResult, Never>?
                             let scheduled = await vm.submitUserTurn(text: "retained local draft", tabID: session.tabID, scheduledProviderSwitchSubmission: { pending = $0 })
                             XCTAssertEqual(scheduled, .submitted)
                             let task = try XCTUnwrap(pending)
                             let result = await task.value
-                            let refusal = AgentModeViewModel.UserTurnSubmissionResult.blocked(message: expected)
-                            XCTAssertEqual(result, refusal)
+                            XCTAssertEqual(result, savable ? .submitted : refusal)
                             // On an unexpected result, still check the actual loaded state below.
                             if result == refusal {
                                 try await AsyncTestWait.waitUntil("the restored switch refusal notice is shown") {
@@ -7180,7 +7293,12 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                                 XCTAssertEqual(vm.draftRestorationEvent?.message, expected)
                             }
                         }
-                        XCTAssertEqual(starts, 0)
+                        if savable {
+                            try await AsyncTestWait.waitUntil("\(ingress) starts the new thread") { !starts.isEmpty }
+                            XCTAssertEqual(starts, [nil], "\(ingress): one start, never on the old thread")
+                            return
+                        }
+                        XCTAssertEqual(starts, [])
                         let savedPayload = saved.pendingHandoffPayload
                         await AgentSessionActor.run {
                             XCTAssertFalse(session.items.contains { $0.kind == .user && ($0.text == "retained local draft" || $0.text == "MCP retained request") })

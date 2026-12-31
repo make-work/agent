@@ -10611,10 +10611,6 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             }
             let staleSend = await reopened.send("late steer", expected: originalTurn)
             guard case .blocked = staleSend else { return XCTFail("A finished run must reject stale steering") }
-            await AgentSessionActor.run { childSession.pendingHandoff.providerSwitchDelivery = .sending }
-            let handoff = await reopened.send("premature provider handoff")
-            await AgentSessionActor.run { childSession.pendingHandoff.providerSwitchDelivery = nil }
-            XCTAssertEqual(handoff, .blocked(message: AgentSessionLinkSendFailure.providerSwitchUnconfirmed.message))
             await AgentSessionActor.run { childSession.selectedAgent = .codexExec }
             let control = await reopened.send("/computer-use off")
             await AgentSessionActor.run { childSession.selectedAgent = .claudeCode }
@@ -10622,8 +10618,17 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             let hasControlItem = await AgentSessionActor.run { childSession.items.contains { $0.text.contains("/computer-use off") } }
             XCTAssertFalse(hasControlItem)
             XCTAssertEqual(reopened.draft.text, "Only in this window")
+            // An unconfirmed provider switch renews from this window too.
+            await AgentSessionActor.run {
+                childSession.pendingHandoff = .init(payload: nil, createdAt: Date(), providerSwitchDelivery: .sending)
+                childSession.providerSessionID = "old-thread"
+            }
             let sendResult = await reopened.send("start a fresh turn")
             XCTAssertEqual(sendResult, .submitted)
+            await AgentSessionActor.run {
+                XCTAssertNotEqual(childSession.providerSessionID, "old-thread")
+                XCTAssertEqual(childSession.items.count { $0.recoveryDiagnostic?.outcome == "unconfirmed" }, 1)
+            }
             try await AsyncTestWait.waitUntil("subagent turn dispatches through child host", timeout: 15) {
                 await controller.sentCount == 1
             }

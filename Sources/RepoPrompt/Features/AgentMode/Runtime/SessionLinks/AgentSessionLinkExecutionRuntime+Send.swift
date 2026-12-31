@@ -487,14 +487,15 @@ extension AgentSessionLinkExecutionRuntime {
 
         if !admitsWorkflow(request.workflow, for: session) { return .blocked(.workflowUnavailable) }
 
-        // 2. Pure readiness admission.
-        if let failure = AgentSessionLinkDeliveryReadiness.failure(
-            snapshot: Self.agentSessionLinkDeliveryReadinessSnapshot(
-                session: session,
-                endpointMatchesGrant: admissionLiveness.targetEndpointIsLive,
-                isClosing: admissionLiveness.targetWindowIsClosing
-            )
-        ) {
+        // 2. Pure readiness admission. Only a manager's new message continues past an unconfirmed switch.
+        let renewsSwitch = request.framing == .management && request.startStopFence == nil
+            && Self.providerSwitchUnconfirmed(session)
+        let readiness = Self.agentSessionLinkDeliveryReadinessSnapshot(
+            session: session,
+            endpointMatchesGrant: admissionLiveness.targetEndpointIsLive,
+            isClosing: admissionLiveness.targetWindowIsClosing
+        )
+        if let failure = AgentSessionLinkDeliveryReadiness.failure(snapshot: renewsSwitch ? readiness.forNewMessage : readiness) {
             return .blocked(failure == .endpointInvalidated ? .endpointReadiness : failure)
         }
 
@@ -517,7 +518,7 @@ extension AgentSessionLinkExecutionRuntime {
         let computerUseArmedAtAdmission = session.isCodexComputerUseArmed
         let dispatchedMessage = computerUseArmedAtAdmission
             ? CodexComputerUseWorkflow.renderProviderPrompt(userInstructions: providerMessage) : providerMessage
-        if case let .failure(failure) = await providerSwitchSendAdmission(session: session, input: dispatchedMessage, isCurrent: {
+        if !renewsSwitch, case let .failure(failure) = await providerSwitchSendAdmission(session: session, input: dispatchedMessage, isCurrent: {
             command.isCurrent && stopFence.permitsStart(of: session) && liveness().permitsDelivery
         }) { return .blocked(failure) }
 
@@ -544,10 +545,15 @@ extension AgentSessionLinkExecutionRuntime {
             releaseComposerSubmitClaim(claim)
             return .blocked(.endpointPostReadiness)
         }
+        func claimedInputIsCurrent() -> Bool {
+            command.isCurrent && stopFence.permitsStart(of: session) && liveness().permitsDelivery && composerSubmitClaimIsCurrent(claim)
+        }
+        if renewsSwitch, let failure = await owner.handoff.renewUnconfirmedProviderSwitch(for: session, isCurrent: claimedInputIsCurrent) {
+            releaseComposerSubmitClaim(claim)
+            return .blocked(failure)
+        }
         let switchPreparation: ProviderSwitchSendPreparation?
-        switch await providerSwitchSendAdmission(session: session, input: dispatchedMessage, isCurrent: {
-            command.isCurrent && stopFence.permitsStart(of: session) && liveness().permitsDelivery && self.composerSubmitClaimIsCurrent(claim)
-        }) {
+        switch await providerSwitchSendAdmission(session: session, input: dispatchedMessage, isCurrent: claimedInputIsCurrent) {
         case let .failure(failure):
             releaseComposerSubmitClaim(claim)
             return .blocked(failure)

@@ -163,13 +163,14 @@ extension AgentSessionRuntimeHost {
         let usesSessionAttachments = isLocalComposerInput && codexAttemptID == nil && remoteAttachments == nil && draftOrigin.usesSessionAttachments
         let attachmentsToSend = usesSessionAttachments ? session.pendingFileAttachments : (remoteAttachments ?? [])
         let taggedFilesToSend = usesSessionAttachments ? session.pendingTaggedFileAttachments : []
-        if AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) {
-            return .blocked(message: AgentSessionLinkSendFailure.providerSwitchUnconfirmed.message)
-        }
         guard !trimmedText.isEmpty || !attachmentsToSend.isEmpty || !taggedFilesToSend.isEmpty else {
             return .blocked(message: "")
         }
         let nativeSlashCommand = w25ResolvedNativeSlashCommand(in: trimmedText, session: session)
+        // A control command sends no message, so it cannot start the empty thread this needs.
+        if nativeSlashCommand?.command.behavior == .controlPlane, AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) {
+            return .blocked(message: AgentSessionLinkSendFailure.providerSwitchUnconfirmed.message)
+        }
         if remoteInterviewFirst == true, nativeSlashCommand?.command.behavior == .controlPlane {
             return .blocked(message: "Interview first requires a message that starts an agent turn.")
         }

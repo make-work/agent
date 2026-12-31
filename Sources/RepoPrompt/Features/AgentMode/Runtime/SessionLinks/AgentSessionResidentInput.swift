@@ -89,7 +89,7 @@ struct AgentSessionResidentInput {
             session: session, endpointMatchesGrant: true, isClosing: false
         )
         let admission = AgentSessionLinkSteerAdmission.evaluate(
-            readiness: draining ? readiness.forDirectFollowUp : readiness,
+            readiness: draining ? readiness.forDirectFollowUp : readiness.forNewMessage,
             runStateIsActive: session.runState.isActive, pendingPromptExists: false,
             route: runtime.agentSessionLinkManagedSteerRoute(for: session)
         )
@@ -449,6 +449,13 @@ struct AgentSessionResidentInput {
         case .idleTurn:
             guard let claim = await context.claimIdleTurn() else { return busy }
             let stopFence = AgentRunStartStopFence(session: session)
+            if !drainingDirectSend, let failure = await runtime.scope?.handoff.renewUnconfirmedProviderSwitch(for: session, isCurrent: {
+                targetIsCurrent() && directSendFence?() ?? true
+                    && runtime.composerSubmitClaimIsCurrent(claim) && stopFence.permitsStart(of: session)
+            }) {
+                runtime.releaseComposerSubmitClaim(claim)
+                return .idle(.blocked(failure), itemID: nil)
+            }
             let housekeeping = await W25WorkflowAvailability.housekeeping(
                 routeToolSupport: runtime.scope?.executableHost?.effectiveWorkflowRouteToolSupport ?? .unrestricted,
                 enabled: environment.settings.sessionSettings().showBuiltInWorkflowCleanupGuidance

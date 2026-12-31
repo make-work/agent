@@ -1814,8 +1814,7 @@ extension AgentSessionRuntimeHost {
             stopInProgress: session.stopState.isStopping(binding: session.persistentSessionBindingIdentity),
             backgroundCompactionSettling: session.isSettlingACPBackgroundCompaction,
             isCandidateClosing: candidate.isClosing,
-            subscriptionAccountReadOnly: session.subscriptionAccountBinding.blocksProviderOperations,
-            providerSwitchUnconfirmed: AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session)
+            subscriptionAccountReadOnly: session.subscriptionAccountBinding.blocksProviderOperations
         )
     }
 

@@ -702,7 +702,7 @@ import RepoPromptAgentRuntime
                 let detail: String
             }
             let cases: [(AgentSessionLinkSendFailure, String, String)] = [
-                (.providerSwitchUnconfirmed, "provider_switch_unconfirmed", "Only the user can resolve this in RepoPrompt; do not retry."),
+                (.providerSwitchUnconfirmed, "provider_switch_unconfirmed", "Delivery of an earlier message is not confirmed. The chat continues when the user or a manager sends a new message."),
                 (.providerHandoverDoesNotFit, "provider_handover_does_not_fit", "This message and the pending handover do not fit; a shorter new message may. Only the user can review the handover in RepoPrompt."),
                 (.providerHandoverNeedsReview, "provider_handover_needs_review", "The chat changed while this message was being prepared, so nothing was sent.")
             ]
