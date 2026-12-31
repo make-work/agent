@@ -504,30 +504,14 @@ class OracleViewModel: ObservableObject {
         return await ensureSessionLoadedForBackground(session) != nil
     }
 
+    /// Takes the chat itself because views ask for every chat they list; finding each one again by ID
+    /// would search all chats once per listed chat.
     @MainActor
-    func liveMessageCount(for sessionID: UUID?) -> Int? {
-        guard let sessionID else { return nil }
-
-        let persistedCount = sessions.first(where: { $0.id == sessionID })?.effectiveMessageCount
-
-        if let storedMessages = messageStore[sessionID] {
-            if !storedMessages.isEmpty {
-                return storedMessages.count
-            }
-            if let persistedCount {
-                return max(storedMessages.count, persistedCount)
-            }
-            if currentSessionID == sessionID {
-                return messages.count
-            }
-            return storedMessages.count
+    func liveMessageCount(for session: ChatSession) -> Int {
+        if let storedMessages = messageStore[session.id] {
+            return storedMessages.isEmpty ? session.effectiveMessageCount : storedMessages.count
         }
-
-        if currentSessionID == sessionID {
-            return messages.count
-        }
-
-        return persistedCount
+        return currentSessionID == session.id ? messages.count : session.effectiveMessageCount
     }
 
     @MainActor

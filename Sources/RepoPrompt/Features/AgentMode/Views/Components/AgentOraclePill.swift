@@ -78,12 +78,12 @@ enum AgentOraclePillLogic {
     static func eligibleSessions(
         sessions: [ChatSession],
         streamingSessionIDs: Set<UUID>,
-        liveMessageCount: (UUID) -> Int?,
+        liveMessageCount: (ChatSession) -> Int?,
         activeAgentSessionID: UUID? = nil,
         activeRunID: UUID? = nil
     ) -> [ChatSession] {
         let renderable = sessions.filter { session in
-            hasRenderableMessages(session: session, liveMessageCount: liveMessageCount(session.id))
+            hasRenderableMessages(session: session, liveMessageCount: liveMessageCount(session))
                 || streamingSessionIDs.contains(session.id)
         }
         guard activeAgentSessionID != nil || activeRunID != nil else { return renderable }
