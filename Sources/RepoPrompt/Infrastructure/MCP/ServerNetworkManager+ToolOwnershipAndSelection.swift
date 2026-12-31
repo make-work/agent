@@ -938,7 +938,7 @@ extension ServerNetworkManager {
             }
         }
 
-        var stateChanged = false
+        var changedKeys: [String] = []
         for key in matchingClientKeys(for: clientID, in: Array(routingState.records.keys)) {
             guard var records = routingState.records[key] else { continue }
             var changed = false
@@ -949,10 +949,9 @@ extension ServerNetworkManager {
             }
             guard changed else { continue }
             routingState.records[key] = records
-            stateChanged = true
+            changedKeys.append(key)
         }
-        guard stateChanged else { return }
-        saveRoutingState()
+        saveRoutingState(changedClientKeys: changedKeys)
     }
 
     private func advanceCatalogWatermarkForConnectionPolicyChange(_ connectionID: UUID) {

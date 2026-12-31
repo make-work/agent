@@ -326,6 +326,11 @@ public extension MCPFilesystemIdentity {
         }
     }
 
+    /// The name of one-off `exec` commands. The app recognizes them by it, so both sides use this value.
+    var cliExecClientName: String {
+        "\(cliClientNamePrefix) (Exec)"
+    }
+
     /// Only products that offer installation stage a wrapper script.
     var claudeWrapperInstallPrefix: String? {
         switch product {

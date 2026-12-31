@@ -887,6 +887,7 @@ extension ServerNetworkManager {
         for (id, _) in connectionsToStop {
             connectionTasks[id]?.cancel()
             connections.removeValue(forKey: id)
+            discardUnpersistedRoutingRecord(connectionID: id)
             connectionLifecycleGenerationByID.removeValue(forKey: id)
             bootstrapClaimedPIDByConnectionID.removeValue(forKey: id)
             bootstrapObservedPeerPIDByConnectionID.removeValue(forKey: id)

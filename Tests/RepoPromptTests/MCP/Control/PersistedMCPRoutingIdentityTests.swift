@@ -807,6 +807,203 @@ import RepoPromptSettingsCore
             XCTAssertFalse(steps.contains(false))
         }
 
+        // MARK: - What the routing file keeps
+
+        /// Every one-off command used to leave a record in the file for a day, and each write covers the
+        /// whole file. The file must not be written at all while commands come and go.
+        func testOneOffCommandsNeverWriteTheRoutingFileAndLeaveNoRecord() async throws {
+            let file = try installRoutingFile(records: [bridgeKey: [bridgeRecord(sessionKey: "bridge-token")]])
+            let manager = ServerNetworkManager()
+            let before = try routingFileStamp(file)
+
+            for _ in 0 ..< 50 {
+                let connection = try await makeProductionMCPConnection(
+                    networkManager: manager, clientName: execName, sessionToken: UUID().uuidString
+                )
+                await manager.setConnectionWindowMapping(connection.connectionID, windowID: 17, schedulePersistence: false)
+                await manager.updateRoutingRecordForConnection(connection.connectionID, clientID: execName)
+                let whileConnected = await manager.debugRoutingRecordsForTesting(clientName: execKey)
+                XCTAssertEqual(whileConnected.map(\.lastConnectionUUID), [connection.connectionID])
+                await manager.debugRemoveConnection(connection.connectionID)
+                let afterClosing = await manager.debugRoutingRecordsForTesting(clientName: execKey)
+                XCTAssertTrue(afterClosing.isEmpty, "Closing the connection must remove its record")
+                await connection.cleanup()
+            }
+
+            XCTAssertEqual(try routingFileStamp(file), before, "One-off commands must not write the file")
+        }
+
+        func testBridgeClientRecordIsSavedAndRestoredWhileACommandIsConnected() async throws {
+            _ = try installRoutingFile(records: [:])
+            let manager = ServerNetworkManager()
+            let sessionKey = UUID().uuidString
+            let command = try await makeProductionMCPConnection(
+                networkManager: manager, clientName: execName, sessionToken: UUID().uuidString
+            )
+            await manager.updateRoutingRecordForConnection(command.connectionID, clientID: execName)
+            let bridge = try await makeProductionMCPConnection(
+                networkManager: manager, clientName: bridgeKey, sessionToken: sessionKey
+            )
+            await manager.updateRoutingRecordForConnection(bridge.connectionID, clientID: bridgeKey)
+
+            XCTAssertEqual(Set(MCPRoutingStateStore.load().records.keys), [bridgeKey])
+            await bridge.cleanup()
+            await command.cleanup()
+
+            let restarted = ServerNetworkManager()
+            let restored = await restarted.debugRoutingRecordsForTesting(clientName: bridgeKey)
+            XCTAssertEqual(restored.map(\.sessionKey), [sessionKey])
+        }
+
+        /// A command that retries its first connection keeps its token, so the old connection may close last.
+        func testClosingAReplacedCommandConnectionKeepsTheNewerRecord() async throws {
+            _ = try installRoutingFile(records: [:])
+            let manager = ServerNetworkManager()
+            let token = UUID().uuidString
+            var connections: [Issue862ProductionMCPConnection] = []
+            for _ in 0 ..< 2 {
+                let connection = try await makeProductionMCPConnection(
+                    networkManager: manager, clientName: execName, sessionToken: token
+                )
+                await manager.updateRoutingRecordForConnection(connection.connectionID, clientID: execName)
+                connections.append(connection)
+            }
+
+            await manager.debugRemoveConnection(connections[0].connectionID)
+            let kept = await manager.debugRoutingRecordsForTesting(clientName: execKey)
+            XCTAssertEqual(kept.map(\.lastConnectionUUID), [connections[1].connectionID])
+            await manager.debugRemoveConnection(connections[1].connectionID)
+            let remaining = await manager.debugRoutingRecordsForTesting(clientName: execKey)
+            XCTAssertTrue(remaining.isEmpty)
+            for connection in connections.reversed() {
+                await connection.cleanup()
+            }
+        }
+
+        /// The record of a connected command is what stops the app from guessing another window.
+        @MainActor
+        func testCommandWhoseWindowClosedIsRefusedWhileOneOtherWindowIsOpen() async throws {
+            let closing = try await makeSoleRoutableWindow()
+            let staying = try await makeWindow(activeWorkspace: workspace(name: "Staying", root: "/tmp/routing-exec-staying"))
+            addTeardownBlock { @MainActor in
+                _ = await staying.mcpServer.setWindowToolsEnabled(false)
+                await staying.tearDown()
+            }
+            WindowStatesManager.shared.allWindows = [closing, staying]
+            let enabled = await staying.mcpServer.setWindowToolsEnabled(true)
+            XCTAssertTrue(enabled)
+            let manager = ServerNetworkManager.shared
+            let connection = try await makeProductionMCPConnection(
+                networkManager: manager, clientName: execName, sessionToken: UUID().uuidString
+            )
+            addTeardownBlock { await connection.cleanup() }
+            await manager.setConnectionWindowMapping(
+                connection.connectionID, windowID: closing.windowID, schedulePersistence: false
+            )
+            await manager.updateRoutingRecordForConnection(connection.connectionID, clientID: execName)
+
+            closing.beginClose()
+            WindowStatesManager.shared.allWindows = [staying]
+            await manager.clearWindowSelectionIfClosed(closing.windowID)
+            XCTAssertEqual(MCPRoutingInventory.shared.snapshot.openToolWindow?.windowID, staying.windowID)
+
+            let rejected = try await connection.client.callTool(
+                name: "get_file_tree",
+                arguments: ["type": .string("roots"), "_rawJSON": .bool(true)]
+            )
+            XCTAssertEqual(rejected.isError, true, toolText(rejected))
+            XCTAssertTrue(toolText(rejected).contains("workspace routing affinity"), toolText(rejected))
+            let selected = await manager.selectedWindow(for: connection.connectionID)
+            XCTAssertNil(selected)
+        }
+
+        /// Files written by earlier builds hold command records, and an earlier build must still read ours.
+        func testOldCommandRecordsAreSkippedOnLoadAndLeaveAtTheNextSaveInTheSameFormat() async throws {
+            let seenAt = ISO8601DateFormatter().string(from: Date())
+            func json(_ client: String, _ token: String) -> String {
+                #"{"clientID":"\#(client)","lastTransport":"filesystem","sessionKey":"\#(token)","lastSeenAt":"\#(seenAt)"}"#
+            }
+            let commands = (0 ..< 3).map { json(execKey, "command-\($0)") }.joined(separator: ",")
+            let original = #"{"records":{"\#(execKey)":[\#(commands)],"\#(bridgeKey)":[\#(json(bridgeKey, "old-bridge"))]}}"#
+            let file = try installRoutingFile(records: [:])
+            try Data(original.utf8).write(to: file)
+
+            let manager = ServerNetworkManager()
+            let commandRecords = await manager.debugRoutingRecordsForTesting(clientName: execKey)
+            XCTAssertTrue(commandRecords.isEmpty)
+            let bridgeRecords = await manager.debugRoutingRecordsForTesting(clientName: bridgeKey)
+            XCTAssertEqual(bridgeRecords.map(\.sessionKey), ["old-bridge"])
+            XCTAssertEqual(try Data(contentsOf: file), Data(original.utf8), "Loading must not rewrite the file")
+
+            let bridge = try await makeProductionMCPConnection(
+                networkManager: manager, clientName: bridgeKey, sessionToken: "new-bridge"
+            )
+            await manager.updateRoutingRecordForConnection(bridge.connectionID, clientID: bridgeKey)
+            await bridge.cleanup()
+
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let written = try decoder.decode(Build89RoutingFile.self, from: Data(contentsOf: file))
+            XCTAssertEqual(Set(written.records.keys), [bridgeKey])
+            XCTAssertEqual(written.records[bridgeKey]?.map(\.sessionKey), ["old-bridge", "new-bridge"])
+        }
+
+        /// The file as build 89 declares it. Do not update it with the app's own type.
+        private struct Build89RoutingFile: Decodable {
+            struct Record: Decodable {
+                enum Transport: String, Decodable { case network, filesystem }
+                var clientID: String
+                var lastTransport: Transport
+                var sessionKey: String?
+                var lastWindowID: Int?
+                var lastWorkspaceID: UUID?
+                var lastWorkspaceInstanceNumber: Int?
+                var lastConnectionUUID: UUID?
+                var lastSeenAt: Date
+            }
+
+            var records: [String: [Record]]
+        }
+
+        private var execName: String {
+            MCPFilesystemConstants.identity.cliExecClientName
+        }
+
+        private var execKey: String {
+            ServerNetworkManager.clientStorageKey(execName)
+        }
+
+        private var bridgeKey: String {
+            "routing file bridge"
+        }
+
+        private func bridgeRecord(sessionKey: String) -> MCPRoutingState.ClientRecord {
+            MCPRoutingState.ClientRecord(
+                clientID: bridgeKey, lastTransport: .filesystem, sessionKey: sessionKey, lastSeenAt: Date()
+            )
+        }
+
+        /// Replaces the routing file for one test and puts the previous one back afterwards.
+        private func installRoutingFile(records: [String: [MCPRoutingState.ClientRecord]]) throws -> URL {
+            let file = MCPFilesystemConstants.identity.routingStateURL()
+            let previous = try? Data(contentsOf: file)
+            addTeardownBlock {
+                if let previous {
+                    try previous.write(to: file, options: .atomic)
+                } else {
+                    try? FileManager.default.removeItem(at: file)
+                }
+            }
+            MCPRoutingStateStore.save(MCPRoutingState(records: records))
+            return file
+        }
+
+        /// A save replaces the file, so an unchanged file number means nothing was written.
+        private func routingFileStamp(_ file: URL) throws -> [String] {
+            let number = try FileManager.default.attributesOfItem(atPath: file.path)[.systemFileNumber] as? Int
+            return try [String(describing: number), String(decoding: Data(contentsOf: file), as: UTF8.self)]
+        }
+
         /// The only window, with its tools on. Shared routing records and windows are put back afterwards.
         @MainActor
         private func makeSoleRoutableWindow() async throws -> WindowState {
