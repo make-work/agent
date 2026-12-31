@@ -44,6 +44,8 @@ package struct AgentRunTerminalSessionBinding {
         var permitsTerminalSuccessor: @AgentSessionActor (AgentRunTerminalCommitRevision, AgentRunTerminalPublicationResult) -> Bool = { _, _ in true }
         /// An already arriving provider turn can keep the accepted queue intact until it finishes.
         package var deferQueuedFollowUp: @AgentSessionActor (AgentRunTerminalCommitRevision) -> Bool = { _ in false }
+        /// The queue waits for another provider, so this turn's end must not start it.
+        var holdsFollowUps: AgentDispatchCondition = { false }
         let startFollowUpRun: @AgentSessionActor (AgentRunPendingInstruction) -> Void
         /// Post-publication, post-successor terminal observation; provider work must be deferred.
         var onSelfCompactTerminalSettled: @AgentSessionActor (

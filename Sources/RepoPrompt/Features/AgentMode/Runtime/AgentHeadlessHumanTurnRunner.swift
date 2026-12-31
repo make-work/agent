@@ -100,6 +100,9 @@ enum AgentHeadlessHumanTurnRunner {
         guard session.hasLoadedPersistedState, !session.terminalCommitInProgress else {
             return .blocked(message: "Session is still loading. Try again in a moment.")
         }
+        if session.activeComposerSubmitAttempt == nil,
+           AgentSessionComposerSubmitRuntime.answersCompactBeforeFirstMessage(trimmedText, in: session, scope: scope)
+        { return .submitted }
         if let refusal = await refusal(for: session, text: trimmedText, host: host) {
             return .blocked(message: refusal)
         }
@@ -139,6 +142,25 @@ enum AgentHeadlessHumanTurnRunner {
             )
         }
 
+        var handover: AgentProviderSwitchSendPreparation?
+        if session.pendingHandoff.providerSwitchDelivery != nil,
+           !AgentSessionLinkExecutionRuntime.providerSwitchIsInFlightOnActiveRun(session),
+           scope.linkExecution?.composerInputFollowsSwitch(session) != true
+        {
+            guard let links = scope.linkExecution else {
+                return .blocked(message: AgentSessionComposerSubmitRuntime.staleTargetMessage)
+            }
+            func inputIsCurrent() -> Bool {
+                scope.submissions.isCurrent(claim) && turn.permitsSubmission(to: session)
+            }
+            if let failure = await scope.handoff.renewUnconfirmedProviderSwitch(for: session, isCurrent: inputIsCurrent) {
+                return .blocked(message: failure.message)
+            }
+            switch await links.providerSwitchSendAdmission(session: session, input: trimmedText, renewed: true, isCurrent: inputIsCurrent) {
+            case let .success(preparation): handover = preparation
+            case let .failure(failure): return .blocked(message: failure.message)
+            }
+        }
         guard !Task.isCancelled, peerInput?.isCurrent(for: writer.session) != false,
               scope.submissions.isCurrent(claim), writer.isCurrent,
               writer.currentCanonicalHost === host, writer.hasDetachedCanonicalHost,
@@ -176,7 +198,7 @@ enum AgentHeadlessHumanTurnRunner {
                 registersLocalComposerOrigin: true,
                 consumesPreparedAttachments: false,
                 stopFence: turn.fence,
-                providerSwitchPreparation: nil
+                providerSwitchPreparation: handover
             ),
             claim: claim,
             host: host
@@ -191,14 +213,6 @@ enum AgentHeadlessHumanTurnRunner {
 
     private static func refusal(for session: AgentTabSession, text: String, host: AgentSessionRuntimeHost) async -> String? {
         if let message = session.operationAdmissionFailureMessage { return message }
-        if AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) {
-            return AgentSessionLinkSendFailure.providerSwitchUnconfirmed.message
-        }
-        if session.pendingHandoff.providerSwitchDelivery != nil,
-           !AgentSessionLinkExecutionRuntime.providerSwitchIsInFlightOnActiveRun(session)
-        {
-            return AgentSessionLinkSendFailure.providerHandoverNeedsReview.message
-        }
         if AgentSessionProviderInputRuntime.nativeCodexCommand(in: text, provider: session.selectedAgent) != nil {
             return "This Codex command needs the original session composer."
         }

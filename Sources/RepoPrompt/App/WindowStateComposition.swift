@@ -365,13 +365,6 @@ enum WindowStateCompositionFactory {
         }
         agentModeViewModel.ui.sharedSession.resolveActions = AgentWindowSessionActions.live
         agentModeViewModel.preparedSessionRuntimes = WindowStatesManager.shared.agentSessionLinksHost
-        let allowDebugCensusFallback = domainRuntime == nil || agentModeViewModelFactory != nil
-        agentModeViewModel.providerSwitchExactOwnerProbe = { session in
-            AgentMCPCanonicalSessionResolver.isExactProviderSwitchOwner(
-                session,
-                allowDebugCensusFallback: allowDebugCensusFallback
-            )
-        }
 
         #if DEBUG
             let agentChatStressHarness: AgentChatStressHarness? = if let stressConfiguration = AppLaunchConfiguration.current.agentChatStress {

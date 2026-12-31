@@ -177,8 +177,6 @@ extension AgentSessionLinkExecutionRuntime {
         switch agentSessionLinkModelReadiness(session) {
         case let failure? where [.targetNotIdle, .targetLoading].contains(failure):
             return .blocked(failure)
-        case let failure? where [.providerSwitchUnconfirmed, .providerHandoverNeedsReview].contains(failure):
-            return .switchRefused(code: failure.rawValue, detail: failure.message)
         default: break // Switch admission reports every other block with its reason.
         }
         guard let admittedAvailability = availability(), let handoff = scope?.handoff else { return .blocked(.endpointHost) }
@@ -193,8 +191,9 @@ extension AgentSessionLinkExecutionRuntime {
                 session: session, availability: admittedAvailability
             )
         }
-        return await handoff.switchProviderAutomatically(
-            to: selection, command: command,
+        return await handoff.switchProvider(
+            to: .init(agent: selection.agent, modelRaw: selection.storedModelRaw, reasoningEffortRaw: selection.reasoningEffortRaw),
+            origin: .agent, command: command,
             recheck: { [weak self] in
                 guard let self, liveness().permitsDelivery, command.isCurrent,
                       agentSessionLinkObserverEndpoint(tabID: candidate.tabID) == candidate.domainEndpoint

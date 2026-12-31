@@ -41,12 +41,12 @@ final class AgentModeRunService {
         terminalCommitBarrier.captureTerminalTeardown(tabID: session.tabID, lifecycle: session.runLifecycle)
     }
 
-    /// Forward only; the barrier remains the owner of teardown/settlement evidence.
-    func providerSwitchTerminalIsSettled(_ session: AgentTabSession) -> Bool {
+    /// Forward only; the barrier remains the owner of teardown/settlement evidence. `held` messages wait for the switch.
+    func providerSwitchTerminalIsSettled(_ session: AgentTabSession, holding held: Set<UUID> = []) -> Bool {
         terminalCommitBarrier.isSettled(
             tabID: session.tabID, lifecycle: session.runLifecycle,
             hasAcceptedWork: session.agentTask != nil || session.mcpFollowUpRunPending
-                || !session.pendingInstructions.isEmpty || !session.pendingClaudeSteeringInstructions.isEmpty
+                || session.pendingInstructions.contains { !$0.isHeld(in: held) } || !session.pendingClaudeSteeringInstructions.isEmpty
                 || !session.pendingACPSteeringInstructions.isEmpty || !session.codexFallbackQueue.isEmpty
                 || session.codexFallbackDispatchInFlight != nil || session.codexFallbackPumpTask != nil
                 || session.scheduledACPFollowUp != nil

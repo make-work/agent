@@ -1075,6 +1075,31 @@ final class MCPTabClientHostToolTests: XCTestCase {
                 try await AsyncTestWait.waitUntil("the agent controller started") { !controllers.isEmpty }
                 let controller = try XCTUnwrap(controllers.first)
                 try await AsyncTestWait.waitUntil("the agent got the message") { await controller.sentMessages.count == 1 }
+
+                // A steer would cancel the message that carries a provider switch, so it waits.
+                try await AgentSessionActor.run {
+                    let command = try host.scope.admit(session: XCTUnwrap(host.scope.sessions.values.first { $0.activeAgentSessionID == id }))
+                    let session = command.writer.session
+                    session.pendingHandoff = .init(payload: nil, createdAt: Date(), sourceItemID: nil, providerSwitchDelivery: .sending)
+                    session.pendingHandoff.isStagedForSend = true
+                    session.pendingHandoff.providerSwitchDispatch = try AgentProviderSwitchPhysicalDispatch(
+                        binding: session.currentRestorationBindingToken,
+                        admission: .init(
+                            writerIdentity: command.identity, agent: session.selectedAgent, model: session.selectedModelRaw,
+                            computerUseArmed: false, instructionsDigest: AgentProviderSwitchAdmissionEvidence.digest([])
+                        ),
+                        delivery: .ready, cutoff: nil, acceptedInputID: XCTUnwrap(session.items.last { $0.kind == .user }?.id),
+                        composerAttemptID: nil, autoWakeID: nil, stopFence: AgentRunStartStopFence(session: session)
+                    )
+                }
+                await assertThrows(AgentSessionLinkSendFailure.targetBusy.message) {
+                    _ = try await fixture.run(fixture.client(), ["op": .string("steer"), "session_id": reference, "message": .string("Too early")])
+                }
+                await AgentSessionActor.run {
+                    let session = host.scope.sessions.values.first { $0.activeAgentSessionID == id }
+                    XCTAssertEqual(session?.items.contains { $0.text.contains("Too early") }, false)
+                    session?.pendingHandoff.clearAfterSend()
+                }
                 await fixture.bind(connectionID: connectionID, tabID: fixture.otherTabID)
                 await controller.completeLastTurn(text: "Hello")
                 let finished = try await waiting.value

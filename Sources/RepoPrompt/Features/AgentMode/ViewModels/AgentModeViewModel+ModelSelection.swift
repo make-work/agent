@@ -527,10 +527,6 @@ extension AgentModeViewModel {
                 guard let self, let session = Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) else { return }
                 agentSessionLinkWakePolicyDidChange(session)
             },
-            providerSwitchSummary: { [weak self] tabID in
-                guard let self, let session = sessions[tabID] else { return }
-                providerSwitchGenerationSettled(session)
-            },
             worktreeOperations: { [weak self] tabID, objectID in
                 guard let self, let session = Self.w25_currentSession(in: self, tabID: tabID, objectID: objectID) else { return }
                 publishWorktreeMergeOperationsChange(in: session)
@@ -713,7 +709,7 @@ extension AgentModeViewModel {
     func unavailableAgentMessage(for agent: AgentProviderKind) -> String {
         if let message = agent.switchedOffMessage { return message }
         if hasAvailableAgentProviders {
-            return "\(agent.displayName) is not connected. Fork or start a new chat to switch providers, or connect it in Settings."
+            return "\(agent.displayName) is not connected. Choose another provider, or connect it in Settings."
         }
         return "Connect a CLI provider in Settings before starting Agent Mode."
     }

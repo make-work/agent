@@ -718,4 +718,30 @@ final class OversightLinkConfirmationSuppressionTests: XCTestCase {
         XCTAssertTrue(store.suppressOversightLinkConfirmation())
         XCTAssertTrue(AgentOversightLinkConfirmation.isSuppressed(settings: store))
     }
+
+    /// The UI gate answers for the saved choice alone. Full Access is decided, and re-proved, only
+    /// inside `AgentSessionLinkPairTransaction.evaluateLegacyOverseeShortcut`.
+    func testUIGateIgnoresFullAccessAndHonorsOnlyTheSavedChoice() throws {
+        let (store, _, root, defaults, suite) = try makeStore()
+        let previousFullAccess = OverseerGlobalAutoApprove.isEnabled
+        defer {
+            OverseerGlobalAutoApprove.isEnabled = previousFullAccess
+            try? FileManager.default.removeItem(at: root)
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        for saved in [false, true] {
+            store.setSuppressOversightLinkConfirmation(saved)
+            for fullAccess in [false, true] {
+                OverseerGlobalAutoApprove.isEnabled = { fullAccess }
+                XCTAssertEqual(
+                    AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .legacyOverseeShortcut, settings: store),
+                    saved,
+                    "fullAccess=\(fullAccess)"
+                )
+                XCTAssertFalse(AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .linkOrEditEditor, settings: store))
+                XCTAssertFalse(AgentOversightLinkConfirmation.shouldSkipConfirmation(for: .escalation, settings: store))
+            }
+        }
+    }
 }

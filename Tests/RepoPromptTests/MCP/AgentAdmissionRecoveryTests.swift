@@ -295,6 +295,77 @@ import XCTest
             XCTAssertEqual(try Data(contentsOf: before.document.fileURL), savedBytes)
         }
 
+        func testPeerEditDuringTheCarrierSaveKeepsTheStart() async throws {
+            try await checkPeerEditDuringTheCarrierSave(removesCarrier: false)
+        }
+
+        func testPeerRemovingTheCarrierDuringItsSaveRefusesTheStart() async throws {
+            try await checkPeerEditDuringTheCarrierSave(removesCarrier: true)
+        }
+
+        private func checkPeerEditDuringTheCarrierSave(removesCarrier: Bool) async throws {
+            let foreground = ComposeTabState(name: "Foreground", promptText: "Original")
+            let workspace = WorkspaceModel(
+                name: "Peer edit during the carrier save", repoPaths: [], composeTabs: [foreground], activeComposeTabID: foreground.id
+            )
+            let store = try await seedIndependentWorkspace(workspace)
+            let baseline = await store.canonicalWorkspaceSnapshot(workspace.id)
+            let before = try XCTUnwrap(baseline)
+            XCTAssertNil(before.revisions.dirtyRevision, "Only a clean workspace sends the carrier through the save")
+            let savedBytes = try Data(contentsOf: before.document.fileURL)
+            let sessionID = UUID()
+            let child = ComposeTabState(name: "Child", activeAgentSessionID: sessionID)
+            let childID = child.id
+            await store.testSetBeforeSavedPersistence { workspaceID in
+                do {
+                    let currentValue = await store.canonicalWorkspaceSnapshot(workspaceID)
+                    let current = try XCTUnwrap(currentValue)
+                    var peer = try JSONDecoder().decode(WorkspaceModel.self, from: current.document.documentBytes)
+                    guard peer.composeTabs.contains(where: { $0.id == childID }), peer.composeTabs[0].promptText == "Original"
+                    else { return }
+                    peer.composeTabs[0].promptText = "Peer edit"
+                    if removesCarrier { peer.composeTabs.removeAll { $0.id == childID } }
+                    let document = try WorkspaceAgentAdmissionDocument.encode(peer, fileURL: current.document.fileURL)
+                    let outcome = await WorkspaceAgentAdmissionDocument.execute(
+                        .replaceWorkingDocument(document), store: store, origin: .appPresentation(windowID: -991),
+                        expectedRevision: current.revisions.workingRevision
+                    )
+                    XCTAssertEqual(outcome.disposition, .applied)
+                } catch {
+                    XCTFail("Could not commit the peer edit: \(error)")
+                }
+            }
+            let transaction = WorkspaceAgentCanonicalFreshAdmission(
+                authority: .init(store: store, windowID: -910), connectionID: UUID(), coordinator: WorkspaceAgentAdmissionCoordinator()
+            )
+            var writerReady = false
+            let result = try await transaction.publish(workspaceID: workspace.id, sessionID: sessionID, adapters: .init(
+                makeTab: { _ in child }, prepareWriter: { _ in
+                    writerReady = true
+                    return true
+                }, ownsWriter: { writerReady }, validateSource: { true }, sourceIsCurrent: { true }
+            ))
+            await store.testSetBeforeSavedPersistence(nil)
+
+            let latest = await store.canonicalWorkspaceSnapshot(workspace.id)
+            let after = try XCTUnwrap(latest)
+            let working = try JSONDecoder().decode(WorkspaceModel.self, from: after.document.documentBytes)
+            XCTAssertEqual(working.composeTabs.first?.promptText, "Peer edit", "The peer must commit during the save")
+            XCTAssertEqual(working.composeTabs.dropFirst().map(\.id), removesCarrier ? [] : [childID])
+            XCTAssertEqual(try Data(contentsOf: before.document.fileURL), savedBytes, "The displaced save must not write the file")
+            XCTAssertFalse(transaction.hasRetainedRecovery, "Neither outcome may leave a recovery pending")
+            guard case let .created(carrier, receipt, _) = result else {
+                return XCTAssertTrue(removesCarrier, "The journal still holds the new chat, so it must start: \(result)")
+            }
+            XCTAssertFalse(removesCarrier, "A removed chat must not start")
+            XCTAssertEqual(carrier, child)
+            guard case let .journaled(revision, _) = receipt.commitEvidence else {
+                return XCTFail("Expected journal evidence, got \(receipt.commitEvidence)")
+            }
+            XCTAssertEqual(revision, before.revisions.workingRevision + 1)
+            XCTAssertEqual(after.revisions.dirtyRevision, revision + 1)
+        }
+
         private func seedIndependentWorkspace(_ workspace: WorkspaceModel) async throws -> DomainWorkspaceStore {
             _ = try writeWorkspace(workspace)
             try writeIndex([workspace])
@@ -1684,7 +1755,7 @@ import XCTest
         func testInactiveRecoveryLeavesActivePromptAndWorkspaceUnchanged() async throws {
             let fixture = try await makeFixture()
             fixture.manager.activeWorkspace = fixture.workspaceB
-            fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceB)
+            fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceB, syncPromptText: true)
             let promptTabsBefore = fixture.prompt.currentComposeTabs
             let promptActiveBefore = fixture.prompt.activeComposeTabID
             let activeWorkspaceBefore = fixture.manager.workspace(withID: fixture.workspaceB.id)
@@ -1752,10 +1823,217 @@ import XCTest
             })
         }
 
+        func testRolledBackCreationOfTheSelectedTabKeepsTheNextTabsSavedState() async throws {
+            let fixture = try await makeFixture(savesOverrides: true)
+            fixture.manager.activeWorkspace = fixture.workspaceA
+            fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceA, syncPromptText: true)
+            var creation: Task<WorkspaceAgentFreshAdmission.Result, Error>?
+            fixture.prompt.setAgentAdmissionPersistenceReceiptHandlerForTesting { identity, _ in
+                // The new chat is already in the sidebar, so it can be selected before its creation fails.
+                await fixture.prompt.switchComposeTab(identity.tabID)
+                XCTAssertEqual(fixture.prompt.activeComposeTabID, identity.tabID)
+                fixture.prompt.promptText = "typed in the failed chat"
+                creation?.cancel()
+            }
+            defer { fixture.prompt.setAgentAdmissionPersistenceReceiptHandlerForTesting(nil) }
+            let task = Task { @MainActor in
+                try await fixture.prompt.createDurableBackgroundAgentSessionTab(
+                    name: "Failed chat",
+                    sessionID: UUID(),
+                    expectedWorkspaceID: fixture.workspaceA.id,
+                    lifecycleAuthority: AgentSessionLifecycleAuthority()
+                )
+            }
+            creation = task
+            do {
+                let result = try await task.value
+                return XCTFail("The creation must be rolled back, got \(result)")
+            } catch is CancellationError {}
+
+            XCTAssertEqual(fixture.prompt.activeComposeTabID, fixture.rightTab.id)
+            try await assertSnapshotKeepsSavedState(of: [fixture.rightTab, fixture.leftTab], in: fixture)
+        }
+
+        func testSuccessorTakingOverTheSelectedTabKeepsItsSavedState() async throws {
+            let fixture = try await makeFixture(savesOverrides: true)
+            fixture.manager.activeWorkspace = fixture.workspaceA
+            fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceA, syncPromptText: true)
+            fixture.prompt.promptText = "typed in the failed chat"
+            await fixture.prompt.fileManager.applyStoredSelection(StoredSelection(selectedPaths: ["/tmp/failed-chat"]))
+            let competitor = try await makeCompetingClient(fixture)
+            var competingCommitError: Error?
+            fixture.manager.setAgentAdmissionRecoveryReplacementDispatchHandlerForTesting { _, _ in
+                do {
+                    _ = try await self.commitCanonicalSuccessor(
+                        client: competitor, fixture: fixture, sessionID: UUID(), marker: "successor prompt"
+                    )
+                } catch {
+                    competingCommitError = error
+                }
+                return nil
+            }
+
+            let outcome = await fixture.manager.recoverProvisionalAgentAdmission(fixture.identity)
+
+            XCTAssertNil(competingCommitError)
+            XCTAssertEqual(outcome, .ownershipChanged)
+            XCTAssertEqual(fixture.prompt.activeComposeTabID, fixture.identity.tabID)
+            // Until the next catalog update, the workspace names the neighbour as its active tab, which hides the loss.
+            try await adoptFullCanonicalCatalog(client: fixture.client, manager: fixture.manager)
+            XCTAssertEqual(fixture.manager.workspace(withID: fixture.workspaceA.id)?.activeComposeTabID, fixture.identity.tabID)
+            var successor = try XCTUnwrap(fixture.workspaceA.composeTabs.first { $0.id == fixture.identity.tabID })
+            successor.promptText = "successor prompt"
+            try await assertSnapshotKeepsSavedState(of: [successor, fixture.rightTab], in: fixture)
+        }
+
+        func testSelectedTabArchivedInAnotherWindowKeepsTheNextTabsSavedState() async throws {
+            let fixture = try await makeFixture(savesOverrides: true)
+            fixture.manager.activeWorkspace = fixture.workspaceA
+            fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceA, syncPromptText: true)
+            await fixture.prompt.switchComposeTab(fixture.leftTab.id)
+            await fixture.manager.debugDrainScheduledSaves()
+            let peerClient = DomainWorkspaceAuthorityClient(store: fixture.runtime.workspaceStore, windowID: -885)
+            let (peer, peerPrompt) = makeManager(client: peerClient, windowID: -885)
+            await peer.awaitInitialized()
+            try await adoptFullCanonicalCatalog(client: peerClient, manager: peer)
+            let peerWorkspace = try XCTUnwrap(peer.workspace(withID: fixture.workspaceA.id))
+            peer.activeWorkspace = peerWorkspace
+            peerPrompt.loadComposeTabsFromWorkspace(peerWorkspace, syncPromptText: true)
+            await peerPrompt.switchComposeTab(fixture.rightTab.id)
+            let report = await peerPrompt.stashTab(fixture.leftTab.id)
+            XCTAssertTrue(report.didMutateProjection)
+            await peer.debugDrainScheduledSaves()
+            let archived = try await canonicalModel(fixture)
+            XCTAssertFalse(archived.composeTabs.contains { $0.id == fixture.leftTab.id })
+            XCTAssertEqual(fixture.prompt.activeComposeTabID, fixture.leftTab.id)
+
+            try await adoptFullCanonicalCatalog(client: fixture.client, manager: fixture.manager)
+
+            XCTAssertEqual(fixture.prompt.activeComposeTabID, fixture.rightTab.id)
+            let otherTab = try XCTUnwrap(fixture.workspaceA.composeTabs.first { $0.id == fixture.identity.tabID })
+            try await assertSnapshotKeepsSavedState(of: [fixture.rightTab, otherTab], in: fixture)
+        }
+
+        func testSwitchingAwayRightAfterTheNextTabLoadsKeepsBothTabs() async throws {
+            let fixture = try await makeFixture(savesOverrides: true)
+            fixture.manager.activeWorkspace = fixture.workspaceA
+            fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceA, syncPromptText: true)
+            await fixture.prompt.switchComposeTab(fixture.rightTab.id)
+            fixture.prompt.promptText = "typed in the failed chat"
+
+            fixture.prompt.loadActiveComposeTabState()
+            await fixture.prompt.switchComposeTab(fixture.leftTab.id)
+
+            XCTAssertEqual(fixture.prompt.promptText, "left prompt")
+            try await assertSnapshotKeepsSavedState(of: [fixture.leftTab, fixture.rightTab], in: fixture)
+        }
+
+        func testLoadingTheNextTabLeavesTheWorkspacesOwnActiveTabAlone() async throws {
+            let fixture = try await makeFixture(savesOverrides: true)
+            fixture.manager.activeWorkspace = fixture.workspaceA
+            fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceA, syncPromptText: true)
+            await fixture.prompt.switchComposeTab(fixture.rightTab.id)
+            let index = try XCTUnwrap(fixture.manager.workspaces.firstIndex { $0.id == fixture.workspaceA.id })
+            fixture.manager.workspaces[index].activeComposeTabID = fixture.leftTab.id
+            XCTAssertEqual(fixture.prompt.activeComposeTabID, fixture.rightTab.id)
+
+            fixture.prompt.loadActiveComposeTabState()
+
+            XCTAssertEqual(fixture.prompt.promptText, "right prompt")
+            try await assertSnapshotKeepsSavedState(of: [fixture.leftTab, fixture.rightTab], in: fixture)
+        }
+
+        func testSnapshotInTheMiddleOfRecoveryKeepsTheNextTabsSavedState() async throws {
+            for recovers in [true, false] {
+                let fixture = try await makeFixture(savesOverrides: true)
+                fixture.manager.activeWorkspace = fixture.workspaceA
+                fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceA, syncPromptText: true)
+                await fixture.prompt.switchComposeTab(fixture.leftTab.id)
+                await fixture.prompt.switchComposeTab(fixture.identity.tabID)
+                await fixture.manager.debugDrainScheduledSaves()
+                fixture.prompt.promptText = "typed in the failed chat"
+                var snapshotTaken = false
+                fixture.manager.setAgentAdmissionRecoveryReplacementDispatchHandlerForTesting { workspaceID, _ in
+                    XCTAssertEqual(fixture.prompt.activeComposeTabID, fixture.rightTab.id)
+                    // A recovery that ends in another workspace must not load this tab early.
+                    _ = await fixture.manager.recoverProvisionalAgentAdmission(AgentProvisionalAdmissionIdentity(
+                        recoveryID: UUID(), workspaceID: fixture.workspaceB.id, tabID: UUID(), sessionID: UUID(), replacementTabID: UUID()
+                    ))
+                    XCTAssertEqual(fixture.prompt.promptText, "typed in the failed chat")
+                    fixture.manager.publishActiveComposeTabSnapshot(commitToMemory: true)
+                    // An ordinary tab switch stores the tab it leaves with this call.
+                    if let index = fixture.manager.workspaces.firstIndex(where: { $0.id == workspaceID }) {
+                        fixture.prompt.snapshotActiveComposeTabIfNeeded(in: fixture.manager, workspaceIndex: index)
+                    }
+                    let next = fixture.manager.workspace(withID: workspaceID)?.composeTabs.first { $0.id == fixture.rightTab.id }
+                    XCTAssertEqual(next?.promptText, "right prompt")
+                    XCTAssertEqual(next?.selection, fixture.rightTab.selection)
+                    snapshotTaken = true
+                    return nil
+                }
+                fixture.manager.setAgentAdmissionRecoveryPostReplacementCanonicalReadHandlerForTesting { _ in recovers }
+
+                let outcome = await fixture.manager.recoverProvisionalAgentAdmission(fixture.identity)
+
+                XCTAssertTrue(snapshotTaken)
+                XCTAssertNil(fixture.manager.composeTabAwaitingEditorState)
+                XCTAssertEqual(fixture.prompt.promptText, "right prompt")
+                XCTAssertEqual(fixture.prompt.fileManager.snapshotSelection(), fixture.rightTab.selection)
+                if recovers {
+                    guard case .recovered = outcome else { return XCTFail("Expected recovery, got \(outcome)") }
+                    try await assertSnapshotKeepsSavedState(of: [fixture.rightTab, fixture.leftTab], in: fixture)
+                } else {
+                    guard case .retryablePartial = outcome else { return XCTFail("Expected a retry, got \(outcome)") }
+                }
+            }
+        }
+
+        func testLoadingTheNextTabUsesThePromptAnAgentChangedInTheBackground() async throws {
+            let fixture = try await makeFixture(savesOverrides: true)
+            fixture.manager.activeWorkspace = fixture.workspaceA
+            fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceA, syncPromptText: true)
+            await fixture.prompt.switchComposeTab(fixture.rightTab.id)
+            fixture.prompt.promptText = "typed in the failed chat"
+            var changed = fixture.rightTab
+            changed.promptText = "changed by an agent"
+            XCTAssertTrue(fixture.manager.updateComposeTabStoredOnly(changed, inWorkspaceID: fixture.workspaceA.id))
+            // The window's own copy is the older one here.
+            XCTAssertEqual(fixture.prompt.currentComposeTabs.first { $0.id == changed.id }?.promptText, "right prompt")
+
+            fixture.prompt.loadActiveComposeTabState()
+
+            XCTAssertEqual(fixture.prompt.promptText, "changed by an agent")
+            try await assertSnapshotKeepsSavedState(of: [changed, fixture.leftTab], in: fixture)
+        }
+
+        /// Publishes one snapshot of the live editor and saves it, as the token count and the next save do.
+        private func assertSnapshotKeepsSavedState(
+            of expectedTabs: [ComposeTabState], in fixture: Fixture
+        ) async throws {
+            fixture.manager.publishActiveComposeTabSnapshot(commitToMemory: true)
+            let memory = try XCTUnwrap(fixture.manager.workspace(withID: fixture.workspaceA.id))
+            fixture.manager.markWorkspaceDirty(workspaceID: fixture.workspaceA.id)
+            let save = await fixture.manager.pollAndSaveStateWithOutcomeAsync(
+                workspaceID: fixture.workspaceA.id, source: WorkspaceSaveSource("rolledBackCreation")
+            )
+            XCTAssertTrue(save.acceptedForLifecycleAdmission)
+            let disk = try WorkspaceManagerViewModel.loadWorkspaceFromFile(
+                at: fixture.workspaceAURL, scheduleNormalizationWriteback: false
+            )
+            for (place, workspace) in [("memory", memory), ("disk", disk)] {
+                for expected in expectedTabs {
+                    let tab = try XCTUnwrap(workspace.composeTabs.first { $0.id == expected.id }, place)
+                    XCTAssertEqual(tab.promptText, expected.promptText, place)
+                    XCTAssertEqual(tab.selection, expected.selection, place)
+                    XCTAssertEqual(tab.contextOverrides, expected.contextOverrides, place)
+                }
+            }
+        }
+
         func testManagerProjectionConflictLeavesPromptAndSidebarProjectionsUnchanged() async throws {
             let fixture = try await makeFixture()
             fixture.manager.activeWorkspace = fixture.workspaceA
-            fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceA)
+            fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceA, syncPromptText: true)
             let successorID = UUID()
             let managerIndex = try XCTUnwrap(fixture.manager.workspaces.firstIndex {
                 $0.id == fixture.workspaceA.id
@@ -5000,10 +5278,11 @@ import XCTest
         private func makeFixture(
             coordinator: WorkspaceAgentAdmissionCoordinator = .shared,
             leftName: String = "Left",
-            leftIsDraft: Bool = false
+            leftIsDraft: Bool = false,
+            savesOverrides: Bool = false
         ) async throws -> Fixture {
             let sessionID = UUID()
-            let provisional = ComposeTabState(
+            var provisional = ComposeTabState(
                 name: "Provisional",
                 isPinned: true,
                 activeAgentSessionID: sessionID,
@@ -5016,11 +5295,16 @@ import XCTest
             )
             left.isForegroundAgentDraft = leftIsDraft
             left.isPinned = leftIsDraft
-            let right = ComposeTabState(
+            var right = ComposeTabState(
                 name: "Right",
                 selection: StoredSelection(selectedPaths: ["/tmp/right"]),
                 promptText: "right prompt"
             )
+            if savesOverrides {
+                provisional.contextOverrides = .init(useOverridePrompt: true, overridePromptText: "provisional override")
+                left.contextOverrides = .init(useOverridePrompt: true, overridePromptText: "left override")
+                right.contextOverrides = .init(useOverridePrompt: true, overridePromptText: "right override")
+            }
             let repoAURL = storageRoot.appendingPathComponent("recovery-a", isDirectory: true)
             let repoBURL = storageRoot.appendingPathComponent("recovery-b", isDirectory: true)
             try FileManager.default.createDirectory(at: repoAURL, withIntermediateDirectories: true)

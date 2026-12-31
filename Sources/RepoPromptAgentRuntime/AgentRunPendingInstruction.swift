@@ -203,6 +203,10 @@ package struct AgentRunPendingInstruction: Equatable, ExpressibleByStringLiteral
         self.skipsSlashExpansion = skipsSlashExpansion
     }
 
+    package func isHeld(in messages: Set<UUID>) -> Bool {
+        queuedTurn.map { messages.contains($0.id) } == true
+    }
+
     /// Typed rollovers and queued composer turns require their own admission and recovery.
     package var canDeliverThroughInstructionWait: Bool {
         queuedTurn == nil && acpManagedContext == nil

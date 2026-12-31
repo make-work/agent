@@ -481,7 +481,6 @@ final class ACPIntegratedAgentModeRunner {
                                         receipt: receipt, providerLaunchInput: providerLaunchInput,
                                         attachmentReservationID: attachmentReservationID,
                                         localComposerCandidate: localComposerCandidate,
-                                        initialUserItemID: initialUserItemID,
                                         opening: opening,
                                         startOutcome: startOutcome
                                     )
@@ -1231,7 +1230,6 @@ final class ACPIntegratedAgentModeRunner {
         providerLaunchInput: AgentProviderLaunchInput?,
         attachmentReservationID: UUID?,
         localComposerCandidate: UUID? = nil,
-        initialUserItemID: UUID?,
         opening: AgentRunOpeningInput?,
         startOutcome: AgentRunStartOutcomeRecorder? = nil
     ) async {
@@ -1323,14 +1321,9 @@ final class ACPIntegratedAgentModeRunner {
                     invalidatedResumeSessionID: bootstrap.invalidatedResumeSessionID,
                     session: session
                 )
-                let previousModel = session.selectedModelRaw
-                if syncACPSelectedModelFromRegistryIfNeeded(
+                _ = syncACPSelectedModelFromRegistryIfNeeded(
                     agentKind: runRequest.agentKind, session: session, dispatchFence: providerLaunchInput?.dispatchFence
-                ),
-                    let initialUserItemID
-                {
-                    hooks.bindingObservation.providerResolvedDefaultModel(session, initialUserItemID, previousModel, ingressOwner)
-                }
+                )
                 session.isDirty = true
                 hooks.persistence.scheduleSave(session)
                 hooks.bindingObservation.updateBindings(session)

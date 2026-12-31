@@ -704,8 +704,9 @@ extension ACPIntegratedAgentModeRunner {
     func syncACPSelectedModelFromRegistryIfNeeded(
         agentKind: AgentProviderKind, session: AgentTabSession, dispatchFence: AgentDispatchFence? = nil
     ) -> Bool {
-        // Late discovery cannot replace a creation's already committed provider default.
-        guard dispatchFence?.preservesModelSelection != true else { return false }
+        // Late discovery cannot replace a creation's already committed provider default, or the model a handover
+        // was prepared for. Every chat shares the discovered models, so another one may have reported this model.
+        guard dispatchFence?.preservesModelSelection != true, session.pendingHandoff.providerSwitchDispatch == nil else { return false }
         return Self.applyDefaultModel(for: session, agentKind: agentKind, resolvedModelSnapshot: resolvedModelSnapshot)
     }
 

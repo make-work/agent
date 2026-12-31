@@ -59,31 +59,31 @@ extension AgentComposerView {
     }
 
     var providerChipTitle: String {
-        let modelDisplayName = props.selectedModelDisplayName
         let truncatedModelName = String.truncateModelName(
-            modelDisplayName,
+            props.shownModelDisplayName,
             maxLength: 28
         )
-        return "\(props.selectedAgent.displayName) · \(truncatedModelName)"
+        return "\(props.shownAgent.displayName) · \(truncatedModelName)"
     }
 
     var isSelectedCodexSpeedTier: Bool {
         AgentModelSelectionWarningVisuals.showsWarning(
-            agent: props.selectedAgent,
-            rawModel: props.selectedModelRaw
+            agent: props.shownAgent,
+            rawModel: props.shownModelRaw
         )
     }
 
-    func providerChipTooltip(isLocked: Bool, lockedMessage: String?) -> String {
-        let baseTooltip: String = if modelControlsDisabled {
-            modelControlsDisabledTooltip
-        } else if isLocked {
-            lockedMessage ?? "This chat is limited to this agent family."
-        } else {
+    var providerChipTooltip: String {
+        // The controls belong to the provider that is selected. Another one can be picked all the same.
+        let baseTooltip = if !modelControlsDisabled || props.shownPick != nil {
             "Choose agent and model"
+        } else if props.availableAgents.count > 1 {
+            "\(modelControlsDisabledTooltip) You can still choose another provider."
+        } else {
+            modelControlsDisabledTooltip
         }
         guard isSelectedCodexSpeedTier else { return baseTooltip }
-        return "\(baseTooltip)\n\(AgentModelSelectionWarningVisuals.tooltip(agent: props.selectedAgent, rawModel: props.selectedModelRaw))"
+        return "\(baseTooltip)\n\(AgentModelSelectionWarningVisuals.tooltip(agent: props.shownAgent, rawModel: props.shownModelRaw))"
     }
 
     var connectAgentProvidersButton: some View {
@@ -109,44 +109,47 @@ extension AgentComposerView {
         .cornerRadius(6)
     }
 
-    @ViewBuilder
     var agentProviderModelPicker: some View {
-        let isLocked = false
-        let lockedMessage: String? = nil
-        StableMenuButton(
-            items: agentProviderModelMenuItems,
-            triggerStyle: .plain,
-            onOpen: captureModelMenuSnapshot
-        ) {
-            HStack(spacing: 4) {
-                Image(systemName: props.selectedAgent.iconName)
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                if isSelectedCodexSpeedTier {
-                    AgentModelSpeedIcon(
-                        agent: props.selectedAgent, rawModel: props.selectedModelRaw,
-                        font: fontPreset.swiftUIFont(sizeAtNormal: 9, weight: .semibold)
-                    )
+        HStack(spacing: 4) {
+            StableMenuButton(
+                items: agentProviderModelMenuItems,
+                triggerStyle: .plain,
+                onOpen: captureModelMenuSnapshot
+            ) {
+                HStack(spacing: 4) {
+                    Image(systemName: props.shownAgent.iconName)
+                        .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
+                    if isSelectedCodexSpeedTier {
+                        AgentModelSpeedIcon(
+                            agent: props.shownAgent, rawModel: props.shownModelRaw,
+                            font: fontPreset.swiftUIFont(sizeAtNormal: 9, weight: .semibold)
+                        )
+                    }
+                    Text(providerChipTitle)
+                        .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Image(systemName: "chevron.down")
+                        .font(fontPreset.swiftUIFont(sizeAtNormal: 8, weight: .semibold))
+                        .foregroundColor(.secondary)
                 }
-                Text(providerChipTitle)
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                if isLocked {
-                    Image(systemName: "lock.fill")
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 9))
-                }
-                Image(systemName: "chevron.down")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 8, weight: .semibold))
-                    .foregroundColor(.secondary)
+                .frame(maxWidth: providerChipMaxWidth, alignment: .leading)
+                .foregroundColor(isSelectedCodexSpeedTier ? AgentModelSelectionWarningVisuals.color(agent: props.shownAgent, rawModel: props.shownModelRaw) : .primary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
             }
+            .hoverTooltip(providerChipTooltip)
             .frame(maxWidth: providerChipMaxWidth, alignment: .leading)
-            .foregroundColor(isSelectedCodexSpeedTier ? AgentModelSelectionWarningVisuals.color(agent: props.selectedAgent, rawModel: props.selectedModelRaw) : .primary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+            .fixedSize(horizontal: true, vertical: false)
+            // Outside the chip, so a long model name can't push it out.
+            if props.shownPick?.waitsForTurn == true {
+                Text("after this turn")
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
+                    .foregroundColor(.secondary)
+                    .fixedSize()
+                    .accessibilityIdentifier("agentComposerPickWaits")
+            }
         }
-        .hoverTooltip(providerChipTooltip(isLocked: isLocked, lockedMessage: lockedMessage))
-        .frame(maxWidth: providerChipMaxWidth, alignment: .leading)
-        .fixedSize(horizontal: true, vertical: false)
     }
 
     func agentProviderModelMenuItems() -> [StableMenuItem] {
@@ -175,7 +178,8 @@ extension AgentComposerView {
         if agent == .cursor {
             return AgentModelStableMenuItems.cursorModelItems(
                 options: options,
-                selectedModelRaw: props.selectedAgent == .cursor ? ((try? CursorAIModelCatalog.ModelSpecifier(raw: props.selectedModelRaw).baseModelRaw) ?? props.selectedModelRaw) : "",
+                selectedModelRaw: props.shownAgent == .cursor ? ((try? CursorAIModelCatalog.ModelSpecifier(raw: props.shownModelRaw).baseModelRaw) ?? props.shownModelRaw) : "",
+                checksParameters: props.shownPick == nil,
                 selections: props.acpModelParameterControls.filter { $0.providerID == .cursor }.compactMap {
                     guard let savedValueRaw = $0.savedValueRaw else { return nil }
                     return ACPModelParameterSelection(
@@ -187,12 +191,12 @@ extension AgentComposerView {
                     )
                 },
                 onSelectModel: { model in
-                    if actions.reviewAgentModel(.cursor, model.rawValue, nil) { return }
+                    if actions.switchAgentModel(.cursor, model.rawValue, nil) { return }
                     guard !modelControlsDisabled, actions.canMutateCursorModel(props.currentTabID), actions.canSelectAgentInCurrentChat(.cursor) else { return }
                     actions.selectAgentModel(.cursor, model.rawValue)
                 },
                 onSelectParameter: { model, parameter in
-                    if actions.reviewAgentModel(.cursor, model.rawValue, .select(parameter)) { return }
+                    if actions.switchAgentModel(.cursor, model.rawValue, .select(parameter)) { return }
                     guard !modelControlsDisabled, actions.canMutateCursorModel(props.currentTabID), actions.canSelectAgentInCurrentChat(.cursor) else { return }
                     if props.selectedAgent != .cursor || (try? CursorAIModelCatalog.ModelSpecifier(raw: props.selectedModelRaw).baseModelRaw) != model.rawValue {
                         actions.selectAgentModel(.cursor, model.rawValue)
@@ -200,7 +204,7 @@ extension AgentComposerView {
                     actions.selectACPModelParameter(parameter, nil)
                 },
                 onClearParameter: { model, identity in
-                    if actions.reviewAgentModel(.cursor, model.rawValue, .clear(identity)) { return }
+                    if actions.switchAgentModel(.cursor, model.rawValue, .clear(identity)) { return }
                     guard !modelControlsDisabled, actions.canMutateCursorModel(props.currentTabID), actions.canSelectAgentInCurrentChat(.cursor) else { return }
                     if props.selectedAgent != .cursor || (try? CursorAIModelCatalog.ModelSpecifier(raw: props.selectedModelRaw).baseModelRaw) != model.rawValue {
                         actions.selectAgentModel(.cursor, model.rawValue)
@@ -245,9 +249,9 @@ extension AgentComposerView {
     }
 
     func inputBarModelMenuItem(agent: AgentProviderKind, model: AgentModelOption, title: String? = nil) -> StableMenuItem {
-        let isSelected = props.selectedAgent == agent && AgentModelCatalog.modelOptionIsSelected(
+        let isSelected = props.shownAgent == agent && AgentModelCatalog.modelOptionIsSelected(
             optionRaw: model.rawValue,
-            selectedRaw: props.selectedModelRaw,
+            selectedRaw: props.shownModelRaw,
             agentKind: agent
         )
         return StableMenuItem.action(

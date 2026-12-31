@@ -32,8 +32,8 @@ package extension AgentSessionLinkDeliveryReadiness {
         return false
     }
 
-    /// The delivery that decides whether the handover can be sent. A staged handover counts as ready again when
-    /// its start is over, no provider claimed it and its message is gone, because then nothing was written.
+    /// The delivery that decides whether the handover can be sent. A staged handover counts as it did before its
+    /// start once that is over, no provider claimed it and its message is gone, because then nothing was written.
     /// The proof of that lives in memory only. After a restart "sending" stays uncertain.
     static func providerSwitchDelivery(_ session: AgentTabSession) -> AgentProviderSwitchDelivery? {
         let handoff = session.pendingHandoff
@@ -41,16 +41,18 @@ package extension AgentSessionLinkDeliveryReadiness {
               let proof = handoff.providerSwitchDispatch, proof.dispatchID == nil,
               proof.binding == session.currentRestorationBindingToken,
               !session.runState.isActive, session.activeRunOwnership == nil,
-              !providerSwitchHasOwnedCarryingAttempt(session), !providerSwitchNeedsReview(session)
+              !providerSwitchHasOwnedCarryingAttempt(session),
+              !providerSwitchNeedsReview(session, cutoff: .some(proof.cutoff))
         else { return handoff.providerSwitchDelivery }
-        return .ready
+        return proof.delivery
     }
 
     static func providerSwitchUnconfirmed(_ session: AgentTabSession) -> Bool {
         providerSwitchDelivery(session) == .sending && !providerSwitchHasOwnedCarryingAttempt(session)
     }
 
-    static func providerSwitchNeedsReview(_ session: AgentTabSession, excluding inputID: UUID? = nil) -> Bool {
+    /// Compares with the saved cutoff unless given another. A given cutoff can itself be "none": no rows are accounted for.
+    static func providerSwitchNeedsReview(_ session: AgentTabSession, excluding inputID: UUID? = nil, cutoff: UUID?? = nil) -> Bool {
         guard session.pendingHandoff.providerSwitchDelivery != nil else { return false }
         // Once the carrying dispatch is physically bound, the handover is already en route to the
         // destination; input accepted after it is ordinary traffic on that run, never staleness.
@@ -86,14 +88,22 @@ package extension AgentSessionLinkDeliveryReadiness {
                     || item.text == AgentChatItem.overseerCompactionRequestText
             )
         }
-        guard let cutoffID = session.pendingHandoff.sourceItemID else { return !inputs.isEmpty }
+        guard let cutoffID = cutoff ?? session.pendingHandoff.sourceItemID else { return !inputs.isEmpty }
         guard let cutoff = positions[cutoffID] else { return true }
         return inputs.values.contains { $0 > cutoff }
     }
 
+    /// Providers can cancel the live prompt to deliver a steer, which would send the handover's message twice.
+    static func providerSwitchBlocksSteer(_ session: AgentTabSession, route: AgentSessionLinkManagedSteerRoute) -> Bool {
+        route != .waitingInstruction && session.pendingHandoff.providerSwitchDelivery == .sending
+            && providerSwitchHasOwnedCarryingAttempt(session)
+    }
+
+    /// Only a reply the carrying turn is waiting for may pass. A steer would cancel the prompt that holds the handover.
     static func providerSwitchIsInFlightOnActiveRun(_ session: AgentTabSession) -> Bool {
         session.pendingHandoff.providerSwitchDelivery == .sending
-            && session.runState.isActive && providerSwitchHasOwnedCarryingAttempt(session)
+            && session.runState == .waitingForUser && session.instructionContinuation != nil
+            && providerSwitchHasOwnedCarryingAttempt(session)
             && session.pendingHandoff.providerSwitchDispatch?.dispatchID != nil
     }
 
@@ -102,15 +112,13 @@ package extension AgentSessionLinkDeliveryReadiness {
         endpointMatchesGrant: Bool,
         isClosing: Bool,
         ignoresComposerSubmissionInFlight: Bool = false,
-        ignoresSelfCompactRequestID: UUID? = nil,
-        ignoresProviderSwitchStalenessAfterAcceptance: Bool = false
+        ignoresSelfCompactRequestID: UUID? = nil
     ) -> Snapshot {
         var result = activitySnapshot(
             session: session, endpointMatchesGrant: endpointMatchesGrant, isClosing: isClosing,
             ignoresComposerSubmissionInFlight: ignoresComposerSubmissionInFlight, ignoresSelfCompactRequestID: ignoresSelfCompactRequestID
         )
         result.providerSwitchUnconfirmed = providerSwitchUnconfirmed(session)
-        result.providerHandoverNeedsReview = !ignoresProviderSwitchStalenessAfterAcceptance && providerSwitchNeedsReview(session)
         return result
     }
 

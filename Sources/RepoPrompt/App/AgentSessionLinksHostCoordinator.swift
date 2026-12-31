@@ -1538,12 +1538,6 @@ final class AgentSessionLinksHostCoordinator: AgentSessionLinkEndpointHost, Prep
         if session.subscriptionAccountBinding.blocksProviderOperations {
             blockers.append(.targetSubscriptionReadOnly)
         }
-        if AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) {
-            blockers.append(.providerSwitchUnconfirmed)
-        }
-        if AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session) {
-            blockers.append(.providerHandoverNeedsReview)
-        }
         return blockers.sorted { $0.rawValue < $1.rawValue }
     }
 

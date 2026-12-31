@@ -12554,6 +12554,32 @@ extension AgentSessionLinkRuntimeBridgeTests {
         XCTAssertNotNil(preview.success, "Observe-only outbound target must remain previewable for editor handoff")
     }
 
+    func testFullAccessOverseeShortcutRoutesExistingObserveLinkToPairEditor() async throws {
+        let fixture = makeFixture()
+        fixture.host.allowCommunicationEligibility = true
+        fixture.bridge.communicationToolEnabled = { true }
+        fixture.bridge.delegationScopes.isGlobalAutoApproveEnabled = { true }
+        let observer = fixture.observer.domainEndpoint
+        let target = fixture.target.domainEndpoint
+        let prepared = try await AgentSessionLinkPairTransaction.prepare(first: observer, second: target, bridge: fixture.bridge).get()
+        let committed = await AgentSessionLinkPairTransaction.commit(
+            snapshot: prepared, firstToSecond: .observe, secondToFirst: .messages, bridge: fixture.bridge
+        )
+        XCTAssertEqual(committed, .applied)
+
+        let decision = await AgentSessionLinkPairTransaction.evaluateLegacyOverseeShortcut(
+            observer: observer, target: target, suppressConfirmation: false, bridge: fixture.bridge
+        )
+
+        XCTAssertEqual(decision, .routeToPairEditor)
+        let state = await fixture.authority.pairState(between: observer, and: target)
+        XCTAssertEqual(
+            state?.grants[.direction(holder: observer.sessionID, subject: target.sessionID)]?.level,
+            .observe,
+            "Full Access must not escalate an Observe link"
+        )
+    }
+
     func testPairEditorRejectsCommitWhenFullAccessOrIndependentScopesDriftAfterPrepare() async throws {
         let fixture = makeFixture()
         fixture.host.allowCommunicationEligibility = true

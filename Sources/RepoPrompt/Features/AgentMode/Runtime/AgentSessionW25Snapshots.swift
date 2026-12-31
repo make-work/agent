@@ -149,30 +149,7 @@ struct W25TabSessionSnapshot: Equatable {
     var isPreparingInitialWorktree: Bool = false
     var isChangingExecutionLocation: Bool = false
     var restorationAdmissionFailureMessage: String?
-}
-
-struct W25ProviderSwitchTabCache {
-    let tabID: UUID
-    let sessionObjectID: ObjectIdentifier
-    let binding: AgentSessionRestorationBindingToken?
-    let selectedAgentDisplayName: String
-    let hasPendingDelivery: Bool
-    let isUnconfirmed: Bool
-    let claudeOverflow: AgentSessionHandoffRuntime.ClaudeOverflowBannerProjection
-    let bannerActionTarget: AgentSessionHandoffRuntime.ProviderSwitchBannerActionTarget?
-    let defaultTransitionAdmission: AgentSessionHandoffRuntime.ProviderSwitchAdmission
-    let resolvingTransitionAdmission: AgentSessionHandoffRuntime.ProviderSwitchAdmission
-    let defaultTransitionAdmissionOwningClaim: AgentSessionHandoffRuntime.ProviderSwitchAdmission
-    let resolvingTransitionAdmissionOwningClaim: AgentSessionHandoffRuntime.ProviderSwitchAdmission
-    let isExactProviderSwitchOwner: Bool
-    let sessionSnapshot: AgentSessionHandoffRuntime.ProviderSwitchSessionSnapshot
-    let instructionsForCurrentAgent: [String]
-    let provenanceForCurrentAgent: [String]
-    let instructionsForPreviewDestination: [String]?
-    let previewDestinationForInstructions: AgentProviderKind?
-    let stopFence: AgentRunStartStopFence
-    let sourceItemsRevision: Int
-    let draftMutationGeneration: UInt64
+    var claudeOverflow: AgentSessionHandoffRuntime.ClaudeOverflowBannerProjection = .none
 }
 
 struct W25TabInteractionSnapshot {
@@ -194,7 +171,6 @@ struct W25HostSnapshotCache {
     var provisionalTargetsByRecoveryID: [UUID: AgentModeViewModel.MCPSessionTarget] = [:]
     var provisionalClaimStateByRecoveryID: [UUID: AgentProvisionalAdmissionClaim.State] = [:]
     var unsettledProvisionalSessionIDs: Set<UUID> = []
-    var providerSwitchByTabID: [UUID: W25ProviderSwitchTabCache] = [:]
     var linkRunCatalogProjectionByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkRunCatalogProjection] = [:]
     var passiveNoticesBySessionID: [UUID: AgentSessionLinkPassiveStatusNotices.Snapshot] = [:]
     var pendingUpdatesByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentMonitorPendingUpdates] = [:]
@@ -204,8 +180,6 @@ struct W25HostSnapshotCache {
     var drafts: AgentSessionDraftRuntime?
     var persistenceSaverOverride: (@Sendable (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL)?
     var bypassesSuppressionOverride: Bool?
-    var providerSwitchExactOwnerProbe: (@AgentSessionActor @Sendable (AgentTabSession) -> Bool)?
-    var openProviderSwitchPreviewTarget: (tabID: UUID, destination: AgentProviderKind)?
     var providerSwitchMutation: AgentSessionHandoffRuntime.ProviderSwitchMutation?
     #if DEBUG
         var testAfterConfiguredCreationAcknowledgement: (@Sendable (AgentSessionCreationHandle) async -> Void)?
@@ -413,7 +387,6 @@ extension AgentSessionRuntimeHost {
         var updatedSessions: [UUID: AgentTabSession] = [:]
         var updatedInteractions: [UUID: W25TabInteractionSnapshot] = [:]
         var updatedPayloads: [UUID: [UUID: String]] = [:]
-        var updatedProviderSwitches: [UUID: W25ProviderSwitchTabCache] = [:]
         var removedTabIDs: [UUID] = []
         updatedSnapshots.reserveCapacity(tabIDs.count)
         for tabID in tabIDs {
@@ -422,7 +395,7 @@ extension AgentSessionRuntimeHost {
                 updatedSessions[tabID] = session
                 updatedInteractions[tabID] = w25_makeTabInteractionSnapshot(session)
                 updatedPayloads[tabID] = session.ephemeralToolResultPayloadByItemID
-                updatedProviderSwitches[tabID] = w25_makeProviderSwitchTabCache(session)
+                scope.linkExecution?.refreshProviderSwitchNoticeBaseline(session)
             } else {
                 removedTabIDs.append(tabID)
             }
@@ -431,7 +404,6 @@ extension AgentSessionRuntimeHost {
         let immutableSessions = updatedSessions
         let immutableInteractions = updatedInteractions
         let immutablePayloads = updatedPayloads
-        let immutableProviderSwitches = updatedProviderSwitches
         let immutableRemoved = removedTabIDs
         let routeToolSupport = effectiveWorkflowRouteToolSupport
         w25SnapshotCache.withLock { cache in
@@ -440,14 +412,12 @@ extension AgentSessionRuntimeHost {
                 cache.sessionsByTabID.removeValue(forKey: tabID)
                 cache.tabInteractions.removeValue(forKey: tabID)
                 cache.rawToolResultPayloads.removeValue(forKey: tabID)
-                cache.providerSwitchByTabID.removeValue(forKey: tabID)
             }
             for (tabID, snapshot) in immutableSnapshots {
                 cache.tabSnapshots[tabID] = snapshot
                 cache.sessionsByTabID[tabID] = immutableSessions[tabID]
                 cache.tabInteractions[tabID] = immutableInteractions[tabID]
                 cache.rawToolResultPayloads[tabID] = immutablePayloads[tabID]
-                cache.providerSwitchByTabID[tabID] = immutableProviderSwitches[tabID]
             }
             cache.effectiveWorkflowRouteToolSupport = routeToolSupport
         }
@@ -466,14 +436,13 @@ extension AgentSessionRuntimeHost {
             let built = w25_makeTabSessionSnapshot(session)
             let interaction = w25_makeTabInteractionSnapshot(session)
             let payloads = session.ephemeralToolResultPayloadByItemID
-            let providerSwitch = w25_makeProviderSwitchTabCache(session)
+            scope.linkExecution?.refreshProviderSwitchNoticeBaseline(session)
             let routeToolSupport = effectiveWorkflowRouteToolSupport
             w25SnapshotCache.withLock { cache in
                 cache.tabSnapshots[tabID] = built
                 cache.sessionsByTabID[tabID] = session
                 cache.tabInteractions[tabID] = interaction
                 cache.rawToolResultPayloads[tabID] = payloads
-                cache.providerSwitchByTabID[tabID] = providerSwitch
                 cache.effectiveWorkflowRouteToolSupport = routeToolSupport
             }
             snapshot = built
@@ -484,7 +453,6 @@ extension AgentSessionRuntimeHost {
                 cache.sessionsByTabID.removeValue(forKey: tabID)
                 cache.tabInteractions.removeValue(forKey: tabID)
                 cache.rawToolResultPayloads.removeValue(forKey: tabID)
-                cache.providerSwitchByTabID.removeValue(forKey: tabID)
                 cache.effectiveWorkflowRouteToolSupport = routeToolSupport
             }
             snapshot = nil
@@ -581,7 +549,6 @@ extension AgentSessionRuntimeHost {
             cache.sessionsByTabID.removeValue(forKey: tabID)
             cache.tabInteractions.removeValue(forKey: tabID)
             cache.rawToolResultPayloads.removeValue(forKey: tabID)
-            cache.providerSwitchByTabID.removeValue(forKey: tabID)
         }
     }
 
@@ -591,7 +558,6 @@ extension AgentSessionRuntimeHost {
             cache.sessionsByTabID.removeAll()
             cache.tabInteractions.removeAll()
             cache.rawToolResultPayloads.removeAll()
-            cache.providerSwitchByTabID.removeAll()
         }
     }
 
@@ -635,7 +601,8 @@ extension AgentSessionRuntimeHost {
                 claudeEffortLevel: c.claudeEffortLevel,
                 canQueueWhileRunning: c.canQueueWhileRunning,
                 returnMustWait: c.returnMustWait,
-                queuedMessages: c.queuedMessages
+                queuedMessages: c.queuedMessages,
+                shownPick: c.shownPick
             )
         }
         let matchingCachedEndpoint: DomainAgentSessionLinkEndpointIdentity? = {
@@ -775,6 +742,7 @@ extension AgentSessionRuntimeHost {
             updated.creationOwnerID = base.creationOwnerID
             updated.creationConfigurationStamp = base.creationConfigurationStamp
             updated.allowsRememberedApprovalDecision = base.allowsRememberedApprovalDecision
+            updated.claudeOverflow = base.claudeOverflow
             updated.isPreparingInitialWorktree = mirror.isPreparingInitialWorktree
             updated.isChangingExecutionLocation = mirror.isChangingExecutionLocation
         } else {

@@ -13,16 +13,11 @@ extension AgentSessionHandoffRuntime {
 
         let agent: AgentProviderKind
         let model: String
-        /// Nil when the source has no history to hand over; nothing is staged then.
+        /// Nil when the source has no history to hand over. Only an unconfirmed message is staged then.
         let payload: String?
         let cutoff: UUID?
         let parameters: ParameterChange?
         var reasoningEffortRaw: String?
-    }
-
-    enum ProviderSwitchCommit {
-        case replace(ProviderSwitchDestination)
-        case discard
     }
 
     enum ProviderSwitchCommitResult {
@@ -30,10 +25,10 @@ extension AgentSessionHandoffRuntime {
         case refused
         /// The save failed before writing, so the original state was put back.
         case rolledBack(String)
-        /// On disk. Not current when the session lost its writer or workspace during the save.
-        case saved(isCurrent: Bool)
+        /// On disk.
+        case saved
         /// Staged in memory; the write failed, or could not be rolled back, and may not have landed.
-        case unconfirmed(String)
+        case unconfirmed
     }
 
     func detachProviderForSwitch(
@@ -52,9 +47,8 @@ extension AgentSessionHandoffRuntime {
     /// Stage and persist an already-prepared switch against the original writer. An error after
     /// the write boundary leaves the result staged because the write may have taken effect.
     func commitProviderSwitch(
-        _ change: ProviderSwitchCommit, claim: AgentSessionComposerSubmitClaim, mutationID: UUID,
+        _ destination: ProviderSwitchDestination, claim: AgentSessionComposerSubmitClaim, mutationID: UUID,
         rollback: ProviderSwitchRollback, message: String,
-        presentFailure: @AgentSessionActor (String) async -> Bool,
         beforeSave: (@AgentSessionActor (AgentTabSession) -> Void)?
     ) async -> ProviderSwitchCommitResult {
         guard let command = claim.command, switchWriterIsCurrent(claim, mutationID: mutationID) else { return .refused }
@@ -62,52 +56,43 @@ extension AgentSessionHandoffRuntime {
         let owner = command.writer.scope
         guard !session.subscriptionAccountBinding.blocksProviderOperations,
               session.pendingHandoff == rollback.handoff else { return .refused }
-        let outcome: String
-        switch change {
-        case let .replace(destination):
-            guard providerSwitchMutation?.phase == .detached,
-                  let host = owner.executableHost, let links = owner.linkExecution else { return .refused }
-            guard host.modelDestinationPolicy(for: session) == .unrestricted else { return .refused }
-            host.clearProviderContextForProviderSwitch(session)
-            session.selectedAgent = destination.agent
-            session.selectedModelRaw = destination.model
-            if destination.agent.usesClaudeTooling,
-               let effort = ClaudeModelSpecifier(raw: destination.model).explicitEffortLevel
-            {
-                session.selectedClaudeEffortRaw = effort.rawValue
-            }
-            if destination.agent != rollback.agent || destination.model != rollback.model {
-                session.selectedReasoningEffortRaw = destination.reasoningEffortRaw
-            }
-            session.permissionProfile = host.permissionProfile(for: session, switchingTo: destination.agent)
-            if let parameters = destination.parameters {
-                session.recordAcceptedACPModelParameterWrite(parameters.writes)
-                session.acpModelParameterSelections = parameters.selections
-            }
-            if let payload = destination.payload {
-                session.pendingHandoff = .init(
-                    payload: payload, createdAt: Date(), sourceItemID: destination.cutoff,
-                    providerSwitchDelivery: .ready
-                )
-            } else {
-                // `.ready` without a payload would fail every later send as needing review.
-                session.pendingHandoff.clearAfterSend()
-            }
-            links.agentSessionLinkReoweSupplementForRebuiltProviderContext(for: session)
-            outcome = "applied"
-        case .discard:
-            guard providerSwitchMutation?.phase == .preparing, rollback.handoff.providerSwitchDelivery != nil,
-                  providerSwitchTransitionAdmission(session, ownsComposerClaim: true, resolvingHandoff: rollback.handoff).isAdmissible(forcing: false)
-            else { return .refused }
-            session.pendingHandoff.clearAfterSend()
-            outcome = "discarded"
+        guard providerSwitchMutation?.phase == .detached,
+              let host = owner.executableHost, let links = owner.linkExecution else { return .refused }
+        guard host.modelDestinationPolicy(for: session) == .unrestricted else { return .refused }
+        let isUnconfirmed = AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session)
+        host.clearProviderContextForProviderSwitch(session)
+        session.selectedAgent = destination.agent
+        session.selectedModelRaw = destination.model
+        if destination.agent.usesClaudeTooling,
+           let effort = ClaudeModelSpecifier(raw: destination.model).explicitEffortLevel
+        {
+            session.selectedClaudeEffortRaw = effort.rawValue
         }
+        if destination.agent != rollback.agent || destination.model != rollback.model {
+            session.selectedReasoningEffortRaw = destination.reasoningEffortRaw
+        }
+        session.permissionProfile = host.permissionProfile(for: session, switchingTo: destination.agent)
+        if let parameters = destination.parameters {
+            session.recordAcceptedACPModelParameterWrite(parameters.writes)
+            session.acpModelParameterSelections = parameters.selections
+        }
+        if destination.payload != nil || isUnconfirmed {
+            session.pendingHandoff = .init(
+                payload: destination.payload, createdAt: Date(), sourceItemID: destination.cutoff,
+                // The new provider must still hear that the last message may have been acted on.
+                providerSwitchDelivery: isUnconfirmed ? .sending : .ready
+            )
+        } else {
+            // `.ready` without a payload would make every later send fail.
+            session.pendingHandoff.clearAfterSend()
+        }
+        links.agentSessionLinkReoweSupplementForRebuiltProviderContext(for: session)
 
         let staged = session.pendingHandoff
         let stagedProfile = session.permissionProfile
         let notice = AgentChatItem.system(
             message, sequenceIndex: session.nextSequenceIndex,
-            recoveryDiagnostic: .init(reason: "providerSwitch", outcome: outcome, text: message)
+            recoveryDiagnostic: .init(reason: "providerSwitch", outcome: "applied", text: message)
         )
         session.appendItem(notice)
         session.isDirty = true
@@ -118,12 +103,12 @@ extension AgentSessionHandoffRuntime {
         let result = await owner.persistence.flushSaveRequired(writer: command.writer, observingSavePhase: { phase = $0 })
         switch result {
         case .success:
-            guard switchWriterIsCurrent(claim, mutationID: mutationID), session.pendingHandoff == staged else {
-                return .saved(isCurrent: false)
+            if switchWriterIsCurrent(claim, mutationID: mutationID), session.pendingHandoff == staged {
+                owner.presentation.bindingChanged(session)
             }
-            owner.presentation.bindingChanged(session)
-            return .saved(isCurrent: true)
+            return .saved
         case let .failure(failure):
+            Self.logSwitchFailure(failure.message)
             var isRolledBack = false
             if switchWriterIsCurrent(claim, mutationID: mutationID), session.pendingHandoff == staged {
                 if phase == .beforeWrite {
@@ -137,51 +122,50 @@ extension AgentSessionHandoffRuntime {
                     removeProviderSwitchNotice(noticeID: notice.id, from: session)
                     isRolledBack = true
                 }
-                if await !presentFailure(failure.message) {
-                    session.appendItem(.error(failure.message, sequenceIndex: session.nextSequenceIndex))
-                }
                 owner.presentation.bindingChanged(session)
-            } else {
-                _ = await presentFailure(failure.message)
             }
-            if isRolledBack { return .rolledBack(failure.message) }
-            return .unconfirmed(failure.message)
+            return isRolledBack ? .rolledBack(failure.message) : .unconfirmed
         }
     }
 
-    func providerSwitchSourceRunIsLive(_ session: AgentTabSession) -> Bool {
-        session.runState.isActive || session.agentTask != nil || session.runState.isTerminalForCommit
-    }
-
-    /// Whether the source transcript is safe to project: no live run, no agent task, and no
-    /// terminal commit still publishing. `isTerminalForCommit` alone is not unsettled — a fully
-    /// committed .cancelled run must not count as live forever.
-    func providerSwitchSourceIsSettled(_ session: AgentTabSession) -> Bool {
-        !session.runState.isActive && session.agentTask == nil && !session.terminalCommitInProgress
-            && session.activeRunOwnership == nil && session.composerState.dispatchingFiles.isEmpty
-            && scope?.attachments.hasUnsettledFiles(for: session) != true
-    }
-
-    func providerSwitchRequireIdle(
-        for session: AgentTabSession,
-        deadlineSeconds: TimeInterval = AgentRunStopState.managedStopDeadlineSeconds,
-        expiry: (@Sendable () async -> Void)? = nil,
-        testIdleProbe: (@AgentSessionActor (AgentTabSession) async throws -> Void)? = nil
-    ) async -> String? {
-        let result: String?? = await Self.awaitProviderSwitchDeadline(seconds: deadlineSeconds, expiry: expiry) {
-            do {
-                if let testIdleProbe {
-                    try await testIdleProbe(session)
-                    return nil as String?
-                }
-                try await AgentSessionWorktreeRuntime.requireIdleProvider(session)
-                return nil as String?
-            } catch { return error.localizedDescription }
+    /// A restart, Stop or failed save can leave it unknown whether the last message reached the new provider.
+    /// That message is never sent again. A newly sent one starts an empty thread, because the old one may hold it.
+    /// The caller holds the composer claim and checks its input again afterwards. The handover stays unconfirmed
+    /// until that message carries it, so a refusal or a restart in between leaves nothing for other input to send.
+    func renewUnconfirmedProviderSwitch(
+        for session: AgentTabSession, isCurrent: @AgentSessionActor () -> Bool
+    ) async -> AgentSessionLinkSendFailure? {
+        guard AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) else { return nil }
+        guard let owner = scope, let command = try? owner.admit(session: session) else { return .targetStopped }
+        guard let host = owner.executableHost, let links = owner.linkExecution else { return .providerSwitchUnconfirmed }
+        let handoff = session.pendingHandoff
+        func refusal() -> AgentSessionLinkSendFailure? {
+            guard command.isCurrent, isCurrent(), !Task.isCancelled, session.pendingHandoff == handoff else { return .targetStopped }
+            guard !session.runState.isActive, session.activeRunOwnership == nil else { return .targetNotIdle }
+            return session.subscriptionAccountBinding.blocksProviderOperations || !host.computerUseAllowsProviderDetach(session)
+                ? .providerSwitchUnconfirmed : nil
         }
-        switch result {
-        case let .some(reason): return reason
-        case .none: return AgentSessionLinkSendFailure.targetNotIdle.message
+        if let refusal = refusal() { return refusal }
+        let retire = host.detachProviderResourcesForRetirement(session)
+        _ = await Self.awaitProviderSwitchDeadline { await retire()
+            return true
         }
+        if let refusal = refusal() { return refusal }
+
+        host.clearProviderContextForProviderSwitch(session)
+        links.agentSessionLinkReoweSupplementForRebuiltProviderContext(for: session)
+        session.pendingHandoff.isStagedForSend = false
+        session.pendingHandoff.providerSwitchDispatch = nil
+        if session.items.last?.recoveryDiagnostic?.outcome != "unconfirmed" {
+            let text = "Delivery of the previous message was not confirmed. It may already have been acted on."
+            session.appendItem(.system(
+                text, sequenceIndex: session.nextSequenceIndex,
+                recoveryDiagnostic: .init(reason: "providerSwitch", outcome: "unconfirmed", text: text)
+            ))
+        }
+        session.isDirty = true
+        owner.presentation.bindingChanged(session)
+        return nil
     }
 
     /// Resolves the authoritative transcript used for handoff payloads and destination

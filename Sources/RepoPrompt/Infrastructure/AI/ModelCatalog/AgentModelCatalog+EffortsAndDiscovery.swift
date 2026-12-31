@@ -1006,7 +1006,7 @@ extension AgentModelCatalog {
                 let contextWindow = ClaudeCompatibleModelCatalogAdapter.contextWindowTokens(
                     forRequestedModelRaw: option.rawValue,
                     agentKind: agent
-                ) ?? AgentModel.resolvedModel(forRaw: option.rawValue, agentKind: agent)?.contextWindowTokens
+                ) ?? AgentModel.contextWindowTokens(forRaw: option.rawValue, agentKind: agent)
                 return DiscoveryStartTarget(
                     selectionID: selectionID,
                     modelRaw: option.rawValue,
@@ -1020,7 +1020,6 @@ extension AgentModelCatalog {
             }
 
             let representative = group.options.first
-            let representativeModel = AgentModel.resolvedModel(forRaw: group.baseModelRaw, agentKind: agent)
             let childTags = Set(group.options.flatMap { option -> [AgentModelDiscoveryTag] in
                 AgentModel.resolvedModel(forRaw: option.rawValue, agentKind: agent)?.discoveryTags
                     ?? AgentModelDiscoveryTag.infer(from: option.rawValue)
@@ -1036,7 +1035,7 @@ extension AgentModelCatalog {
                 contextWindowTokens: ClaudeCompatibleModelCatalogAdapter.contextWindowTokens(
                     forRequestedModelRaw: group.baseModelRaw,
                     agentKind: agent
-                ) ?? representativeModel?.contextWindowTokens,
+                ) ?? AgentModel.contextWindowTokens(forRaw: group.baseModelRaw, agentKind: agent),
                 supportedReasoningEfforts: [],
                 defaultReasoningEffort: nil,
                 startTargets: targets

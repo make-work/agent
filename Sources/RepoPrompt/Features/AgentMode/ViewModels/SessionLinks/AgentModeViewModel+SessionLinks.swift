@@ -1340,7 +1340,6 @@ extension AgentModeViewModel {
         case backgroundCompactionSettling = "background_compaction_settling"
         case candidateClosing = "candidate_closing"
         case targetSubscriptionReadOnly = "target_subscription_read_only"
-        case providerSwitchUnconfirmed = "provider_switch_unconfirmed"
         case providerHandoverNeedsReview = "provider_handover_needs_review"
     }
 
@@ -1365,7 +1364,6 @@ extension AgentModeViewModel {
         var backgroundCompactionSettling = false
         var isCandidateClosing: Bool
         var subscriptionAccountReadOnly = false
-        var providerSwitchUnconfirmed = false
         var providerHandoverNeedsReview = false
     }
 
@@ -1402,7 +1400,6 @@ extension AgentModeViewModel {
         if input.backgroundCompactionSettling { blockers.append(.backgroundCompactionSettling) }
         if input.isCandidateClosing { blockers.append(.candidateClosing) }
         if input.subscriptionAccountReadOnly { blockers.append(.targetSubscriptionReadOnly) }
-        if input.providerSwitchUnconfirmed { blockers.append(.providerSwitchUnconfirmed) }
         if input.providerHandoverNeedsReview { blockers.append(.providerHandoverNeedsReview) }
         return blockers.sorted { $0.rawValue < $1.rawValue }
     }

@@ -291,19 +291,11 @@ struct AgentSessionLinkMCPToolService {
             }
             return .object(reply)
         case let .switchRefused(code, detail, retryable):
-            var reply: [String: Value] = [
+            return .object([
                 "result": .string("not_applied"), "code": .string(code), "subreason": .string(code),
                 "detail": .string(detail), "session_id": .string(sessionID.uuidString),
                 "affected": .array([.string(sessionID.uuidString)]), "retryable": .bool(retryable)
-            ]
-            // Another model can fix only a handover that is too large.
-            if code == AgentSessionLinkSendFailure.providerHandoverDoesNotFit.rawValue {
-                reply["next_call"] = .object([
-                    "tool": .string("agent_manage"),
-                    "args": .object(["op": .string("list_agents"), "roles_only": .bool(false)])
-                ])
-            }
-            return .object(reply)
+            ])
         case let .refused(code, detail, alternatives):
             return .object([
                 "result": .string("not_applied"), "code": .string(code), "subreason": .string(code),

@@ -376,11 +376,11 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error {
         case .targetNotIdle:
             AgentSessionLinkDeliveryReadiness.BlockReason.targetNotIdle.message
         case .providerSwitchUnconfirmed:
-            "Only the user can resolve this in RepoPrompt; do not retry."
+            "Delivery of an earlier message is not confirmed. The chat continues when the user or a manager sends a new message."
         case .providerHandoverDoesNotFit:
-            "This message and the pending handover do not fit; a shorter new message may. Only the user can review the handover in RepoPrompt."
+            "This message and the pending handover do not fit; a shorter new message may."
         case .providerHandoverNeedsReview:
-            "Pending handover stale. Only the user can review it in RepoPrompt; do not retry."
+            "The chat changed while this message was being prepared, so nothing was sent."
         case .linkRevoked:
             "Oversight of this session ended before the message was authorized. Nothing was delivered."
         case .persistenceFailed:

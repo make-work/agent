@@ -89,7 +89,7 @@ struct AgentSessionResidentInput {
             session: session, endpointMatchesGrant: true, isClosing: false
         )
         let admission = AgentSessionLinkSteerAdmission.evaluate(
-            readiness: draining ? readiness.forDirectFollowUp : readiness,
+            readiness: draining ? readiness.forDirectFollowUp : readiness.forNewMessage,
             runStateIsActive: session.runState.isActive, pendingPromptExists: false,
             route: runtime.agentSessionLinkManagedSteerRoute(for: session)
         )
@@ -145,8 +145,6 @@ struct AgentSessionResidentInput {
         }
         if let refusal = Self.agentsMapProviderRefusal(session.selectedAgent) { return refusal }
         switch residentAdmission(session, direct: true) {
-        case .blocked(.providerSwitchUnconfirmed), .blocked(.providerHandoverNeedsReview):
-            return (.needsApproval, .providerReview)
         case .blocked:
             if case .blocked = residentAdmission(session, direct: true, when: .afterTurn) {
                 return (.busy, .notSendable)
@@ -251,8 +249,6 @@ struct AgentSessionResidentInput {
             case .persistenceFailed: return result(.error, reason: .init(.persistenceFailed), admitted: true)
             case .persistenceIndeterminate:
                 return result(.error, reason: .init(.outcomeUnknown, acceptanceUnknown: true), itemID: itemID, admitted: true)
-            case .providerSwitchUnconfirmed, .providerHandoverDoesNotFit, .providerHandoverNeedsReview:
-                return result(.needsApproval, reason: .init(.providerReview))
             default:
                 if !targetIsCurrent() || !writer.isCurrent {
                     return result(.closedOrMissing, reason: .init(.targetChanged))
@@ -336,6 +332,7 @@ struct AgentSessionResidentInput {
         let steerMap = originatingCommand != nil && admission == .steer(.acpQueued) && when == nil
             && externalInputMetadata?.origin == .connectedAgentsMap && !session.hasDirectFollowUps
             && session.steersWithoutInterrupting && (phase == .starting || phase == .ready)
+            && !AgentSessionLinkDeliveryReadiness.providerSwitchBlocksSteer(session, route: .acpQueued)
         let attemptID = session.activeRunAttemptID
         let directSendFence: TargetCheck? = if originatingCommand != nil {
             { [weak runtime = runtime, weak session] in
@@ -419,7 +416,7 @@ struct AgentSessionResidentInput {
             switch failure {
             case .providerSwitchUnconfirmed, .providerHandoverNeedsReview:
                 return .refused(
-                    .needsApproval, .providerReview,
+                    .busy, .notSendable,
                     legacy: "Task input not submitted: provider switch pending. \(failure.message)"
                 )
             default: return busy
@@ -449,6 +446,13 @@ struct AgentSessionResidentInput {
         case .idleTurn:
             guard let claim = await context.claimIdleTurn() else { return busy }
             let stopFence = AgentRunStartStopFence(session: session)
+            if !drainingDirectSend, let failure = await runtime.scope?.handoff.renewUnconfirmedProviderSwitch(for: session, isCurrent: {
+                targetIsCurrent() && directSendFence?() ?? true
+                    && runtime.composerSubmitClaimIsCurrent(claim) && stopFence.permitsStart(of: session)
+            }) {
+                runtime.releaseComposerSubmitClaim(claim)
+                return .idle(.blocked(failure), itemID: nil)
+            }
             let housekeeping = await W25WorkflowAvailability.housekeeping(
                 routeToolSupport: runtime.scope?.executableHost?.effectiveWorkflowRouteToolSupport ?? .unrestricted,
                 enabled: environment.settings.sessionSettings().showBuiltInWorkflowCleanupGuidance
@@ -462,7 +466,7 @@ struct AgentSessionResidentInput {
                 session: session, tabID: session.tabID, workspaceID: endpoint.workspaceID,
                 claim: claim, displayText: displayText, providerMessage: payload, workflow: workflow,
                 attribution: nil, externalInputMetadata: externalInputMetadata, queuedMessageID: queuedMessageID, stopFence: stopFence,
-                attachments: attachments,
+                attachments: attachments, renewedSwitch: !drainingDirectSend,
                 revalidateBeforeDispatch: context.revalidate.map { revalidate in
                     { guard await revalidate() else { throw AgentHostWorkspaceResources.Failure.contextChanged } }
                 },
@@ -482,10 +486,9 @@ struct AgentSessionResidentInput {
                       runtime.composerSubmitClaimIsCurrent(claim), stopFence.permitsStart(of: session) else { return false }
                 let readiness = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
                     session: session, endpointMatchesGrant: true, isClosing: false,
-                    ignoresComposerSubmissionInFlight: true,
-                    ignoresProviderSwitchStalenessAfterAcceptance: true
+                    ignoresComposerSubmissionInFlight: true
                 )
-                return AgentSessionLinkDeliveryReadiness.failure(snapshot: drainingDirectSend ? readiness.forDirectFollowUp : readiness) == nil
+                return AgentSessionLinkDeliveryReadiness.failure(snapshot: drainingDirectSend ? readiness.forDirectFollowUp : readiness.forNewMessage) == nil
             }
             return .idle(outcome, itemID: itemID)
         }

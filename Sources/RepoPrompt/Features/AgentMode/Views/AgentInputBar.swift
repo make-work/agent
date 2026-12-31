@@ -50,7 +50,7 @@ struct AgentComposerActions {
     let modelOptions: (_ agent: AgentProviderKind, _ includeClaudeEffortVariants: Bool) -> [AgentModelOption]
     let canSelectAgentInCurrentChat: (_ agent: AgentProviderKind) -> Bool
     let selectAgentModel: (_ agent: AgentProviderKind, _ rawModel: String) -> Void
-    var reviewAgentModel: (_ agent: AgentProviderKind, _ rawModel: String, _ cursorParameterIntent: AgentModeViewModel.ProviderSwitchCursorParameterIntent?) -> Bool = { _, _, _ in false }
+    var switchAgentModel: (_ agent: AgentProviderKind, _ rawModel: String, _ cursorParameter: AgentProviderPick.CursorParameter?) -> Bool = { _, _, _ in false }
     let reasoningEffortOptionsForCurrentSelection: () -> [CodexReasoningEffort]
     let selectReasoningEffort: (_ effort: CodexReasoningEffort?) -> Void
     let selectACPModelParameter: (_ target: ACPModelParameterSelection, _ openCodeDiscoveryKey: OpenCodeACPModelParameterKey?) -> Void

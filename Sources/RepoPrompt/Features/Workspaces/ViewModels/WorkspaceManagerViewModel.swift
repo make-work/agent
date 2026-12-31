@@ -244,6 +244,8 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// Per-tab suspension of snapshot commits during UI apply to prevent transient overwrites
     @Published var suspendedSnapshotCommitTabIDs: Set<UUID> = []
     var activationSnapshotSuspendedTabIDs: Set<UUID> = []
+    /// Set while recovery removes the open tab: the editor still holds that tab, not this one.
+    var composeTabAwaitingEditorState: WorkspaceSelectionIdentity?
     // Guard to suppress cross-tab snapshot emissions during MCP tab-context apply
     @Published var applyingTabContextID: UUID? = nil
     var applyingTabContextDepthByTabID: [UUID: Int] = [:]

@@ -748,8 +748,17 @@ enum AgentModel: String, CaseIterable, Codable {
         }
     }
 
+    /// The window of a stored model choice. A compatible backend's own window comes first; see the catalog adapter.
+    static func contextWindowTokens(forRaw rawModel: String?, agentKind: AgentProviderKind) -> Int? {
+        guard agentKind == .claudeCode else { return resolvedModel(forRaw: rawModel, agentKind: agentKind)?.contextWindowTokens }
+        return ClaudeModelSpecifier(raw: rawModel).baseModel.flatMap {
+            ClaudeDiscoveredModelStore.current.models.contextWindowTokens(forBaseModelRaw: $0)
+        }
+    }
+
     /// Known context window size in tokens, when verified.
     /// Returns `nil` for models where the context window is unknown or unverified.
+    /// `opus`, `sonnet` and `haiku` are the slots of a compatible backend here, not Claude Code's aliases.
     var contextWindowTokens: Int? {
         switch self {
         case .gpt61SolLow, .gpt61SolMedium, .gpt61SolHigh, .gpt61SolXHigh, .gpt61SolMax, .gpt61SolUltra,

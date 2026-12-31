@@ -189,7 +189,8 @@ extension WorkspaceManagerViewModel {
             endApplyingTabContext(forTabID: tabID)
         }
 
-        await applyComposeTabFastUIState(initialTab)
+        await promptViewModel.applyContextBuilderOverrides(initialTab.contextOverrides)
+        applyComposeTabEditorState(initialTab)
         trace?.mark(.fastState)
         #if DEBUG
             await composeTabFastStateDidApplyHandlerForTesting?(tabID)
@@ -213,7 +214,8 @@ extension WorkspaceManagerViewModel {
     }
 
     @MainActor
-    private func applyComposeTabFastUIState(_ tab: ComposeTabState) async {
+    func applyComposeTabEditorState(_ tab: ComposeTabState) {
+        composeTabAwaitingEditorState = nil
         promptViewModel.promptText = tab.promptText
         // NOTE: We no longer apply tab.selectedMetaPromptIDs here.
         // Prompt selection should follow the copy preset, not be overridden per-tab.
@@ -224,7 +226,6 @@ extension WorkspaceManagerViewModel {
         } else {
             promptViewModel.setFilesTabSelection(.followDefault, source: .workspaceApply)
         }
-        await promptViewModel.applyContextBuilderOverrides(tab.contextOverrides)
         fileManager.onActiveTabChangedFast(tab)
     }
 

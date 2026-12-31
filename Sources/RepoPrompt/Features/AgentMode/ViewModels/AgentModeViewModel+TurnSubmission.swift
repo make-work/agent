@@ -293,7 +293,7 @@ extension AgentModeViewModel {
             unavailableMessage: { agent in
                 if let message = agent.switchedOffMessage { return message }
                 if hasAvailable {
-                    return "\(agent.displayName) is not connected. Fork or start a new chat to switch providers, or connect it in Settings."
+                    return "\(agent.displayName) is not connected. Choose another provider, or connect it in Settings."
                 }
                 return "Connect a CLI provider in Settings before starting Agent Mode."
             },
@@ -337,6 +337,7 @@ extension AgentModeViewModel {
         text: String,
         tabID: UUID,
         codexAttemptID: UUID? = nil,
+        steeredRun: AgentSessionRuntimeHost.W25MCPActiveDispatchWakeIdentity? = nil,
         rawDraftText: String? = nil,
         composerOrigin: AgentUserInputOrigin? = nil,
         isLocalComposerInput: Bool = true,
@@ -351,7 +352,7 @@ extension AgentModeViewModel {
         await modelSelectionTask?.value
         guard runtimeHost === host else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
         return await host.w25SubmitUserTurn(
-            text: text, tabID: tabID, codexAttemptID: codexAttemptID,
+            text: text, tabID: tabID, codexAttemptID: codexAttemptID, steeredRun: steeredRun,
             rawDraftText: rawDraftText, composerOrigin: composerOrigin, isLocalComposerInput: isLocalComposerInput,
             providerSwitchClaim: providerSwitchClaim, remoteAttachments: remoteAttachments, remoteInterviewFirst: remoteInterviewFirst,
             scheduledProviderSwitchSubmission: scheduledProviderSwitchSubmission, waitingInstructionReceipt: waitingInstructionReceipt, stopFence: stopFence, bridge: w25UserTurnBridge

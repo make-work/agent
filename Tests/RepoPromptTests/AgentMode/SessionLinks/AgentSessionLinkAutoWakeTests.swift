@@ -846,53 +846,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
     }
 
-    func testCanonicalProviderSwitchSummarySettlesWithoutPresenter() async throws {
-        let (host, fixture, _, provider, _, _, _) = try await hostStartupFixture(
-            canonicalWorkspace: true, boundCanonicalCarrier: true, canonicalInput: true
-        )
-        let session = fixture.session
-        let reply = "Summary of the originating session."
-        provider.environment["ACP_ASSISTANT_TEXT_ON_PROMPT"] = reply
-        provider.usesDefaultNormalizer = true
-        let command = try host.scope.admit(session: session)
-        XCTAssertFalse(host.scope.presentation.hasPresenter(for: session))
-        let rowID = UUID()
-        let sourceModel = session.selectedModelRaw
-        let handoffRevision = session.pendingHandoffRevision
-        let context = AgentSessionHandoffRuntime.ProviderSwitchSummaryContext(
-            interviewPreference: false, includeCleanupGuidance: false,
-            computerUseArmed: false, images: [], taggedFiles: []
-        )
-        let result = await host.scope.handoff.generateProviderSwitchSummary(
-            .init(
-                rowID: rowID, destination: .codexExec, model: "destination-model",
-                wordLimit: 100, stopFence: AgentRunStartStopFence(session: session), context: context
-            ), command: command
-        )
-        guard case .started = result else { return XCTFail("The original host must start the summary") }
-        let producer = try XCTUnwrap(session.agentTask)
-        try await routeScriptedHostProvider(session)
-        await producer.value
-        guard case let .generated(text, revision)? = host.scope.handoff.providerSwitchSummary(for: session)?.outcome else {
-            let receipt = host.scope.handoff.providerSwitchSummary(for: session)
-            let turn = session.transcript.turns.first { $0.request?.id == rowID }
-            let terminal = session.lastTerminalCommitRevision?.terminalState.rawValue ?? "missing"
-            XCTFail("Expected terminal Summary. Receipt: \(receipt != nil). Provider model current: \(session.selectedModelRaw == sourceModel). Handover revision current: \(session.pendingHandoffRevision == handoffRevision). Terminal: \(terminal). Row found: \(turn != nil). Row completed: \(turn?.completedAt != nil).")
-            return
-        }
-        XCTAssertEqual(text, reply)
-        let reusable = host.scope.handoff.reusableProviderSwitchSummary(for: session, context: context)
-        guard case let .generated(reusableText, _)? = reusable?.outcome else {
-            return XCTFail("A later presenter must be able to read the completed Summary")
-        }
-        XCTAssertEqual(reusableText, reply)
-        XCTAssertEqual(revision, session.sourceItemsRevision)
-        XCTAssertNotEqual(session.selectedModelRaw, sourceModel, "The scripted ACP handshake must resolve the selected default model")
-        XCTAssertEqual(provider.promptedMessages.count, 1)
-        XCTAssertNil(session.pendingHandoff.payload)
-    }
-
-    func testDetachedSubscriptionRefusesProviderSwitchBeforePublishingSummary() async throws {
+    func testDetachedSubscriptionRefusesAProviderSwitch() async throws {
         let (host, fixture, _, provider, _, _, _) = try await hostStartupFixture(
             canonicalWorkspace: true, boundCanonicalCarrier: true, canonicalInput: true
         )
@@ -900,24 +854,18 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let command = try host.scope.admit(session: session)
         session.subscriptionAccountBinding = .detached
         let handoff = host.scope.handoff
-        let originalItems = session.items
-        let originalHandoff = session.pendingHandoff
+        let (agent, slot) = (session.selectedAgent, session.pendingHandoff)
+        let pick = AgentProviderPick(agent: .codexExec, modelRaw: "destination-model")
 
         XCTAssertEqual(
             handoff.providerSwitchTransitionAdmission(session),
             .hard(AgentSessionSubscriptionBinding.notRunnableMessage)
         )
-        XCTAssertNil(handoff.beginProviderSwitchMutation(command: command, previewID: UUID()))
-        let summary = await handoff.generateProviderSwitchSummary(
-            .init(
-                rowID: UUID(), destination: .codexExec, model: "destination-model", wordLimit: 100,
-                stopFence: AgentRunStartStopFence(session: session), context: nil
-            ), command: command
-        )
-        guard case .refused = summary else { return XCTFail("A detached subscription must refuse Summary") }
-        XCTAssertEqual(session.items, originalItems)
-        XCTAssertEqual(session.pendingHandoff, originalHandoff)
-        XCTAssertNil(handoff.providerSwitchSummary(for: session))
+        XCTAssertNil(handoff.beginProviderSwitchMutation(command: command, pick: pick, attemptID: UUID()))
+        XCTAssertNil(handoff.applyPick(pick, tabID: session.tabID, binding: session.currentRestorationBindingToken))
+        XCTAssertNil(session.pendingProviderPick)
+        XCTAssertEqual(session.selectedAgent, agent)
+        XCTAssertEqual(session.pendingHandoff, slot)
         XCTAssertTrue(provider.promptedMessages.isEmpty)
     }
 
@@ -946,9 +894,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             request: .init(from: sourceRow), responseSpans: [], conclusionActivityID: nil,
             terminalState: .completed, startedAt: sourceRow.timestamp, completedAt: sourceRow.timestamp
         )
-        let projection = try AgentProviderHandover.project(AgentTranscript(turns: [turn]))
-        let source = try AgentProviderHandover.Source(provider: "Source", model: "Source model")
-        let carrier = AgentProviderHandover.render(AgentProviderHandover.history(projection, source: source, historyReference: nil))
+        let carrier = try SavedProviderHandover.history(of: AgentTranscript(turns: [turn]))
         session.pendingHandoff = .init(payload: carrier, createdAt: Date(), providerSwitchDelivery: .ready)
 
         let persistence = host.scope.persistence
@@ -1005,6 +951,645 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: imageURL.path))
         XCTAssertFalse(session.items.contains(where: { $0.id == row.id }))
         XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session))
+    }
+
+    private final class PeerInput: AgentPeerComposerInput {
+        let id = UUID()
+        let text: String
+        private(set) var wasTaken = false
+        private(set) var returns = 0
+        init(_ text: String) {
+            self.text = text
+        }
+
+        func isCurrent(for _: AgentTabSession) -> Bool {
+            true
+        }
+
+        func accepted() {
+            wasTaken = true
+        }
+
+        func restore() -> Bool {
+            returns += 1
+            return true
+        }
+    }
+
+    /// The shared teardown waits for the chat's turn, and a test that stops early leaves its scripted prompt unanswered.
+    private func endScriptedTurnOnTeardown(_ session: AgentTabSession) {
+        addTeardownBlock { @AgentSessionActor in
+            session.pendingProviderPick = nil
+            session.pendingInstructions.removeAll()
+            await session.acpController?.shutdown()
+        }
+    }
+
+    /// An ACP chat whose provider has the first message after a switch and has not answered it yet.
+    private func turnCarryingASwitch(agent: AgentProviderKind = .openCode, model: String? = nil) async throws -> (
+        host: AgentSessionRuntimeHost, fixture: Fixture, writer: AgentSessionRuntimeStore.Writer,
+        scheduler: AgentSessionLinkACPPromptScheduler, rpcLog: URL
+    ) {
+        let (host, fixture, _, provider, _, _, _) = try await hostStartupFixture(
+            canonicalWorkspace: true, boundCanonicalCarrier: true, retainsSession: true, canonicalInput: true, agent: agent
+        )
+        let session = fixture.session
+        endScriptedTurnOnTeardown(session)
+        let directory = URL(fileURLWithPath: provider.commandPath).deletingLastPathComponent()
+        let scheduler = try AgentSessionLinkACPPromptScheduler(directory: directory)
+        let rpcLog = directory.appendingPathComponent("rpc.jsonl")
+        provider.environment = ["ACP_DEFER_PROMPTS": "1", "ACP_CONTROL_FIFO": scheduler.fifoPath, "ACP_RPC_LOG": rpcLog.path]
+        if agent == .antigravity {
+            session.selectedAgent = agent
+            session.selectedModelRaw = "model-a"
+            provider.environment["ACP_TEST_ANTIGRAVITY_PROMPT"] = "1"
+        }
+        if let model { session.selectedModelRaw = model }
+        session.pendingHandoff = .init(
+            payload: SavedProviderHandover.history(padding: 0),
+            createdAt: Date(), sourceItemID: session.items.last?.id, providerSwitchDelivery: .ready
+        )
+        let writer = try host.scope.admit(session: session).writer
+        let first = await AgentHeadlessHumanTurnRunner.submit(text: "first message", writer: writer, host: host, peerInput: nil)
+        XCTAssertEqual(first, .submitted)
+        try await AsyncTestWait.waitUntil("the first message starts") { session.runID != nil && session.acpController != nil }
+        _ = try await routeScriptedHostProvider(session)
+        let carried = try await scheduler.waitForPrompt(1)
+        XCTAssertTrue(carried.text.contains("first message"))
+        XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .sending)
+        XCTAssertNotNil(session.pendingHandoff.providerSwitchDispatch?.dispatchID)
+        return (host, fixture, writer, scheduler, rpcLog)
+    }
+
+    private struct ScriptedSwitch {
+        let host: AgentSessionRuntimeHost
+        let fixture: Fixture
+        let old: AgentSessionLinkACPPromptScheduler
+        let next: AgentSessionLinkACPPromptScheduler
+        let oldRunID: UUID?
+
+        var session: AgentTabSession {
+            fixture.session
+        }
+    }
+
+    /// An Antigravity turn that is running "first message" when the person picks OpenCode.
+    /// Turn end, ACP retirement and the next start are real. Only the two processes are scripted.
+    private func pickDuringAnACPTurn(
+        onRetired: @escaping @AgentSessionActor (AgentTabSession) -> Void = { _ in }
+    ) async throws -> ScriptedSwitch {
+        let (host, fixture, _, provider, _, _, _) = try await hostStartupFixture(
+            canonicalWorkspace: true, boundCanonicalCarrier: true, retainsSession: true, canonicalInput: true, agent: .antigravity
+        )
+        let session = fixture.session
+        endScriptedTurnOnTeardown(session)
+        let directory = URL(fileURLWithPath: provider.commandPath).deletingLastPathComponent()
+        let old = try AgentSessionLinkACPPromptScheduler(directory: directory)
+        let next = try AgentSessionLinkACPPromptScheduler(directory: directory, name: "next-control-fifo")
+        let destination = AgentProviderPick(agent: .openCode, modelRaw: session.selectedModelRaw)
+        provider.environment = ["ACP_DEFER_PROMPTS": "1", "ACP_CONTROL_FIFO": old.fifoPath, "ACP_TEST_ANTIGRAVITY_PROMPT": "1"]
+        session.selectedAgent = .antigravity
+        session.selectedModelRaw = "model-a"
+
+        let first = try await AgentHeadlessHumanTurnRunner.submit(
+            text: "first message", writer: host.scope.admit(session: session).writer, host: host, peerInput: nil
+        )
+        XCTAssertEqual(first, .submitted)
+        try await AsyncTestWait.waitUntil("the first message starts") { session.runID != nil && session.acpController != nil }
+        _ = try await routeScriptedHostProvider(session)
+        _ = try await old.waitForPrompt(1)
+
+        let switching = host.scope.handoff.applyPick(
+            destination, tabID: session.tabID, binding: session.currentRestorationBindingToken,
+            overrides: .init(beforeHandover: {
+                XCTAssertNil(session.acpController)
+                onRetired(session)
+                provider.scriptedProviderID = .openCode
+                provider.environment = ["ACP_DEFER_PROMPTS": "1", "ACP_CONTROL_FIFO": next.fifoPath]
+            })
+        )
+        XCTAssertNil(switching)
+        XCTAssertNotNil(session.pendingProviderPick)
+        XCTAssertEqual(session.selectedAgent, .antigravity)
+        return .init(host: host, fixture: fixture, old: old, next: next, oldRunID: session.runID)
+    }
+
+    private func queue(_ text: String, in scripted: ScriptedSwitch) async {
+        let sent = await scripted.host.w25EnqueueComposerMessageCommand(
+            tabID: scripted.session.tabID, rawDraftSnapshot: text, delivery: .steerWhenReady
+        )
+        guard case .queued = sent else { return XCTFail("\(text): \(sent)") }
+    }
+
+    /// The new provider's first prompt.
+    private func firstPromptAfterSwitch(_ scripted: ScriptedSwitch) async throws -> String {
+        let session = scripted.session
+        try await AsyncTestWait.waitUntil("a message starts on the next provider", timeout: 10) {
+            session.selectedAgent == .openCode && session.runID != scripted.oldRunID && session.acpController != nil
+        }
+        _ = try await routeScriptedHostProvider(session)
+        return try await scripted.next.waitForPrompt(1).text
+    }
+
+    func testAPickDuringAnACPTurnKeepsTheQueueUntilTheNextProviderStarts() async throws {
+        var queuedAfterRetirement: [UUID]?
+        let scripted = try await pickDuringAnACPTurn { queuedAfterRetirement = $0.pendingInstructions.compactMap(\.queuedTurn?.id) }
+        let session = scripted.session, old = scripted.old, next = scripted.next
+        await queue("held message", in: scripted)
+        await queue("later message", in: scripted)
+        let queued = session.pendingInstructions.compactMap(\.queuedTurn?.id)
+        XCTAssertEqual(queued.count, 2)
+
+        old.complete(1)
+        let held = try await firstPromptAfterSwitch(scripted)
+        XCTAssertEqual(queuedAfterRetirement, queued)
+        XCTAssertTrue(held.contains("first message"), "The new provider gets the conversation")
+        XCTAssertTrue(held.contains("held message"))
+        XCTAssertFalse(held.contains("later message"))
+        XCTAssertFalse(old.hasPrompt(2), "The old provider never gets it")
+        XCTAssertEqual(session.pendingInstructions.compactMap(\.queuedTurn?.id), Array(queued.dropFirst()))
+
+        next.complete(1)
+        let later = try await next.waitForPrompt(2)
+        XCTAssertTrue(later.text.contains("later message"))
+        XCTAssertFalse(later.text.contains("held message"))
+        next.complete(2)
+        try await AsyncTestWait.waitUntil("both turns end") { !session.runState.isActive && !session.terminalCommitInProgress }
+        XCTAssertFalse(next.hasPrompt(3))
+        XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["first message", "held message", "later message"])
+    }
+
+    /// A Map message is meant for the provider it was queued for, so a switch gives it back instead of moving it.
+    func testAMapMessageBehindAHeldOneGoesBackToTheMessageBox() async throws {
+        let scripted = try await pickDuringAnACPTurn()
+        let session = scripted.session, runtime = scripted.fixture.runtime
+        await queue("held message", in: scripted)
+        let endpoint = try XCTUnwrap(runtime.agentSessionLinkObserverEndpoint(tabID: session.tabID))
+        let result = try await AgentSessionResidentInput(runtime: runtime).submit(
+            session: session, endpoint: endpoint, displayText: "map message", frame: "map message", workflow: nil, attachments: [],
+            externalInputMetadata: .init(origin: .agentsMap), originatingCommand: scripted.host.scope.admit(session: session),
+            context: .init(environment: { runtime.commands.managedInputEnvironment(session) }, claimIdleTurn: {
+                runtime.claimEmptyComposer(sessionID: endpoint.sessionID, tabID: session.tabID, session: session)
+            }), when: .afterTurn, targetIsCurrent: { true }
+        )
+        guard case .active(_, .delivered(.queuedFollowUp), _) = result else { return XCTFail("Expected a queued message, got \(result)") }
+
+        scripted.old.complete(1)
+        let held = try await firstPromptAfterSwitch(scripted)
+        XCTAssertTrue(held.contains("held message"), "The person's message starts first")
+        XCTAssertFalse(held.contains("map message"))
+        XCTAssertTrue(session.hasDirectFollowUps, "The Map message waits for that turn")
+        XCTAssertEqual(session.draftText, "")
+
+        scripted.next.complete(1)
+        try await AsyncTestWait.waitUntil("the Map message is given back") { !session.hasDirectFollowUps && !session.runState.isActive }
+        XCTAssertEqual(session.draftText, "map message")
+        XCTAssertEqual(session.items.count { $0.kind == .system && $0.text.contains("was not sent") }, 1)
+        XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["first message", "held message"])
+        XCTAssertFalse(scripted.old.hasPrompt(2))
+        XCTAssertFalse(scripted.next.hasPrompt(2))
+    }
+
+    /// Work queued without the composer never waits for a pick. It runs on the old provider, and the pick applies after it.
+    func testAPickAppliesAfterQueuedWorkThatCannotWaitForIt() async throws {
+        for otherWorkIsFirst in [true, false] {
+            let label = "other work first: \(otherWorkIsFirst)"
+            let scripted = try await pickDuringAnACPTurn()
+            let session = scripted.session, old = scripted.old, next = scripted.next
+            await queue("typed message", in: scripted)
+            session.pendingInstructions.insert("other work", at: otherWorkIsFirst ? 0 : 1)
+            XCTAssertFalse(session.queueWaitsForProviderPick, label)
+
+            old.complete(1)
+            let second = try await old.waitForPrompt(2)
+            XCTAssertTrue(second.text.contains(otherWorkIsFirst ? "other work" : "typed message"), label)
+            XCTAssertEqual(session.selectedAgent, .antigravity, label)
+            XCTAssertNotNil(session.pendingProviderPick, label)
+            old.complete(2)
+            if otherWorkIsFirst {
+                let held = try await firstPromptAfterSwitch(scripted)
+                XCTAssertTrue(held.contains("typed message"), label)
+                next.complete(1)
+            } else {
+                let third = try await old.waitForPrompt(3)
+                XCTAssertTrue(third.text.contains("other work"), label)
+                XCTAssertFalse(third.text.contains("typed message"), label)
+                old.complete(3)
+            }
+            try await AsyncTestWait.waitUntil("the pick applied and every turn ended: \(label)", timeout: 10) {
+                session.selectedAgent == .openCode && session.pendingProviderPick == nil && session.activeComposerSubmitAttempt == nil
+                    && !session.runState.isActive && !session.terminalCommitInProgress
+            }
+            XCTAssertTrue(session.pendingInstructions.isEmpty, label)
+            XCTAssertEqual(session.draftText, "", label)
+            XCTAssertEqual(session.items.count { $0.kind == .user && $0.text == "typed message" }, 1, label)
+            XCTAssertFalse(old.hasPrompt(otherWorkIsFirst ? 3 : 4), label)
+            XCTAssertFalse(next.hasPrompt(otherWorkIsFirst ? 2 : 1), label)
+        }
+    }
+
+    /// The first turn after a switch can be long. What a person sends meanwhile waits for it in the ordinary queue.
+    func testComposerInputWaitsForTheTurnCarryingTheSwitch() async throws {
+        for fromOtherWindow in [false, true] {
+            for stops in [false, true] {
+                let label = "other window \(fromOtherWindow), stops \(stops)"
+                let (host, fixture, writer, scheduler, rpcLog) = try await turnCarryingASwitch()
+                let session = fixture.session
+                let peer = PeerInput("second message")
+                if fromOtherWindow {
+                    let sent = await AgentHeadlessHumanTurnRunner.submit(text: peer.text, writer: writer, host: host, peerInput: peer)
+                    XCTAssertEqual(sent, .submitted, label)
+                    XCTAssertTrue(peer.wasTaken, label)
+                    XCTAssertEqual(session.items.count { $0.text == peer.text }, 1, label)
+                } else {
+                    XCTAssertTrue(host.w25ReturnMustWait(for: session), label)
+                    let sent = await host.w25EnqueueComposerMessageCommand(tabID: session.tabID, rawDraftSnapshot: peer.text, delivery: .steerWhenReady)
+                    guard case .queued = sent else { return XCTFail("\(label): \(sent)") }
+                    XCTAssertFalse(session.items.contains { $0.text == peer.text }, label)
+                    XCTAssertEqual(session.pendingInstructions.compactMap(\.queuedTurn?.displayText), [peer.text], label)
+                }
+                XCTAssertEqual(session.pendingInstructions.count, 1, label)
+                XCTAssertTrue(session.pendingACPSteeringInstructions.isEmpty, label)
+                XCTAssertFalse(scheduler.hasPrompt(2), label)
+
+                if stops {
+                    let execution = try XCTUnwrap(host.scope.execution)
+                    await execution.cancelRun(
+                        tabID: session.tabID, session: session, intent: .userStop, completion: .terminalPublished, origin: .explicitStop
+                    )
+                    XCTAssertTrue(session.pendingInstructions.isEmpty, label)
+                    XCTAssertFalse(session.items.contains { $0.text == peer.text }, label)
+                    XCTAssertEqual(peer.returns, fromOtherWindow ? 1 : 0, label)
+                    XCTAssertEqual(session.draftText, fromOtherWindow ? "" : peer.text, label)
+                    XCTAssertFalse(scheduler.hasPrompt(2), label)
+                    continue
+                }
+                scheduler.complete(1)
+                let next = try await scheduler.waitForPrompt(2)
+                XCTAssertTrue(next.text.contains(peer.text), label)
+                XCTAssertFalse(next.text.contains("first message"), label)
+                scheduler.complete(2)
+                try await AsyncTestWait.waitUntil("both turns end") { !session.runState.isActive && !session.terminalCommitInProgress }
+                XCTAssertFalse(scheduler.hasPrompt(3), label)
+                XCTAssertFalse(try String(contentsOf: rpcLog, encoding: .utf8).contains("session/cancel"), label)
+                XCTAssertEqual(session.items.count { $0.kind == .user && $0.text == peer.text }, 1, label)
+                XCTAssertEqual(peer.returns, 0, label)
+            }
+        }
+    }
+
+    func testReturnWaitsForTheCodexTurnCarryingTheSwitch() async throws {
+        let codex = MonitorFakeCodexController(dispatches: MonitorCodexDispatchRecorder())
+        let write = TestReleaseFence(name: "Codex takes the first message")
+        codex.setSendGate(write)
+        let (host, fixture, _, _, _, _, _) = try await hostStartupFixture(
+            canonicalWorkspace: true, boundCanonicalCarrier: true, retainsSession: true, canonicalInput: true, codexController: codex
+        )
+        defer { write.release() }
+        let session = fixture.session
+        session.selectedAgent = .codexExec
+        session.pendingHandoff = .init(
+            payload: SavedProviderHandover.history(padding: 0),
+            createdAt: Date(), sourceItemID: session.items.last?.id, providerSwitchDelivery: .ready
+        )
+        let first = try await AgentHeadlessHumanTurnRunner.submit(
+            text: "first message", writer: host.scope.admit(session: session).writer, host: host, peerInput: nil
+        )
+        XCTAssertEqual(first, .submitted)
+        await write.waitUntilEntered()
+        XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .sending)
+        XCTAssertTrue(session.runState.isActive)
+
+        let sent = await host.w25EnqueueComposerMessageCommand(
+            tabID: session.tabID, rawDraftSnapshot: "second message", delivery: .steerWhenReady
+        )
+        guard case .queued = sent else { return XCTFail("Expected a queued message, got \(sent)") }
+        XCTAssertFalse(session.items.contains { $0.text == "second message" })
+
+        codex.markActiveTurn(id: "turn-1")
+        write.release()
+        await host.scope.messageDelivery.drain(for: ObjectIdentifier(session))
+        await host.codexCoordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "turn-1"), session: session, sourceController: codex)
+        XCTAssertNil(session.pendingHandoff.providerSwitchDelivery)
+        XCTAssertTrue(host.w25ReturnMustWait(for: session), "A later message must not overtake the one that waits")
+        await host.codexCoordinator.test_handleCodexNativeEvent(
+            .turnCompleted(turnID: "turn-1", status: .completed), session: session, sourceController: codex
+        )
+        try await AsyncTestWait.waitUntil("the second message starts", timeout: 10) { codex.startedTurns.count == 2 }
+        await host.scope.messageDelivery.drain(for: ObjectIdentifier(session))
+        XCTAssertEqual(codex.startedTurns.count, 2)
+        XCTAssertTrue(codex.startedTurns[0].contains("first message"))
+        XCTAssertTrue(codex.startedTurns[1].contains("second message"))
+        XCTAssertFalse(codex.startedTurns[1].contains("first message"))
+        XCTAssertTrue(codex.steeredTurns.isEmpty)
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["first message", "second message"])
+        XCTAssertEqual(session.draftText, "")
+    }
+
+    /// The first held message was accepted, and its start was then refused. No turn will end and start the rest.
+    func testARefusedStartReturnsEveryHeldMessageInOrder() async throws {
+        let scripted = try await pickDuringAnACPTurn()
+        let session = scripted.session, scope = scripted.host.scope
+        for text in ["held message", "later message", "last message"] {
+            await queue(text, in: scripted)
+        }
+        let previous = session.onSourceItemsChanged
+        session.onSourceItemsChanged = { session, change in
+            previous?(session, change)
+            // The handover can no longer be saved, so nothing may be sent.
+            if session.items.last?.text == "held message" { session.isInstallingHandoffWorktreeBindings = true }
+        }
+        defer { session.isInstallingHandoffWorktreeBindings = false }
+
+        scripted.old.complete(1)
+        try await AsyncTestWait.waitUntil("the refused message is back", timeout: 10) {
+            session.selectedAgent == .openCode && session.activeComposerSubmitAttempt == nil && session.draftText.contains("held message")
+        }
+        await scope.messageDelivery.drain(for: ObjectIdentifier(session))
+        XCTAssertEqual(session.draftText.split(separator: "\n"), ["held message", "later message", "last message"])
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        XCTAssertFalse(session.runState.isActive)
+        XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["first message"])
+        XCTAssertFalse(scripted.old.hasPrompt(2))
+        XCTAssertFalse(scripted.next.hasPrompt(1))
+    }
+
+    /// The chat's account goes away after the handover is saved, so the provider's start is refused. A new row keeps the message in the
+    /// chat, where it must not count as still being sent.
+    func testARefusedMessageThatStaysInTheChatDoesNotBlockThePick() async throws {
+        var refuseStart: (@AgentSessionActor () -> Void)?
+        let (host, fixture, _, provider, _, _, _) = try await hostStartupFixture(
+            canonicalWorkspace: true, boundCanonicalCarrier: true, retainsSession: true, canonicalInput: true, agent: .antigravity,
+            beforeProviderStart: { refuseStart?() }
+        )
+        let session = fixture.session, scope = host.scope
+        endScriptedTurnOnTeardown(session)
+        let directory = URL(fileURLWithPath: provider.commandPath).deletingLastPathComponent()
+        let old = try AgentSessionLinkACPPromptScheduler(directory: directory)
+        let next = try AgentSessionLinkACPPromptScheduler(directory: directory, name: "next-control-fifo")
+        let destination = AgentProviderPick(agent: .openCode, modelRaw: session.selectedModelRaw)
+        provider.environment = ["ACP_DEFER_PROMPTS": "1", "ACP_CONTROL_FIFO": old.fifoPath, "ACP_TEST_ANTIGRAVITY_PROMPT": "1"]
+        session.selectedAgent = .antigravity
+        session.selectedModelRaw = "model-a"
+        session.pendingHandoff = .init(
+            payload: SavedProviderHandover.history(padding: 0),
+            createdAt: Date(), sourceItemID: session.items.last?.id, providerSwitchDelivery: .ready
+        )
+
+        let account = session.subscriptionAccountBinding
+        var wasRefused = false
+        refuseStart = {
+            guard session.pendingHandoff.isStagedForSend, !wasRefused else { return }
+            wasRefused = true
+            session.subscriptionAccountBinding = .detached
+            session.appendItem(.system("Another row", sequenceIndex: session.nextSequenceIndex))
+            XCTAssertNil(scope.handoff.applyPick(
+                destination, tabID: session.tabID, binding: session.currentRestorationBindingToken,
+                overrides: .init(beforeHandover: {
+                    provider.scriptedProviderID = .openCode
+                    provider.environment = ["ACP_DEFER_PROMPTS": "1", "ACP_CONTROL_FIFO": next.fifoPath]
+                })
+            ))
+            XCTAssertNotNil(session.pendingProviderPick)
+        }
+        let previous = session.onSourceItemsChanged
+        session.onSourceItemsChanged = { session, change in
+            previous?(session, change)
+            // The chat now shows that the message was not sent. The account is back before the pick is tried.
+            if session.items.last?.recoveryDiagnostic != nil { session.subscriptionAccountBinding = account }
+        }
+
+        _ = try await AgentHeadlessHumanTurnRunner.submit(
+            text: "refused message", writer: scope.admit(session: session).writer, host: host, peerInput: nil
+        )
+        try await AsyncTestWait.waitUntil("the waiting pick applies", timeout: 10) {
+            session.selectedAgent == .openCode && scope.handoff.providerSwitchMutation == nil && !session.isComposerSubmissionInFlight
+        }
+        XCTAssertTrue(wasRefused)
+        XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .sending, "The saved chat already said so. The next message renews it")
+        XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["refused message"])
+        XCTAssertFalse(old.hasPrompt(1))
+
+        let sent = try await AgentHeadlessHumanTurnRunner.submit(
+            text: "next message", writer: scope.admit(session: session).writer, host: host, peerInput: nil
+        )
+        XCTAssertEqual(sent, .submitted)
+        try await AsyncTestWait.waitUntil("the next message starts") { session.runID != nil && session.acpController != nil }
+        _ = try await routeScriptedHostProvider(session)
+        let prompt = try await next.waitForPrompt(1)
+        XCTAssertTrue(prompt.text.contains("next message"))
+        XCTAssertTrue(prompt.text.contains("refused message"), "The new provider gets the conversation")
+        next.complete(1)
+        try await AsyncTestWait.waitUntil("the turn ends") {
+            !session.runState.isActive && !session.terminalCommitInProgress && session.pendingHandoff.providerSwitchDelivery == nil
+        }
+        XCTAssertFalse(next.hasPrompt(2))
+        XCTAssertFalse(old.hasPrompt(1))
+        XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["refused message", "next message"])
+    }
+
+    /// Antigravity has no default model until its models load, so its row in the picker sends an empty one.
+    func testAPickWithoutAModelSendsTheFirstMessageOnceWithTheHandover() async throws {
+        let (host, fixture, _, provider, _, _, _) = try await hostStartupFixture(
+            canonicalWorkspace: true, boundCanonicalCarrier: true, retainsSession: true, canonicalInput: true, agent: .antigravity
+        )
+        let session = fixture.session, scope = host.scope
+        endScriptedTurnOnTeardown(session)
+        let directory = URL(fileURLWithPath: provider.commandPath).deletingLastPathComponent()
+        let old = try AgentSessionLinkACPPromptScheduler(directory: directory)
+        let next = try AgentSessionLinkACPPromptScheduler(directory: directory, name: "next-control-fifo")
+        provider.scriptedProviderID = .openCode
+        provider.environment = ["ACP_DEFER_PROMPTS": "1", "ACP_CONTROL_FIFO": old.fifoPath]
+        func submit(_ text: String, to scheduler: AgentSessionLinkACPPromptScheduler) async throws -> String {
+            let previousRun = session.runID
+            let sent = try await AgentHeadlessHumanTurnRunner.submit(
+                text: text, writer: scope.admit(session: session).writer, host: host, peerInput: nil
+            )
+            XCTAssertEqual(sent, .submitted)
+            try await AsyncTestWait.waitUntil("\(text) starts") { session.runID != previousRun && session.acpController != nil }
+            _ = try await routeScriptedHostProvider(session)
+            let prompt = try await scheduler.waitForPrompt(1).text
+            scheduler.complete(1)
+            try await AsyncTestWait.waitUntil("\(text) ends") { !session.runState.isActive && !session.terminalCommitInProgress }
+            return prompt
+        }
+        _ = try await submit("first message", to: old)
+
+        let switching = scope.handoff.applyPick(
+            .init(agent: .antigravity, modelRaw: ""), tabID: session.tabID, binding: session.currentRestorationBindingToken,
+            overrides: .init(beforeHandover: {
+                provider.scriptedProviderID = .antigravity
+                provider.environment = ["ACP_DEFER_PROMPTS": "1", "ACP_CONTROL_FIFO": next.fifoPath, "ACP_TEST_ANTIGRAVITY_PROMPT": "1"]
+            })
+        )
+        await switching?.value
+        XCTAssertEqual(session.selectedAgent, .antigravity)
+        XCTAssertEqual(session.selectedModelRaw, "")
+        XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .ready)
+
+        let prompt = try await submit("second message", to: next)
+        XCTAssertTrue(prompt.contains("second message"))
+        XCTAssertTrue(prompt.contains("first message"), "The new provider gets the conversation")
+        XCTAssertNil(session.pendingHandoff.providerSwitchDelivery)
+        XCTAssertFalse(next.hasPrompt(2))
+        XCTAssertFalse(old.hasPrompt(2))
+        XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["first message", "second message"])
+    }
+
+    /// The other window's message is not in the visible queue, so after a failed turn nothing would start it or return it,
+    /// and it would hold up every pick.
+    func testAPickReturnsTheOtherWindowsMessageWhenTheTurnCarryingASwitchFails() async throws {
+        for picksBeforeTheFailure in [true, false] {
+            let label = "picks before the failure: \(picksBeforeTheFailure)"
+            let (host, fixture, writer, scheduler, _) = try await turnCarryingASwitch()
+            let session = fixture.session
+            let peer = PeerInput("second message")
+            let sent = await AgentHeadlessHumanTurnRunner.submit(text: peer.text, writer: writer, host: host, peerInput: peer)
+            XCTAssertEqual(sent, .submitted, label)
+            XCTAssertEqual(session.pendingInstructions.count { $0.queuedTurn == nil }, 1, label)
+
+            func pick() -> Task<Void, Never>? {
+                host.scope.handoff.applyPick(
+                    .init(agent: .antigravity, modelRaw: "model-a"), tabID: session.tabID, binding: session.currentRestorationBindingToken
+                )
+            }
+            if picksBeforeTheFailure { XCTAssertNil(pick(), label) }
+            scheduler.fail(1, message: "transport failure")
+            try await AsyncTestWait.waitUntil("the turn fails: \(label)", timeout: 4) {
+                !session.runState.isActive && !session.terminalCommitInProgress
+            }
+            if !picksBeforeTheFailure { await pick()?.value }
+            try await AsyncTestWait.waitUntil("the switch ends: \(label)", timeout: 10) {
+                session.selectedAgent == .antigravity && session.pendingProviderPick == nil && host.scope.handoff.providerSwitchMutation == nil
+            }
+            await host.scope.messageDelivery.drain(for: ObjectIdentifier(session))
+            XCTAssertEqual(peer.returns, 1, label)
+            XCTAssertTrue(session.pendingInstructions.isEmpty, label)
+            XCTAssertFalse(session.items.contains { $0.text == peer.text }, label)
+            XCTAssertEqual(session.draftText, "", label)
+            XCTAssertFalse(scheduler.hasPrompt(2), label)
+        }
+    }
+
+    /// Steering the turn that carries a handover cancels its prompt and sends it again, so input from a manager,
+    /// an agent or a resident sender waits until the provider has answered.
+    func testNoOtherSenderCanInterruptTheTurnCarryingTheSwitch() async throws {
+        let (host, fixture, writer, scheduler, rpcLog) = try await turnCarryingASwitch()
+        let session = fixture.session
+
+        let runtime = fixture.runtime
+        let endpoint = try XCTUnwrap(runtime.agentSessionLinkObserverEndpoint(tabID: session.tabID))
+        let candidate = try XCTUnwrap(runtime.agentSessionLinkRuntimeCandidate(for: endpoint, displayName: "Target"))
+        let steered = await runtime.agentSessionLinkPerformSteer(
+            to: candidate,
+            request: .init(
+                linkID: UUID(), linkGeneration: 1, observerEndpoint: endpoint,
+                observerDisplayName: "Overseer", message: "steered message", workflow: nil
+            ),
+            liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
+            commitAuthorization: { .committed }
+        )
+        XCTAssertEqual(steered, .blocked(.targetBusy))
+        do {
+            _ = try await AgentMCPCanonicalSessionResolver.submitDetachedActiveInput(
+                writer: writer, host: host, command: host.scope.admit(session: session), text: "agent_run message", workflow: nil,
+                isTargetCurrent: { true }, revalidateTarget: {}
+            )
+            XCTFail("agent_run.steer must wait for the turn carrying the switch")
+        } catch let MCPError.invalidParams(detail) {
+            XCTAssertEqual(detail, AgentSessionLinkSendFailure.targetBusy.message)
+        }
+
+        @AgentSessionActor func resident(
+            _ text: String, command: AgentSessionRuntimeStore.Command?, when: AgentsMapDirectSend.SubmitWhen?
+        ) async -> AgentSessionResidentInput.Outcome {
+            await AgentSessionResidentInput(runtime: runtime).submit(
+                session: session, endpoint: endpoint, displayText: text, frame: text, workflow: nil, attachments: [],
+                externalInputMetadata: .init(origin: .agentsMap), originatingCommand: command,
+                context: .init(environment: { runtime.commands.managedInputEnvironment(session) }, claimIdleTurn: {
+                    runtime.claimEmptyComposer(sessionID: endpoint.sessionID, tabID: session.tabID, session: session)
+                }), when: when, targetIsCurrent: { true }
+            )
+        }
+        guard case .refused(.busy, .notSendable, _) = await resident("resident message", command: nil, when: nil) else {
+            return XCTFail("Resident input must wait for the turn carrying the switch")
+        }
+        XCTAssertTrue(session.pendingACPSteeringInstructions.isEmpty)
+        XCTAssertFalse(session.items.contains { ["steered message", "agent_run message", "resident message"].contains($0.text) })
+
+        let command = try host.scope.admit(session: session)
+        guard case .active(_, .delivered(.queuedFollowUp), _) = await resident("queued message", command: command, when: .afterTurn) else {
+            return XCTFail("A message queued for after the turn is still accepted")
+        }
+        XCTAssertFalse(scheduler.hasPrompt(2))
+
+        scheduler.complete(1)
+        let queued = try await scheduler.waitForPrompt(2)
+        XCTAssertTrue(queued.text.contains("queued message"))
+        XCTAssertFalse(queued.text.contains("first message"), "The first message is never sent again")
+        scheduler.complete(2)
+        try await AsyncTestWait.waitUntil("both turns end") {
+            !session.runState.isActive && !session.terminalCommitInProgress && session.pendingHandoff.providerSwitchDelivery == nil
+        }
+        XCTAssertFalse(scheduler.hasPrompt(3))
+        XCTAssertFalse(try String(contentsOf: rpcLog, encoding: .utf8).contains("session/cancel"))
+        XCTAssertEqual(session.items.count { $0.kind == .user && $0.text == "first message" }, 1)
+    }
+
+    /// The strict check before the write compares the chat's model with the one the handover was prepared for.
+    func testASwitchToTheDefaultModelSendsTheMessageOnceAndKeepsDefault() async throws {
+        let (host, fixture, _, scheduler, _) = try await turnCarryingASwitch(model: AgentModel.defaultModel.rawValue)
+        let session = fixture.session
+        let reported = try XCTUnwrap(AgentModelCatalogRuntime.shared.acpRegistry.resolvedSnapshot(for: .openCode)?.preferredModelRaw)
+        XCTAssertNotEqual(reported, AgentModel.defaultModel.rawValue)
+        XCTAssertEqual(session.selectedModelRaw, AgentModel.defaultModel.rawValue)
+
+        scheduler.complete(1)
+        try await AsyncTestWait.waitUntil("the turn ends") {
+            !session.runState.isActive && !session.terminalCommitInProgress && session.pendingHandoff.providerSwitchDelivery == nil
+        }
+        XCTAssertFalse(scheduler.hasPrompt(2))
+        XCTAssertEqual(session.items.count { $0.kind == .user && $0.text == "first message" }, 1)
+        let workspace = try XCTUnwrap(host.scope.persistence.composition?.workspace())
+        guard case .success = await host.scope.persistence.flushSaveRequired(for: session.tabID, workspaceID: workspace.id) else {
+            return XCTFail("The chat must be saved")
+        }
+        let saved = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.endpoint.sessionID, for: workspace)
+        XCTAssertEqual(saved?.agentModel, AgentModel.defaultModel.rawValue)
+    }
+
+    /// Antigravity takes a connected Map message into a live prompt, but not into the one that carries a switch.
+    func testAConnectedMapMessageWaitsForTheTurnCarryingTheSwitch() async throws {
+        let (host, fixture, _, scheduler, _) = try await turnCarryingASwitch(agent: .antigravity)
+        let session = fixture.session
+        let runtime = fixture.runtime
+        let endpoint = try XCTUnwrap(runtime.agentSessionLinkObserverEndpoint(tabID: session.tabID))
+        try await AsyncTestWait.waitUntil("the live prompt could be steered") {
+            session.acpSteeringAttemptLedger?.isReady == true && session.steersWithoutInterrupting
+        }
+        XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .sending)
+
+        let text = "connected message"
+        let result = try await AgentSessionResidentInput(runtime: runtime).submit(
+            session: session, endpoint: endpoint, displayText: text, frame: text, workflow: nil, attachments: [],
+            externalInputMetadata: .init(origin: .connectedAgentsMap), originatingCommand: host.scope.admit(session: session),
+            context: .init(environment: { runtime.commands.managedInputEnvironment(session) }, claimIdleTurn: {
+                runtime.claimEmptyComposer(sessionID: endpoint.sessionID, tabID: session.tabID, session: session)
+            }), when: nil, targetIsCurrent: { true }
+        )
+        guard case .active(_, .delivered(.queuedFollowUp), _) = result else { return XCTFail("Expected a queued message, got \(result)") }
+        XCTAssertTrue(session.pendingACPSteeringInstructions.isEmpty)
+        XCTAssertFalse(scheduler.hasPrompt(2))
+
+        scheduler.complete(1)
+        let next = try await scheduler.waitForPrompt(2)
+        XCTAssertTrue(next.text.contains(text))
+        XCTAssertFalse(next.text.contains("first message"))
+        scheduler.complete(2)
+        try await AsyncTestWait.waitUntil("both turns end") { !session.runState.isActive && !session.terminalCommitInProgress }
+        XCTAssertFalse(scheduler.hasPrompt(3))
+        XCTAssertEqual(session.items.count { $0.kind == .user && $0.text == text }, 1)
     }
 
     func testCanonicalComposerPublicationRefusalUsesPrepublicationCleanupOnly() async throws {
@@ -6324,36 +6909,15 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
     }
 
-    /// The scripted ACP process does not connect an MCP client. Signal only the registration
-    /// actually retained by its original controller; never notify an unqualified run ID or elect
-    /// a replacement waiter. Startup, policy installation and provider dispatch remain real.
-    @discardableResult
-    private func routeScriptedHostProvider(_ session: AgentTabSession) async throws -> MCPRunRoutingCleanupReceipt {
-        let runID = try XCTUnwrap(session.runID)
-        let controller = try XCTUnwrap(session.acpController)
-        let controllerHost = await controller.hostForRoutingHandoff(expectedRunID: runID)
-        let appHost = try XCTUnwrap(controllerHost as? ACPAgentSessionAppHost)
-        var captured: MCPRunRoutingCleanupReceipt?
-        try await AsyncTestWait.waitUntil("original ACP controller routing receipt") {
-            captured = appHost.test_originatingRoutingCleanupReceipt()
-            return captured != nil
-        }
-        let receipt = try XCTUnwrap(captured)
-        XCTAssertEqual(receipt.runID, runID)
-        XCTAssertFalse(receipt.isConsumed)
-        let generation = try XCTUnwrap(receipt.routingWaitGeneration)
-        await MCPRoutingWaiter.notifyRouted(runID: runID, generation: generation)
-        return receipt
-    }
-
     /// The existing value-only fixture, canonical leases and real ACP runner/controller. Only
     /// the external provider is scripted; startup is never intercepted or delegated to a VM.
     private func hostStartupFixture(
-        canonicalWorkspace: Bool = false, boundCanonicalCarrier: Bool = false, canonicalInput: Bool = false,
+        canonicalWorkspace: Bool = false, boundCanonicalCarrier: Bool = false, retainsSession: Bool = false, canonicalInput: Bool = false,
         selectedFile: URL? = nil, installsExecution: Bool = true, agent: AgentProviderKind = .openCode,
         registersProviderRoute: Bool = false, codexController: MonitorFakeCodexController? = nil,
         makeResponseGate: ((URL) throws -> AgentSessionLinkACPResponseGate)? = nil,
-        commandWillExecute: (@Sendable (DomainWorkspaceCommandEnvelope) async -> Void)? = nil
+        commandWillExecute: (@Sendable (DomainWorkspaceCommandEnvelope) async -> Void)? = nil,
+        beforeProviderStart: @escaping @AgentSessionActor () -> Void = {}
     ) async throws -> (
         AgentSessionRuntimeHost, Fixture, AgentSessionHostStartupResources,
         AgentSessionLinkCapturingACPProvider, AgentWorkspaceSessionIndexStore, @MainActor () async throws -> Void,
@@ -6464,7 +7028,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             authority.commandWillExecuteForTesting = commandWillExecute
             let activation = try AgentSessionHostWorkspaceActivation(
                 windowID: host.routeID, authority: authority, activations: activations,
-                resources: .init(files: files, contexts: domain.contextStore), settings: settingsLease
+                resources: .init(files: files, contexts: domain.contextStore), settings: settingsLease,
+                retainedChildSessionID: retainsSession ? sessionID : nil
             )
             try await host.installWorkspaceActivation(
                 activation, attachmentWorkspaceDirectory: directory, suppressesAttachmentPersistence: false
@@ -6490,7 +7055,10 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             dependencies: .init(
                 windowID: host.routeID, connectionPolicyInstaller: policy, expectedPIDPolicyArmer: { _ in true }, mcpServerEnabler: { true },
                 codexCoordinator: codex, claudeCoordinator: host.claudeCoordinator, shouldManageCodexTooling: false,
-                providerRuntimePermissionResolver: { [binding = host.providerBindingService] in binding.runtimePermission(for: $0, profile: $1) },
+                providerRuntimePermissionResolver: { [binding = host.providerBindingService] agent, profile in
+                    beforeProviderStart()
+                    return binding.runtimePermission(for: agent, profile: profile)
+                },
                 bindPendingOracleReviewContext: { _, _ in }, cancelMCPToolsForRun: { _, _ in }, awaitNoActiveMCPTools: { _ in },
                 activeAgentRunWaitQuery: { _ in false }, childAgentRunWaitDrainTimeoutSeconds: 0.01
             ),
@@ -10895,7 +11463,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         }
     }
 
-    func testIdleWakeSwitchReservesOneLateMessageAtAntigravityCarrierLimit() async throws {
+    func testIdleWakeSwitchKeepsRoomForALateMessageUnderAntigravityLimit() async throws {
         let fixture = try await makeFixture(fenceProviderLaunch: true)
         let runtime = fixture.viewModel.test_linkExecution
         let session = fixture.session
@@ -10908,48 +11476,29 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let claim = try reserveQuietWake(fixture)
         defer { runtime.cancelAgentSessionLinkAutoWake(for: snapshot.observerEndpoint, reason: .eligibilityLost) }
         let message = try XCTUnwrap(claim.overseerMessage)
-        let instructions = runtime.providerSwitchInstructionStrings(session)
-        XCTAssertTrue(instructions.last?.contains("Still owed") == true)
-        // The final instruction slot is replaced by late reserves, not charged to the prefix.
-        let limit = AgentProviderHandover.antigravityCarrierAllowance(composedInput: "", instructions: instructions)
-            - message.renderedBytes - "\n\n".utf8.count
-        let source = try AgentProviderHandover.Source(provider: "source", model: "source-model")
-        func history(_ count: Int) throws -> String {
-            let request = AgentChatItem.user(String(repeating: "x", count: count), sequenceIndex: 0)
-            let turn = AgentTranscriptTurn(
-                request: .init(from: request), responseSpans: [], conclusionActivityID: nil,
-                terminalState: .completed, startedAt: request.timestamp, completedAt: request.timestamp
-            )
-            let projection = try AgentProviderHandover.project(AgentTranscript(turns: [turn]))
-            return AgentProviderHandover.render(AgentProviderHandover.history(projection, source: source, historyReference: nil))
-        }
-        let overhead = try history(1).utf8.count - 1
-        guard limit > overhead else { return XCTFail("Expected space for retained history") }
-        for extra in [0, 1] {
-            let payload = try history(limit - overhead + extra)
-            XCTAssertEqual(payload.utf8.count, limit + extra)
-            session.pendingHandoff = .init(payload: payload, createdAt: Date(), providerSwitchDelivery: .ready)
-            let result = await runtime.providerSwitchSendAdmission(
-                session: session, input: "", skipsAugmentation: true, supplementalInput: claim.fragment, autoWakeID: wake.wakeID
-            )
-            if extra == 0 {
-                let preparation = try XCTUnwrap(try result.get())
-                XCTAssertTrue(preparation.initialThreadInput.isEmpty)
-                XCTAssertEqual(preparation.pendingOverseerMessageBytes, message.renderedBytes)
-            } else {
-                guard case .failure(.providerHandoverDoesNotFit) = result else {
-                    return XCTFail("Expected the physical carrier ceiling to reject one extra byte")
-                }
-            }
-        }
-        // Only continuation wakes pass an already decorated input. An active session cannot
-        // carry a new ready handover, even when its payload would exceed the byte limit.
+        // Far above the Antigravity prompt limit: the late message keeps its room and history gives way.
+        session.setItemsSilently((0 ..< 40).map { index in
+            index.isMultiple(of: 2) ? .user("request \(index) " + String(repeating: "x", count: 20000), sequenceIndex: index)
+                : .assistant("reply \(index)", sequenceIndex: index)
+        }, reason: .persistedSessionHydration)
+        session.pendingHandoff = .init(
+            payload: SavedProviderHandover.history(padding: 0),
+            createdAt: Date(), sourceItemID: session.items.last?.id, providerSwitchDelivery: .ready
+        )
+        let result = await runtime.providerSwitchSendAdmission(
+            session: session, input: "", skipsAugmentation: true, autoWakeID: wake.wakeID
+        )
+        let preparation = try XCTUnwrap(try result.get())
+        XCTAssertTrue(preparation.initialThreadInput.isEmpty)
+        XCTAssertTrue(preparation.handoverText.contains("reply 39"))
+        let late = message.renderedBytes + AgentSessionLinkPromptBudgets.maximumRenderedBytes
+        XCTAssertLessThan(preparation.handoverText.utf8.count + late, AgentProviderHandover.antigravityMaximumPromptBytes)
+        // An active session cannot carry a new ready handover.
         session.runState = .waitingForUser
         let continuation = await runtime.providerSwitchSendAdmission(
-            session: session, input: claim.fragment, skipsAugmentation: true,
-            inputAlreadyIncludesSupplement: true, autoWakeID: wake.wakeID
+            session: session, input: claim.fragment, skipsAugmentation: true, autoWakeID: wake.wakeID
         )
-        guard case .failure(.targetNotIdle) = continuation else { return XCTFail("Expected the active-run fence before budgeting") }
+        guard case .failure(.targetNotIdle) = continuation else { return XCTFail("Expected the active-run fence before fitting") }
     }
 
     func testMessageStrippedAtRawHeadlessHandoffIsNotSuppressedAfterFailure() async throws {
@@ -12870,9 +13419,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         try publishInventory(fixture, revision: 1)
         let request = AgentChatItem.user("retained history", sequenceIndex: 0)
         let turn = AgentTranscriptTurn(request: .init(from: request), responseSpans: [], conclusionActivityID: nil, terminalState: .completed, startedAt: request.timestamp, completedAt: request.timestamp)
-        let projection = try AgentProviderHandover.project(AgentTranscript(turns: [turn]))
-        let source = try AgentProviderHandover.Source(provider: "source", model: "source-model")
-        let payload = AgentProviderHandover.render(AgentProviderHandover.history(projection, source: source, historyReference: nil))
+        let payload = try SavedProviderHandover.history(of: AgentTranscript(turns: [turn]))
         session.pendingHandoff = .init(payload: payload, createdAt: Date(), providerSwitchDelivery: .ready)
         await MainActor.run { vm.test_setAgentSessionSaver { _, _, _ in FileManager.default.temporaryDirectory.appendingPathComponent("wake-switch-\(UUID()).json") } }
         guard case let .success(.some(preparation)) = await vm.test_linkExecution.providerSwitchSendAdmission(session: session, input: "new task") else {
@@ -12926,7 +13473,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         XCTAssertEqual(response.origin, .laneUpdateAutoWake(wakeID: wake.wakeID))
         XCTAssertEqual(session.items.count(where: { $0.id == wake.wakeID && $0.kind == .system }), 1)
         XCTAssertEqual(session.items.count(where: { $0.kind == .user }), userRowsBefore)
-        XCTAssertFalse(session.items.contains { $0.recoveryDiagnostic?.reason == "providerSwitch" && $0.recoveryDiagnostic?.outcome == "sent" })
+        XCTAssertFalse(session.items.contains { $0.recoveryDiagnostic?.reason == "providerSwitch" })
     }
 
     func testQueuedInstructionOmitsOperatorPresenceAndAcceptsOversightClaim() async throws {

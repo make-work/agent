@@ -56,17 +56,17 @@ final class AgentRuntimeSidebarViewModel: ObservableObject {
 
         /// Context window with a known model or provider fallback when the provider hasn't reported
         /// one yet; nil when the window is unknown, so the UI never presents a guess as fact.
-        /// With a known agent, encoded selections (`base:effort`) resolve through
-        /// `resolvedModel(forRaw:agentKind:)`; without one, only an exact raw match
+        /// With a known agent, encoded selections (`base:effort`) and aliases resolve through
+        /// `contextWindowTokens(forRaw:agentKind:)`; without one, only an exact raw match
         /// can be trusted because the specifier grammar is agent-specific.
         var effectiveContextWindowTokens: Int? {
             if let contextWindowTokens {
                 return contextWindowTokens
             }
-            let model: AgentModel? = if let selectedAgent {
-                AgentModel.resolvedModel(forRaw: selectedModelRaw, agentKind: selectedAgent)
+            let modelContextWindow = if let selectedAgent {
+                AgentModel.contextWindowTokens(forRaw: selectedModelRaw, agentKind: selectedAgent)
             } else {
-                selectedModelRaw.flatMap(AgentModel.init(rawValue:))
+                selectedModelRaw.flatMap(AgentModel.init(rawValue:))?.contextWindowTokens
             }
             if let selectedAgent,
                let compatibleContextWindow = ClaudeCompatibleModelCatalogAdapter.contextWindowTokens(
@@ -76,7 +76,7 @@ final class AgentRuntimeSidebarViewModel: ObservableObject {
             {
                 return compatibleContextWindow
             }
-            if let modelContextWindow = model?.contextWindowTokens {
+            if let modelContextWindow {
                 return modelContextWindow
             }
             switch selectedAgent {

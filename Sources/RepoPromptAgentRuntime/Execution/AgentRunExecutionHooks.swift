@@ -130,14 +130,9 @@ package struct AgentRunAttachmentLifecycleHooks {
 /// authoritative for run lifecycle decisions.
 package struct AgentRunBindingObservationHooks {
     package let updateBindings: @AgentSessionActor (AgentTabSession) -> Void
-    package let providerResolvedDefaultModel: @AgentSessionActor (_ session: AgentTabSession, _ sourceRowID: UUID, _ previousModel: String, _ ownership: AgentRunOwnership) -> Void
 
-    package init(
-        updateBindings: @escaping @AgentSessionActor (AgentTabSession) -> Void,
-        providerResolvedDefaultModel: @escaping @AgentSessionActor (_ session: AgentTabSession, _ sourceRowID: UUID, _ previousModel: String, _ ownership: AgentRunOwnership) -> Void
-    ) {
+    package init(updateBindings: @escaping @AgentSessionActor (AgentTabSession) -> Void) {
         self.updateBindings = updateBindings
-        self.providerResolvedDefaultModel = providerResolvedDefaultModel
     }
 }
 
@@ -446,7 +441,7 @@ package extension AgentRunCoreHooks {
     ) -> AgentRunTerminalSessionBinding {
         let tabID = session.tabID
         let successorFence = AgentRunStartStopFence(session: session)
-        return AgentRunTerminalSessionBinding(
+        var binding = AgentRunTerminalSessionBinding(
             tabID: tabID,
             lifecycle: session.runLifecycle,
             hooks: .init(
@@ -536,7 +531,7 @@ package extension AgentRunCoreHooks {
                 session.items.last(where: { $0.kind == .user })?.id
             },
             queuedFollowUp: {
-                guard let first = session.pendingInstructions.first else { return nil }
+                guard let first = session.pendingInstructions.first, !session.queueWaitsForProviderPick else { return nil }
                 // The native fallback queue owns ordinary retries for this provider.
                 guard session.selectedAgent != .codexExec || first.queuedTurn != nil else { return nil }
                 return first
@@ -588,6 +583,8 @@ package extension AgentRunCoreHooks {
                 )
             }
         )
+        binding.hooks.holdsFollowUps = { session.queueWaitsForProviderPick }
+        return binding
     }
 }
 

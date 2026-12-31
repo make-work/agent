@@ -39,9 +39,9 @@ The terminal settlement implementation imported by `RepoPromptApp` runs independ
 | File and worktree discovery | The originating host's retained workspace root lease |
 | Worktree relocation admission and terminal application | The originating host's worktree runtime |
 | Handover delivery acknowledgment and its durable clear | The exact link executor and the existing session persistence owner |
-| Provider-switch Summary, commit, rollback and save admission | The originating host's handoff runtime |
+| Provider switches, including one that waits for a turn, and their commit, rollback and save | The originating host's handoff runtime |
 
-The rest of the command boundary includes desktop input preparation, provider-switch preview and orchestration,
+The rest of the command boundary includes desktop input preparation, provider-switch orchestration,
 the host registry and mutable session access. Their extraction is part of #1877's production
 cutover criteria.
 

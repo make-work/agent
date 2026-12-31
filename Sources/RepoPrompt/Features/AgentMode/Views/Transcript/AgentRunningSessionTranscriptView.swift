@@ -78,6 +78,7 @@ private struct AgentRunningSessionTranscriptView: View {
                             if !summary.isEmpty {
                                 Text("·")
                                 Text(summary)
+                                if snapshot.modelWaitsForTurn { Text("after this turn").fixedSize() }
                             }
                         }
                     }
@@ -352,11 +353,14 @@ struct AgentSharedSessionView: View {
                     if let snapshot {
                         let summary = AgentSessionTranscriptPresentation.modelSummary(for: snapshot)
                         if !summary.isEmpty {
-                            Text(summary)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .accessibilityIdentifier("agentSharedSessionModelSummary")
+                            HStack(spacing: 4) {
+                                Text(summary)
+                                    .lineLimit(1)
+                                    .accessibilityIdentifier("agentSharedSessionModelSummary")
+                                if snapshot.modelWaitsForTurn { Text("after this turn").fixedSize() }
+                            }
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         }
                     }
                 }
