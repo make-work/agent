@@ -975,10 +975,11 @@ extension AgentSessionRuntimeHost {
 
     /// No turn will take this input. The provider switch that waits or runs here starts it.
     private func w25SwitchTakesInput(for session: AgentTabSession) -> Bool {
-        !scope.isRetiring && !scope.hasReleasedWriterClaims && (
-            scope.handoff.switchHoldsComposer(of: session)
-                || (session.pendingProviderPick?.pick != nil && !session.runState.isActive)
-        )
+        guard !scope.isRetiring, !scope.hasReleasedWriterClaims else { return false }
+        if scope.handoff.switchHoldsComposer(of: session) { return true }
+        guard let waiting = session.pendingProviderPick, !session.runState.isActive else { return false }
+        // A pick that was taken back still starts the messages it held, so a new one goes behind them.
+        return waiting.pick != nil || session.pendingInstructions.contains { $0.queuedTurn != nil }
     }
 
     func w25CanQueueComposerMessage(for session: AgentTabSession) -> Bool {
@@ -1005,10 +1006,10 @@ extension AgentSessionRuntimeHost {
         if session.pendingProviderPick?.pick != nil { return route != .waitingInstruction }
         switch route {
         case .followUp: return true
-        case .steer:
+        case .steer, .codex:
             return session.acpSteerSlotIsTaken || session.pendingHandoff.providerSwitchDelivery == .sending
                 || session.pendingInstructions.contains { $0.queuedTurn?.delivery == .steerWhenReady }
-        case .codex, .start, .waitingInstruction, .restartClaudeForImages: return false
+        case .start, .waitingInstruction, .restartClaudeForImages: return false
         }
     }
 
@@ -1404,7 +1405,7 @@ extension AgentSessionRuntimeHost {
             taggedFilesToSend: turn.tags, activeWorkflow: turn.workflow, rawDraftText: raw, composerOrigin: .localComposer,
             restorationSelectedWorkflow: turn.workflow, restorationSelectedWorkflowMutationGeneration: turn.workflowGeneration,
             stopFence: instruction.stopFence, remoteInterviewFirst: false, providerSwitchClaim: claim, consumesComposerState: false, rowID: id,
-            mayStillSend: mayStillSend,
+            mayStillSend: mayStillSend, onRefused: onRefused,
             scheduledProviderSwitchSubmission: { task in
                 scheduled = true
                 Task { await finish(task.value) }

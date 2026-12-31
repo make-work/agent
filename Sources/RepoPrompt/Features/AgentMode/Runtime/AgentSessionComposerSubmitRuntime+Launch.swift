@@ -181,6 +181,7 @@ extension AgentSessionComposerSubmitRuntime {
     /// producer then uses only that writer, the Stop fence and its immutable provider payload.
     func acceptCanonicalInput(
         _ request: CanonicalInputRequest, claim: AgentSessionComposerSubmitClaim, host: AgentSessionRuntimeHost,
+        onRefused: (@AgentSessionActor () -> Void)? = nil,
         rejectedPresentation: (@AgentSessionActor (String) -> Void)? = nil,
         afterAttachmentRestartStop: (@AgentSessionActor () async -> Void)? = nil,
         attachmentRestartFinished: (@AgentSessionActor () -> Void)? = nil
@@ -236,7 +237,7 @@ extension AgentSessionComposerSubmitRuntime {
                 let refusedSerialText = provider == .codexExec && stop.permitsStart(of: session)
                     && session.items.contains(turn.publication.item)
                 return restoreUnsentInput(
-                    turn, claim: claim, message: message, rejectedPresentation: rejectedPresentation,
+                    turn, claim: claim, message: message, onRefused: onRefused, rejectedPresentation: rejectedPresentation,
                     restoreAfterStreaming: transferred && (hasFiles || refusedSerialText)
                 )
             },
@@ -434,7 +435,8 @@ extension AgentSessionComposerSubmitRuntime {
     /// A changed transcript/composer is retained instead of guessing which successor bytes to undo.
     @discardableResult
     private func rollbackCanonicalPublication(
-        _ turn: PreparedTurn, claim: AgentSessionComposerSubmitClaim, message: String, restoreAfterStreaming: Bool = false
+        _ turn: PreparedTurn, claim: AgentSessionComposerSubmitClaim, message: String,
+        beforeRestoring: (@AgentSessionActor () -> Void)? = nil, restoreAfterStreaming: Bool = false
     ) -> Bool {
         let owner = claim.scope
         let receipt = turn.publication
@@ -462,6 +464,7 @@ extension AgentSessionComposerSubmitRuntime {
             return tail.hasOnlyItsRequest && tail.request == AgentTranscriptRequestAnchor(from: receipt.item)
         }
         guard !savedHandover || ownsUnsentTail() else { return false }
+        beforeRestoring?()
         // Preserve owed user data before row removal can synchronously notify a presenter.
         let originalDraftIsStillPresent = session.draftMutationGeneration == receipt.draftGeneration
             && session.draftText == turn.draftText
@@ -661,15 +664,31 @@ extension AgentSessionComposerSubmitRuntime {
 
     private func restoreUnsentInput(
         _ turn: PreparedTurn, claim: AgentSessionComposerSubmitClaim,
-        message: String, rejectedPresentation: (@AgentSessionActor (String) -> Void)?, restoreAfterStreaming: Bool = false
+        message: String, onRefused: (@AgentSessionActor () -> Void)? = nil,
+        rejectedPresentation: (@AgentSessionActor (String) -> Void)?, restoreAfterStreaming: Bool = false
     ) -> Bool {
         // Pending-start Stop has already recovered the input. A late receipt cannot
         // reattach files the user removed after Stop.
         if claim.cancellation.isWithdrawn { return true }
         let session = turn.publication.command.writer.session
         if turn.publication.command.writer.ownsPersistentClaim { session.holdWaitingMessages() }
-        let restored = rollbackCanonicalPublication(turn, claim: claim, message: message, restoreAfterStreaming: restoreAfterStreaming)
+        // A run that began also ends, and its end takes care of the messages behind this one. Otherwise they go back
+        // first, because each returned text goes above the last.
+        let returnRest = claim.cancellation.didLaunch || session.runState.isActive ? nil : onRefused
+        let restored = rollbackCanonicalPublication(
+            turn, claim: claim, message: message, beforeRestoring: returnRest, restoreAfterStreaming: restoreAfterStreaming
+        )
+        if !restored { returnRest?() }
         session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: restored ? .rolledBack : .retained)
+        // The message stays in the chat, where it would count as still being sent and hold up every later message and pick.
+        if !restored, !claim.cancellation.didLaunch, turn.publication.command.writer.ownsPersistentClaim,
+           let proof = session.pendingHandoff.providerSwitchDispatch, proof.acceptedInputID == turn.userItemID,
+           proof.dispatchID == nil, proof.runOwnership == nil
+        {
+            // The saved chat may already say "sending". The next message makes a new handover for that.
+            session.pendingHandoff.isStagedForSend = false
+            session.pendingHandoff.providerSwitchDispatch = nil
+        }
         if restored {
             rejectedPresentation?(message)
         }

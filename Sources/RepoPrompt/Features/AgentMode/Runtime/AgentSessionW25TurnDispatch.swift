@@ -138,6 +138,7 @@ extension AgentSessionRuntimeHost {
         consumesComposerState: Bool = true,
         rowID: UUID? = nil,
         mayStillSend: (() -> Bool)? = nil,
+        onRefused: (@AgentSessionActor () -> Void)? = nil,
         scheduledProviderSwitchSubmission: ((Task<W25TurnSubmissionResult, Never>) -> Void)? = nil,
         waitingInstructionReceipt: ((AgentSessionLinkManagedSteerSink) -> Void)? = nil,
         bridge: W25PreparedTurnBridge
@@ -376,7 +377,7 @@ extension AgentSessionRuntimeHost {
                         remoteInterviewFirst: remoteInterviewFirst,
                         providerSwitchPreparation: preparation, providerSwitchClaim: claim, switchStart: switchStart,
                         preparedTaggedInput: preparedInput, consumesComposerState: consumesComposerState,
-                        rowID: rowID, mayStillSend: mayStillSend, bridge: bridge
+                        rowID: rowID, mayStillSend: mayStillSend, onRefused: onRefused, bridge: bridge
                     )
                     if result == .submitted, ownsClaim, isLocalComposerInput { claim.scope.submissions.clearSubmittedDraft(claim) }
                     guard result == .submitted, let switchStart else { return result }
@@ -478,7 +479,7 @@ extension AgentSessionRuntimeHost {
                     consumesPreparedAttachments: consumesComposerState,
                     stopFence: stopFence, providerSwitchPreparation: providerSwitchPreparation
                 ),
-                claim: claim, host: originalHost,
+                claim: claim, host: originalHost, onRefused: onRefused,
                 rejectedPresentation: { [weak self] _ in
                     guard let self, scope.sessions[tabID] === session else { return }
                     let workflow = session.selectedWorkflow
