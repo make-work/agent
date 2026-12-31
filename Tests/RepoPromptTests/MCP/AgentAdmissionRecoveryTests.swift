@@ -295,6 +295,77 @@ import XCTest
             XCTAssertEqual(try Data(contentsOf: before.document.fileURL), savedBytes)
         }
 
+        func testPeerEditDuringTheCarrierSaveKeepsTheStart() async throws {
+            try await checkPeerEditDuringTheCarrierSave(removesCarrier: false)
+        }
+
+        func testPeerRemovingTheCarrierDuringItsSaveRefusesTheStart() async throws {
+            try await checkPeerEditDuringTheCarrierSave(removesCarrier: true)
+        }
+
+        private func checkPeerEditDuringTheCarrierSave(removesCarrier: Bool) async throws {
+            let foreground = ComposeTabState(name: "Foreground", promptText: "Original")
+            let workspace = WorkspaceModel(
+                name: "Peer edit during the carrier save", repoPaths: [], composeTabs: [foreground], activeComposeTabID: foreground.id
+            )
+            let store = try await seedIndependentWorkspace(workspace)
+            let baseline = await store.canonicalWorkspaceSnapshot(workspace.id)
+            let before = try XCTUnwrap(baseline)
+            XCTAssertNil(before.revisions.dirtyRevision, "Only a clean workspace sends the carrier through the save")
+            let savedBytes = try Data(contentsOf: before.document.fileURL)
+            let sessionID = UUID()
+            let child = ComposeTabState(name: "Child", activeAgentSessionID: sessionID)
+            let childID = child.id
+            await store.testSetBeforeSavedPersistence { workspaceID in
+                do {
+                    let currentValue = await store.canonicalWorkspaceSnapshot(workspaceID)
+                    let current = try XCTUnwrap(currentValue)
+                    var peer = try JSONDecoder().decode(WorkspaceModel.self, from: current.document.documentBytes)
+                    guard peer.composeTabs.contains(where: { $0.id == childID }), peer.composeTabs[0].promptText == "Original"
+                    else { return }
+                    peer.composeTabs[0].promptText = "Peer edit"
+                    if removesCarrier { peer.composeTabs.removeAll { $0.id == childID } }
+                    let document = try WorkspaceAgentAdmissionDocument.encode(peer, fileURL: current.document.fileURL)
+                    let outcome = await WorkspaceAgentAdmissionDocument.execute(
+                        .replaceWorkingDocument(document), store: store, origin: .appPresentation(windowID: -991),
+                        expectedRevision: current.revisions.workingRevision
+                    )
+                    XCTAssertEqual(outcome.disposition, .applied)
+                } catch {
+                    XCTFail("Could not commit the peer edit: \(error)")
+                }
+            }
+            let transaction = WorkspaceAgentCanonicalFreshAdmission(
+                authority: .init(store: store, windowID: -910), connectionID: UUID(), coordinator: WorkspaceAgentAdmissionCoordinator()
+            )
+            var writerReady = false
+            let result = try await transaction.publish(workspaceID: workspace.id, sessionID: sessionID, adapters: .init(
+                makeTab: { _ in child }, prepareWriter: { _ in
+                    writerReady = true
+                    return true
+                }, ownsWriter: { writerReady }, validateSource: { true }, sourceIsCurrent: { true }
+            ))
+            await store.testSetBeforeSavedPersistence(nil)
+
+            let latest = await store.canonicalWorkspaceSnapshot(workspace.id)
+            let after = try XCTUnwrap(latest)
+            let working = try JSONDecoder().decode(WorkspaceModel.self, from: after.document.documentBytes)
+            XCTAssertEqual(working.composeTabs.first?.promptText, "Peer edit", "The peer must commit during the save")
+            XCTAssertEqual(working.composeTabs.dropFirst().map(\.id), removesCarrier ? [] : [childID])
+            XCTAssertEqual(try Data(contentsOf: before.document.fileURL), savedBytes, "The displaced save must not write the file")
+            XCTAssertFalse(transaction.hasRetainedRecovery, "Neither outcome may leave a recovery pending")
+            guard case let .created(carrier, receipt, _) = result else {
+                return XCTAssertTrue(removesCarrier, "The journal still holds the new chat, so it must start: \(result)")
+            }
+            XCTAssertFalse(removesCarrier, "A removed chat must not start")
+            XCTAssertEqual(carrier, child)
+            guard case let .journaled(revision, _) = receipt.commitEvidence else {
+                return XCTFail("Expected journal evidence, got \(receipt.commitEvidence)")
+            }
+            XCTAssertEqual(revision, before.revisions.workingRevision + 1)
+            XCTAssertEqual(after.revisions.dirtyRevision, revision + 1)
+        }
+
         private func seedIndependentWorkspace(_ workspace: WorkspaceModel) async throws -> DomainWorkspaceStore {
             _ = try writeWorkspace(workspace)
             try writeIndex([workspace])

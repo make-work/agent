@@ -260,7 +260,10 @@ final class WorkspaceAgentCanonicalFreshAdmission {
                     document, expectedWorkspaceRevision: revision.workingRevision,
                     expectedContentDigest: document.contentDigest, origin: origin
                 ).saved
-                useJournal = saved?.errorCode == .stateConflict && saved?.diagnostic == "workspace_revision_mismatch"
+                // The newer edit can land before or during the save. `publishPrepared` then starts
+                // only if the latest journal still holds this exact carrier.
+                useJournal = saved?.errorCode == .stateConflict
+                    && ["workspace_revision_mismatch", "durable_save_revision_mismatch"].contains(saved?.diagnostic)
             }
             let write = DomainWorkspaceFailClosedSaveOutcome(working: working, saved: saved)
             last = Publication(document: document, write: write, journaled: useJournal)
