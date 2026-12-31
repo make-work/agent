@@ -881,6 +881,8 @@ import RepoPromptSettingsCore
         }
 
         /// The record of a connected command is what stops the app from guessing another window.
+        /// The app registers the connection, assigns the window and writes the record here, so a record
+        /// that is skipped because the connection is not registered yet fails this test.
         @MainActor
         func testCommandWhoseWindowClosedIsRefusedWhileOneOtherWindowIsOpen() async throws {
             let closing = try await makeSoleRoutableWindow()
@@ -893,14 +895,33 @@ import RepoPromptSettingsCore
             let enabled = await staying.mcpServer.setWindowToolsEnabled(true)
             XCTAssertTrue(enabled)
             let manager = ServerNetworkManager.shared
+            let previousHandler = await manager.connectionApprovalHandler
+            addTeardownBlock { await manager.setConnectionApprovalHandler(previousHandler ?? { _, _ in false }) }
+            // Stands in for the user's approval only.
+            await manager.setConnectionApprovalHandler { id, client in
+                await manager.tryReserveConnectionSlot(connectionID: id, clientID: client.name)
+            }
             let connection = try await makeProductionMCPConnection(
-                networkManager: manager, clientName: execName, sessionToken: UUID().uuidString
+                networkManager: manager, clientName: execName, sessionToken: UUID().uuidString,
+                registeringLikeTheApp: true
             )
             addTeardownBlock { await connection.cleanup() }
-            await manager.setConnectionWindowMapping(
-                connection.connectionID, windowID: closing.windowID, schedulePersistence: false
+
+            _ = try await connection.client.callTool(
+                name: "get_file_tree",
+                arguments: ["type": .string("roots"), "_windowID": .int(closing.windowID)]
             )
-            await manager.updateRoutingRecordForConnection(connection.connectionID, clientID: execName)
+            let assigned = await manager.selectedWindow(for: connection.connectionID)
+            XCTAssertEqual(assigned, closing.windowID)
+            // The app writes the record in a task of its own right after it assigns the window.
+            var records = await manager.debugRoutingRecordsForTesting(clientName: execKey)
+            let deadline = ContinuousClock.now + .seconds(5)
+            while records.isEmpty, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+                records = await manager.debugRoutingRecordsForTesting(clientName: execKey)
+            }
+            XCTAssertEqual(records.map(\.lastConnectionUUID), [connection.connectionID])
+            XCTAssertEqual(records.first?.lastWorkspaceID, closing.workspaceManager.activeWorkspace?.id)
 
             closing.beginClose()
             WindowStatesManager.shared.allWindows = [staying]
@@ -1851,7 +1872,8 @@ import RepoPromptSettingsCore
             networkManager: ServerNetworkManager,
             clientName: String,
             sessionToken: String,
-            requireAppManagedAdmission: Bool = false
+            requireAppManagedAdmission: Bool = false,
+            registeringLikeTheApp: Bool = false
         ) async throws -> Issue862ProductionMCPConnection {
             var descriptors = [Int32](repeating: -1, count: 2)
             guard Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors) == 0 else {
@@ -1882,21 +1904,39 @@ import RepoPromptSettingsCore
                 correlationConnectionID: sessionToken
             )
             descriptors[1] = -1
-            await networkManager.debugInstallDirectAdmissionConnectionForTesting(
-                connectionID: connectionID,
-                connection: connectionManager,
-                pendingClientID: clientName
-            )
-            _ = await networkManager.debugInstallConnectionLimiterForTesting(connectionID: connectionID)
-            await networkManager.debugSetObservedPeerPIDForTesting(Int(getpid()), connectionID: connectionID)
+            if registeringLikeTheApp {
+                // Puts the manager in its running state without a listener. It adds no connection.
+                _ = await networkManager.debugBootstrapAdmissionHasCapacityForTesting(sessionToken: sessionToken)
+                let registered = await networkManager.registerAndStartBootstrapConnection(
+                    connectionID: connectionID,
+                    lifecycleGeneration: networkManager.lifecycleGeneration,
+                    sessionToken: sessionToken,
+                    processIdentity: BootstrapClientProcessIdentity(
+                        claimedPID: Int(getpid()), observedKernelPID: Int(getpid())
+                    ),
+                    clientName: clientName,
+                    manager: connectionManager
+                )
+                XCTAssertTrue(registered)
+            } else {
+                await networkManager.debugInstallDirectAdmissionConnectionForTesting(
+                    connectionID: connectionID,
+                    connection: connectionManager,
+                    pendingClientID: clientName
+                )
+                _ = await networkManager.debugInstallConnectionLimiterForTesting(connectionID: connectionID)
+                await networkManager.debugSetObservedPeerPIDForTesting(Int(getpid()), connectionID: connectionID)
+            }
 
             do {
-                try await connectionManager.start { info in
-                    guard info.name == clientName else { return false }
-                    guard requireAppManagedAdmission else { return true }
-                    return await networkManager.authorizeAutomaticAppManagedAgentAdmission(
-                        connectionID: connectionID, clientName: info.name, verifiedBundledHelperPID: Int(getpid())
-                    )
+                if !registeringLikeTheApp {
+                    try await connectionManager.start { info in
+                        guard info.name == clientName else { return false }
+                        guard requireAppManagedAdmission else { return true }
+                        return await networkManager.authorizeAutomaticAppManagedAgentAdmission(
+                            connectionID: connectionID, clientName: info.name, verifiedBundledHelperPID: Int(getpid())
+                        )
+                    }
                 }
                 let client = Client(name: clientName, version: "1.0")
                 _ = try await client.connect(transport: clientTransport)
