@@ -163,6 +163,11 @@ enum AgentSessionLinkPairTransaction {
     /// existing reverse-only Observe/Manage, forward Observe, or Messages pair can never be
     /// escalated silently when `suppressOversightLinkConfirmation` is enabled or across a
     /// preflight/Add TOCTOU window, and never self-deadlocks by reacquiring the same lane.
+    ///
+    /// `suppressConfirmation` is the user's explicit consent: an accepted dialog or "Don't ask
+    /// again". Without it, Overseer Full Access permits the Add only if it is already on here and
+    /// stays on; if it turns off before the Add completes, the new link is not kept and the caller
+    /// must confirm.
     static func evaluateLegacyOverseeShortcut(
         observer: DomainAgentSessionLinkEndpointIdentity,
         target: DomainAgentSessionLinkEndpointIdentity,
@@ -184,13 +189,18 @@ enum AgentSessionLinkPairTransaction {
             observerSessionID: observer.sessionID,
             targetSessionID: target.sessionID
         )
-        if suppressConfirmation, let store = bridge.intentStore,
+        let engine = bridge.delegationScopes.authorization
+        var fullAccess: AgentSessionLinkDelegatedAddAuthorization?
+        if !suppressConfirmation, engine.skipsOverseeShortcutConfirmation {
+            fullAccess = .init(waivesConfirmation: true) { engine.skipsOverseeShortcutConfirmation }
+        }
+        if suppressConfirmation || fullAccess != nil, let store = bridge.intentStore,
            await store.pairReview(for: canonical) == nil,
            case .blocked = await store.loadForLaunch()
         {
             return .failed(message: AgentSessionOversightPersistenceCopy.unreadable)
         }
-        return await bridge.withPairEstablishmentLane(canonical) {
+        return await bridge.withPairEstablishmentLane(canonical) { [fullAccess] in
             if await hasExistingPairRequiringEditorReviewLocked(
                 observer: observer,
                 target: target,
@@ -199,7 +209,7 @@ enum AgentSessionLinkPairTransaction {
             ) {
                 return .routeToPairEditor
             }
-            guard suppressConfirmation else {
+            guard suppressConfirmation || fullAccess?.isCurrent == true else {
                 return .proceedWithLegacyConfirmation
             }
             let outcome = await bridge.performAddMonitorLinkLocked(
@@ -208,10 +218,19 @@ enum AgentSessionLinkPairTransaction {
                     observer: observer,
                     target: target,
                     requiresExistingOutboundLink: requiresExistingOutboundLink,
-                    requiresExistingDirectLink: false
+                    requiresExistingDirectLink: false,
+                    delegatedAuthorization: fullAccess
                 ),
                 proof: nil
             )
+            // Ask only when losing Full Access was seen during this Add, nothing was left behind, and
+            // the app can still act on the answer.
+            if let message = outcome.failureMessage, fullAccess?.didObserveRevocation == true,
+               message != AgentSessionOversightPersistenceCopy.addCompensationFailed,
+               !bridge.isFrozenForTermination
+            {
+                return .proceedWithLegacyConfirmation
+            }
             switch outcome {
             case .added:
                 return .appliedDirectly

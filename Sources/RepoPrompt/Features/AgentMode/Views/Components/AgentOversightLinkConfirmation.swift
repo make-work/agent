@@ -23,6 +23,8 @@ enum AgentOversightLinkConfirmation {
 
     /// Strictly scopes `suppressOversightLinkConfirmation` to established Oversee shortcuts.
     /// It can never skip the Link/Edit editor or authorize a later escalation of an existing link.
+    /// Overseer Full Access is not consulted here: only
+    /// `AgentSessionLinkPairTransaction.evaluateLegacyOverseeShortcut` may skip the dialog for it.
     static func shouldSkipConfirmation(
         for entryPoint: AgentSessionLinkPairConfirmationPolicy.EntryPoint,
         settings: GlobalSettingsStore? = nil
@@ -44,6 +46,8 @@ enum AgentOversightLinkConfirmation {
 
     /// Presents the confirmation unless suppressed. Returns `true` when the link may proceed —
     /// either because the user allowed it or because they previously chose "Don't ask again".
+    /// Only for established `.legacyOverseeShortcut` flows; the Link/Edit editor and escalations
+    /// have their own confirmation and must never call this.
     ///
     /// - Parameter windowID: the logical RepoPrompt window owning the initiating control; the alert
     ///   presents as a sheet there and falls back to an app-modal panel when the window is gone.
