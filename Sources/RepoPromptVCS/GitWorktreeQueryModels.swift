@@ -51,15 +51,15 @@ public struct GitWorktreeIdentitySnapshot: Codable, Sendable, Equatable, Hashabl
 }
 
 public struct GitWorktreeDescriptor: Sendable, Equatable, Hashable {
-    public let worktreeID: String
+    public internal(set) var worktreeID: String
     public let repository: GitWorktreeRepositoryIdentity
     public let path: String
-    public let gitDir: String?
+    public internal(set) var gitDir: String?
     public let name: String?
     public let branch: String?
     public let head: String?
-    public let isMain: Bool
-    public let isCurrent: Bool
+    public internal(set) var isMain: Bool
+    public internal(set) var isCurrent: Bool
     public let isDetached: Bool
     public let isLocked: Bool
     public let lockReason: String?

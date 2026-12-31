@@ -46,6 +46,7 @@ package actor GitService {
     package let untrackedStatsCacheLimit: Int
     #if DEBUG
         package var untrackedStatsReadCount = 0
+        package var listedWorktreeResolutionCount = 0
         package func untrackedStatsCacheSnapshotForTesting(at root: URL) -> (reads: Int, count: Int, paths: Set<String>) {
             (untrackedStatsReadCount, untrackedStatsCache.count, Set(untrackedStatsCache.keys.filter {
                 $0.root == root.standardizedFileURL.path
@@ -517,7 +518,13 @@ package actor GitService {
 
     /// List Git worktrees for the repository using porcelain output.
     /// Prefers `--porcelain -z` and falls back to newline-delimited porcelain on older Git versions.
-    package func listWorktrees(at repoURL: URL) async throws -> [GitWorktreeDescriptor] {
+    ///
+    /// Resolving a worktree reads its Git files. `resolvingOnlyCurrent` does that for `repoURL` alone;
+    /// other worktrees then have no `gitDir`, and their `worktreeID` is provisional.
+    package func listWorktrees(
+        at repoURL: URL,
+        resolvingOnlyCurrent: Bool = false
+    ) async throws -> [GitWorktreeDescriptor] {
         let (stdout, stderr, exitCode) = try await runGit(
             ["worktree", "list", "--porcelain", "-z"],
             at: repoURL
@@ -525,7 +532,11 @@ package actor GitService {
 
         if exitCode == 0 {
             let records = try GitWorktreePorcelainParser.parse(stdout, format: .nulTerminated)
-            return try await makeWorktreeDescriptors(from: records, currentRepoURL: repoURL)
+            return try await makeWorktreeDescriptors(
+                from: records,
+                currentRepoURL: repoURL,
+                resolvingOnlyCurrent: resolvingOnlyCurrent
+            )
         }
 
         guard GitWorktreePorcelainParser.shouldFallbackFromWorktreeListZError(stderr) else {
@@ -541,7 +552,11 @@ package actor GitService {
         }
 
         let records = try GitWorktreePorcelainParser.parse(fallbackStdout, format: .newlineTerminated)
-        return try await makeWorktreeDescriptors(from: records, currentRepoURL: repoURL)
+        return try await makeWorktreeDescriptors(
+            from: records,
+            currentRepoURL: repoURL,
+            resolvingOnlyCurrent: resolvingOnlyCurrent
+        )
     }
 
     /// Create a Git worktree using the existing Git subprocess plumbing.

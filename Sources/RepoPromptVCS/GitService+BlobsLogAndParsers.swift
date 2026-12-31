@@ -125,7 +125,8 @@ package extension GitService {
 
     func makeWorktreeDescriptors(
         from records: [GitWorktreePorcelainRecord],
-        currentRepoURL: URL
+        currentRepoURL: URL,
+        resolvingOnlyCurrent: Bool = false
     ) async throws -> [GitWorktreeDescriptor] {
         let currentLayout = getLayout(for: currentRepoURL)
         let resolvedMainRoot: URL? = if let currentLayout {
@@ -140,9 +141,22 @@ package extension GitService {
         )
         guard !normalizedRecords.isEmpty else { return [] }
 
+        let currentPath = currentRepoURL.standardizedFileURL.path
+        // Records that share a path are always resolved: only their Git files tell a repeat from a conflict.
+        let recordCountByPath = normalizedRecords.reduce(into: [String: Int]()) { counts, record in
+            counts[URL(fileURLWithPath: record.path).standardizedFileURL.path, default: 0] += 1
+        }
+
         let aliasResolution: GitWorktreeAliasResolution
         do {
-            aliasResolution = try GitWorktreePorcelainParser.collapseEquivalentWorktreeAliases(normalizedRecords)
+            aliasResolution = try GitWorktreePorcelainParser.collapseEquivalentWorktreeAliases(normalizedRecords) { url in
+                let path = url.standardizedFileURL.path
+                guard !resolvingOnlyCurrent || path == currentPath || recordCountByPath[path] != 1 else { return nil }
+                #if DEBUG
+                    listedWorktreeResolutionCount += 1
+                #endif
+                return GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: url)
+            }
         } catch let conflict as GitWorktreeAliasConflict {
             Self.worktreeListLogger.error(
                 "git worktree standardized-path alias conflict kind=\(conflict.rawValue, privacy: .public) record_count=\(normalizedRecords.count, privacy: .public)"
@@ -172,7 +186,6 @@ package extension GitService {
             commonGitDir: commonGitDir,
             mainWorktreeRoot: mainURL
         )
-        let currentPath = currentRepoURL.standardizedFileURL.path
 
         return aliasResolution.records.map { resolvedRecord in
             let record = resolvedRecord.record
