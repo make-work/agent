@@ -4767,7 +4767,6 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     XCTAssertTrue(session.hasDirectFollowUps, "The turn carrying the handover comes first")
                     // The recorded start never ends its turn.
                     session.pendingHandoff = .init()
-                    session.noteMonitorObservationInputsChanged()
                 }
                 try await AsyncTestWait.waitUntil("the linked message goes on") {
                     await AgentSessionActor.run { !session.hasDirectFollowUps }
@@ -7864,42 +7863,111 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
-        /// After a restart, a typed message whose handover can't be saved returns to the composer. The next one can still carry it.
+        /// After a restart, a typed message whose handover can't be saved comes back with its workflow. Once saving works
+        /// again, sending it carries the handover.
         func testCanonicalHostReturnsATypedMessageWhoseHandoverCannotBeSaved() async throws {
             let fixture = try await makeCanonicalWindowHostFixture()
-            let vm = fixture.window.agentModeViewModel, session = fixture.sourceSession
-            let text = "typed message"
-            let payload = SavedProviderHandover.history(padding: 0)
-            let refusedSaves = RefusedSaves()
-            let saver = await AgentSessionActor.run {
-                session.pendingHandoff = .init(
-                    payload: payload, createdAt: Date(), sourceItemID: session.items.last?.id, providerSwitchDelivery: .sending
+            let vm = fixture.window.agentModeViewModel, original = fixture.sourceSession, text = "typed message"
+            let saved = await onSessionActor {
+                original.pendingHandoff = .init(
+                    payload: SavedProviderHandover.history(padding: 0), createdAt: Date(), sourceItemID: original.items.last?.id,
+                    providerSwitchDelivery: .sending
                 )
-                fixture.host.w25_refreshSnapshotCache(for: session)
-                let saver = fixture.host.scope.persistence.saver
-                fixture.host.scope.persistence.saver = { _, _, _ in
-                    await refusedSaves.add()
+                original.isDirty = true
+                return await fixture.host.scope.persistence.flushSaveRequired(for: original.tabID, workspaceID: fixture.workspace.id)
+            }
+            guard case .success = saved else { return XCTFail("The chat must be saved before the restart: \(saved)") }
+            let (host, session) = try await relaunch(fixture)
+            let workflow = AgentWorkflowDefinition(customID: UUID(), displayName: "Retained workflow", template: "W $ARGUMENTS")
+            vm.selectWorkflow(workflow)
+            try await AsyncTestWait.waitUntil("the workflow is chosen") {
+                await AgentSessionActor.run { session.selectedWorkflow == workflow }
+            }
+            func submit() async throws {
+                try await AsyncTestWait.waitUntil("the composer can send", timeout: 10) {
+                    vm.makeComposerSubmitTarget(tabID: session.tabID, session: session) != nil
+                }
+                let target = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: session.tabID, session: session))
+                let result = await vm.submitUserTurnCreatingSessionIfNeeded(text: text, target: target)
+                XCTAssertEqual(result, .submitted)
+            }
+
+            let refusedSaves = RefusedSaves()
+            let (payload, saver) = await AgentSessionActor.run {
+                XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session))
+                let saver = host.scope.persistence.saver
+                host.scope.persistence.saver = { saved, _, _ in
+                    let inputID = session.pendingHandoff.providerSwitchDispatch?.acceptedInputID
+                    if saved.pendingHandoffProviderSwitchDelivery == .sending, session.items.contains(where: { $0.id == inputID && $0.text == text }) {
+                        await refusedSaves.add()
+                    }
                     throw CocoaError(.fileWriteUnknown)
                 }
-                return saver
+                return (session.pendingHandoff.payload, saver)
             }
-            addTeardownBlock { await AgentSessionActor.run { fixture.host.scope.persistence.saver = saver } }
+            XCTAssertNotNil(payload)
+            addTeardownBlock { await AgentSessionActor.run { host.scope.persistence.saver = saver } }
             vm.storeDraftText(for: session.tabID, text)
-            let target = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: session.tabID, session: session))
-            _ = await vm.submitUserTurnCreatingSessionIfNeeded(text: text, target: target)
+            try await submit()
+            try await AsyncTestWait.waitUntil("the save for this message is refused") { refusedSaves.count > 0 }
+            await onSessionActor { await host.scope.messageDelivery.drain(for: ObjectIdentifier(session)) }
             try await AsyncTestWait.waitUntil("the message returns to the composer") {
-                guard refusedSaves.count > 0 else { return false }
-                return await AgentSessionActor.run {
-                    session.activeComposerSubmitAttempt == nil && session.draftText == text
-                        && !session.items.contains { $0.kind == .user && $0.text == text }
-                }
+                await AgentSessionActor.run { session.activeComposerSubmitAttempt == nil && !session.draftText.isEmpty }
             }
             await AgentSessionActor.run {
+                XCTAssertEqual(session.draftText, text, "It comes back once")
+                XCTAssertEqual(session.selectedWorkflow, workflow)
+                XCTAssertTrue(session.pendingInstructions.isEmpty)
+                XCTAssertFalse(session.items.contains { $0.kind == .user && $0.text == text })
                 XCTAssertEqual(session.pendingHandoff.payload, payload)
                 XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session))
                 XCTAssertFalse(session.runState.isActive)
+                host.scope.persistence.saver = saver
             }
             XCTAssertTrue(fixture.provider.promptedMessages.isEmpty)
+
+            try await submit()
+            try await AsyncTestWait.waitUntil("the message starts", timeout: 10) {
+                await AgentSessionActor.run { session.runID != nil && session.acpController != nil }
+            }
+            try await routeScriptedHostProvider(session)
+            try await AsyncTestWait.waitUntil("the provider gets the message", timeout: 10) { !fixture.provider.promptedMessages.isEmpty }
+            fixture.responseGate.release()
+            try await AsyncTestWait.waitUntil("the turn ends", timeout: 10) {
+                await AgentSessionActor.run { !session.runState.isActive && !session.terminalCommitInProgress }
+            }
+            let prompts = fixture.provider.promptedMessages
+            XCTAssertEqual(prompts.count, 1)
+            let sent = try XCTUnwrap(prompts.first?.userMessage)
+            XCTAssertTrue(sent.contains("<repoprompt_provider_handover "))
+            XCTAssertEqual(sent.components(separatedBy: "W \(text)").count, 2)
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.items.count { $0.kind == .user && $0.text == text }, 1)
+                XCTAssertNil(session.pendingHandoff.providerSwitchDelivery)
+            }
+        }
+
+        /// Retires the chat's writer and opens the saved chat again on a new host.
+        private func relaunch(_ fixture: CanonicalWindowHostFixture) async throws -> (AgentSessionRuntimeHost, AgentTabSession) {
+            let vm = fixture.window.agentModeViewModel
+            try await activateCanonicalHandoffWorkspace(fixture.secondaryWorkspace, in: fixture.window)
+            let outcome = await onSessionActor {
+                let drain = fixture.host.beginFinalShutdown()
+                drain.startIfNeeded()
+                return await drain.wait(until: .now.advanced(by: .seconds(5)))
+            }
+            XCTAssertEqual(outcome, .released, "The first host must let go of the chat")
+            await AgentSessionActor.run { XCTAssertTrue(fixture.host.scope.hasReleasedWriterClaims) }
+            try await activateCanonicalHandoffWorkspace(fixture.workspace, in: fixture.window)
+            let host = vm.runtimeHost
+            XCTAssertFalse(host === fixture.host)
+            if !vm.isAgentModeActive { vm.setAgentModeActive(true) }
+            try await AsyncTestWait.waitUntil("select restored canonical tab") { vm.currentTabID == fixture.sourceTabID }
+            let session = await vm.ensureSessionReady(
+                tabID: fixture.sourceTabID, reconnectActiveProviders: false, expectedWorkspaceID: fixture.workspace.id
+            )
+            XCTAssertFalse(session === fixture.sourceSession)
+            return (host, session)
         }
 
         /// Defect #5 (#1877): Once `detachProviderForSwitch` has torn down the source provider on a
@@ -8289,27 +8357,8 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 return XCTFail("Row 7 fixture must persist durably before retiring the host: \(saved)")
             }
 
-            // Retire the old writer and re-open the persisted session through a fresh canonical host.
-            try await activateCanonicalHandoffWorkspace(fixture.secondaryWorkspace, in: fixture.window)
-            let outcome = await onSessionActor {
-                let drain = fixture.host.beginFinalShutdown()
-                drain.startIfNeeded()
-                return await drain.wait(until: .now.advanced(by: .seconds(5)))
-            }
-            guard outcome == .released else { return XCTFail("Original canonical host did not release: \(outcome)") }
-            await AgentSessionActor.run {
-                XCTAssertTrue(fixture.host.scope.hasReleasedWriterClaims)
-            }
-            try await activateCanonicalHandoffWorkspace(fixture.workspace, in: fixture.window)
-            let reopenedHost = vm.runtimeHost
-            XCTAssertFalse(reopenedHost === fixture.host)
+            let (reopenedHost, reloaded) = try await relaunch(fixture)
             let links = try await AgentSessionActor.run { try XCTUnwrap(reopenedHost.scope.linkExecution) }
-            if !vm.isAgentModeActive { vm.setAgentModeActive(true) }
-            try await AsyncTestWait.waitUntil("select restored canonical tab") { vm.currentTabID == fixture.sourceTabID }
-            let reloaded = await vm.ensureSessionReady(
-                tabID: fixture.sourceTabID, reconnectActiveProviders: false, expectedWorkspaceID: fixture.workspace.id
-            )
-            XCTAssertFalse(reloaded === session)
             let blockedOk = await onSessionActor { () -> Bool in
                 XCTAssertTrue(reloaded.hasLoadedPersistedState)
                 XCTAssertEqual(reloaded.activeAgentSessionID, sessionID)

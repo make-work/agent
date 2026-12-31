@@ -1339,3 +1339,27 @@ enum AgentSessionLinkACPServerScript {
         return scriptURL
     }
 }
+
+#if DEBUG
+    /// The scripted ACP process does not connect an MCP client. Signal only the registration
+    /// actually retained by its original controller; never notify an unqualified run ID or elect
+    /// a replacement waiter. Startup, policy installation and provider dispatch remain real.
+    @AgentSessionActor @discardableResult
+    func routeScriptedHostProvider(_ session: AgentTabSession) async throws -> MCPRunRoutingCleanupReceipt {
+        let runID = try XCTUnwrap(session.runID)
+        let controller = try XCTUnwrap(session.acpController)
+        let controllerHost = await controller.hostForRoutingHandoff(expectedRunID: runID)
+        let appHost = try XCTUnwrap(controllerHost as? ACPAgentSessionAppHost)
+        var captured: MCPRunRoutingCleanupReceipt?
+        try await AsyncTestWait.waitUntil("original ACP controller routing receipt") {
+            captured = appHost.test_originatingRoutingCleanupReceipt()
+            return captured != nil
+        }
+        let receipt = try XCTUnwrap(captured)
+        XCTAssertEqual(receipt.runID, runID)
+        XCTAssertFalse(receipt.isConsumed)
+        let generation = try XCTUnwrap(receipt.routingWaitGeneration)
+        await MCPRoutingWaiter.notifyRouted(runID: runID, generation: generation)
+        return receipt
+    }
+#endif

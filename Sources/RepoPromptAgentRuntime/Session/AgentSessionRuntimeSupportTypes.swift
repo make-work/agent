@@ -391,7 +391,7 @@ package struct AgentPendingHandoffState: Equatable {
 package struct AgentProviderSwitchPhysicalDispatch: Equatable {
     package private(set) var dispatchID: AgentSessionLinkPromptDispatchID?
     package let binding: AgentSessionRestorationBindingToken?
-    package private(set) var admission: AgentProviderSwitchAdmissionEvidence
+    package let admission: AgentProviderSwitchAdmissionEvidence
     /// What the handover goes back to if this attempt writes nothing.
     package let delivery: AgentProviderSwitchDelivery
     /// The last row the prepared text accounts for. The saved cutoff stays until a provider has the message.
@@ -443,20 +443,12 @@ package struct AgentProviderSwitchPhysicalDispatch: Equatable {
         copy.runOwnership = ownership
         return copy
     }
-
-    /// The provider's own default replaces the placeholder this run was started with.
-    package func resolvingDefaultModel(_ model: String, for ownership: AgentRunOwnership) -> Self {
-        guard runOwnership == ownership else { return self }
-        var copy = self
-        copy.admission.model = model
-        return copy
-    }
 }
 
 package struct AgentProviderSwitchAdmissionEvidence: Equatable {
     package let writerIdentity: AgentSessionRuntimeStore.WriterIdentity
     package let agent: AgentProviderKind
-    package fileprivate(set) var model: String
+    package let model: String
     package let computerUseArmed: Bool
     package let instructionsDigest: SHA256.Digest
 

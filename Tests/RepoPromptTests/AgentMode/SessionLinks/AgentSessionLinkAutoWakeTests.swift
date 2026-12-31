@@ -986,7 +986,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
     }
 
     /// An ACP chat whose provider has the first message after a switch and has not answered it yet.
-    private func turnCarryingASwitch(agent: AgentProviderKind = .openCode) async throws -> (
+    private func turnCarryingASwitch(agent: AgentProviderKind = .openCode, model: String? = nil) async throws -> (
         host: AgentSessionRuntimeHost, fixture: Fixture, writer: AgentSessionRuntimeStore.Writer,
         scheduler: AgentSessionLinkACPPromptScheduler, rpcLog: URL
     ) {
@@ -1004,6 +1004,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             session.selectedModelRaw = "model-a"
             provider.environment["ACP_TEST_ANTIGRAVITY_PROMPT"] = "1"
         }
+        if let model { session.selectedModelRaw = model }
         session.pendingHandoff = .init(
             payload: SavedProviderHandover.history(padding: 0),
             createdAt: Date(), sourceItemID: session.items.last?.id, providerSwitchDelivery: .ready
@@ -1335,6 +1336,28 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertFalse(scheduler.hasPrompt(3))
         XCTAssertFalse(try String(contentsOf: rpcLog, encoding: .utf8).contains("session/cancel"))
         XCTAssertEqual(session.items.count { $0.kind == .user && $0.text == "first message" }, 1)
+    }
+
+    /// The strict check before the write compares the chat's model with the one the handover was prepared for.
+    func testASwitchToTheDefaultModelSendsTheMessageOnceAndKeepsDefault() async throws {
+        let (host, fixture, _, scheduler, _) = try await turnCarryingASwitch(model: AgentModel.defaultModel.rawValue)
+        let session = fixture.session
+        let reported = try XCTUnwrap(AgentModelCatalogRuntime.shared.acpRegistry.resolvedSnapshot(for: .openCode)?.preferredModelRaw)
+        XCTAssertNotEqual(reported, AgentModel.defaultModel.rawValue)
+        XCTAssertEqual(session.selectedModelRaw, AgentModel.defaultModel.rawValue)
+
+        scheduler.complete(1)
+        try await AsyncTestWait.waitUntil("the turn ends") {
+            !session.runState.isActive && !session.terminalCommitInProgress && session.pendingHandoff.providerSwitchDelivery == nil
+        }
+        XCTAssertFalse(scheduler.hasPrompt(2))
+        XCTAssertEqual(session.items.count { $0.kind == .user && $0.text == "first message" }, 1)
+        let workspace = try XCTUnwrap(host.scope.persistence.composition?.workspace())
+        guard case .success = await host.scope.persistence.flushSaveRequired(for: session.tabID, workspaceID: workspace.id) else {
+            return XCTFail("The chat must be saved")
+        }
+        let saved = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.endpoint.sessionID, for: workspace)
+        XCTAssertEqual(saved?.agentModel, AgentModel.defaultModel.rawValue)
     }
 
     /// Antigravity takes a connected Map message into a live prompt, but not into the one that carries a switch.
@@ -6685,28 +6708,6 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             XCTAssertTrue(provider.promptedMessages.isEmpty, change)
             XCTAssertNil(f.session.activeRunOwnership, change)
         }
-    }
-
-    /// The scripted ACP process does not connect an MCP client. Signal only the registration
-    /// actually retained by its original controller; never notify an unqualified run ID or elect
-    /// a replacement waiter. Startup, policy installation and provider dispatch remain real.
-    @discardableResult
-    private func routeScriptedHostProvider(_ session: AgentTabSession) async throws -> MCPRunRoutingCleanupReceipt {
-        let runID = try XCTUnwrap(session.runID)
-        let controller = try XCTUnwrap(session.acpController)
-        let controllerHost = await controller.hostForRoutingHandoff(expectedRunID: runID)
-        let appHost = try XCTUnwrap(controllerHost as? ACPAgentSessionAppHost)
-        var captured: MCPRunRoutingCleanupReceipt?
-        try await AsyncTestWait.waitUntil("original ACP controller routing receipt") {
-            captured = appHost.test_originatingRoutingCleanupReceipt()
-            return captured != nil
-        }
-        let receipt = try XCTUnwrap(captured)
-        XCTAssertEqual(receipt.runID, runID)
-        XCTAssertFalse(receipt.isConsumed)
-        let generation = try XCTUnwrap(receipt.routingWaitGeneration)
-        await MCPRoutingWaiter.notifyRouted(runID: runID, generation: generation)
-        return receipt
     }
 
     /// The existing value-only fixture, canonical leases and real ACP runner/controller. Only
