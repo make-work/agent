@@ -50,7 +50,7 @@ package extension AgentSessionLinkDeliveryReadiness {
         providerSwitchDelivery(session) == .sending && !providerSwitchHasOwnedCarryingAttempt(session)
     }
 
-    static func providerSwitchNeedsReview(_ session: AgentTabSession, excluding inputID: UUID? = nil) -> Bool {
+    static func providerSwitchNeedsReview(_ session: AgentTabSession, excluding inputID: UUID? = nil, cutoff: UUID? = nil) -> Bool {
         guard session.pendingHandoff.providerSwitchDelivery != nil else { return false }
         // Once the carrying dispatch is physically bound, the handover is already en route to the
         // destination; input accepted after it is ordinary traffic on that run, never staleness.
@@ -86,7 +86,7 @@ package extension AgentSessionLinkDeliveryReadiness {
                     || item.text == AgentChatItem.overseerCompactionRequestText
             )
         }
-        guard let cutoffID = session.pendingHandoff.sourceItemID else { return !inputs.isEmpty }
+        guard let cutoffID = cutoff ?? session.pendingHandoff.sourceItemID else { return !inputs.isEmpty }
         guard let cutoff = positions[cutoffID] else { return true }
         return inputs.values.contains { $0 > cutoff }
     }
@@ -102,15 +102,13 @@ package extension AgentSessionLinkDeliveryReadiness {
         endpointMatchesGrant: Bool,
         isClosing: Bool,
         ignoresComposerSubmissionInFlight: Bool = false,
-        ignoresSelfCompactRequestID: UUID? = nil,
-        ignoresProviderSwitchStalenessAfterAcceptance: Bool = false
+        ignoresSelfCompactRequestID: UUID? = nil
     ) -> Snapshot {
         var result = activitySnapshot(
             session: session, endpointMatchesGrant: endpointMatchesGrant, isClosing: isClosing,
             ignoresComposerSubmissionInFlight: ignoresComposerSubmissionInFlight, ignoresSelfCompactRequestID: ignoresSelfCompactRequestID
         )
         result.providerSwitchUnconfirmed = providerSwitchUnconfirmed(session)
-        result.providerHandoverNeedsReview = !ignoresProviderSwitchStalenessAfterAcceptance && providerSwitchNeedsReview(session)
         return result
     }
 

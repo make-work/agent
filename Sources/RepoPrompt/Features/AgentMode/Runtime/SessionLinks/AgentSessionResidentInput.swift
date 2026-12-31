@@ -482,8 +482,7 @@ struct AgentSessionResidentInput {
                       runtime.composerSubmitClaimIsCurrent(claim), stopFence.permitsStart(of: session) else { return false }
                 let readiness = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
                     session: session, endpointMatchesGrant: true, isClosing: false,
-                    ignoresComposerSubmissionInFlight: true,
-                    ignoresProviderSwitchStalenessAfterAcceptance: true
+                    ignoresComposerSubmissionInFlight: true
                 )
                 return AgentSessionLinkDeliveryReadiness.failure(snapshot: drainingDirectSend ? readiness.forDirectFollowUp : readiness) == nil
             }

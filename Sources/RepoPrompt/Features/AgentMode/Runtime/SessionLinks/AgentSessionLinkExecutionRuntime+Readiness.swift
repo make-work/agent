@@ -15,8 +15,8 @@ extension AgentSessionLinkExecutionRuntime {
         AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session)
     }
 
-    static func providerSwitchNeedsReview(_ session: TabSession, excluding inputID: UUID? = nil) -> Bool {
-        AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session, excluding: inputID)
+    static func providerSwitchNeedsReview(_ session: TabSession, excluding inputID: UUID? = nil, cutoff: UUID? = nil) -> Bool {
+        AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session, excluding: inputID, cutoff: cutoff)
     }
 
     static func providerSwitchIsInFlightOnActiveRun(_ session: TabSession) -> Bool {
@@ -28,16 +28,14 @@ extension AgentSessionLinkExecutionRuntime {
         endpointMatchesGrant: Bool,
         isClosing: Bool,
         ignoresComposerSubmissionInFlight: Bool = false,
-        ignoresSelfCompactRequestID: UUID? = nil,
-        ignoresProviderSwitchStalenessAfterAcceptance: Bool = false
+        ignoresSelfCompactRequestID: UUID? = nil
     ) -> AgentSessionLinkDeliveryReadiness.Snapshot {
         AgentSessionLinkDeliveryReadiness.snapshot(
             session: session,
             endpointMatchesGrant: endpointMatchesGrant,
             isClosing: isClosing,
             ignoresComposerSubmissionInFlight: ignoresComposerSubmissionInFlight,
-            ignoresSelfCompactRequestID: ignoresSelfCompactRequestID,
-            ignoresProviderSwitchStalenessAfterAcceptance: ignoresProviderSwitchStalenessAfterAcceptance
+            ignoresSelfCompactRequestID: ignoresSelfCompactRequestID
         )
     }
 

@@ -1815,8 +1815,7 @@ extension AgentSessionRuntimeHost {
             backgroundCompactionSettling: session.isSettlingACPBackgroundCompaction,
             isCandidateClosing: candidate.isClosing,
             subscriptionAccountReadOnly: session.subscriptionAccountBinding.blocksProviderOperations,
-            providerSwitchUnconfirmed: AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session),
-            providerHandoverNeedsReview: AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session)
+            providerSwitchUnconfirmed: AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session)
         )
     }
 

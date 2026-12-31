@@ -1320,8 +1320,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
         guard !runState.isActive, !terminalCommitInProgress, activeRunOwnership == nil else { return false }
         // Wait for transient work. The submission itself checks prompts and the full target proof.
         let readiness = AgentSessionLinkDeliveryReadiness.snapshot(
-            session: self, endpointMatchesGrant: true, isClosing: false,
-            ignoresProviderSwitchStalenessAfterAcceptance: true
+            session: self, endpointMatchesGrant: true, isClosing: false
         )
         return !AgentSessionLinkDeliveryReadiness.hasPendingWork(readiness.forDirectFollowUp)
     }

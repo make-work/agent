@@ -292,63 +292,110 @@ extension AgentSessionHandoffRuntime {
         budget: AgentProviderHandover.Budget
     ) async throws -> (projection: AgentProviderHandover.Projection, full: AgentProviderHandover.Carrier, recent: AgentProviderHandover.Carrier?, wordLimit: Int?, cutoff: UUID?) {
         try await Task.detached(priority: .userInitiated) {
-            var canonical = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
-                existingTranscript: transcript, workingItems: items, terminalState: state,
-                nextSequenceIndex: nextSequence, policy: .canonical
+            let (projection, cutoff) = try providerSwitchProjection(
+                transcript: transcript, items: items, nextSequence: nextSequence,
+                state: state, originalSlot: originalSlot, stale: stale
             )
-            // Only canonical retained anchors survive normalization/save/restore. A raw tail
-            // can be one of import's three filtered meta tools and is not a durable cutoff.
-            var anchors: [(id: UUID, sequence: Int, reason: String?)] = []
-            var appliedNotices: [Int] = []
-            for turn in canonical.turns {
-                if let request = turn.request { anchors.append((request.id, request.sequenceIndex, nil)) }
-                for activity in turn.allActivities {
-                    anchors.append((activity.id, activity.sequenceIndex, activity.recoveryDiagnostic?.reason))
-                    if activity.recoveryDiagnostic?.reason == "providerSwitch", activity.recoveryDiagnostic?.outcome == "applied" { appliedNotices.append(activity.sequenceIndex) }
-                }
-                for diagnostic in turn.summary?.recoveryDiagnostics ?? [] {
-                    anchors.append((diagnostic.id, diagnostic.sequenceIndex, diagnostic.reason))
-                    if diagnostic.reason == "providerSwitch", diagnostic.outcome == "applied" { appliedNotices.append(diagnostic.sequenceIndex) }
-                }
-            }
-            let originalSequence = originalSlot.sourceItemID.flatMap { oldID in anchors.first(where: { $0.id == oldID })?.sequence }
-            let ownAppliedSequence = appliedNotices.filter { sequence in originalSequence.map { sequence > $0 } ?? true }.max()
-            func isOwnPendingNotice(_ sequence: Int, reason: String?) -> Bool {
-                guard originalSlot.providerSwitchDelivery != nil, reason == "providerSwitch" else { return false }
-                if let originalSequence { return sequence > originalSequence }
-                // Nil/missing old cutoff must not erase older completed switches. The latest
-                // applied notice identifies this still-pending transition without a new field.
-                return ownAppliedSequence.map { sequence >= $0 } ?? false
-            }
-            let cutoff = (!stale && originalSlot.providerSwitchDelivery != nil) ? originalSlot.sourceItemID
-                : anchors.filter { !isOwnPendingNotice($0.sequence, reason: $0.reason) }.max(by: { $0.sequence < $1.sequence })?.id
-            let cutoffSequence = cutoff.flatMap { id in anchors.first(where: { $0.id == id })?.sequence }
-            if let cutoffSequence {
-                canonical.turns = canonical.turns.filter { turn in
-                    (turn.request?.sequenceIndex ?? turn.allActivities.first?.sequenceIndex ?? turn.summary?.recoveryDiagnostics?.first?.sequenceIndex ?? 0) <= cutoffSequence
-                }
-            }
-            // Keep original ordinals, including retained compacted diagnostic anchors. Strip
-            // this pending transition's own notices even when its original history was empty.
-            for t in canonical.turns.indices {
-                for s in canonical.turns[t].responseSpans.indices {
-                    canonical.turns[t].responseSpans[s].activities.removeAll { activity in
-                        (cutoffSequence.map { activity.sequenceIndex > $0 } ?? false)
-                            || isOwnPendingNotice(activity.sequenceIndex, reason: activity.recoveryDiagnostic?.reason)
-                    }
-                }
-                canonical.turns[t].summary?.recoveryDiagnostics?.removeAll { diagnostic in
-                    (cutoffSequence.map { diagnostic.sequenceIndex > $0 } ?? false)
-                        || isOwnPendingNotice(diagnostic.sequenceIndex, reason: diagnostic.reason)
-                }
-            }
-            let projection = try AgentProviderHandover.project(canonical)
             let full = AgentProviderHandover.history(projection, source: source, historyReference: reference)
             let recent = AgentProviderHandover.newestCompleteTurns(projection, source: source, historyReference: reference, budget: budget)
             let words = AgentProviderHandover.summaryWordLimit(for: projection, source: source, historyReference: reference, budget: budget)
             return (projection, full, recent, words, cutoff)
         }.value
     }
+
+    /// Synchronous and value-only: callers run it off the actor.
+    private nonisolated static func providerSwitchProjection(
+        transcript: AgentTranscript, items: [AgentChatItem], nextSequence: Int,
+        state: AgentSessionRunState?, originalSlot: AgentPendingHandoffState, stale: Bool
+    ) throws -> (projection: AgentProviderHandover.Projection, cutoff: UUID?) {
+        var canonical = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
+            existingTranscript: transcript, workingItems: items, terminalState: state,
+            nextSequenceIndex: nextSequence, policy: .canonical
+        )
+        // Only canonical retained anchors survive normalization/save/restore. A raw tail
+        // can be one of import's three filtered meta tools and is not a durable cutoff.
+        var anchors: [(id: UUID, sequence: Int, reason: String?)] = []
+        var appliedNotices: [Int] = []
+        for turn in canonical.turns {
+            if let request = turn.request { anchors.append((request.id, request.sequenceIndex, nil)) }
+            for activity in turn.allActivities {
+                anchors.append((activity.id, activity.sequenceIndex, activity.recoveryDiagnostic?.reason))
+                if activity.recoveryDiagnostic?.reason == "providerSwitch", activity.recoveryDiagnostic?.outcome == "applied" { appliedNotices.append(activity.sequenceIndex) }
+            }
+            for diagnostic in turn.summary?.recoveryDiagnostics ?? [] {
+                anchors.append((diagnostic.id, diagnostic.sequenceIndex, diagnostic.reason))
+                if diagnostic.reason == "providerSwitch", diagnostic.outcome == "applied" { appliedNotices.append(diagnostic.sequenceIndex) }
+            }
+        }
+        let originalSequence = originalSlot.sourceItemID.flatMap { oldID in anchors.first(where: { $0.id == oldID })?.sequence }
+        let ownAppliedSequence = appliedNotices.filter { sequence in originalSequence.map { sequence > $0 } ?? true }.max()
+        func isOwnPendingNotice(_ sequence: Int, reason: String?) -> Bool {
+            guard originalSlot.providerSwitchDelivery != nil, reason == "providerSwitch" else { return false }
+            if let originalSequence { return sequence > originalSequence }
+            // Nil/missing old cutoff must not erase older completed switches. The latest
+            // applied notice identifies this still-pending transition without a new field.
+            return ownAppliedSequence.map { sequence >= $0 } ?? false
+        }
+        let cutoff = (!stale && originalSlot.providerSwitchDelivery != nil) ? originalSlot.sourceItemID
+            : anchors.filter { !isOwnPendingNotice($0.sequence, reason: $0.reason) }.max(by: { $0.sequence < $1.sequence })?.id
+        let cutoffSequence = cutoff.flatMap { id in anchors.first(where: { $0.id == id })?.sequence }
+        if let cutoffSequence {
+            canonical.turns = canonical.turns.filter { turn in
+                (turn.request?.sequenceIndex ?? turn.allActivities.first?.sequenceIndex ?? turn.summary?.recoveryDiagnostics?.first?.sequenceIndex ?? 0) <= cutoffSequence
+            }
+        }
+        // Keep original ordinals, including retained compacted diagnostic anchors. Strip
+        // this pending transition's own notices even when its original history was empty.
+        for t in canonical.turns.indices {
+            for s in canonical.turns[t].responseSpans.indices {
+                canonical.turns[t].responseSpans[s].activities.removeAll { activity in
+                    (cutoffSequence.map { activity.sequenceIndex > $0 } ?? false)
+                        || isOwnPendingNotice(activity.sequenceIndex, reason: activity.recoveryDiagnostic?.reason)
+                }
+            }
+            canonical.turns[t].summary?.recoveryDiagnostics?.removeAll { diagnostic in
+                (cutoffSequence.map { diagnostic.sequenceIndex > $0 } ?? false)
+                    || isOwnPendingNotice(diagnostic.sequenceIndex, reason: diagnostic.reason)
+            }
+        }
+        return try (AgentProviderHandover.project(canonical), cutoff)
+    }
+
+    /// The text sent ahead of a message to a provider that has not seen this chat, fitted to the room
+    /// left beside that message. Nothing here can refuse the message: history that cannot be carried
+    /// is left out. A saved handover is a limit, so turns it omitted are never added back.
+    static func providerSwitchSendText(
+        transcript: AgentTranscript, items: [AgentChatItem], nextSequence: Int,
+        state: AgentSessionRunState?, handoff: AgentPendingHandoffState, stale: Bool,
+        reference: AgentProviderHandover.HistoryReference?, allowance: AgentProviderHandover.SendAllowance
+    ) async -> (text: String, cutoff: UUID?) {
+        await Task.detached(priority: .userInitiated) {
+            guard let (projection, cutoff) = try? providerSwitchProjection(
+                transcript: transcript, items: items, nextSequence: nextSequence,
+                state: state, originalSlot: handoff, stale: stale
+            ) else { return ("", handoff.sourceItemID) }
+            var parts: [String] = []
+            if let payload = handoff.payload {
+                let saved = ProviderSwitchCarrierDescriptor(payload)
+                let source = saved.flatMap { try? AgentProviderHandover.Source(provider: $0.sourceProvider, model: $0.sourceModel) }
+                let isSummary = saved?.mode == AgentProviderHandover.Mode.summary.rawValue
+                if !(isSummary && allowance.fits(payload)), let saved, let source, let carrier = AgentProviderHandover.fitted(
+                    projection, firstTurn: isSummary ? .max : saved.firstCarriedTurn,
+                    source: source, historyReference: reference, allowance: allowance
+                ) {
+                    parts.append(carrier)
+                } else if allowance.fits(payload) {
+                    // A summary, or text with no counterpart in the chat, goes as it was saved.
+                    parts.append(payload)
+                }
+            }
+            if stale, projection.endsUnanswered { parts.append(undeliveredNote) }
+            return (parts.map { $0 + "\n\n" }.joined(), cutoff)
+        }.value
+    }
+
+    nonisolated static let undeliveredNote =
+        "The user's previous message in this chat may not have been delivered, or may already have been acted on. Check before repeating its work."
 }
 
 extension AgentSessionLinkExecutionRuntime {

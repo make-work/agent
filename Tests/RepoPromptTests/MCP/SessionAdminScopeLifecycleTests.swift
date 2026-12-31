@@ -10611,10 +10611,10 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             }
             let staleSend = await reopened.send("late steer", expected: originalTurn)
             guard case .blocked = staleSend else { return XCTFail("A finished run must reject stale steering") }
-            await AgentSessionActor.run { childSession.pendingHandoff.providerSwitchDelivery = .ready }
+            await AgentSessionActor.run { childSession.pendingHandoff.providerSwitchDelivery = .sending }
             let handoff = await reopened.send("premature provider handoff")
             await AgentSessionActor.run { childSession.pendingHandoff.providerSwitchDelivery = nil }
-            XCTAssertEqual(handoff, .blocked(message: AgentSessionLinkSendFailure.providerHandoverNeedsReview.message))
+            XCTAssertEqual(handoff, .blocked(message: AgentSessionLinkSendFailure.providerSwitchUnconfirmed.message))
             await AgentSessionActor.run { childSession.selectedAgent = .codexExec }
             let control = await reopened.send("/computer-use off")
             await AgentSessionActor.run { childSession.selectedAgent = .claudeCode }

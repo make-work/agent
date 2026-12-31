@@ -283,7 +283,7 @@ extension AgentSessionHandoffRuntime {
             )
             let carriers = try await Self.providerSwitchProjectedCarriers(
                 transcript: session.transcript, items: session.items, nextSequence: session.nextSequenceIndex,
-                state: session.runState, originalSlot: session.pendingHandoff, stale: false,
+                state: session.runState, originalSlot: session.pendingHandoff, stale: AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session),
                 source: source, reference: reference, budget: budget
             )
             guard carriers.projection.hasHistory else {

@@ -453,29 +453,20 @@ package struct AgentProviderSwitchAdmissionEvidence: Equatable {
     package let writerIdentity: AgentSessionRuntimeStore.WriterIdentity
     package let agent: AgentProviderKind
     package let model: String
-    package let catalogWindow: Int?
     package let computerUseArmed: Bool
-    package let historyToolAllowed: Bool
-    package let inputAlreadyIncludesSupplement: Bool
     package let instructionsDigest: SHA256.Digest
 
     package init(
         writerIdentity: AgentSessionRuntimeStore.WriterIdentity,
         agent: AgentProviderKind,
         model: String,
-        catalogWindow: Int?,
         computerUseArmed: Bool,
-        historyToolAllowed: Bool,
-        inputAlreadyIncludesSupplement: Bool,
         instructionsDigest: SHA256.Digest
     ) {
         self.writerIdentity = writerIdentity
         self.agent = agent
         self.model = model
-        self.catalogWindow = catalogWindow
         self.computerUseArmed = computerUseArmed
-        self.historyToolAllowed = historyToolAllowed
-        self.inputAlreadyIncludesSupplement = inputAlreadyIncludesSupplement
         self.instructionsDigest = instructionsDigest
     }
 

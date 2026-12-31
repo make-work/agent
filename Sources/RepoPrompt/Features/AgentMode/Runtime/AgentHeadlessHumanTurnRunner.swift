@@ -139,6 +139,20 @@ enum AgentHeadlessHumanTurnRunner {
             )
         }
 
+        var handover: AgentProviderSwitchSendPreparation?
+        if session.pendingHandoff.providerSwitchDelivery != nil,
+           !AgentSessionLinkExecutionRuntime.providerSwitchIsInFlightOnActiveRun(session)
+        {
+            guard let links = scope.linkExecution else {
+                return .blocked(message: AgentSessionComposerSubmitRuntime.staleTargetMessage)
+            }
+            switch await links.providerSwitchSendAdmission(session: session, input: trimmedText, isCurrent: {
+                scope.submissions.isCurrent(claim) && turn.permitsSubmission(to: session)
+            }) {
+            case let .success(preparation): handover = preparation
+            case let .failure(failure): return .blocked(message: failure.message)
+            }
+        }
         guard !Task.isCancelled, peerInput?.isCurrent(for: writer.session) != false,
               scope.submissions.isCurrent(claim), writer.isCurrent,
               writer.currentCanonicalHost === host, writer.hasDetachedCanonicalHost,
@@ -176,7 +190,7 @@ enum AgentHeadlessHumanTurnRunner {
                 registersLocalComposerOrigin: true,
                 consumesPreparedAttachments: false,
                 stopFence: turn.fence,
-                providerSwitchPreparation: nil
+                providerSwitchPreparation: handover
             ),
             claim: claim,
             host: host
@@ -193,11 +207,6 @@ enum AgentHeadlessHumanTurnRunner {
         if let message = session.operationAdmissionFailureMessage { return message }
         if AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) {
             return AgentSessionLinkSendFailure.providerSwitchUnconfirmed.message
-        }
-        if session.pendingHandoff.providerSwitchDelivery != nil,
-           !AgentSessionLinkExecutionRuntime.providerSwitchIsInFlightOnActiveRun(session)
-        {
-            return AgentSessionLinkSendFailure.providerHandoverNeedsReview.message
         }
         if AgentSessionProviderInputRuntime.nativeCodexCommand(in: text, provider: session.selectedAgent) != nil {
             return "This Codex command needs the original session composer."

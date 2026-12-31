@@ -704,7 +704,7 @@ import RepoPromptAgentRuntime
             let cases: [(AgentSessionLinkSendFailure, String, String)] = [
                 (.providerSwitchUnconfirmed, "provider_switch_unconfirmed", "Only the user can resolve this in RepoPrompt; do not retry."),
                 (.providerHandoverDoesNotFit, "provider_handover_does_not_fit", "This message and the pending handover do not fit; a shorter new message may. Only the user can review the handover in RepoPrompt."),
-                (.providerHandoverNeedsReview, "provider_handover_needs_review", "Pending handover stale. Only the user can review it in RepoPrompt; do not retry.")
+                (.providerHandoverNeedsReview, "provider_handover_needs_review", "The chat changed while this message was being prepared, so nothing was sent.")
             ]
             for (failure, token, detail) in cases {
                 let value = AgentSessionLinkResponseRenderer.sendBlockedValue(failure, targetSessionID: sessionID)

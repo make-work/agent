@@ -18,8 +18,6 @@ extension AgentSessionLinkExecutionRuntime {
         taggedFiles: [AgentTaggedFileAttachment] = [],
         skipsAugmentation: Bool = false,
         skipsSlashExpansion: Bool = false,
-        inputAlreadyIncludesSupplement: Bool = false,
-        supplementalInput: String? = nil,
         autoWakeID: UUID? = nil,
         isCurrent: @AgentSessionActor () -> Bool = { !Task.isCancelled }
     ) async -> Result<ProviderSwitchSendPreparation?, AgentSessionLinkSendFailure> {
@@ -29,9 +27,8 @@ extension AgentSessionLinkExecutionRuntime {
         guard let delivery = Self.providerSwitchDelivery(session) else { return .success(nil) }
         guard delivery == .ready else {
             guard Self.providerSwitchHasOwnedCarryingAttempt(session) else { return .failure(.providerSwitchUnconfirmed) }
-            return .failure(Self.providerSwitchNeedsReview(session) ? .providerHandoverNeedsReview : .targetNotIdle)
+            return .failure(.targetNotIdle)
         }
-        guard !Self.providerSwitchNeedsReview(session) else { return .failure(.providerHandoverNeedsReview) }
         guard !session.runState.isActive, session.activeRunOwnership == nil else { return .failure(.targetNotIdle) }
         guard let command = try? owner.admit(session: session) else { return .failure(.targetStopped) }
         let resourceWorkspaceID = commands.workspaceID(session)
@@ -41,14 +38,7 @@ extension AgentSessionLinkExecutionRuntime {
         let agent = session.selectedAgent
         let model = session.selectedModelRaw
         let computerUseArmed = session.isCodexComputerUseArmed
-        let catalogWindow = providerSwitchCatalogWindow(agent: agent, model: model)
-        let historyAllowed = providerSwitchHistoryToolAllowed(session)
-        let requiredMessageOccurrence = requiredOverseerMessageOccurrence(for: session, autoWakeID: autoWakeID)
-        let instructions = providerSwitchInstructionStrings(
-            session,
-            includeSupplement: !inputAlreadyIncludesSupplement,
-            requiredOverseerMessageOccurrence: requiredMessageOccurrence
-        )
+        let instructions = providerSwitchInstructionStrings(session, includeSupplement: false)
         let composerAttemptID = session.activeComposerSubmitAttempt?.id
         let stopFence = AgentRunStartStopFence(session: session)
         var inputSources: [AgentSessionProviderInputRuntime.WorkspaceSource] = []
@@ -91,60 +81,32 @@ extension AgentSessionLinkExecutionRuntime {
         }
         guard inputIsCurrent() else { return .failure(.targetStopped) }
         guard !session.runState.isActive, session.activeRunOwnership == nil else { return .failure(.targetNotIdle) }
-        guard sessions[session.tabID] === session,
-              session.currentRestorationBindingToken == binding,
+        // An earlier message can follow the cutoff without having been sent, for example when the app
+        // quit between saving its row and starting the provider. It becomes history here, never a replay.
+        let handover = await AgentSessionHandoffRuntime.providerSwitchSendText(
+            transcript: session.transcript, items: session.items, nextSequence: session.nextSequenceIndex,
+            state: session.runState, handoff: handoff, stale: Self.providerSwitchNeedsReview(session),
+            reference: providerSwitchHistoryReference(session, destination: agent),
+            allowance: .init(
+                agent: agent, window: providerSwitchCatalogWindow(agent: agent, model: model),
+                instructions: instructions, parkedNote: session.selfCompactState.parkedNote?.frame, composedInput: initial
+            )
+        )
+        guard inputIsCurrent(), sessions[session.tabID] === session else { return .failure(.targetStopped) }
+        guard !session.runState.isActive, session.activeRunOwnership == nil else { return .failure(.targetNotIdle) }
+        guard session.currentRestorationBindingToken == binding,
               session.pendingHandoff == handoff,
               session.selectedAgent == agent, session.selectedModelRaw == model,
               session.isCodexComputerUseArmed == computerUseArmed,
-              !Self.providerSwitchNeedsReview(session)
+              providerSwitchInstructionStrings(session, includeSupplement: false) == instructions,
+              !Self.providerSwitchNeedsReview(session, cutoff: handover.cutoff)
         else { return .failure(.providerHandoverNeedsReview) }
-        guard providerSwitchCatalogWindow(agent: agent, model: model) == catalogWindow,
-              providerSwitchHistoryToolAllowed(session) == historyAllowed,
-              providerSwitchInstructionStrings(
-                  session,
-                  includeSupplement: !inputAlreadyIncludesSupplement,
-                  requiredOverseerMessageOccurrence: requiredMessageOccurrence
-              ) == instructions
-        else { return .failure(.providerHandoverNeedsReview) }
-        guard let payload = handoff.payload, !payload.isEmpty else { return .failure(.providerHandoverNeedsReview) }
-        let bytes = payload.utf8.count
-        guard bytes <= AgentProviderHandover.maximumBytes else { return .failure(.providerHandoverDoesNotFit) }
-        guard let descriptor = ProviderSwitchCarrierDescriptor(payload),
-              providerSwitchReadReferenceIsCurrent(descriptor, session: session)
-        else { return .failure(.providerHandoverNeedsReview) }
-        var budgetInstructions = instructions
-        if let supplementalInput, let current = budgetInstructions.last,
-           supplementalInput.utf8.count > current.utf8.count { budgetInstructions[budgetInstructions.count - 1] = supplementalInput }
-        let pendingMessageBytes = pendingOverseerMessageRenderedBytes(
-            for: session,
-            requiredOccurrence: requiredMessageOccurrence
-        )
-        let budget = AgentProviderHandover.Budget(
-            catalogWindow: catalogWindow,
-            instructions: budgetInstructions, composedInput: "\n\n" + initial, isPreview: false,
-            codexCarrierScalars: agent == .codexExec
-                ? AgentProviderHandover.codexCarrierAllowance(
-                    composedInput: initial,
-                    parkedNote: session.selfCompactState.parkedNote?.frame,
-                    pendingOverseerMessageScalars: pendingMessageBytes
-                ) : nil,
-            antigravityCarrierBytes: agent == .antigravity
-                ? AgentProviderHandover.antigravityCarrierAllowance(
-                    composedInput: initial,
-                    instructions: budgetInstructions,
-                    pendingOverseerMessageBytes: pendingMessageBytes
-                ) : nil
-        )
-        guard let mode = AgentProviderHandover.Mode(rawValue: descriptor.mode), budget.fits(payload: payload, mode: mode)
-        else { return .failure(.providerHandoverDoesNotFit) }
         return .success(ProviderSwitchSendPreparation(
             command: command, binding: binding, handoff: handoff, agent: agent, model: model, rawInput: input,
-            augmentedInput: augmented, initialThreadInput: initial, instructions: instructions,
-            inputAlreadyIncludesSupplement: inputAlreadyIncludesSupplement,
-            historyToolAllowed: historyAllowed, computerUseArmed: computerUseArmed,
-            catalogWindow: catalogWindow, composerAttemptID: composerAttemptID, autoWakeID: autoWakeID, stopFence: stopFence,
-            taggedFileFailures: taggedFileFailures, inputSources: inputSources,
-            pendingOverseerMessageBytes: pendingMessageBytes
+            augmentedInput: augmented, initialThreadInput: initial, handoverText: handover.text, cutoff: handover.cutoff,
+            instructions: instructions, computerUseArmed: computerUseArmed,
+            composerAttemptID: composerAttemptID, autoWakeID: autoWakeID, stopFence: stopFence,
+            taggedFileFailures: taggedFileFailures, inputSources: inputSources
         ))
     }
 
@@ -160,8 +122,7 @@ extension AgentSessionLinkExecutionRuntime {
         _ session: TabSession,
         includeSupplement: Bool = true,
         destination: AgentProviderKind? = nil,
-        includeOwedContent: Bool = true,
-        requiredOverseerMessageOccurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? = nil
+        includeOwedContent: Bool = true
     ) -> [String] {
         let agent = destination ?? session.selectedAgent
         let prompt = SystemPromptService.agentModePrompt(
@@ -174,8 +135,7 @@ extension AgentSessionLinkExecutionRuntime {
         var supplement = ""
         if includeSupplement, let context = agentSessionLinkPromptContext(for: session), context.epoch.allowsAnySupplement {
             supplement = AgentSessionLinkRuntimeBridge.providerSwitchSupplement(
-                context, excludingMessages: session.isExcludedFromOverseerMessages, includeOwedContent: includeOwedContent,
-                requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence
+                context, excludingMessages: session.isExcludedFromOverseerMessages, includeOwedContent: includeOwedContent
             )
         }
         strings.append(supplement)
@@ -200,8 +160,7 @@ extension AgentSessionLinkExecutionRuntime {
         guard let preparation else { return nil }
         guard providerSwitchPreparationIsCurrent(preparation, session: session),
               await preparation.validateInputSources(), providerSwitchPreparationIsCurrent(preparation, session: session),
-              stopFence.permitsStart(of: session),
-              let payload = preparation.handoff.payload
+              stopFence.permitsStart(of: session)
         else { return nil }
         let writer = preparation.command.writer
         let wasDirty = session.isDirty
@@ -268,24 +227,14 @@ extension AgentSessionLinkExecutionRuntime {
               !session.runState.isActive, session.activeRunOwnership == nil,
               session.selectedAgent == preparation.agent, session.selectedModelRaw == preparation.model,
               session.isCodexComputerUseArmed == preparation.computerUseArmed,
-              providerSwitchCatalogWindow(agent: preparation.agent, model: preparation.model) == preparation.catalogWindow,
-              providerSwitchHistoryToolAllowed(session) == preparation.historyToolAllowed,
-              providerSwitchInstructionStrings(
-                  session,
-                  includeSupplement: !preparation.inputAlreadyIncludesSupplement,
-                  requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence(for: session, autoWakeID: preparation.autoWakeID)
-              ) == preparation.instructions,
-              pendingOverseerMessageRenderedBytes(
-                  for: session,
-                  requiredOccurrence: requiredOverseerMessageOccurrence(for: session, autoWakeID: preparation.autoWakeID)
-              ) == preparation.pendingOverseerMessageBytes
+              providerSwitchInstructionStrings(session, includeSupplement: false) == preparation.instructions
         else {
             // Only this runtime path proves the runner has not been invoked. An unacknowledged ready
             // re-save restores sending; controller-specific failures never enter this path.
             await providerSwitchRestoreReadyBeforeDispatch(writer: writer, sending: sending)
             return nil
         }
-        return (payload + "\n\n" + preparation.augmentedInput, payload + "\n\n" + preparation.initialThreadInput)
+        return (preparation.handoverText + preparation.augmentedInput, preparation.handoverText + preparation.initialThreadInput)
     }
 
     func providerSwitchPreparationIsCurrent(_ preparation: ProviderSwitchSendPreparation, session: TabSession) -> Bool {
@@ -296,19 +245,9 @@ extension AgentSessionLinkExecutionRuntime {
             && session.selectedAgent == preparation.agent && session.selectedModelRaw == preparation.model
             && !session.runState.isActive && session.activeRunOwnership == nil
             && session.pendingHandoff == preparation.handoff
-            && providerSwitchCatalogWindow(agent: preparation.agent, model: preparation.model) == preparation.catalogWindow
-            && providerSwitchHistoryToolAllowed(session) == preparation.historyToolAllowed
             && session.isCodexComputerUseArmed == preparation.computerUseArmed
-            && !Self.providerSwitchNeedsReview(session, excluding: preparation.acceptedInputID)
-            && providerSwitchInstructionStrings(
-                session,
-                includeSupplement: !preparation.inputAlreadyIncludesSupplement,
-                requiredOverseerMessageOccurrence: requiredOverseerMessageOccurrence(for: session, autoWakeID: preparation.autoWakeID)
-            ) == preparation.instructions
-            && pendingOverseerMessageRenderedBytes(
-                for: session,
-                requiredOccurrence: requiredOverseerMessageOccurrence(for: session, autoWakeID: preparation.autoWakeID)
-            ) == preparation.pendingOverseerMessageBytes
+            && !Self.providerSwitchNeedsReview(session, excluding: preparation.acceptedInputID, cutoff: preparation.cutoff)
+            && providerSwitchInstructionStrings(session, includeSupplement: false) == preparation.instructions
     }
 
     private func providerSwitchRestoreReadyBeforeDispatch(
@@ -419,10 +358,6 @@ extension AgentSessionLinkExecutionRuntime {
         guard session.pendingHandoff.providerSwitchDelivery == .sending,
               session.pendingHandoff.isStagedForSend else { return false }
         let effectiveID = agentSessionLinkEffectiveDispatchID(for: session, dispatchID: dispatchID)
-        let requiredMessageOccurrence = requiredOverseerMessageOccurrence(
-            for: session,
-            autoWakeID: effectiveID.autoWakeID
-        )
         guard let staged = session.pendingHandoff.providerSwitchDispatch,
               let writer = providerSwitchWriter(for: session, proof: staged),
               case .success = writer.admitCommand(),
@@ -432,15 +367,9 @@ extension AgentSessionLinkExecutionRuntime {
               session.isCurrentRunAttempt(ownership, expectedRunID: staged.runID),
               !Self.providerSwitchNeedsReview(session, excluding: staged.acceptedInputID),
               staged.admission.agent == session.selectedAgent, staged.admission.model == session.selectedModelRaw,
-              staged.admission.catalogWindow == providerSwitchCatalogWindow(agent: session.selectedAgent, model: session.selectedModelRaw),
               staged.admission.computerUseArmed == session.isCodexComputerUseArmed,
-              staged.admission.historyToolAllowed == providerSwitchHistoryToolAllowed(session),
               staged.admission.instructionsDigest == ProviderSwitchAdmissionEvidence.digest(
-                  providerSwitchInstructionStrings(
-                      session,
-                      includeSupplement: !staged.admission.inputAlreadyIncludesSupplement,
-                      requiredOverseerMessageOccurrence: requiredMessageOccurrence
-                  )
+                  providerSwitchInstructionStrings(session, includeSupplement: false)
               )
         else { return false }
         if let boundID = staged.dispatchID { return boundID == effectiveID && staged.runID == runID }
@@ -695,8 +624,7 @@ extension AgentSessionLinkExecutionRuntime {
                     session: liveSession,
                     endpointMatchesGrant: dispatchLiveness.targetEndpointIsLive,
                     isClosing: dispatchLiveness.targetWindowIsClosing,
-                    ignoresComposerSubmissionInFlight: true,
-                    ignoresProviderSwitchStalenessAfterAcceptance: true
+                    ignoresComposerSubmissionInFlight: true
                 )
             ) == nil
         }
@@ -1218,6 +1146,13 @@ final class ProviderSwitchCarrierDescriptor: NSObject, XMLParserDelegate {
     private(set) var sourceModel = ""
     private(set) var readableMarkers: [Marker] = []
     private(set) var omissions: [String] = []
+    /// Older turns the saved handover left out must stay out. A bare reference carries no turns and sets no limit.
+    var firstCarriedTurn: Int {
+        carriesTurns ? lastOmittedTurn.map { min($0, .max - 1) + 1 } ?? 0 : 0
+    }
+
+    private var carriesTurns = false
+    private var lastOmittedTurn: Int?
     private var depth = 0
     private var markerDepth: Int?
     private var validRoot = false
@@ -1242,6 +1177,7 @@ final class ProviderSwitchCarrierDescriptor: NSObject, XMLParserDelegate {
                 && ["history", "newest_turns", "summary"].contains(mode)
                 && (try? AgentProviderHandover.Source(provider: sourceProvider, model: sourceModel)) != nil
         }
+        if depth == 2, elementName == "turn" { carriesTurns = true }
         if elementName == "omitted" {
             switch attributes["kind"] {
             case "older_turns":
@@ -1256,6 +1192,7 @@ final class ProviderSwitchCarrierDescriptor: NSObject, XMLParserDelegate {
                     return
                 }
                 omissions.append("\(count) older turns")
+                lastOmittedTurn = last
             case "tool_output": omissions.append("tool outputs")
             case "image": omissions.append("images")
             default: break

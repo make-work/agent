@@ -1531,7 +1531,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
     }
 
     func testProviderSwitchNativeReadProofRechecksFrozenCompositionBeforeTransport() async throws {
-        for drift in [false, true] {
+        for drift in ["none", "links", "model"] {
             let fixture = try await makeFixture()
             await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
             let session = fixture.session
@@ -1575,35 +1575,38 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             XCTAssertNotNil(proof.runOwnership)
             XCTAssertTrue(fixture.startedTurns.isEmpty)
             let route = try XCTUnwrap(vm.test_linkExecution.agentSessionLinkRunCatalogProjectionByEndpoint[input.observer]?.routeToken)
-            let instructions = vm.test_linkExecution.providerSwitchInstructionStrings(session)
-            if drift {
+            if drift == "links" {
                 let inventory = try XCTUnwrap(input.host.publishedPromptInventories[input.observer.sessionID])
                 vm.test_linkExecution.agentSessionLinkPublishPromptInventory(.init(
                     observerSessionID: inventory.observerSessionID, linkSetRevision: inventory.linkSetRevision + 1,
                     items: inventory.items + [.init(targetSessionID: UUID(), displayName: "Additional same-route lane", capabilityNames: ["poll", "read", "send_when_idle", "wait"])]
                 ), to: input.observer)
-                XCTAssertNotEqual(vm.test_linkExecution.providerSwitchInstructionStrings(session), instructions)
+            } else if drift == "model" {
+                session.selectedModelRaw = "another-model"
             }
             XCTAssertEqual(vm.test_linkExecution.agentSessionLinkRunCatalogProjectionByEndpoint[input.observer]?.routeToken, route, "Supplement drift must not invalidate the route instead")
             XCTAssertEqual(session.pendingHandoff.providerSwitchDispatch, proof, "Admitted evidence must never refresh")
             let bindingUpdatesBeforeAcceptance = await MainActor.run { vm.test_updateBindingsCallCount }
             gate.release()
             let outcome = await send.value
-            if drift {
+            if drift == "model" {
                 XCTAssertFalse(outcome.didSend)
                 XCTAssertTrue(fixture.startedTurns.isEmpty, "No controller transport may follow postacquisition composition drift")
                 XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .sending)
                 XCTAssertEqual(session.pendingHandoff.payload, payload)
                 XCTAssertFalse(session.items.contains { $0.recoveryDiagnostic?.outcome == "sent" })
             } else {
-                XCTAssertEqual(outcome, .sent)
+                XCTAssertEqual(outcome, .sent, "Links that change during the send must not stop it")
                 let bindingUpdatesAfterAcceptance = await MainActor.run { vm.test_updateBindingsCallCount }
                 XCTAssertGreaterThan(bindingUpdatesAfterAcceptance, bindingUpdatesBeforeAcceptance, "Physical acceptance must publish the cleared handover projection")
                 XCTAssertEqual(fixture.startedTurns.count, 1)
-                XCTAssertTrue(try XCTUnwrap(fixture.startedTurns.first).contains("SWITCH-READ-PROOF-CORRECTION"))
+                XCTAssertTrue(try XCTUnwrap(fixture.startedTurns.first).contains("ordinary switched input"))
                 XCTAssertEqual(session.pendingHandoff, .init())
                 XCTAssertEqual(session.items.count(where: { $0.recoveryDiagnostic?.reason == "providerSwitch" && $0.recoveryDiagnostic?.outcome == "sent" }), 1)
-                try input.assertConsumed()
+                if drift == "none" {
+                    XCTAssertTrue(try XCTUnwrap(fixture.startedTurns.first).contains("SWITCH-READ-PROOF-CORRECTION"))
+                    try input.assertConsumed()
+                }
             }
             vm.test_linkExecution.test_agentSessionLinkLocalInputReadProof = nil
         }

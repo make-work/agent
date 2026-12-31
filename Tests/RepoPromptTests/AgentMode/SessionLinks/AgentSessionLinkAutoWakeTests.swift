@@ -10895,7 +10895,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         }
     }
 
-    func testIdleWakeSwitchReservesOneLateMessageAtAntigravityCarrierLimit() async throws {
+    func testIdleWakeSwitchKeepsRoomForALateMessageUnderAntigravityLimit() async throws {
         let fixture = try await makeFixture(fenceProviderLaunch: true)
         let runtime = fixture.viewModel.test_linkExecution
         let session = fixture.session
@@ -10908,48 +10908,31 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let claim = try reserveQuietWake(fixture)
         defer { runtime.cancelAgentSessionLinkAutoWake(for: snapshot.observerEndpoint, reason: .eligibilityLost) }
         let message = try XCTUnwrap(claim.overseerMessage)
-        let instructions = runtime.providerSwitchInstructionStrings(session)
-        XCTAssertTrue(instructions.last?.contains("Still owed") == true)
-        // The final instruction slot is replaced by late reserves, not charged to the prefix.
-        let limit = AgentProviderHandover.antigravityCarrierAllowance(composedInput: "", instructions: instructions)
-            - message.renderedBytes - "\n\n".utf8.count
+        // Far above the Antigravity prompt limit: the late message keeps its room and history gives way.
+        session.setItemsSilently((0 ..< 40).map { index in
+            index.isMultiple(of: 2) ? .user("request \(index) " + String(repeating: "x", count: 20000), sequenceIndex: index)
+                : .assistant("reply \(index)", sequenceIndex: index)
+        }, reason: .persistedSessionHydration)
         let source = try AgentProviderHandover.Source(provider: "source", model: "source-model")
-        func history(_ count: Int) throws -> String {
-            let request = AgentChatItem.user(String(repeating: "x", count: count), sequenceIndex: 0)
-            let turn = AgentTranscriptTurn(
-                request: .init(from: request), responseSpans: [], conclusionActivityID: nil,
-                terminalState: .completed, startedAt: request.timestamp, completedAt: request.timestamp
-            )
-            let projection = try AgentProviderHandover.project(AgentTranscript(turns: [turn]))
-            return AgentProviderHandover.render(AgentProviderHandover.history(projection, source: source, historyReference: nil))
-        }
-        let overhead = try history(1).utf8.count - 1
-        guard limit > overhead else { return XCTFail("Expected space for retained history") }
-        for extra in [0, 1] {
-            let payload = try history(limit - overhead + extra)
-            XCTAssertEqual(payload.utf8.count, limit + extra)
-            session.pendingHandoff = .init(payload: payload, createdAt: Date(), providerSwitchDelivery: .ready)
-            let result = await runtime.providerSwitchSendAdmission(
-                session: session, input: "", skipsAugmentation: true, supplementalInput: claim.fragment, autoWakeID: wake.wakeID
-            )
-            if extra == 0 {
-                let preparation = try XCTUnwrap(try result.get())
-                XCTAssertTrue(preparation.initialThreadInput.isEmpty)
-                XCTAssertEqual(preparation.pendingOverseerMessageBytes, message.renderedBytes)
-            } else {
-                guard case .failure(.providerHandoverDoesNotFit) = result else {
-                    return XCTFail("Expected the physical carrier ceiling to reject one extra byte")
-                }
-            }
-        }
-        // Only continuation wakes pass an already decorated input. An active session cannot
-        // carry a new ready handover, even when its payload would exceed the byte limit.
+        let empty = try AgentProviderHandover.project(AgentTranscript(turns: []))
+        session.pendingHandoff = .init(
+            payload: AgentProviderHandover.render(AgentProviderHandover.history(empty, source: source, historyReference: nil)),
+            createdAt: Date(), sourceItemID: session.items.last?.id, providerSwitchDelivery: .ready
+        )
+        let result = await runtime.providerSwitchSendAdmission(
+            session: session, input: "", skipsAugmentation: true, autoWakeID: wake.wakeID
+        )
+        let preparation = try XCTUnwrap(try result.get())
+        XCTAssertTrue(preparation.initialThreadInput.isEmpty)
+        XCTAssertTrue(preparation.handoverText.contains("reply 39"))
+        let late = message.renderedBytes + AgentSessionLinkPromptBudgets.maximumRenderedBytes
+        XCTAssertLessThan(preparation.handoverText.utf8.count + late, AgentProviderHandover.antigravityMaximumPromptBytes)
+        // An active session cannot carry a new ready handover.
         session.runState = .waitingForUser
         let continuation = await runtime.providerSwitchSendAdmission(
-            session: session, input: claim.fragment, skipsAugmentation: true,
-            inputAlreadyIncludesSupplement: true, autoWakeID: wake.wakeID
+            session: session, input: claim.fragment, skipsAugmentation: true, autoWakeID: wake.wakeID
         )
-        guard case .failure(.targetNotIdle) = continuation else { return XCTFail("Expected the active-run fence before budgeting") }
+        guard case .failure(.targetNotIdle) = continuation else { return XCTFail("Expected the active-run fence before fitting") }
     }
 
     func testMessageStrippedAtRawHeadlessHandoffIsNotSuppressedAfterFailure() async throws {

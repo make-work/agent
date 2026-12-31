@@ -339,8 +339,7 @@ extension AgentSessionRuntimeHost {
                 guard await presenterInputIsCurrent(), inputIsCurrent() else { return .blocked(message: bridge.staleMessage) }
                 switch admission {
                 case let .failure(failure):
-                    let message = failure == .providerHandoverDoesNotFit && isLocalComposerInput
-                        ? "Too long to send with the handover." : failure.message
+                    let message = failure.message
                     // A managed steer has no caller awaiting this task; resolve its sink now or
                     // the overseer would wait out the outcome timeout for a turn never sent.
                     managedTurn?.sink.resolve(.notAccepted(message: message))
@@ -989,8 +988,7 @@ extension AgentSessionRuntimeHost {
                     && !deletion.isPermanentlyDeleted(sessionID: expectedSessionID)
                     && !deletion.isDeletionInProgress(sessionID: expectedSessionID)
                     && AgentSessionLinkDeliveryReadiness.failure(snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
-                        session: session, endpointMatchesGrant: true, isClosing: false, ignoresComposerSubmissionInFlight: true,
-                        ignoresProviderSwitchStalenessAfterAcceptance: true
+                        session: session, endpointMatchesGrant: true, isClosing: false, ignoresComposerSubmissionInFlight: true
                     )) == nil
             }
             let isCurrent: () -> Bool = {

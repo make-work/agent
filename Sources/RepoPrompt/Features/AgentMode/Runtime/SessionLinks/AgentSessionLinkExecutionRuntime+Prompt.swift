@@ -1376,7 +1376,10 @@ extension AgentSessionLinkExecutionRuntime {
     /// ACP and headless callers. Keep switch proof before the existing wake acquisition.
     @discardableResult
     func agentSessionLinkAcquirePhysicalDispatch(for session: TabSession, dispatchID: AgentSessionLinkPromptDispatchID) -> Bool {
-        guard commands.isAvailable() else { return !Self.dispatchRequiresLaneBatch(session, dispatchID) }
+        guard commands.isAvailable() else {
+            // Without the live owner nothing can prove which message carries the handover.
+            return !Self.dispatchRequiresLaneBatch(session, dispatchID) && session.pendingHandoff.providerSwitchDelivery == nil
+        }
         return providerSwitchAcquirePhysicalDispatch(session: session, dispatchID: dispatchID)
             && agentSessionLinkAcquireAutoWakePhysicalDispatch(for: session, dispatchID: dispatchID)
     }

@@ -380,7 +380,7 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error {
         case .providerHandoverDoesNotFit:
             "This message and the pending handover do not fit; a shorter new message may. Only the user can review the handover in RepoPrompt."
         case .providerHandoverNeedsReview:
-            "Pending handover stale. Only the user can review it in RepoPrompt; do not retry."
+            "The chat changed while this message was being prepared, so nothing was sent."
         case .linkRevoked:
             "Oversight of this session ended before the message was authorized. Nothing was delivered."
         case .persistenceFailed:
