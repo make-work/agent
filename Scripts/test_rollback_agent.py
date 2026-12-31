@@ -204,8 +204,6 @@ if [[ $* == *--deep* ]]; then [[ ! -e bad-deep ]]; exit; fi
         for build in ('89', '90', '100'):
             make_app(self.target, build, MakeWorkRelease='89')
             self.assertIn(str(staged), self.invoke())
-        make_app(self.target, '90', MakeWorkRelease='90')
-        self.invoke(error='Expected signed Make Work release 89 (build 90) installed.')
         for build, release in [('90', '089'), ('89', 89), ('89', '89\n'), ('89.1', '89'), ('10000', '89')]:
             make_app(self.target, build, MakeWorkRelease=release)
             self.invoke(error='Expected signed')
@@ -219,7 +217,73 @@ if [[ $* == *--deep* ]]; then [[ ! -e bad-deep ]]; exit; fi
         self.invoke(error='production profile/settings')
         self.settings.write_text(json.dumps(dict(SETTINGS, schemaVersion=16)))
         self.invoke('--apply', reply='ROLLBACK 90 TO 89', error='Not confirmed')
-        self.assertIn('Build 88 installed', self.invoke('--apply', reply='ROLLBACK 90 TO 88'))
+        # A kit that also holds release 89 still takes release 89 to build 88, with the same messages.
+        make_app(self.script.parent / '.rollback-90.noindex' / NAME, '90', MakeWorkRelease='89')
+        flow = self.invoke('--apply', reply='ROLLBACK 90 TO 88')
+        self.assertIn(f'Replace {self.target} (90) with a verified copy of {staged} (88).', flow)
+        self.assertIn('Build 88 installed, not launched. Build 90 retained at', flow)
+        self.assertNotIn('release 90', flow.lower())
+
+    def stage_release_89(self):
+        staged = self.script.parent / '.rollback-90.noindex' / NAME
+        make_app(staged, '90', MakeWorkRelease='89')
+        make_app(self.script.parent / '.rollback-88.noindex' / NAME, '88')
+        make_app(self.target, '91', MakeWorkRelease='90')
+        self.receipt.write_text(json.dumps(dict(RECEIPT, kind='fresh', requiresOverseerOptIn=True)))
+        self.settings.write_text(json.dumps(dict(SETTINGS, schemaVersion=16)))
+        return staged
+
+    def test_release_90_returns_to_release_89(self):
+        staged = self.stage_release_89()
+        files = {p: p.read_bytes() for p in (self.receipt, self.settings)}
+        self.assertIn('Preview only', self.invoke())
+        for reply in ('ROLLBACK 91 TO 90', 'ROLLBACK 90 TO 89'):
+            self.invoke('--apply', reply=reply, error='Not confirmed')
+        confirmation = 'ROLLBACK RELEASE 90 TO RELEASE 89'
+        flow = self.invoke('--apply', reply=confirmation)
+        self.assertIn(f'Replace {self.target} (release 90, build 91) with a verified copy of {staged} (release 89, build 90).', flow)
+        self.assertLess(flow.index('most recent turns'), flow.index(f'Type {confirmation}'))
+        self.assertIn('Release 89 installed, not launched. Release 90 retained at', flow)
+        backup, = self.target.parent.glob('.rollback-91-*.noindex')
+        self.assertEqual((backup / NAME).stat().st_ino, self.old)
+        self.assertEqual((self.target / 'Contents/MacOS/MinibrainAgent').read_text(), '90')
+        self.assertEqual(files, {p: p.read_bytes() for p in files})
+
+    def test_release_90_failure_restores_release_90(self):
+        self.stage_release_89()
+        (self.root / 'fail-install').touch()
+        flow = self.invoke('--apply', reply='ROLLBACK RELEASE 90 TO RELEASE 89', error='Move or final verification failed')
+        self.assertIn('Release 90 is in place', flow)
+
+    def test_release_90_refuses_wrong_release_or_build(self):
+        staged = self.stage_release_89()
+        self.invoke()
+        for build, release in [('90', '90'), ('89', '90'), ('92', '91'), ('91', '090'), ('91', 90), ('91', '90\n')]:
+            with self.subTest(installed=(build, release)):
+                make_app(self.target, build, MakeWorkRelease=release)
+                self.invoke(error='Expected signed')
+        make_app(self.target, '91', MakeWorkRelease='90')
+        for build, changes in [('90', dict(MakeWorkRelease='90')), ('90', {}), ('89', dict(MakeWorkRelease='89')),
+                               ('91', dict(MakeWorkRelease='89')), ('91', dict(MakeWorkRelease='90')), ('88', {})]:
+            with self.subTest(staged=(build, changes)):
+                make_app(staged, build, **changes)
+                self.invoke(error='Expected signed Make Work release 89 staged.')
+
+    def test_release_89_profile_and_settings_limits(self):
+        self.stage_release_89()
+        fresh = json.loads(self.receipt.read_text())
+        for version in (15, 16):
+            self.settings.write_text(json.dumps(dict(SETTINGS, schemaVersion=version)))
+            self.invoke()
+        for version in (6, 17):
+            with self.subTest(version=version):
+                self.settings.write_text(json.dumps(dict(SETTINGS, schemaVersion=version)))
+                self.invoke(error='production profile/settings for release 89.')
+        self.settings.write_text(json.dumps(dict(SETTINGS, schemaVersion=16)))
+        for change in (dict(version=2), dict(future=True)):
+            with self.subTest(change=change):
+                self.receipt.write_text(json.dumps({**fresh, **change}))
+                self.invoke(error='production profile/settings for release 89.')
 
     def test_87_accepts_settled_opt_in_and_schema_16(self):
         make_app(self.target, '88')
