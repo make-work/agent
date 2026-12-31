@@ -200,8 +200,10 @@ extension PromptViewModel {
         guard let workspaceManager, workspaceManager.activeWorkspaceID == workspace.id,
               sidebarWorkspaceSnapshot?.workspaceID == workspace.id
         else { return }
+        let previousTabID = activeComposeTabID
         let selected = workspaceManager.resolvePresentableComposeTabSelection(in: workspace, preserving: presentedComposeTabSelection)
         applyComposeTabPresentation(workspace, tabID: selected, syncPromptTextFor: tabID)
+        if activeComposeTabID != previousTabID { loadActiveComposeTabState() }
     }
 
     @MainActor
@@ -280,6 +282,7 @@ extension PromptViewModel {
     func applyProvisionalAgentAdmissionProjectionRemoval(
         _ removal: ProvisionalAgentAdmissionProjectionRemoval
     ) {
+        let previousTabID = activeComposeTabID
         setCurrentComposeTabs(removal.composeTabs)
         if let workspaceManager,
            let workspaceID = removal.sidebarWorkspaceSnapshot?.workspaceID ?? workspaceManager.activeWorkspaceID,
@@ -293,6 +296,18 @@ extension PromptViewModel {
         }
         setDirtyTabIDs(removal.dirtyTabIDs)
         setSidebarWorkspaceSnapshot(removal.sidebarWorkspaceSnapshot)
+        if activeComposeTabID != previousTabID, let manager = workspaceManager {
+            manager.composeTabAwaitingEditorState = presentedComposeTabSelection.map { .init(workspaceID: $0.workspaceID, tabID: $0.tabID) }
+        }
+    }
+
+    /// Loads the active tab after its predecessor was removed or replaced without a tab switch.
+    /// Synchronous, so no snapshot can store the predecessor's editor values in this tab.
+    func loadActiveComposeTabState() {
+        guard let manager = workspaceManager, let workspaceID = manager.activeWorkspaceID, let tabID = activeComposeTabID,
+              let tab = manager.composeTab(for: .init(workspaceID: workspaceID, tabID: tabID))
+        else { return }
+        manager.applyComposeTabEditorState(tab)
     }
 
     static func provisionalAgentAdmissionTabsRemoval(

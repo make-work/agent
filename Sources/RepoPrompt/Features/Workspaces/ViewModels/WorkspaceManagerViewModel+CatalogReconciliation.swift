@@ -1187,6 +1187,7 @@ extension WorkspaceManagerViewModel {
         // Only apply live UI state if this is the currently active tab.
         // For inactive tabs (e.g., when switching workspaces), preserve the base's stored state.
         let isActiveTab = base?.id == promptViewModel.activeComposeTabID
+            && (base == nil || base?.id != composeTabAwaitingEditorState?.tabID)
 
         if isActiveTab {
             // Active tab: capture live state from view models unless a coordinator-driven

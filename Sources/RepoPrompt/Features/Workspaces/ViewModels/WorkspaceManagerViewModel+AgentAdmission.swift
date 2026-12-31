@@ -190,6 +190,11 @@ extension WorkspaceManagerViewModel {
         }
         agentAdmissionRecoveryTasks[key] = (token, task)
         let outcome = await task.value
+        // Loading earlier would look like an edit and stop recovery adopting the saved workspace.
+        if let next = composeTabAwaitingEditorState, next.workspaceID == identity.workspaceID {
+            composeTabAwaitingEditorState = nil
+            if promptViewModel.activeComposeTabID == next.tabID { promptViewModel.loadActiveComposeTabState() }
+        }
         if agentAdmissionRecoveryTasks[key]?.token == token {
             agentAdmissionRecoveryTasks.removeValue(forKey: key)
         }
@@ -649,7 +654,13 @@ extension WorkspaceManagerViewModel {
 
         workspaces[index] = managerProjection
         if let promptProjection {
+            let activeTab = { self.promptViewModel.currentComposeTabs.first { $0.id == self.promptViewModel.activeComposeTabID } }
+            let previous = activeTab()
             promptViewModel.loadComposeTabsFromWorkspace(promptProjection)
+            let current = activeTab()
+            if current?.id != previous?.id || current?.activeAgentSessionID != previous?.activeAgentSessionID {
+                promptViewModel.loadActiveComposeTabState()
+            }
         }
         applyDomainAuthorityBaseline(
             workspaceID: identity.workspaceID,
