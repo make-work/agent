@@ -1755,7 +1755,7 @@ import XCTest
         func testInactiveRecoveryLeavesActivePromptAndWorkspaceUnchanged() async throws {
             let fixture = try await makeFixture()
             fixture.manager.activeWorkspace = fixture.workspaceB
-            fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceB)
+            fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceB, syncPromptText: true)
             let promptTabsBefore = fixture.prompt.currentComposeTabs
             let promptActiveBefore = fixture.prompt.activeComposeTabID
             let activeWorkspaceBefore = fixture.manager.workspace(withID: fixture.workspaceB.id)
@@ -1826,7 +1826,7 @@ import XCTest
         func testManagerProjectionConflictLeavesPromptAndSidebarProjectionsUnchanged() async throws {
             let fixture = try await makeFixture()
             fixture.manager.activeWorkspace = fixture.workspaceA
-            fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceA)
+            fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceA, syncPromptText: true)
             let successorID = UUID()
             let managerIndex = try XCTUnwrap(fixture.manager.workspaces.firstIndex {
                 $0.id == fixture.workspaceA.id
