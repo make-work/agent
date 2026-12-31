@@ -1504,7 +1504,7 @@ final class OracleCancellationAuthorityTests: XCTestCase {
 
     func testLiveMessageCountFollowsLoadingNewMessagesAndUnloading() async throws {
         try await withEditableChat { oracle, chat, url in
-            func count() throws -> Int? {
+            @MainActor func count() throws -> Int? {
                 try oracle.liveMessageCount(for: XCTUnwrap(oracle.sessions.first { $0.id == chat.id }))
             }
             XCTAssertNotNil(oracle.messageStore[chat.id])
