@@ -213,14 +213,12 @@ extension ServerNetworkManager {
         saveRoutingState()
     }
 
-    /// A command that retries its first connection reuses the token, so two connections can share one record.
-    private func hasConnection(sessionToken: String) -> Bool {
-        connections.contains { ($0.value.capabilityToken ?? capabilityTokenByConnection[$0.key]) == sessionToken }
-    }
-
     /// Drops what is remembered for a one-off command once the last connection with its token has closed.
+    /// A command that retries its first connection reuses the token, so two connections can share one record.
     func discardUnpersistedRouting(sessionToken: String?) {
-        guard let sessionToken, !hasConnection(sessionToken: sessionToken) else { return }
+        guard let sessionToken, !connections.contains(where: {
+            ($0.value.capabilityToken ?? capabilityTokenByConnection[$0.key]) == sessionToken
+        }) else { return }
         let key = Self.clientStorageKey(MCPFilesystemConstants.identity.cliExecClientName)
         routingState.records[key]?.removeAll { $0.sessionKey == sessionToken }
         if routingState.records[key]?.isEmpty == true { routingState.records[key] = nil }
@@ -247,8 +245,9 @@ extension ServerNetworkManager {
         } else {
             await runIDForConnection(connectionID)
         }
-        // The last connection may have closed during the lookup, and nothing would remove the record later.
-        guard hasConnection(sessionToken: sessionKey) || MCPRoutingStateStore.isPersisted(clientKey: clientID) else { return }
+        // The connection may have closed during the lookup. Its window was read before that, so it must not
+        // write over a newer connection with the same token, which records its own window.
+        guard connections[connectionID] != nil || MCPRoutingStateStore.isPersisted(clientKey: clientID) else { return }
         let runPurpose = runID.flatMap { runPolicyStateByRunID[$0]?.purpose } ?? runPurposeByConnection[connectionID]
         updateLiveRunAffinity(
             clientName: clientID,
