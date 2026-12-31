@@ -3727,6 +3727,53 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         }
     }
 
+    /// Another chat's switch holds up the pick. Taking the pick back leaves the held message first in line.
+    func testReturnAfterAPickIsTakenBackStaysBehindTheHeldMessage() async throws {
+        let fixture = try await makeRealFixture()
+        let vm = fixture.viewModel, session = fixture.session, tabID = session.tabID
+        await vm.submitUserTurn(text: "Start working", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+        fixture.scheduler.complete(1)
+        try await AsyncTestWait.waitUntil("the chat is idle", timeout: 4) { !session.runState.isActive && !session.terminalCommitInProgress }
+
+        let release = AgentSessionLinkStopSignal<Void>()
+        addTeardownBlock { await AgentSessionActor.run { release.finish(()) } }
+        let sibling = try await idleSibling(of: fixture)
+        let other = vm.test_handoff.applyPick(
+            .init(agent: .antigravity, modelRaw: "model-a"), tabID: sibling.tabID, binding: sibling.currentRestorationBindingToken,
+            overrides: .init(idleProbe: { _ in await release.value() }, retirement: { _ in })
+        )
+        let current = AgentProviderPick(agent: session.selectedAgent, modelRaw: session.selectedModelRaw)
+        let admission = await MainActor.run { vm.w25MakeQueueAdmission(for: tabID) }
+        XCTAssertNil(vm.test_handoff.applyPick(
+            .init(agent: .antigravity, modelRaw: "model-a"), tabID: tabID, binding: session.currentRestorationBindingToken,
+            admission: admission
+        ))
+        let held = await vm.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: "one", delivery: .steerWhenReady)
+        XCTAssertEqual(held, .queued)
+        vm.test_handoff.withdrawPick(for: current, tabID: tabID, binding: session.currentRestorationBindingToken, appliesSettings: false)
+        XCTAssertNotNil(session.pendingProviderPick)
+        XCTAssertNil(session.pendingProviderPick?.pick)
+
+        let later = await vm.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: "two", delivery: .steerWhenReady)
+        XCTAssertEqual(later, .queued)
+        XCTAssertEqual(waiting(session), ["one", "two"])
+        XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+
+        release.finish(())
+        await other?.value
+        let second = try await fixture.scheduler.waitForPrompt(2)
+        XCTAssertTrue(second.text.contains("one"))
+        fixture.scheduler.complete(2)
+        let third = try await fixture.scheduler.waitForPrompt(3)
+        XCTAssertTrue(third.text.contains("two"))
+        fixture.scheduler.complete(3)
+        try await AsyncTestWait.waitUntil("both turns end", timeout: 4) { !session.runState.isActive && !session.terminalCommitInProgress }
+        XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["Start working", "one", "two"])
+        XCTAssertEqual(session.selectedAgent, current.agent)
+        XCTAssertFalse(fixture.scheduler.hasPrompt(4))
+    }
+
     /// Another agent's message that a failed start left behind was never typed here. It stays where it is, and the pick
     /// is refused.
     func testAPickNeverPutsAnotherAgentsMessageInTheComposer() async throws {

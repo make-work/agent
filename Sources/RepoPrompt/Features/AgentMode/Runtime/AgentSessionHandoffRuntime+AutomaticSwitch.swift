@@ -397,7 +397,8 @@ extension AgentSessionHandoffRuntime {
         case .unconfirmed: isSaved = false
         }
         return .accepted(.init(
-            modelID: AgentModelSelectionID(agentRaw: pick.agent.rawValue, modelRaw: pick.modelRaw).rawValue,
+            // AgentModelSelectionID traps on an empty model, which is the default of a provider with no models loaded.
+            modelID: "\(pick.agent.rawValue):\(pick.modelRaw)",
             modelRaw: pick.modelRaw, reasoningEffortRaw: pick.reasoningEffortRaw, changed: true,
             providerSwitch: .init(handover: AgentProviderHandover.displayMode(in: handover?.payload)?.rawValue, isSaved: isSaved)
         ))
