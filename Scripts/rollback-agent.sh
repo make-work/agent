@@ -10,7 +10,7 @@ usage() {
         'Preview by default. Omit the path to use .rollback-<previous build>.noindex/Minibrain Agent.app beside this script.' \
         'Quit the app and helpers first. Run without sudo. Nothing will be launched.' \
         'Requires completed setup and compatible settings. Build 86 cannot use fresh 87 profiles or schema 16.' \
-        '--apply asks before replacing /Applications/Minibrain Agent.app (release 89 to build 88, 88 to 87 or 87 to 86).' \
+        '--apply asks before replacing /Applications/Minibrain Agent.app (release 90 to release 89, release 89 to build 88, 88 to 87 or 87 to 86).' \
         'Both originals are kept. Existing grants and changes persist.'
 }
 die() { printf 'Rollback stopped: %s\n' "$1" >&2; exit 1; }
@@ -56,7 +56,7 @@ resolve() {
             absent "$dir/$name" && continue
             case $base in
                 ".rollback-$to.noindex") candidate=$dir/$name ;;
-                .rollback-8[678].noindex)
+                .rollback-8[678].noindex|.rollback-90.noindex)
                     local sibling=${base#.rollback-}
                     verify "$dir/$name" "${sibling%.noindex}" >/dev/null || return 1 ;;
                 *) return 1 ;;
@@ -99,7 +99,7 @@ settled_keys() {
         /usr/bin/plutil -extract receipt raw -expect dictionary -o - - | /usr/bin/sort) || return 1
     [[ $keys == "$expected" ]] ||
         [[ $1 == imported && $keys == $'chooserPending\n'"$expected" && $(field "$receipt" chooserPending bool) == false ]] ||
-        [[ ( $to == 87 || $to == 88 ) && $1 == fresh && $keys == $'createdAt\ndomain\nkind\nphase\nrequiresOverseerOptIn\ntransactionID\nversion' &&
+        [[ ( $to == 87 || $to == 88 || $to == 90 ) && $1 == fresh && $keys == $'createdAt\ndomain\nkind\nphase\nrequiresOverseerOptIn\ntransactionID\nversion' &&
            $(field "$receipt" requiresOverseerOptIn bool) == true ]]
 }
 
@@ -125,7 +125,7 @@ compatible() {
     uuid=$(field "$receipt" transactionID) && [[ $uuid =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]] || return 1
     stamp=$(field "$receipt" createdAt) && [[ $stamp =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] &&
         [[ $(/bin/date -ju -f '%Y-%m-%dT%H:%M:%SZ' "$stamp" '+%Y-%m-%dT%H:%M:%SZ') == "$stamp" ]] || return 1
-    v=$(field "$settings" schemaVersion integer) && [[ $v =~ ^([1-5]|[7-9]|1[0-5])$ || ( ( $to == 87 || $to == 88 ) && $v == 16 ) ]] &&
+    v=$(field "$settings" schemaVersion integer) && [[ $v =~ ^([1-5]|[7-9]|1[0-5])$ || ( ( $to == 87 || $to == 88 || $to == 90 ) && $v == 16 ) ]] &&
         [[ $(field "$settings" schemaLineage) == repoprompt-ce.global-settings ]] || return 1
     [[ $(header_ids) == "$before" ]] && printf '%s' "$before"
 }
@@ -152,9 +152,12 @@ verify() {
     for p in "$bin/MinibrainAgent" "$helper"; do
         [[ -f $p && -x $p && ! -L $p ]] || return 1
     done
-    if [[ $2 != 8[678] ]]; then
-        [[ $(field "$info" MakeWorkRelease) == 89 ]] || return 1
-    fi
+    # Build 90 is always release 89. Only the installed app can have a later build.
+    case $2 in
+        8[678]) ;;
+        90) [[ $(field "$info" MakeWorkRelease) == 89 ]] || return 1 ;;
+        *) [[ $(field "$info" MakeWorkRelease) == "$release" ]] || return 1 ;;
+    esac
     [[ $(field "$info" CFBundleIdentifier) == "$bundle" && $(field "$info" CFBundleVersion) == "$2" &&
        $(field "$info" CFBundleExecutable) == MinibrainAgent && $(field "$info" CFBundleName) == 'minibrain Agent' &&
        $(field "$info" CFBundleDisplayName) == 'minibrain Agent' && $(field "$info" RepoPromptSigningMode) == makework-developer-id &&
@@ -169,30 +172,39 @@ apps_id=$(identity "$apps") && old_id=$(identity "$target") || die 'Missing app.
 [[ ${old_id%%:*} == "${apps_id%%:*}" ]] || die 'Installed app is not on the Applications volume.'
 info=$target/Contents/Info.plist
 plain "$info" && [[ -f $info ]] && from=$(field "$info" CFBundleVersion) || die 'Cannot read installed build.'
-expected="build $from"
+expected="build $from" release=
 case $from in
     88) to=87 ;;
     87) to=86 ;;
-    *) [[ $from =~ ^[1-9][0-9]{1,3}$ ]] && (( from >= 89 )) || die 'Expected signed Make Work release 89 or build 88 or 87 installed.'
-       expected="release 89 (build $from)"
-       to=88 ;;
+    *) [[ $from =~ ^[1-9][0-9]{1,3}$ ]] && (( from >= 89 )) || die 'Expected signed Make Work release 90 or 89, or build 88 or 87 installed.'
+       release=89 to=88
+       [[ $(field "$info" MakeWorkRelease) == 90 ]] && (( from > 90 )) && release=90 to=90
+       expected="release $release (build $from)" ;;
 esac
+# "90" is both a release and a build, so the 90 to 89 messages always say which one they mean.
+unit=build Unit=Build old=$from new=$to old_label=$from new_label=$to confirmation="ROLLBACK $from TO $to"
+if [[ $release == 90 ]]; then
+    unit=release Unit=Release old=90 new=89 old_label="release 90, build $from" new_label="release 89, build $to"
+    confirmation='ROLLBACK RELEASE 90 TO RELEASE 89'
+fi
 old_sig=$(verify "$target" "$from") || die "Expected signed Make Work $expected installed."
-source_app=$(resolve) || die "Supply exactly one distinct, non-symlinked staged app for build $to."
-source_id=$(identity "$source_app") && new_sig=$(verify "$source_app" "$to") || die "Expected signed Make Work build $to staged."
-headers=$(compatible 2>/dev/null) || die "Missing, unsafe, pending or incompatible production profile/settings for build $to."
-printf 'Replace %s (%s) with a verified copy of %s (%s).\n' "$target" "$from" "$source_app" "$to"
+source_app=$(resolve) || die "Supply exactly one distinct, non-symlinked staged app for $unit $new."
+source_id=$(identity "$source_app") && new_sig=$(verify "$source_app" "$to") || die "Expected signed Make Work $unit $new staged."
+headers=$(compatible 2>/dev/null) || die "Missing, unsafe, pending or incompatible production profile/settings for $unit $new."
+printf 'Replace %s (%s) with a verified copy of %s (%s).\n' "$target" "$old_label" "$source_app" "$new_label"
 if [[ $to == 87 ]]; then
     printf '%s\n' 'Build 87 can resume Codex, Claude Code and Antigravity even if switched off.' \
         'Mixed GLM, Kimi and custom choices become all off. Saving settings in 87 can reset the split.' \
         'In 87, use one editor for custom HTTP credentials. A stale editor can restore revoked consent.' \
         'Rollback grants no permissions. Map permission for routine model changes ends when the app quits.'
 fi
+if [[ $release == 90 ]]; then
+    printf '%s\n' 'If you switched provider in release 90 and have not sent a message in that chat since, release 89 can leave its most recent turns out of the handover.'
+fi
 printf '%s\n' 'Both originals are kept. Existing grants (including Full Access) and changes persist.' \
     'Keep the app and helpers closed. Nothing will be launched.'
 [[ $apply == yes ]] || { printf 'Preview only. Use --apply to proceed.\n'; exit 0; }
 [[ -t 0 && -t 1 ]] || die 'Interactive terminal required.'
-confirmation="ROLLBACK $from TO $to"
 printf 'Type %s to confirm: ' "$confirmation"
 IFS= read -r reply && [[ $reply == "$confirmation" ]] || die 'Not confirmed.'
 
@@ -209,7 +221,7 @@ token=$(/usr/bin/uuidgen) || die 'Cannot allocate backup name.'
 backup=$apps/.rollback-$from-$token.noindex
 stage=$backup/new
 /bin/mkdir -m 700 "$backup" || die 'Cannot reserve private backup.'
-printf 'Recovery directory: %s (%s at its root, working copy under new/).\n' "$backup" "$from"
+printf 'Recovery directory: %s (%s at its root, working copy under new/).\n' "$backup" "$old_label"
 /bin/mkdir -m 700 "$stage" && backup_id=$(identity "$backup") && stage_id=$(identity "$stage") || die 'Cannot reserve staging directory.'
 private_dirs() {
     [[ ${backup_id%%:*} == "${apps_id%%:*}" && ${stage_id%%:*} == "${apps_id%%:*}" ]] &&
@@ -239,7 +251,7 @@ restore() {
 on_failure() {
     trap - EXIT
     trap '' HUP INT TERM
-    if restore; then printf 'Build %s is in place.\n' "$from" >&2
+    if restore; then printf '%s %s is in place.\n' "$Unit" "$old" >&2
     else printf 'Automatic recovery unsafe or incomplete. Do not launch. Inspect %s and %s.\n' "$target" "$backup" >&2; fi
     exit 1
 }
@@ -250,4 +262,4 @@ trap 'exit 1' HUP INT TERM
     valid "$target" "$copy_id" "$to" "$new_sig" && valid "$backup/$name" "$old_id" "$from" "$old_sig" &&
     same "$source_app" "$source_id" && [[ $(compatible 2>/dev/null) == "$headers" ]] && idle || die 'Move or final verification failed.'
 trap - EXIT HUP INT TERM
-printf 'Build %s installed, not launched. Build %s retained at %s/%s.\n' "$to" "$from" "$backup" "$name"
+printf '%s %s installed, not launched. %s %s retained at %s/%s.\n' "$Unit" "$new" "$Unit" "$old" "$backup" "$name"
