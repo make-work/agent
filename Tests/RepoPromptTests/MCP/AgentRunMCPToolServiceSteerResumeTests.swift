@@ -7094,6 +7094,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                     connected.withLock { $0 = false }
                 }
             }
+            let previousDefault = ApplyEditsApprovalStore.globalDefaultAutoEditEnabled()
+            defer { ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(previousDefault) }
+            ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(false)
             let created = try await createStartingProvider(host: host) {
                 await service.createExternalSession(request) {
                     await ExternalSessionWorkspace.create(request, epoch: service.epoch, store: store, whileConnected: { prepare in
@@ -7110,6 +7113,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 let row = try XCTUnwrap(session.items.first { $0.kind == .user })
                 XCTAssertEqual(row.externalInputMetadata?.origin, .externalClient)
                 XCTAssertEqual(row.externalInputMetadata?.requestId, key)
+                XCTAssertTrue(session.autoEditEnabled, "Outside clients keep Auto-edit on")
                 return session.agentTask
             }
             await task?.value
@@ -7160,6 +7164,9 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
             let tabsBefore = window.workspaceManager.activeWorkspace?.composeTabs.count ?? 0
 
+            let previousDefault = ApplyEditsApprovalStore.globalDefaultAutoEditEnabled()
+            defer { ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(previousDefault) }
+            ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(false)
             let createID = UUID()
             let createReq = Wire.Request.create(id: createID, workspaceID: fixture.workspace.id, text: "First message from Atlas")
             let created = try await createStartingProvider(host: model.runtimeHost) {
@@ -7181,6 +7188,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             let (newSession, agentTask) = try await AgentSessionActor.run {
                 let newSession = try XCTUnwrap(model.test_sessions[newTarget.tabID])
                 XCTAssertEqual(newSession.selectedAgent, .openCode)
+                XCTAssertFalse(newSession.autoEditEnabled)
                 return (newSession, newSession.agentTask)
             }
             await agentTask?.value

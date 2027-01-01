@@ -58,6 +58,7 @@ extension AgentSessionRuntimeHost {
             throw AgentSessionLaneDestinationFailure.destinationChanged
         }
         let session = lane.command.writer.session
+        session.autoEditEnabled = ApplyEditsApprovalStore.globalDefaultAutoEditEnabled()
         let incomplete = AgentSessionLaneHostCreationOutcome.creationIncomplete(sessionID: allocation.sessionID, tabID: session.tabID)
         do {
             try DelegationSpawnAdmission.stageOnCanonicalCreation(admission, command: lane.command, creation: lane.creation)

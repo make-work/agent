@@ -2130,6 +2130,24 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
         }
     }
 
+    func testLaneFollowsTheAutoEditSetting() async throws {
+        let previousDefault = ApplyEditsApprovalStore.globalDefaultAutoEditEnabled()
+        defer { ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(previousDefault) }
+        try await withFixture(ephemeral: false, runtimeBacked: true) { fixture in
+            let host = fixture.window.agentModeViewModel.runtimeHost
+            for enabled in [false, true] {
+                ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(enabled)
+                let outcome = try await host.createManagedLane(
+                    workspaceID: fixture.workspaceID, creatorSessionID: UUID(), sessionName: "Auto-edit lane",
+                    selection: fixture.selection, workflow: nil, authorizesPublication: { true }
+                )
+                guard case let .created(_, tabID, _) = outcome else { return XCTFail("Lane did not complete its first save") }
+                let autoEdit = await AgentSessionActor.run { host.scope.sessions[tabID]?.autoEditEnabled }
+                XCTAssertEqual(autoEdit, enabled)
+            }
+        }
+    }
+
     func testAntigravityRolePinPersistsFullModelIDOnFirstSave() async throws {
         GlobalSettingsStore.installApplicationModelIdentityPolicy()
         try await withFixture(ephemeral: false) { fixture in
