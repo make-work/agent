@@ -7169,6 +7169,52 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         )
     }
 
+    func testTheSenderLearnsThatAnAcceptedMessageWasTakenBack() async throws {
+        let fixture = makeFixture()
+        fixture.bridge.attach(host: fixture.host)
+        addTeardownBlock { await MainActor.run { WindowStatesManager.shared.attachAgentSessionLinkBridge() } }
+        _ = await addLink(fixture)
+        stageReadyTarget(fixture)
+        let maybeTarget = await authorizedSendTarget(fixture)
+        let target = try XCTUnwrap(maybeTarget)
+        guard case let .receipt(dropped) = await fixture.bridge.send(target: target, message: "first", idempotencyKey: "key-1") else {
+            return XCTFail("Expected a receipt")
+        }
+        fixture.host.sendOutcome = delivered()
+        guard case let .receipt(kept) = await fixture.bridge.send(target: target, message: "second", idempotencyKey: "key-2") else {
+            return XCTFail("Expected a receipt")
+        }
+        XCTAssertNotEqual(dropped.targetItemID, kept.targetItemID)
+
+        // A local message taken back belongs to no link.
+        await fixture.bridge.reportMessageTakenBack(UUID())
+        var projection = await pendingSend(fixture)
+        XCTAssertNil(projection?.lastResult)
+
+        try AgentSessionLinkInvalidationSink.messageTakenBack?(XCTUnwrap(UUID(uuidString: dropped.targetItemID)))
+        await settleDrains { await self.pendingSend(fixture)?.lastResult != nil }
+        projection = await pendingSend(fixture)
+        let fields = try AgentSessionLinkResponseRenderer.pendingSendFields(XCTUnwrap(projection), targetSessionID: fixture.target.sessionID)
+        XCTAssertEqual(fields["last_pending_send_result"], .object([
+            "result": .string("steer_not_accepted"),
+            "session_id": .string(fixture.target.sessionID.uuidString),
+            "delivered": .bool(false),
+            "retryable": .bool(false),
+            "detail": .string("The message was not delivered. Check the session before sending it again with a new idempotency_key."),
+            "idempotency_key": .string("key-1"),
+            "settled_at": .string(AgentMCPToolHelpers.timestamp(Date(timeIntervalSince1970: 1000)))
+        ]))
+
+        let requests = fixture.host.sendRequests.count
+        let replay = await fixture.bridge.send(target: target, message: "first", idempotencyKey: "key-1")
+        XCTAssertEqual(replay, .receipt(dropped.markedDuplicate()), "The old key keeps its receipt")
+        XCTAssertEqual(fixture.host.sendRequests.count, requests, "The old key sends nothing")
+        guard case let .receipt(again) = await fixture.bridge.send(target: target, message: "first", idempotencyKey: "key-3") else {
+            return XCTFail("Expected a new key to send")
+        }
+        XCTAssertFalse(again.duplicate)
+    }
+
     private func withdrawFullAccess(_ fixture: Fixture, restore: Bool) {
         let scopes = fixture.bridge.delegationScopes
         scopes.isGlobalAutoApproveEnabled = { false }

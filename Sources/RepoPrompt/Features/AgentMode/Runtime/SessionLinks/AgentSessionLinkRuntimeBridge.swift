@@ -572,6 +572,9 @@ final class AgentSessionLinkRuntimeBridge {
                 await self.invalidateToolAdvertisement(forObserverSession: sessionID)
             }
         }
+        AgentSessionLinkInvalidationSink.messageTakenBack = { [weak self] itemID in
+            Task { @AgentSessionActor in await self?.reportMessageTakenBack(itemID) }
+        }
         AgentSessionLinkCandidateReadinessSignal.onChange = { [weak self] sessionID in
             self?.noteCandidateReadinessChanged(sessionID: sessionID)
         }

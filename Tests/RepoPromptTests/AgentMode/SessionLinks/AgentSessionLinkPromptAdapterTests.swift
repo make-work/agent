@@ -2379,8 +2379,11 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         let prefix = try XCTUnwrap(before.turns.first)
         XCTAssertEqual(prefix.retentionTier, .condensed)
         XCTAssertEqual(before.turns.compactMap { $0.request?.id }, [prior.id] + earlier + [b, c])
+        let taken = TakenBackMessages()
+        defer { taken.stop() }
         await fixture.viewModel.teardownMCPControl(for: session, cleanupSessionStore: false)
         XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+        XCTAssertEqual(taken.itemIDs, [b], "The accepted messages around it were delivered")
         if scenario == .manual {
             XCTAssertEqual(session.draftText, "queued B")
             XCTAssertEqual(session.pendingFileAttachments, entry.attachments)

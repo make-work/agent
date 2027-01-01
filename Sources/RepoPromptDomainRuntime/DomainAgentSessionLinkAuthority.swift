@@ -3506,6 +3506,14 @@ package actor DomainAgentSessionLinkAuthority {
         return receipt
     }
 
+    /// The live link and key whose receipt says this message was accepted. The key stays spent.
+    package func acceptedSend(ofItem itemID: UUID) -> (reference: DomainAgentSessionLinkReference, idempotencyKey: String)? {
+        let match = sendLedger.first { _, entry in
+            if case let .send(receipt)? = entry.receipt { receipt.targetItemID == itemID.uuidString } else { false }
+        }
+        return match.map { key, _ in (.init(linkID: key.linkID, generation: key.linkGeneration), key.idempotencyKey) }
+    }
+
     private func ledgerKey(for reservation: DomainAgentSessionLinkSendReservation) -> SendLedgerKey {
         SendLedgerKey(
             linkID: reservation.linkID,

@@ -79,6 +79,8 @@ package enum AgentSessionLinkInvalidationSink {
     /// Advertisement only — never revocation or a grant. Carries the retired session UUID captured
     /// at the clear, so an in-place replacement cannot redirect it.
     package static var overseerActivationRetired: ((UUID) -> Void)?
+    /// A message's row was taken back because no provider got it. Carries the row's ID.
+    package static var messageTakenBack: ((UUID) -> Void)?
 
     /// Revokes only the endpoint incarnations of one exact `(window, tab)` that are no longer live.
     package static func bindingEnded(

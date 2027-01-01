@@ -333,6 +333,21 @@ final class SessionContractHost {
 /// Deterministic exact identities for presentation-model fixtures that do not construct a live
 /// workspace. Production projections never synthesize these identities; they come from authority
 /// peer maps.
+/// Records the rows Agent takes back, in place of the link bridge.
+@AgentSessionActor
+final class TakenBackMessages {
+    private(set) var itemIDs: [UUID] = []
+    private let previous = AgentSessionLinkInvalidationSink.messageTakenBack
+
+    init() {
+        AgentSessionLinkInvalidationSink.messageTakenBack = { [weak self] in self?.itemIDs.append($0) }
+    }
+
+    func stop() {
+        AgentSessionLinkInvalidationSink.messageTakenBack = previous
+    }
+}
+
 enum AgentSessionLinkIdentityTestSupport {
     private static let workspaceID = UUID(uuidString: "A0000000-0000-0000-0000-000000000001")!
     private static let tabID = UUID(uuidString: "A0000000-0000-0000-0000-000000000002")!

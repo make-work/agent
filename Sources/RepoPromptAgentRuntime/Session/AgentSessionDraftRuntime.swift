@@ -1205,6 +1205,7 @@ package extension AgentTabSession {
     /// retain that request twice. Output below the message is still in `items` and is rebuilt from there.
     /// A compacted turn cannot be rebuilt, so preserve its output and retire only its request.
     func retireRequestTurn(_ id: UUID) {
+        AgentSessionLinkInvalidationSink.messageTakenBack?(id)
         let turns = transcript.turns
         guard let slot = turns.firstIndex(where: { $0.request?.id == id }) else { return }
         if turns[slot].retentionTier != .full {

@@ -517,6 +517,17 @@ extension AgentSessionLinkRuntimeBridge {
         )
     }
 
+    /// Tells the sender that a message it was told had been accepted never reached the provider.
+    func reportMessageTakenBack(_ itemID: UUID) async {
+        guard let sent = await authority.acceptedSend(ofItem: itemID), !isFrozenForTermination else { return }
+        pendingSendState.results[sent.reference] = AgentSessionLinkPendingSendResult(
+            revision: UUID(),
+            idempotencyKey: sent.idempotencyKey,
+            outcome: .failed(.steerNotAccepted),
+            settledAt: now()
+        )
+    }
+
     private func sendOutcome(for outcome: AgentSessionLinkPendingSendOutcome) -> SendOutcome {
         switch outcome {
         case let .delivered(receipt):
