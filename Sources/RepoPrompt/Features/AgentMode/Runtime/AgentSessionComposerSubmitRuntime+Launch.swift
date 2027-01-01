@@ -340,7 +340,7 @@ extension AgentSessionComposerSubmitRuntime {
     func releaseInputWaits(for session: AgentTabSession, message: String?, host: AgentSessionRuntimeHost) {
         guard let links = host.scope.linkExecution else { return }
         if let endpoint = links.agentSessionLinkObserverEndpoint(tabID: session.tabID) {
-            session.observerWaitRelease = (session.runID, session.activeRunAttemptID, AgentSessionLinkRuntimeBridge.shared.acceptLocalInput(for: endpoint))
+            Self.releaseObserverWaits(for: session, endpoint: endpoint)
             links.cancelAgentSessionLinkAutoWake(for: endpoint, reason: .localUserWon)
         }
         links.wakeInputWaiters(

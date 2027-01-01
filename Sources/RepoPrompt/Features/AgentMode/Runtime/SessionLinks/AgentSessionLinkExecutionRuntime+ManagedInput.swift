@@ -177,6 +177,9 @@ extension AgentSessionLinkExecutionRuntime {
         cancelAgentSessionLinkAutoWake(for: turn.endpoint, reason: .localUserWon)
         owner.presentation.bindingChanged(session)
         owner.persistence.scheduleSave(for: session)
+        if turn.externalInputMetadata?.origin == .connectedAgentsMap {
+            AgentSessionComposerSubmitRuntime.releaseObserverWaits(for: session, endpoint: turn.endpoint)
+        }
         // Wait results are provider-facing, not transcript display text.
         wakeInputWaiters(session: session, message: turn.externalInputMetadata == nil ? displayText : turn.providerText, environment: environment, isManaged: true)
 

@@ -399,6 +399,9 @@ struct AgentSessionResidentInput {
                         runtime.requestUIRefresh(tabID: session.tabID, urgent: true)
                     }.value
                 }
+                if when != .afterTurn, externalInputMetadata?.origin == .connectedAgentsMap {
+                    AgentSessionComposerSubmitRuntime.releaseObserverWaits(for: session, endpoint: endpoint)
+                }
                 guard queued else { return busy }
                 if let draft = message.agentsMapDraft {
                     let origin = originatingCommand.writer
