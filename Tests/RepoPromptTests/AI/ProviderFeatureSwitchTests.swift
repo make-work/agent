@@ -630,7 +630,10 @@ final class ProviderFeatureSwitchTests: XCTestCase {
                     Darwin.bind(listener, $0, length) == 0 && listen(listener, 1) == 0 && getsockname(listener, $0, &length) == 0
                 }
             }
-            guard isListening else { throw POSIXError(.EADDRNOTAVAIL) }
+            guard isListening else {
+                if listener >= 0 { close(listener) }
+                throw POSIXError(.EADDRNOTAVAIL)
+            }
             self.listener = listener
             port = UInt16(bigEndian: address.sin_port)
             Thread.detachNewThread { [self] in while answer() {} }

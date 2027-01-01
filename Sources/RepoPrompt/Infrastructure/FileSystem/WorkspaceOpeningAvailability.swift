@@ -65,11 +65,10 @@ enum WorkspaceOpeningAvailability: LocalizedError, Equatable {
         while path.count > 1, lstat(path, &entry) != 0 {
             path = (path as NSString).deletingLastPathComponent
         }
-        guard let existing = realpath(path, nil), let volumesFolder = realpath(volumes, nil) else { return false }
-        defer {
-            free(existing)
-            free(volumesFolder)
-        }
+        guard let existing = realpath(path, nil) else { return false }
+        defer { free(existing) }
+        guard let volumesFolder = realpath(volumes, nil) else { return false }
+        defer { free(volumesFolder) }
         guard stat(existing, &entry) == 0, stat(volumesFolder, &mounts) == 0 else { return false }
         // A mounted drive is a device of its own. An unmounted one can leave an ordinary folder behind.
         let isUnderVolumes = (String(cString: existing) + "/").hasPrefix(String(cString: volumesFolder) + "/")

@@ -587,7 +587,7 @@ extension AgentModeViewModel {
            expectedWorkspaceID == nil || expectedWorkspaceID == owner.workspaceID
         {
             if let folder = relocatableFolder {
-                return .invalidParams("Missing folder: \(folder). Restore it or relocate it in the app, then run this command again.")
+                return .invalidParams("Missing folder: \(folder). Restore or relocate it in the app. If Retry is still shown there, click it. Then run this command again.")
             }
             return .invalidParams("Agent Mode could not start for this workspace. Use Retry in Agent Mode, then run this command again.")
         }

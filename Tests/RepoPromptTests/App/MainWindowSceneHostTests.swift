@@ -1209,8 +1209,12 @@ final class MainWindowSceneHostTests: XCTestCase {
             presentation.updateProgress(provider: false, project: true)
             let pending = OSAllocatedUnfairLock(initialState: true)
             let (finished, finish) = AsyncStream<Void>.makeStream()
+            let waiting = expectation(description: "discovery waits for setup")
             try await AgentOnboardingGate.$testSetupPending.withValue({ pending.withLock { $0 } }) {
-                try await AgentOnboardingGate.$testSetupWait.withValue({ for await _ in finished {} }) {
+                try await AgentOnboardingGate.$testSetupWait.withValue({
+                    waiting.fulfill()
+                    for await _ in finished {}
+                }) {
                     var discovered = false
                     let discovery = AgentOnboardingGate.discoveryTask { discovered = true }
                     @MainActor func claim(manual: Bool) -> Bool {
@@ -1229,6 +1233,7 @@ final class MainWindowSceneHostTests: XCTestCase {
                     model.select(.chats)
 
                     XCTAssertTrue(claim(manual: true), "An empty window can finish it")
+                    await fulfillment(of: [waiting], timeout: 5)
                     XCTAssertFalse(discovered)
                     let saved = try await presentation.finish(windowID: 7) {
                         pending.withLock { $0 = false }
