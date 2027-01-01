@@ -238,6 +238,14 @@ extension AgentSessionLinkExecutionRuntime {
         }
     }
 
+    /// A waiting provider pick goes first. The update stays unread and is checked again later.
+    func agentSessionLinkYieldParkedWake(_ session: TabSession) {
+        guard let attempt = session.oversight.pendingAutoWake, !attempt.isManual, !attempt.isPeriodic,
+              agentSessionLinkAutoWakeAttemptCanScheduleReevaluation(attempt) else { return }
+        cancelAgentSessionLinkAutoWake(for: attempt.observerEndpoint, reason: .localUserWon)
+        session.oversight.autoWakeReevaluationOwed = true
+    }
+
     /// Called only by the exact preparing producer. Never turn an acquired write into a no-call.
     func linkedWakeStartIsCurrent(_ session: TabSession, wakeID: UUID) -> Bool {
         guard let attempt = session.oversight.pendingAutoWake, attempt.wakeID == wakeID,

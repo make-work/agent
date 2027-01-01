@@ -3731,6 +3731,107 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
+        /// A booked wake waits for an empty queue, and the queued message waits for the pick.
+        func testAPickGoesBeforeAParkedWake() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel, session = fixture.sourceSession
+                let starts = try await pickDuringATurn(fixture)
+                let endpoint = try await AgentSessionActor.run {
+                    try XCTUnwrap(vm.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: session.tabID))
+                }
+                _ = try await publishSwitchWake(fixture, endpoint: endpoint)
+                try await AsyncTestWait.waitUntil("the wake is parked") {
+                    await AgentSessionActor.run { session.oversight.pendingAutoWake?.phase == .awaitingSettlement }
+                }
+                await endTurn(fixture)
+                try await assertHeldMessage(fixture, starts, started: true, on: .openCode)
+            }
+        }
+
+        func testAPickBeforeAParkedWakeStartsWithNoQueueOnTheNewProvider() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel, session = fixture.sourceSession
+                let starts = try await pickDuringATurn(fixture, messages: [])
+                let endpoint = try await AgentSessionActor.run {
+                    try XCTUnwrap(vm.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: session.tabID))
+                }
+                _ = try await publishSwitchWake(fixture, endpoint: endpoint)
+                try await AsyncTestWait.waitUntil("the wake is parked") {
+                    await AgentSessionActor.run { session.oversight.pendingAutoWake?.phase == .awaitingSettlement }
+                }
+                await endTurn(fixture)
+                try await waitForSwitch(fixture, starts: starts, count: 1)
+                XCTAssertEqual(starts.all.count, 1)
+                XCTAssertEqual(starts.providers.last?.agent, .openCode)
+                await AgentSessionActor.run {
+                    XCTAssertEqual(session.selectedAgent, .openCode)
+                    XCTAssertNil(session.oversight.pendingAutoWake)
+                    XCTAssertFalse(session.oversight.autoWakeReevaluationOwed)
+                }
+            }
+        }
+
+        func testPickWaitsWhileAWakeIsGoingOutThenStartsOnceItClears() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel, session = fixture.sourceSession
+                let starts = try await pickDuringATurn(fixture)
+                let endpoint = try await AgentSessionActor.run {
+                    try XCTUnwrap(vm.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: session.tabID))
+                }
+                let attempt = await AgentSessionActor.run {
+                    let attempt = AgentSessionLinkAutoWakeAttempt(
+                        wakeID: UUID(), observerEndpoint: endpoint, queueEpoch: nil, queueRevision: 0,
+                        wakeFingerprint: nil, admissionBasis: .routineStatusOrOverflow, attemptedFingerprint: nil,
+                        physicalOutcome: .notAttempted, phase: .preparingDispatch, task: nil,
+                        stopFence: .init(session: session)
+                    )
+                    session.oversight.pendingAutoWake = attempt
+                    return attempt
+                }
+                await endTurn(fixture)
+                await AgentSessionActor.run {
+                    XCTAssertNotNil(session.pendingProviderPick)
+                    XCTAssertEqual(session.selectedAgent, .claudeCode)
+                    XCTAssertEqual(session.oversight.pendingAutoWake?.wakeID, attempt.wakeID)
+                    XCTAssertEqual(session.oversight.pendingAutoWake?.phase, .preparingDispatch)
+                }
+                XCTAssertTrue(starts.all.isEmpty)
+                await AgentSessionActor.run {
+                    session.oversight.pendingAutoWake = nil
+                    session.pendingProviderPick?.apply(session)
+                }
+                try await assertHeldMessage(fixture, starts, started: true, on: .openCode)
+            }
+        }
+
+        func testRefusedPickStartsTheParkedUpdateOnTheOldProvider() async throws {
+            let settings = GlobalSettingsStore.shared
+            let wasEnabled = settings.optionalFeatures().isOn(.openCode)
+            defer { settings.setFeatures([.openCode: wasEnabled]) }
+            settings.setFeatures([.openCode: true])
+            try await withFixture { fixture in
+                let vm = fixture.viewModel, session = fixture.sourceSession
+                vm.test_providerSwitchRetirement = { _ in XCTFail("A refused switch must not retire the source") }
+                let starts = try await pickDuringATurn(fixture, messages: [])
+                let endpoint = try await AgentSessionActor.run {
+                    try XCTUnwrap(vm.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: session.tabID))
+                }
+                _ = try await publishSwitchWake(fixture, endpoint: endpoint)
+                try await AsyncTestWait.waitUntil("the wake is parked") {
+                    await AgentSessionActor.run { session.oversight.pendingAutoWake?.phase == .awaitingSettlement }
+                }
+                settings.setFeatures([.openCode: false])
+                await endTurn(fixture)
+                try await waitForSwitch(fixture, starts: starts, count: 1)
+                XCTAssertEqual(starts.all.count, 1)
+                XCTAssertEqual(starts.providers.last?.agent, .claudeCode)
+                await AgentSessionActor.run {
+                    XCTAssertEqual(session.selectedAgent, .claudeCode)
+                    XCTAssertNil(session.pendingProviderPick)
+                }
+            }
+        }
+
         /// Location work ends without a turn end, so the pick must hear about it by itself.
         func testAPickWaitsForAChangingLocationThenApplies() async throws {
             try await withFixture { fixture in

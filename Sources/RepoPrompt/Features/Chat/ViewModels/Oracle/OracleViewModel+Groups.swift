@@ -1010,7 +1010,6 @@ extension OracleViewModel {
         )
     }
 
-    @MainActor
     func oracleRowCopyPayload(_ row: [ChatSession]) async throws -> OracleLaneMarkdownPayload {
         var lanes: [OracleLaneMarkdownPayload.Lane] = []
         var copiedGroups: Set<UUID> = []
