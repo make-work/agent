@@ -777,7 +777,7 @@ struct AgentWorkspaceRootsSectionView: View {
 
             Button(action: {
                 NotificationCenter.default.post(
-                    name: .showAgentModeSettingsTab,
+                    name: .showCLIProvidersTab,
                     object: nil,
                     userInfo: ["windowID": rootsStore.windowID]
                 )

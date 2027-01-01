@@ -7200,7 +7200,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             "session_id": .string(fixture.target.sessionID.uuidString),
             "delivered": .bool(false),
             "retryable": .bool(false),
-            "detail": .string("The message was not delivered. Check the session before sending it again with a new idempotency_key."),
+            "detail": .string("Not delivered. Other messages you sent around the same time may also have been dropped. Check the session before resending with a new idempotency_key."),
             "idempotency_key": .string("key-1"),
             "settled_at": .string(AgentMCPToolHelpers.timestamp(Date(timeIntervalSince1970: 1000)))
         ]))

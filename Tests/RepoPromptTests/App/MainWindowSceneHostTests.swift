@@ -1196,6 +1196,9 @@ final class MainWindowSceneHostTests: XCTestCase {
         XCTAssertFalse(model.offersWizard)
         model.select(.setupWizard)
         XCTAssertEqual(model.selectedTab, .cliProviders)
+
+        setUp(state, provider: false, project: true)
+        XCTAssertFalse(model.offersWizard, "Disconnecting later does not bring it back")
     }
 
     #if DEBUG

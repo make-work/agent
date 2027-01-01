@@ -7857,6 +7857,44 @@ extension AgentSessionLinkCodexPromptAdapterTests {
         XCTAssertEqual(session.runState, .running)
     }
 
+    /// The provider may have the first message. The one still waiting is certainly unsent.
+    func testProviderFailureReportsOnlyTheMessageItWasNeverGiven() async throws {
+        let fixture = try await makeFixture()
+        let session = fixture.session
+        let runID = UUID()
+        session.installRunID(runID)
+        let original = session.beginRunAttempt(source: "test.fallback.failure")
+        let reference = try await fixture.controller.startOrResume(existing: nil, baseInstructions: "", model: nil, reasoningEffort: nil, serviceTier: nil)
+        session.codexController = fixture.controller
+        session.codexConversationID = reference.conversationID
+        await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+        for text in ["attempted", "waiting"] {
+            let row = AgentChatItem.user(text, sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(row)
+            session.codexFallbackQueue.append(.init(
+                id: UUID(), providerText: text, attachments: [], taggedFileAttachments: [],
+                model: nil, reasoningEffort: nil, serviceTier: nil,
+                attachmentReservationID: nil, optimisticUserItemID: row.id, draftText: text,
+                origin: .manual, fallbackReason: .activeWithoutAuthoritativeIdentity,
+                originThreadID: reference.conversationID, originControllerInstanceID: ObjectIdentifier(fixture.controller),
+                originControllerGeneration: session.codexControllerGeneration, originRunID: runID,
+                originRunAttemptID: original.attemptID, blockingTurn: nil, state: .queued,
+                monitoringDispatchContext: nil, stopFence: nil
+            ))
+        }
+        let queued = session.codexFallbackQueue
+        XCTAssertTrue(session.endRunAttempt(ifCurrent: original, source: "test.fallback.failure.completed"))
+        session.runState = .completed
+        fixture.controller.setStartFailure(true) {}
+        let taken = TakenBackMessages()
+        defer { taken.stop() }
+        _ = await fixture.coordinator.test_dispatchCodexFallbackHead(session: session, expectedQueueID: queued[0].id, beginsSuccessorAttempt: true)
+        XCTAssertEqual(fixture.startedTurns.count, 1)
+        XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+        XCTAssertEqual(taken.itemIDs, [queued[1].optimisticUserItemID])
+        XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["attempted"])
+    }
+
     func testPhysicalFallbackRetainsOldQuietWakeAfterOriginalAndSlotRetire() async throws {
         let fixture = try await makeFixture()
         await fixture.inventory.publishCodex(revision: 1, targetCount: 1)

@@ -3522,7 +3522,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         guard case let .invalidParams(refusal)? = agent.workspaceActivationRefusalMCPError(expectedWorkspaceID: workspace.id) else {
             return XCTFail("Tools must be refused")
         }
-        XCTAssertEqual(refusal, "Missing folder: \(root). Agent Mode can’t start for this workspace until the folder is relocated in the app. Then run this command again.")
+        XCTAssertEqual(refusal, "Missing folder: \(root). Restore it or relocate it in the app, then run this command again.")
         agent.storeDraftText(for: tabID, "Keep this draft")
 
         do {

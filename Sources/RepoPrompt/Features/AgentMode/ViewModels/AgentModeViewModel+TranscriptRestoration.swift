@@ -586,8 +586,8 @@ extension AgentModeViewModel {
         if let owner = refusedWorkspaceActivationOwner,
            expectedWorkspaceID == nil || expectedWorkspaceID == owner.workspaceID
         {
-            if relocatableFolder != nil {
-                return .invalidParams("\(workspaceActivationFailureReason). Agent Mode can’t start for this workspace until the folder is relocated in the app. Then run this command again.")
+            if let folder = relocatableFolder {
+                return .invalidParams("Missing folder: \(folder). Restore it or relocate it in the app, then run this command again.")
             }
             return .invalidParams("Agent Mode could not start for this workspace. Use Retry in Agent Mode, then run this command again.")
         }

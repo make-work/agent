@@ -984,6 +984,14 @@ package final class AgentSessionOversightLaunchCoordinator {
             return true
         }
 
+        var pairs = launchPairOrder
+        if topology == .dormantAutoRestoreDisabled {
+            // Window restoration is off, so saved links from earlier launches stay inactive.
+            // Links this run parked still follow their sessions.
+            pairs.removeAll { entries[$0]?.closedReferences.isEmpty != false }
+            clearDuplicateFlags()
+            if pairs.isEmpty { return }
+        }
         let descriptors = host.agentSessionLinkComposeTabDescriptors()
         let candidates = host.agentSessionLinkCandidates()
         var descriptorCounts: [UUID: Int] = [:]
@@ -1002,13 +1010,6 @@ package final class AgentSessionOversightLaunchCoordinator {
         var placementCounts = descriptorCounts
         for (id, count) in coverage?.counts ?? [:] {
             placementCounts[id] = max(descriptorCounts[id] ?? 0, candidatesBySession[id]?.count ?? 0) + count
-        }
-        var pairs = launchPairOrder
-        if topology == .dormantAutoRestoreDisabled {
-            // Window restoration is off, so saved links from earlier launches stay inactive.
-            // Links this run parked still follow their sessions.
-            pairs.removeAll { entries[$0]?.closedReferences.isEmpty != false }
-            clearDuplicateFlags()
         }
         for pair in pairs {
             guard var entry = entries[pair] else { continue }

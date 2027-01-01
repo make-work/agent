@@ -2970,6 +2970,11 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         let earlierTarget = makeReadyCandidate(windowID: 3, sessionID: earlier.targetSessionID)
         replaceTopology(fixture, with: [observer, target, earlierTarget])
         await fixture.bridge.bootstrapIntentStore(fixture.store)
+        await fixture.bridge.test_settleLaunchReconciliation()
+        let reads = fixture.host.candidateCallCount
+        try XCTUnwrap(fixture.bridge.launchCoordinator).markDirty()
+        await fixture.bridge.test_settleLaunchReconciliation()
+        XCTAssertEqual(fixture.host.candidateCallCount, reads, "Nothing is parked")
         let added = await fixture.bridge.addMonitorLink(observerEndpoint: observer.domainEndpoint, targetEndpoint: target.domainEndpoint)
         guard case .added = added else { return XCTFail("Expected a live link, got \(added)") }
         let original = await liveReference(fixture)

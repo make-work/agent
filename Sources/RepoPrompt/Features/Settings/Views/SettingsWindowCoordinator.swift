@@ -11,21 +11,19 @@ final class SettingsWindowModel: ObservableObject {
 
     @Published var selectedTab: SettingsTab {
         didSet {
-            if selectedTab.destination == .setupWizard { openedWizard = true }
+            if selectedTab.destination == .setupWizard { presentation?.markWizardOpened(true) }
             rememberPage()
         }
     }
-
-    /// An opened wizard stays listed until setup is finished or this window closes.
-    private var openedWizard = false
 
     init(selectedTab: SettingsTab? = nil, preferences: UserDefaults? = nil, presentation: AgentOnboardingPresentationCoordinator? = nil) {
         self.presentation = presentation
         self.preferences = preferences
         let saved = preferences?.string(forKey: Self.lastPageKey).flatMap(SettingsTab.init(rawValue:))
         let page = selectedTab ?? saved ?? .setupWizard
-        openedWizard = page.destination == .setupWizard && presentation?.offersWizard ?? true
-        self.selectedTab = page.destination == .setupWizard && !openedWizard ? .cliProviders : page
+        let opensWizard = page.destination == .setupWizard && presentation?.offersWizard ?? true
+        self.selectedTab = page.destination == .setupWizard && !opensWizard ? .cliProviders : page
+        presentation?.markWizardOpened(opensWizard)
         if selectedTab != nil {
             rememberPage()
         }
@@ -39,8 +37,7 @@ final class SettingsWindowModel: ObservableObject {
 
     /// First launch has no presentation here, so its own wizard is always offered.
     var offersWizard: Bool {
-        guard let presentation else { return true }
-        return presentation.offersWizard || (openedWizard && presentation.progress != .finished)
+        presentation.map { $0.offersWizard || $0.isWizardOpened } ?? true
     }
 
     private func rememberPage() {
