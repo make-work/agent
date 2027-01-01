@@ -270,8 +270,40 @@ struct AgentOraclePill: View {
         case failed = "Copy Failed"
     }
 
+    private struct RowRefreshInputs: Equatable {
+        let sessionsRevision: UInt64
+        let messageStoreRevision: UInt64
+        let streamingSessionIDs: Set<UUID>
+        let currentTabID: UUID?
+        let activeAgentSessionID: UUID?
+        let activeRunID: UUID?
+        let presentedSessionID: UUID?
+        let currentSessionID: UUID?
+        let currentMessageCount: Int
+    }
+
+    private struct TabSnapshotInputs: Equatable {
+        let sessionsRevision: UInt64
+        let tabID: UUID?
+        let activeAgentSessionID: UUID?
+    }
+
+    private struct TabSnapshot {
+        let sessions: [ChatSession]
+        let byID: [UUID: ChatSession]
+        let groupsByID: [UUID: [ChatSession]]
+        let source: [ChatSession]
+    }
+
+    private final class RowRefreshCache {
+        var rowInputs: RowRefreshInputs?
+        var snapshotInputs: TabSnapshotInputs?
+        var snapshot: TabSnapshot?
+    }
+
     @State private var presentedPopover: PopoverPresentation?
     @State private var rowIDs: [UUID] = []
+    @State private var rowCache = RowRefreshCache()
     @State private var copyAllFeedback: CopyAllFeedback?
     @State private var autoScrollEnabled = false
     @State private var openRequestGeneration: UInt64 = 0
@@ -282,9 +314,8 @@ struct AgentOraclePill: View {
     }
 
     private var eligibleTabSessions: [ChatSession] {
-        guard let tabID = currentTabID else { return [] }
-        return AgentOraclePillLogic.eligibleSessions(
-            sessions: oracleViewModel.sessions(forTabID: tabID),
+        AgentOraclePillLogic.eligibleSessions(
+            sessions: tabSnapshot().sessions,
             streamingSessionIDs: oracleViewModel.streamingSessions,
             liveMessageCount: { oracleViewModel.liveMessageCount(for: $0) },
             activeAgentSessionID: activeAgentSessionID,
@@ -300,16 +331,45 @@ struct AgentOraclePill: View {
     }
 
     private var currentTabSessions: [ChatSession] {
-        currentTabID.map(oracleViewModel.sessions(forTabID:)) ?? []
+        tabSnapshot().sessions
     }
 
     private var rowSourceSessions: [ChatSession] {
-        currentTabSessions.filter { $0.agentModeSessionID == activeAgentSessionID }
+        tabSnapshot().source
     }
 
     private var rowChats: [ChatSession] {
-        let byID = Dictionary(uniqueKeysWithValues: currentTabSessions.map { ($0.id, $0) })
+        let byID = tabSnapshot().byID
         return rowIDs.compactMap { byID[$0] }
+    }
+
+    private func tabSnapshot() -> TabSnapshot {
+        let inputs = TabSnapshotInputs(
+            sessionsRevision: oracleViewModel.sessionsRevision,
+            tabID: currentTabID,
+            activeAgentSessionID: activeAgentSessionID
+        )
+        if rowCache.snapshotInputs == inputs, let snapshot = rowCache.snapshot {
+            return snapshot
+        }
+        let sessions = currentTabID.map(oracleViewModel.sessions(forTabID:)) ?? []
+        let snapshot = TabSnapshot(
+            sessions: sessions,
+            byID: Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) }),
+            groupsByID: Dictionary(
+                grouping: sessions.compactMap { session -> (UUID, ChatSession)? in
+                    guard let groupID = session.oracleGroupID else { return nil }
+                    return (groupID, session)
+                },
+                by: \.0
+            ).mapValues { entries in
+                entries.map(\.1).sorted { ($0.oracleLaneIndex ?? .max) < ($1.oracleLaneIndex ?? .max) }
+            },
+            source: sessions.filter { $0.agentModeSessionID == activeAgentSessionID }
+        )
+        rowCache.snapshotInputs = inputs
+        rowCache.snapshot = snapshot
+        return snapshot
     }
 
     private var oracleCount: Int {
@@ -337,8 +397,7 @@ struct AgentOraclePill: View {
     }
 
     private func presentedSession(for presentation: PopoverPresentation) -> ChatSession? {
-        guard let tabID = currentTabID else { return nil }
-        return oracleViewModel.sessions(forTabID: tabID).first { $0.id == presentation.sessionID }
+        tabSnapshot().byID[presentation.sessionID]
     }
 
     private func isPresentedSessionStreaming(_ presentation: PopoverPresentation) -> Bool {
@@ -489,9 +548,7 @@ struct AgentOraclePill: View {
 
     private func groupMemberSessions(for session: ChatSession) -> [ChatSession] {
         guard let groupID = session.oracleGroupID else { return [] }
-        return currentTabSessions
-            .filter { $0.oracleGroupID == groupID }
-            .sorted { ($0.oracleLaneIndex ?? .max) < ($1.oracleLaneIndex ?? .max) }
+        return tabSnapshot().groupsByID[groupID] ?? []
     }
 
     func popoverModelName(for session: ChatSession) -> String? {
@@ -651,12 +708,12 @@ struct AgentOraclePill: View {
 
     private func reconcilePresentedSession() {
         guard let presentation = presentedPopover else { return }
-        let sameTabSessions = currentTabID.map { oracleViewModel.sessions(forTabID: $0) } ?? []
+        let snapshot = tabSnapshot()
         let resolvedID = AgentOraclePillLogic.reconciledPresentedSessionID(
             currentSessionID: presentation.sessionID,
             isExplicit: presentation.isExplicit,
             currentWorkspaceID: oracleViewModel.workspaceManager.activeWorkspaceID,
-            sameTabSessions: sameTabSessions,
+            sameTabSessions: snapshot.sessions,
             eligibleSessions: eligibleTabSessions,
             streamingSessionIDs: oracleViewModel.streamingSessions
         )
@@ -709,9 +766,23 @@ struct AgentOraclePill: View {
     }
 
     func refreshRow() {
-        let source = rowSourceSessions
+        let streaming = oracleViewModel.streamingSessions
+        let inputs = RowRefreshInputs(
+            sessionsRevision: oracleViewModel.sessionsRevision,
+            messageStoreRevision: oracleViewModel.messageStoreRevision,
+            streamingSessionIDs: streaming,
+            currentTabID: currentTabID,
+            activeAgentSessionID: activeAgentSessionID,
+            activeRunID: activeRunID,
+            presentedSessionID: presentedPopover?.sessionID,
+            currentSessionID: oracleViewModel.currentSessionID,
+            currentMessageCount: oracleViewModel.messages.count
+        )
+        guard inputs != rowCache.rowInputs else { return }
+        rowCache.rowInputs = inputs
+        let snapshot = tabSnapshot()
         let anchor: ChatSession? = if let presentation = presentedPopover {
-            currentTabSessions.first { $0.id == presentation.sessionID }
+            snapshot.byID[presentation.sessionID]
         } else {
             latestTabSession
         }
@@ -719,14 +790,13 @@ struct AgentOraclePill: View {
             if !rowIDs.isEmpty { rowIDs = [] }
             return
         }
-        let spans = source.compactMap { oracleViewModel.oracleSpan(for: $0) }
+        let spans = snapshot.source.compactMap { oracleViewModel.oracleSpan(for: $0) }
         let keys = AgentOraclePillLogic.sideBySide(spans, with: anchor.oracleGroupID ?? anchor.id)
-        let byID = Dictionary(uniqueKeysWithValues: currentTabSessions.map { ($0.id, $0) })
         var next: [UUID] = []
         for key in keys {
-            if let groupSession = currentTabSessions.first(where: { $0.oracleGroupID == key }) {
-                next.append(contentsOf: groupMemberSessions(for: groupSession).map(\.id))
-            } else if let single = byID[key] {
+            if let members = snapshot.groupsByID[key] {
+                next.append(contentsOf: members.map(\.id))
+            } else if let single = snapshot.byID[key] {
                 next.append(single.id)
             }
         }
@@ -857,8 +927,10 @@ extension OracleViewModel {
         guard let start else { return nil }
         let end: Date? = if isSessionStreaming(session.id) {
             nil
-        } else if let answer = session.messages.last(where: { !$0.isUser }) {
+        } else if let answer = session.messages.last(where: { !$0.isUser && $0.timestamp > start }) {
             answer.timestamp
+        } else if let finishedAt = runStateBySession[session.id]?.finishedAt, finishedAt >= start {
+            finishedAt
         } else {
             session.savedAt
         }

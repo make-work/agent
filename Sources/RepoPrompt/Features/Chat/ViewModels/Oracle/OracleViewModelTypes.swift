@@ -440,6 +440,7 @@ struct SessionRunState {
     var pendingAttachmentPreparationID: UUID?
     var activeQueryId: UUID?
     var activeStreamId: ChatStreamID?
+    var finishedAt: Date?
     var isStreaming: Bool {
         activeQueryId != nil && activeStreamId != nil
     }

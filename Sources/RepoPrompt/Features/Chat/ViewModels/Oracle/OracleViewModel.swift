@@ -45,7 +45,10 @@ class OracleViewModel: ObservableObject {
     var sessionIDByMessageId: [UUID: UUID] = [:]
 
     /// Per-session messages
-    var messageStore: [UUID: [AIChatMessage]] = [:]
+    private(set) var messageStoreRevision: UInt64 = 0
+    var messageStore: [UUID: [AIChatMessage]] = [:] {
+        didSet { messageStoreRevision &+= 1 }
+    }
 
     /// Per-session sequence numbering
     var nextSequenceIndexBySession: [UUID: Int] = [:]
@@ -94,8 +97,10 @@ class OracleViewModel: ObservableObject {
     let workspaceSwitchChatStubLoadConcurrency = ContentReadConcurrencyCapacity.maximumConcurrentReads
 
     /// Session management
+    private(set) var sessionsRevision: UInt64 = 0
     @Published var sessions: [ChatSession] = [] {
         didSet {
+            sessionsRevision &+= 1
             pruneOracleGroupPresentations()
             refreshSessionLists()
         }
@@ -717,6 +722,7 @@ class OracleViewModel: ObservableObject {
         ensureSessionStorage(sessionID)
         runStateBySession[sessionID]?.activeQueryId = queryId
         runStateBySession[sessionID]?.activeStreamId = streamId
+        runStateBySession[sessionID]?.finishedAt = nil
         streamingSessions.insert(sessionID)
 
         if currentSessionID == sessionID {
@@ -727,6 +733,9 @@ class OracleViewModel: ObservableObject {
 
     @MainActor
     func clearSessionStreaming(_ sessionID: UUID) {
+        if runStateBySession[sessionID]?.activeQueryId != nil || runStateBySession[sessionID]?.activeStreamId != nil {
+            runStateBySession[sessionID]?.finishedAt = streamWatchdogNow
+        }
         runStateBySession[sessionID]?.activeQueryId = nil
         runStateBySession[sessionID]?.activeStreamId = nil
         streamingSessions.remove(sessionID)
