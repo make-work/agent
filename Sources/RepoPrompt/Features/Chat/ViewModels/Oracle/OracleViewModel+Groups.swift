@@ -1183,6 +1183,29 @@ extension OracleViewModel {
         return oracleGroupPresentations[key]?.member(session) ?? .unknown
     }
 
+    func oracleRowPresentation(for session: ChatSession) -> OracleMemberPresentation {
+        if session.oracleGroupID != nil {
+            return oracleMemberPresentation(for: session)
+        }
+        let providerID = session.preferredAIModel.flatMap { AIModel.fromModelName($0) }
+            .map { AppOracleGroupRouting.providerID(for: $0) }
+        let status: OracleMemberPresentation.Status
+        if isSessionStreaming(session.id) {
+            status = .streaming
+        } else {
+            let snapshot = messagesSnapshot(for: session.id)
+            let hasAnswer: Bool = if let last = snapshot.last {
+                !last.isUser && !last.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            } else if let last = session.messages.last {
+                !last.isUser && !last.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            } else {
+                false
+            }
+            status = hasAnswer ? .completed : .unknown
+        }
+        return OracleMemberPresentation(status: status, providerID: providerID)
+    }
+
     func recordOracleGroupPresentation(_ document: OracleGroupDocument, invocationID: UUID? = nil) {
         let next = OracleGroupPresentation(document: document, invocationID: invocationID)
         if let current = oracleGroupPresentations[next.key] {

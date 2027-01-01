@@ -2358,6 +2358,279 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertEqual(vm.messagesSnapshot(for: lane1.id).map(\.content), [lane1Question, longMarkdown])
     }
 
+    func testFinishedOracleStaysInTheRowWhileAnotherRuns() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let agentID = UUID()
+        let start = Date(timeIntervalSince1970: 1000)
+        let finished = ChatSession(
+            workspaceID: fixture.workspace.id,
+            composeTabID: fixture.tabID,
+            agentModeSessionID: agentID,
+            name: "Finished Oracle",
+            savedAt: start.addingTimeInterval(20),
+            messages: [
+                StoredMessage(isUser: true, rawText: "first question", timestamp: start, sequenceIndex: 0),
+                StoredMessage(isUser: false, rawText: "first answer", timestamp: start.addingTimeInterval(10), sequenceIndex: 1)
+            ],
+            preferredAIModel: AIModel.gpt54.rawValue
+        )
+        let runningStart = start.addingTimeInterval(4)
+        let running = ChatSession(
+            workspaceID: fixture.workspace.id,
+            composeTabID: fixture.tabID,
+            agentModeSessionID: agentID,
+            name: "Running Oracle",
+            savedAt: runningStart.addingTimeInterval(1),
+            messages: [StoredMessage(isUser: true, rawText: "second question", timestamp: runningStart, sequenceIndex: 0)],
+            preferredAIModel: AIModel.gpt54Mini.rawValue
+        )
+        fixture.oracleViewModel.sessions = [finished, running]
+        fixture.oracleViewModel.setSessionStreaming(running.id, queryId: UUID(), streamId: nil)
+        defer { fixture.oracleViewModel.clearSessionStreaming(running.id) }
+
+        let finishedSpan = try XCTUnwrap(fixture.oracleViewModel.oracleSpan(for: finished))
+        let runningSpan = try XCTUnwrap(fixture.oracleViewModel.oracleSpan(for: running))
+        XCTAssertEqual(finishedSpan, OracleSpan(key: finished.id, start: start, end: start.addingTimeInterval(10)))
+        XCTAssertEqual(runningSpan, OracleSpan(key: running.id, start: runningStart, end: nil))
+        let spans = [finishedSpan, runningSpan]
+        XCTAssertEqual(AgentOraclePillLogic.sideBySide(spans, with: finished.id), [finished.id, running.id])
+        XCTAssertEqual(AgentOraclePillLogic.sideBySide(spans, with: running.id), [finished.id, running.id])
+    }
+
+    func testSideBySideKeepsAChainOfThreeAndSeparatesSequentialRuns() {
+        let base = Date(timeIntervalSince1970: 2000)
+        let first = UUID()
+        let second = UUID()
+        let third = UUID()
+        let later = UUID()
+        let chain = [
+            OracleSpan(key: first, start: base, end: base.addingTimeInterval(10)),
+            OracleSpan(key: second, start: base.addingTimeInterval(5), end: base.addingTimeInterval(15)),
+            OracleSpan(key: third, start: base.addingTimeInterval(12), end: base.addingTimeInterval(20)),
+            OracleSpan(key: later, start: base.addingTimeInterval(20), end: base.addingTimeInterval(30))
+        ]
+        XCTAssertEqual(AgentOraclePillLogic.sideBySide(chain, with: first), [first, second, third])
+        XCTAssertEqual(AgentOraclePillLogic.sideBySide(chain, with: third), [first, second, third])
+        XCTAssertEqual(AgentOraclePillLogic.sideBySide(chain, with: later), [later])
+
+        let sequential = [
+            OracleSpan(key: first, start: base, end: base.addingTimeInterval(10)),
+            OracleSpan(key: second, start: base.addingTimeInterval(10), end: base.addingTimeInterval(20))
+        ]
+        XCTAssertEqual(AgentOraclePillLogic.sideBySide(sequential, with: first), [first])
+        XCTAssertEqual(AgentOraclePillLogic.sideBySide(sequential, with: second), [second])
+        XCTAssertEqual(AgentOraclePillLogic.sideBySide(sequential, with: third), [third])
+    }
+
+    func testOracleSpanUsesLoadedUserStartAndSavedAssistantEnd() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let sessionID = UUID()
+        let savedStart = Date(timeIntervalSince1970: 3000)
+        let loadedStart = savedStart.addingTimeInterval(7)
+        let savedAnswer = savedStart.addingTimeInterval(12)
+        let liveAnswer = savedStart.addingTimeInterval(500)
+        let session = ChatSession(
+            id: sessionID,
+            workspaceID: fixture.workspace.id,
+            composeTabID: fixture.tabID,
+            name: "Span Oracle",
+            savedAt: savedStart.addingTimeInterval(600),
+            messages: [
+                StoredMessage(isUser: true, rawText: "saved question", timestamp: savedStart, sequenceIndex: 0),
+                StoredMessage(isUser: false, rawText: "saved answer", timestamp: savedAnswer, sequenceIndex: 1)
+            ]
+        )
+        fixture.oracleViewModel.messageStore[sessionID] = [
+            AIChatMessage(content: "loaded question", isUser: true, timestamp: loadedStart),
+            AIChatMessage(content: "live answer", isUser: false, timestamp: liveAnswer)
+        ]
+        let span = try XCTUnwrap(fixture.oracleViewModel.oracleSpan(for: session))
+        XCTAssertEqual(span.key, sessionID)
+        XCTAssertEqual(span.start, loadedStart)
+        XCTAssertEqual(span.end, savedAnswer, "A live assistant timestamp marks the answer start, not its end")
+
+        fixture.oracleViewModel.messageStore[sessionID] = [
+            AIChatMessage(content: "only user", isUser: true, timestamp: loadedStart)
+        ]
+        let noSavedAnswer = ChatSession(
+            id: sessionID,
+            workspaceID: fixture.workspace.id,
+            composeTabID: fixture.tabID,
+            name: "No saved answer",
+            savedAt: savedStart.addingTimeInterval(40),
+            messages: [StoredMessage(isUser: true, rawText: "saved question", timestamp: savedStart, sequenceIndex: 0)]
+        )
+        XCTAssertEqual(fixture.oracleViewModel.oracleSpan(for: noSavedAnswer)?.end, noSavedAnswer.savedAt)
+
+        let unloaded = ChatSession(workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Unloaded")
+        XCTAssertNil(fixture.oracleViewModel.oracleSpan(for: unloaded))
+    }
+
+    func testGroupAndSingleOverlapInRowKeys() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let groupID = UUID()
+        let base = Date(timeIntervalSince1970: 4000)
+        let agentID = UUID()
+        let lane0 = ChatSession(
+            workspaceID: fixture.workspace.id,
+            composeTabID: fixture.tabID,
+            agentModeSessionID: agentID,
+            oracleGroupID: groupID,
+            oracleLaneIndex: 0,
+            oracleGroupSize: 2,
+            name: "Lane 0",
+            savedAt: base.addingTimeInterval(30),
+            messages: [
+                StoredMessage(isUser: true, rawText: "question", timestamp: base, sequenceIndex: 0),
+                StoredMessage(isUser: false, rawText: "answer", timestamp: base.addingTimeInterval(10), sequenceIndex: 1)
+            ]
+        )
+        let lane1 = ChatSession(
+            workspaceID: fixture.workspace.id,
+            composeTabID: fixture.tabID,
+            agentModeSessionID: agentID,
+            oracleGroupID: groupID,
+            oracleLaneIndex: 1,
+            oracleGroupSize: 2,
+            name: "Lane 1",
+            savedAt: base.addingTimeInterval(25),
+            messages: [
+                StoredMessage(isUser: true, rawText: "question", timestamp: base.addingTimeInterval(3), sequenceIndex: 0),
+                StoredMessage(isUser: false, rawText: "answer", timestamp: base.addingTimeInterval(18), sequenceIndex: 1)
+            ]
+        )
+        let single = ChatSession(
+            workspaceID: fixture.workspace.id,
+            composeTabID: fixture.tabID,
+            agentModeSessionID: agentID,
+            name: "Single",
+            savedAt: base.addingTimeInterval(35),
+            messages: [
+                StoredMessage(isUser: true, rawText: "single question", timestamp: base.addingTimeInterval(5), sequenceIndex: 0),
+                StoredMessage(isUser: false, rawText: "single answer", timestamp: base.addingTimeInterval(22), sequenceIndex: 1)
+            ],
+            preferredAIModel: AIModel.gpt54.rawValue
+        )
+        fixture.oracleViewModel.sessions = [lane0, lane1, single]
+        let spans = [lane0, lane1, single].compactMap { fixture.oracleViewModel.oracleSpan(for: $0) }
+        XCTAssertEqual(Set(spans.map(\.key)), [groupID, single.id])
+        let groupSpans = spans.filter { $0.key == groupID }
+        XCTAssertEqual(Set(groupSpans.map(\.start)), [base, base.addingTimeInterval(3)])
+        XCTAssertEqual(Set(groupSpans.map(\.end)), [base.addingTimeInterval(10), base.addingTimeInterval(18)])
+        XCTAssertEqual(AgentOraclePillLogic.sideBySide(spans, with: single.id), [groupID, single.id])
+        XCTAssertEqual(AgentOraclePillLogic.sideBySide(spans, with: groupID), [groupID, single.id])
+        XCTAssertEqual(fixture.oracleViewModel.oracleRowPresentation(for: lane0), fixture.oracleViewModel.oracleMemberPresentation(for: lane0))
+    }
+
+    func testSingleOracleRowPresentationTracksProviderAndState() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let start = Date(timeIntervalSince1970: 5000)
+        var session = ChatSession(
+            workspaceID: fixture.workspace.id,
+            composeTabID: fixture.tabID,
+            name: "Single Oracle",
+            savedAt: start.addingTimeInterval(5),
+            messages: [StoredMessage(isUser: true, rawText: "question", timestamp: start, sequenceIndex: 0)],
+            preferredAIModel: AIModel.gpt54.rawValue
+        )
+        fixture.oracleViewModel.sessions = [session]
+        var presentation = fixture.oracleViewModel.oracleRowPresentation(for: session)
+        XCTAssertEqual(presentation.providerID, "openAI")
+        XCTAssertEqual(presentation.status, .unknown)
+        XCTAssertEqual(presentation.status.rawValue, "Status unknown")
+
+        fixture.oracleViewModel.setSessionStreaming(session.id, queryId: UUID(), streamId: nil)
+        presentation = fixture.oracleViewModel.oracleRowPresentation(for: session)
+        XCTAssertEqual(presentation.status, .streaming)
+        XCTAssertEqual(presentation.status.rawValue, "In progress")
+        fixture.oracleViewModel.clearSessionStreaming(session.id)
+
+        session.messages.append(StoredMessage(isUser: false, rawText: "answer", timestamp: start.addingTimeInterval(3), sequenceIndex: 1))
+        fixture.oracleViewModel.sessions = [session]
+        presentation = fixture.oracleViewModel.oracleRowPresentation(for: session)
+        XCTAssertEqual(presentation.status, .completed)
+        XCTAssertEqual(presentation.status.rawValue, "Completed")
+        let pill = AgentOraclePill(
+            oracleViewModel: fixture.oracleViewModel,
+            windowID: -1,
+            currentTabID: fixture.tabID,
+            activeAgentSessionID: nil,
+            activeRunID: nil
+        )
+        XCTAssertEqual(pill.memberDotState(for: session), .completed)
+
+        session.preferredAIModel = "definitely-not-a-model"
+        fixture.oracleViewModel.sessions = [session]
+        XCTAssertNil(fixture.oracleViewModel.oracleRowPresentation(for: session).providerID)
+        session.preferredAIModel = nil
+        fixture.oracleViewModel.sessions = [session]
+        XCTAssertNil(fixture.oracleViewModel.oracleRowPresentation(for: session).providerID)
+    }
+
+    func testRowLoadsUnloadedChatsAfterOpeningAtMostEight() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let vm = fixture.oracleViewModel
+        let agentID = UUID()
+        let anchorStart = Date(timeIntervalSince1970: 6000)
+        let anchor = ChatSession(
+            workspaceID: fixture.workspace.id,
+            composeTabID: fixture.tabID,
+            agentModeSessionID: agentID,
+            name: "Anchor",
+            savedAt: anchorStart.addingTimeInterval(1000),
+            messages: [
+                StoredMessage(isUser: true, rawText: "anchor question", timestamp: anchorStart, sequenceIndex: 0),
+                StoredMessage(isUser: false, rawText: "anchor answer", timestamp: anchorStart.addingTimeInterval(5), sequenceIndex: 1)
+            ],
+            preferredAIModel: AIModel.gpt54.rawValue
+        )
+        var saved: [ChatSession] = []
+        for index in 0 ..< 10 {
+            var candidate = ChatSession(
+                workspaceID: fixture.workspace.id,
+                composeTabID: fixture.tabID,
+                agentModeSessionID: agentID,
+                name: "Later \(index)",
+                savedAt: anchorStart.addingTimeInterval(TimeInterval(10 + index)),
+                messages: [
+                    StoredMessage(isUser: true, rawText: "question \(index)", timestamp: anchorStart.addingTimeInterval(2), sequenceIndex: 0),
+                    StoredMessage(isUser: false, rawText: "answer \(index)", timestamp: anchorStart.addingTimeInterval(TimeInterval(8 + index)), sequenceIndex: 1)
+                ],
+                preferredAIModel: AIModel.gpt54Mini.rawValue
+            )
+            candidate.fileURL = try await vm.chatData.saveChatSession(candidate, for: fixture.workspace)
+            saved.append(candidate)
+        }
+        var savedAnchor = anchor
+        savedAnchor.fileURL = try await vm.chatData.saveChatSession(anchor, for: fixture.workspace)
+        let stubs = ([savedAnchor] + saved).map { $0.listStub() }
+        vm.sessions = stubs
+
+        let pill = AgentOraclePill(
+            oracleViewModel: vm,
+            windowID: -1,
+            currentTabID: fixture.tabID,
+            activeAgentSessionID: agentID,
+            activeRunID: nil
+        )
+        XCTAssertNil(vm.oracleSpan(for: stubs[0]))
+        await pill.loadRowInputsOnOpen(for: stubs[0], isCurrent: { true }, onLoaded: {})
+
+        let expectedLoadedIDs = Set([savedAnchor.id] + saved.prefix(7).map(\.id))
+        let loaded = ([savedAnchor] + saved).filter { !vm.sessionNeedsMessageLoad(for: $0.id) }
+        XCTAssertEqual(Set(loaded.map(\.id)), expectedLoadedIDs)
+        XCTAssertTrue(vm.sessionNeedsMessageLoad(for: saved[7].id), "The eighth oldest later chat is beyond the cap")
+        let loadedAnchor = try XCTUnwrap(vm.sessions.first { $0.id == savedAnchor.id })
+        XCTAssertNotNil(vm.oracleSpan(for: loadedAnchor))
+        let spans = vm.sessions.compactMap { vm.oracleSpan(for: $0) }
+        XCTAssertEqual(Set(AgentOraclePillLogic.sideBySide(spans, with: savedAnchor.id)), expectedLoadedIDs)
+    }
+
     @MainActor
     private struct Fixture {
         let composition: WindowStateComposition

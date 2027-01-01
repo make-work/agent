@@ -79,7 +79,7 @@ final class CodexNativeSessionControllerInterruptTests: XCTestCase {
         )
     }
 
-    func testItemStartedForContextCompactionIsReported() async throws {
+    func testItemStartedForContextCompactionIsReported() async {
         for itemType in ["contextCompaction", "context_compaction"] {
             let controller = CodexNativeSessionController(
                 client: CodexAppServerClient(), runID: UUID(), tabID: UUID(), windowID: 1,
