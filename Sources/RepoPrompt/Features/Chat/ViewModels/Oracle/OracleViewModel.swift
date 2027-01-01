@@ -719,6 +719,7 @@ class OracleViewModel: ObservableObject {
         ensureSessionStorage(sessionID)
         runStateBySession[sessionID]?.activeQueryId = queryId
         runStateBySession[sessionID]?.activeStreamId = streamId
+        runStateBySession[sessionID]?.finishedAt = nil
         streamingSessions.insert(sessionID)
 
         if currentSessionID == sessionID {
@@ -729,6 +730,9 @@ class OracleViewModel: ObservableObject {
 
     @MainActor
     func clearSessionStreaming(_ sessionID: UUID) {
+        if runStateBySession[sessionID]?.activeQueryId != nil || runStateBySession[sessionID]?.activeStreamId != nil {
+            runStateBySession[sessionID]?.finishedAt = streamWatchdogNow
+        }
         runStateBySession[sessionID]?.activeQueryId = nil
         runStateBySession[sessionID]?.activeStreamId = nil
         streamingSessions.remove(sessionID)

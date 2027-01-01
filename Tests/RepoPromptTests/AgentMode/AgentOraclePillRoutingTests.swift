@@ -2136,6 +2136,73 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertGreaterThan(vm.snapshotReads, firstSnapshotReads)
     }
 
+    func testFailedFollowUpStaysInItsOverlapRowWithRunningOracle() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let vm = fixture.oracleViewModel
+        let agentID = UUID()
+        let base = Date(timeIntervalSince1970: 9000)
+        let continued = ChatSession(
+            workspaceID: fixture.workspace.id,
+            composeTabID: fixture.tabID,
+            agentModeSessionID: agentID,
+            name: "Continued Oracle",
+            savedAt: base.addingTimeInterval(20),
+            messages: [
+                StoredMessage(isUser: true, rawText: "first question", timestamp: base, sequenceIndex: 0),
+                StoredMessage(isUser: false, rawText: "first answer", timestamp: base.addingTimeInterval(10), sequenceIndex: 1),
+                StoredMessage(isUser: true, rawText: "follow-up question", timestamp: base.addingTimeInterval(30), sequenceIndex: 2)
+            ],
+            preferredAIModel: AIModel.gpt54.rawValue
+        )
+        let runningStart = base.addingTimeInterval(40)
+        let running = ChatSession(
+            workspaceID: fixture.workspace.id,
+            composeTabID: fixture.tabID,
+            agentModeSessionID: agentID,
+            name: "Running Oracle",
+            savedAt: runningStart.addingTimeInterval(1),
+            messages: [StoredMessage(isUser: true, rawText: "other question", timestamp: runningStart, sequenceIndex: 0)],
+            preferredAIModel: AIModel.gpt54Mini.rawValue
+        )
+        vm.sessions = [continued, running]
+        vm.messageStore[continued.id] = [
+            AIChatMessage(content: "first question", isUser: true, timestamp: base),
+            AIChatMessage(content: "first answer", isUser: false, timestamp: base.addingTimeInterval(10)),
+            AIChatMessage(content: "follow-up question", isUser: true, timestamp: base.addingTimeInterval(30))
+        ]
+        vm.messageStore[running.id] = [
+            AIChatMessage(content: "other question", isUser: true, timestamp: runningStart)
+        ]
+        vm.setSessionStreaming(continued.id, queryId: UUID(), streamId: nil)
+        vm.setSessionStreaming(running.id, queryId: UUID(), streamId: nil)
+        defer {
+            vm.clearSessionStreaming(continued.id)
+            vm.clearSessionStreaming(running.id)
+            vm.messageStore.removeValue(forKey: continued.id)
+            vm.messageStore.removeValue(forKey: running.id)
+            vm.streamWatchdogNowForTesting = nil
+        }
+        let finish = base.addingTimeInterval(50)
+        vm.streamWatchdogNowForTesting = { finish }
+        vm.clearSessionStreaming(continued.id)
+
+        let continuedSpan = try XCTUnwrap(vm.oracleSpan(for: continued))
+        let runningSpan = try XCTUnwrap(vm.oracleSpan(for: running))
+        XCTAssertEqual(continuedSpan.start, base.addingTimeInterval(30))
+        XCTAssertEqual(continuedSpan.end, finish)
+        XCTAssertEqual(AgentOraclePillLogic.sideBySide([continuedSpan, runningSpan], with: continued.id), [continued.id, running.id])
+        XCTAssertEqual(AgentOraclePillLogic.sideBySide([continuedSpan, runningSpan], with: running.id), [continued.id, running.id])
+        XCTAssertEqual(vm.oracleRowPresentation(for: continued).status, .unknown)
+        XCTAssertEqual(vm.oracleRowPresentation(for: running).status, .streaming)
+        let pill = AgentOraclePill(
+            oracleViewModel: vm, windowID: -1, currentTabID: fixture.tabID,
+            activeAgentSessionID: agentID, activeRunID: nil
+        )
+        XCTAssertEqual(pill.memberDotState(for: continued), .unknown)
+        XCTAssertEqual(pill.memberDotState(for: running), .streaming)
+    }
+
     private func makeFixture() async throws -> Fixture {
         let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
         GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)

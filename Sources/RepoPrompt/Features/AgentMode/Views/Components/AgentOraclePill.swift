@@ -939,8 +939,10 @@ extension OracleViewModel {
         guard let start else { return nil }
         let end: Date? = if isSessionStreaming(session.id) {
             nil
-        } else if let answer = session.messages.last(where: { !$0.isUser }) {
+        } else if let answer = session.messages.last(where: { !$0.isUser && $0.timestamp > start }) {
             answer.timestamp
+        } else if let finishedAt = runStateBySession[session.id]?.finishedAt, finishedAt >= start {
+            finishedAt
         } else {
             session.savedAt
         }
