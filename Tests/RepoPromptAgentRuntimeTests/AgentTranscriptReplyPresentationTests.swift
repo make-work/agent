@@ -999,4 +999,14 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
             XCTAssertTrue(folded.isDisjoint(with: messages))
         }
     }
+
+    func testArchivedTurnsHoldNoToolRows() {
+        var items = turnItems(endsInTool: false)
+        appendLaterTurns(to: &items)
+        var transcript = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed, compact: false)
+        transcript.turns[0].retentionTier = .archived
+        let archived = present(AgentTranscriptCompactor.compact(transcript)).projection.archivedBlocks
+        XCTAssertEqual(messages(in: archived).last, longAnswer)
+        XCTAssertFalse(archived.flatMap(\.rows).contains { $0.kind == .toolCall || $0.kind == .toolResult })
+    }
 }
