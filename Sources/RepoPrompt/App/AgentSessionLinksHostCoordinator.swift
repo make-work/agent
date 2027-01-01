@@ -188,6 +188,8 @@ final class AgentSessionLinksHostCoordinator: AgentSessionLinkEndpointHost, Prep
     let agentRuntimeStore: AgentSessionRuntimeStore
     let routingInventory: MCPRoutingInventory
     let workspaceActivityCoordinator: WorkspaceActivityCoordinator
+    /// Parks and ends a retiring host's links. A test can replace it with its own bridge.
+    lazy var linkBridge = AgentSessionLinkRuntimeBridge.shared
 
     private nonisolated let visitState = OSAllocatedUnfairLock(initialState: PreparedVisitState())
     nonisolated let windowSnapshot = OSAllocatedUnfairLock(uncheckedState: AgentSessionLinksHostWindowSnapshot())
@@ -819,9 +821,9 @@ final class AgentSessionLinksHostCoordinator: AgentSessionLinkEndpointHost, Prep
         refreshRuntimeHints()
         Task {
             if !destructive {
-                await AgentSessionLinkRuntimeBridge.shared.noteOversightWindowClosing(windowID: routeID)
+                await linkBridge.noteOversightWindowClosing(windowID: routeID)
             }
-            await AgentSessionLinkRuntimeBridge.shared.invalidateWindow(routeID, reason: .windowClosed)
+            await linkBridge.invalidateWindow(routeID, reason: .windowClosed)
             drain.startIfNeeded()
         }
         return drain

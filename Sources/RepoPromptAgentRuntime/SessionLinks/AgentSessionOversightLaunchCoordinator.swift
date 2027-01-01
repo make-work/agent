@@ -309,7 +309,6 @@ package final class AgentSessionOversightLaunchCoordinator {
     private let entries: EntryTable
 
     private var topology: AgentSessionOversightRestoreTopologyState = .pending
-    private var automaticRestoreEnabled = false
     private var storeIsReady = false
     private var isFrozen = false
     private var didLoadLaunchEntries = false
@@ -359,7 +358,6 @@ package final class AgentSessionOversightLaunchCoordinator {
             ])
         }
         storeIsReady = true
-        self.automaticRestoreEnabled = automaticRestoreEnabled
         guard automaticRestoreEnabled, !didLoadLaunchEntries else {
             markDirty()
             return
@@ -941,7 +939,6 @@ package final class AgentSessionOversightLaunchCoordinator {
         defer { synchronizeDuplicateWarning() }
         guard !isFrozen,
               storeIsReady,
-              automaticRestoreEnabled,
               topology.admitsAutomaticRestore,
               let delegate,
               // The bridge's freeze is authoritative as well as this coordinator's own: a coordinator
@@ -1006,7 +1003,14 @@ package final class AgentSessionOversightLaunchCoordinator {
         for (id, count) in coverage?.counts ?? [:] {
             placementCounts[id] = max(descriptorCounts[id] ?? 0, candidatesBySession[id]?.count ?? 0) + count
         }
-        for pair in launchPairOrder {
+        var pairs = launchPairOrder
+        if topology == .dormantAutoRestoreDisabled {
+            // Window restoration is off, so saved links from earlier launches stay inactive.
+            // Links this run parked still follow their sessions.
+            pairs.removeAll { entries[$0]?.closedReferences.isEmpty != false }
+            clearDuplicateFlags()
+        }
+        for pair in pairs {
             guard var entry = entries[pair] else { continue }
             let duplicate = [pair.observerSessionID, pair.targetSessionID].contains {
                 (placementCounts[$0] ?? 0) > 1 || (candidatesBySession[$0]?.count ?? 0) > 1
@@ -1017,6 +1021,7 @@ package final class AgentSessionOversightLaunchCoordinator {
 
         if canReserve, !discovery.isEmpty {
             requestHydrationForWaitingEntries(
+                in: pairs,
                 descriptorCounts: descriptorCounts,
                 candidatesBySession: candidatesBySession
             )
@@ -1025,7 +1030,7 @@ package final class AgentSessionOversightLaunchCoordinator {
         var observerRequest: AgentSessionOversightIntent?
         var targets: [AgentSessionOversightIntent] = []
 
-        for pair in launchPairOrder {
+        for pair in pairs {
             guard !isFrozen, !delegate.launchCoordinatorIsFrozen, !isDirty else { return }
             guard var entry = entries[pair] else { continue }
             let observer = pair.observerSessionID
@@ -1182,6 +1187,7 @@ package final class AgentSessionOversightLaunchCoordinator {
     /// Undescribed, ambiguous, or deleted sessions are left alone:
     /// hydration could not make it restorable, and classification decides its fate as before.
     private func requestHydrationForWaitingEntries(
+        in pairs: [AgentSessionOversightIntent],
         descriptorCounts: [UUID: Int],
         candidatesBySession: [UUID: [AgentSessionLinkEndpointCandidate]]
     ) {
@@ -1189,7 +1195,7 @@ package final class AgentSessionOversightLaunchCoordinator {
         var requested: Set<UUID> = []
         // A neutral record describes no observer or observed target. Only ordinary
         // session loading (or an independent direction) may hydrate its endpoints.
-        for pair in launchPairOrder where !pair.isMessages {
+        for pair in pairs where !pair.isMessages {
             guard entries[pair]?.state == .waiting || entries[pair]?.parkedReference != nil,
                   entries[pair]?.isBlockedByDuplicate == false else { continue }
             for sessionID in [pair.observerSessionID, pair.targetSessionID] {
