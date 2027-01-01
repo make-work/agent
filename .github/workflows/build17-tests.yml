@@ -1,0 +1,519 @@
+name: Run Agent 92 round 1
+
+on:
+  push:
+    branches: ['ci/build17-b92-r1']
+
+concurrency:
+  group: build17-tests-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  RPCE_RUN_OFF_MAIN_SESSION_TESTS: '1'
+  RP_RUN_W4_OFF_MAIN_TESTS: '1'
+  CANDIDATE_SHA: '16d29365d5762bf5d9c11c24fa5b9d3f15e716b9'
+  CANDIDATE_TREE: 'c7d6cedf602dfd2a7cc4b04e1df6a004916ceb81'
+
+jobs:
+  build:
+    name: Build Agent tests
+    if: &round github.repository == 'make-work/agent' && github.event.repository.private == false && github.run_attempt == 1 && !github.event.deleted
+    runs-on: macos-26
+    timeout-minutes: 75
+    outputs:
+      checksum: ${{ steps.pack.outputs.checksum }}
+      bundle_id: ${{ steps.bundle.outputs.artifact-id }}
+    steps:
+      - &checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - &verified
+        name: Verify candidate commit and tree
+        id: verified
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$CANDIDATE_TREE"
+          state=$(git status --porcelain=v1 --untracked-files=all)
+          test -z "$state"
+          echo "Verified $CANDIDATE_SHA ($CANDIDATE_TREE)"
+      - &toolchain
+        name: Check pinned Xcode
+        run: |
+          test -x "$DEVELOPER_DIR/usr/bin/xcodebuild"
+          xcodebuild -version
+          swift --version
+      - name: Resolve packages
+        run: python3 Scripts/ci_resolve_packages.py
+      - name: Build Agent test bundles
+        run: swift build --build-tests -Xswiftc -gnone -Xswiftc -DMINIBRAIN_AGENT > build.log 2>&1
+      - &errors
+        name: List compile errors
+        if: failure()
+        run: |
+          if [[ -s build.log ]]; then
+            grep -E 'error:' build.log | sort -u | cut -c1-400 | head -80 | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Compare wrong-thread warnings with the known list
+        if: ${{ !cancelled() && hashFiles('build.log') != '' }}
+        continue-on-error: true
+        run: python3 Scripts/modularization_ci_build.py build.log
+      - name: Pack test bundles and bind the listing to the archive
+        id: pack
+        run: |
+          set -euo pipefail
+          swift test list --skip-build > tests.txt
+          python3 - <<'PY' > products.txt
+          import json, subprocess, sys
+          sys.path.insert(0, 'Scripts')
+          from modularization_ci_artifact import ROOT, product_directory
+          from ci_test_coverage import listed_tests, validate_targets
+          tests = listed_tests((ROOT / 'tests.txt').read_text())
+          manifest = json.loads(subprocess.check_output(['swift', 'package', 'dump-package']))
+          targets = sorted(t['name'] for t in manifest['targets'] if t['type'] == 'test')
+          validate_targets(tests, targets)
+          (ROOT / 'targets.json').write_text(json.dumps(targets))
+          required = {
+              'RepoPromptAgentRuntimeTests.AgentProviderHandoverFitTests',
+              'RepoPromptDomainRuntimeTests.AgentsMapConnectionTests',
+              'RepoPromptDomainRuntimeTests.OptionalFeatureTests',
+              'RepoPromptMCPCoreTests.AgentsMapDirectSendWireTests',
+              'RepoPromptMCPCoreTests.OperatorPresenceWireTests',
+              'RepoPromptSettingsCoreTests.OptionalFeatureSettingsTests',
+              'RepoPromptSettingsCoreTests.OptionalFeatureUpgradeTests',
+              'RepoPromptTests.ProviderFeatureSwitchTests',
+              'RepoPromptTests.ProviderRowTests',
+              'RepoPromptTests.ProviderConnectionActionTests',
+              'RepoPromptTests.AgentModelsPickerStatePreservationTests',
+              'RepoPromptTests.AgentSavedSessionRuntimeLoadingTests',
+              'RepoPromptTests.ClaudeNativeProviderTurnLifecycleTests',
+              'RepoPromptTests.ProviderTurnGateTests',
+              'RepoPromptTests.AgentSessionLinkExecutionRuntimeTests',
+              'RepoPromptTests.AgentSessionLinkHandoffInheritanceTests',
+              'RepoPromptTests.AgentSessionLinkCodexPromptAdapterTests',
+              'RepoPromptTests.ClaudeCodeConnectionSettingsTests',
+              'RepoPromptTests.CodexManagedAccountRefreshTests',
+              'RepoPromptTests.AgentsMapDirectSendTests',
+              'RepoPromptTests.AgentFullAccessReviewTests',
+              'RepoPromptTests.ExperimentalSettingsNavigationTests',
+              'RepoPromptTests.SettingsPagesOpenTests',
+              'RepoPromptTests.MainWindowSceneHostTests',
+              'RepoPromptTests.AgentSessionOversightLaunchCoordinatorTests',
+              'RepoPromptTests.WorkspaceSwitchPresentationTests',
+              'RepoPromptTests.UpgradeAndBackTests',
+              'RepoPromptAgentRuntimeTests.AgentTabSessionWaitStatusTests',
+              'RepoPromptAgentRuntimeTests.AgentTranscriptReplyPresentationTests',
+              'RepoPromptAgentRuntimeTests.OracleBackgroundRuntimeTests',
+              'RepoPromptTests.AgentOraclePillRoutingTests',
+              'RepoPromptTests.AgentQuietCheckInDisplayMaskTests',
+              'RepoPromptTests.AgentRetentionCompactionTests',
+              'RepoPromptTests.AgentSessionLinkACPSteerTests',
+              'RepoPromptTests.AgentSessionLinkAutoWakeTests',
+              'RepoPromptTests.AgentSessionLinkPromptViewModelTests',
+              'RepoPromptTests.AgentSessionLinkSteerTransactionLiveTests',
+              'RepoPromptTests.AgentSessionManagedInputRuntimeTests',
+              'RepoPromptTests.CodexNativeSessionControllerInterruptTests',
+              'RepoPromptTests.OracleGroupCancellationAdapterTests',
+              'RepoPromptTests.OracleGroupDeliveryContractTests',
+              'RepoPromptTests.StandaloneOracleBackgroundTests',
+          }
+          missing = required - {t.split('/')[0] for t in tests}
+          if missing:
+              sys.exit(f'Missing suites: {sorted(missing)}')
+          products = product_directory(ROOT)
+          if not products or not any(products.glob('*.xctest')):
+              sys.exit('Missing test bundles')
+          for path in sorted(products.iterdir()):
+              if path.suffix in ('.xctest', '.bundle', '.framework', '.dylib'):
+                  print(path.relative_to(ROOT))
+          PY
+          wc -l tests.txt products.txt
+          tar --options gzip:compression-level=1 -czf products.tgz -T products.txt
+          checksum=$(shasum -a 256 products.tgz tests.txt | shasum -a 256 | cut -d' ' -f1)
+          echo "checksum=$checksum" >> "$GITHUB_OUTPUT"
+      - id: bundle
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: build-minibrain-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            products.tgz
+            tests.txt
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: list-minibrain
+          path: |
+            tests.txt
+            targets.json
+          if-no-files-found: error
+          retention-days: 7
+
+  test:
+    name: Test (minibrain, ${{ matrix.shard }})
+    needs: build
+    if: *round
+    runs-on: macos-26
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - *checkout
+      - *verified
+      - *toolchain
+      - &require
+        name: Require this run's immutable build
+        run: test -n "${{ needs.build.outputs.bundle_id }}" && test -n "${{ needs.build.outputs.checksum }}"
+      - &download
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          artifact-ids: ${{ needs.build.outputs.bundle_id }}
+          merge-multiple: true
+          path: candidate
+      - &integrity
+        name: Verify the archive and listing before extraction
+        working-directory: candidate
+        env:
+          EXPECTED: ${{ needs.build.outputs.checksum }}
+        run: |
+          set -euo pipefail
+          test "$(shasum -a 256 products.tgz tests.txt | shasum -a 256 | cut -d' ' -f1)" = "$EXPECTED"
+      - name: Run shard
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          tar -xzf candidate/products.tgz
+          mkdir -p .build/modularization .build/provider-previews
+          mv candidate/tests.txt .build/modularization/ci-test-list.txt
+          python3 - > runner.log 2>&1 <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, 'Scripts')
+          import ci_app_test_runner as runner
+          from modularization_ci_artifact import product_directory
+          # Same-run test bundle only; no release attestations.
+          if product_directory(Path.cwd()) is None:
+              sys.exit(1)
+          runner.validate_ci_artifact = product_directory
+          sys.exit(runner.main(['--skip-build', '--shard-count', '4', '--shard-index', os.environ['SHARD'], '--jobs', '2']))
+          PY
+      - name: Keep XCTest identities and outcomes only
+        if: ${{ !cancelled() && steps.verified.outcome == 'success' }}
+        run: |
+          mkdir -p results
+          if [[ -d .build/provider-previews ]]; then
+            mv .build/provider-previews "$RUNNER_TEMP/"
+          fi
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          case = re.compile(r"Test Case '-\[[\w.]+ \w+\]' (?:started|passed|skipped|failed)\b")
+          for path in Path('.build/ci-test-results').glob('shard-*.log'):
+              with path.open(errors='replace') as source, (Path('results') / path.name).open('w') as out:
+                  for line in source:
+                      if match := case.match(line):
+                          print(match[0], file=out)
+              receipt = path.with_suffix('.json')
+              if receipt.exists():
+                  receipt.rename(Path('results') / receipt.name)
+          PY
+          if [[ -s runner.log ]]; then
+            grep -E '^(::error::|Coverage:|Selected test shard )' runner.log | cut -c1-300 | head -80 || true
+          fi
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: log-minibrain-${{ matrix.shard }}
+          path: results/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: previews-minibrain-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/agents-map-previews/*.png
+            ${{ runner.temp }}/agent-models-previews/*.png
+            ${{ runner.temp }}/default-models-previews/*.png
+            ${{ runner.temp }}/provider-previews/*.png
+          if-no-files-found: ignore
+          retention-days: 7
+
+  rollback:
+    name: Rollback (91 → 92 → 91 → 92)
+    needs: build
+    if: *round
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      OLD_SHA: 52b6af6621a7064a28384b492920ef4f0ac3be0a
+      OLD_TREE: b0351ef292b66f5736bf2964c5ab877efd91721c
+      OLD_TAG: v1.10.0-b91.1-52b6af66
+      OLD_SUMS_SHA256: 94e9710c9e5c9c039e32f693c8fed2c828c55a71365543ef52dcb1229b730340
+    steps:
+      - name: Record harness labels and pins
+        run: |
+          {
+            echo "### Rollback: 91 → 92 → 91 → 92"
+            echo "- old = Agent 91 ($OLD_TAG): $OLD_SHA (tree $OLD_TREE)"
+            echo "- new = Agent 92: $CANDIDATE_SHA (tree $CANDIDATE_TREE)"
+          } | tee rollback-pins.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          path: old
+          ref: ${{ env.OLD_SHA }}
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          path: new
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Verify both checkouts
+        run: |
+          set -euo pipefail
+          verify() {
+            test "$(git -C "$1" rev-parse HEAD)" = "$2"
+            test "$(git -C "$1" rev-parse HEAD^{tree})" = "$3"
+            state=$(git -C "$1" status --porcelain=v1 --untracked-files=all)
+            test -z "$state"
+          }
+          verify old "$OLD_SHA" "$OLD_TREE"
+          verify new "$CANDIDATE_SHA" "$CANDIDATE_TREE"
+      # The signed app holds no tests. This ties the source built below to the release people have installed.
+      - name: Verify the published Agent 91 release
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote https://github.com/make-work/agent.git "refs/tags/$OLD_TAG" | cut -f1)" = "$OLD_SHA"
+          published="$RUNNER_TEMP/published"
+          mkdir "$published"
+          for file in SHA256SUMS RepoPrompt-artifact-manifest.json MakeWork-signed.zip; do
+            curl -fsSL --retry 3 -o "$published/$file" "https://github.com/make-work/agent/releases/download/$OLD_TAG/$file"
+          done
+          test "$(shasum -a 256 "$published/SHA256SUMS" | cut -d' ' -f1)" = "$OLD_SUMS_SHA256"
+          sums=$(grep -E '  (MakeWork-signed\.zip|RepoPrompt-artifact-manifest\.json)$' "$published/SHA256SUMS")
+          test "$(wc -l <<< "$sums" | tr -d ' ')" = 2
+          (cd "$published" && shasum -a 256 -c - <<< "$sums")
+          unzip -p "$published/MakeWork-signed.zip" 'Minibrain Agent.app/Contents/Info.plist' > "$published/Info.plist"
+          test "$(plutil -extract MakeWorkRelease raw "$published/Info.plist")" = 91
+          test "$(plutil -extract CFBundleVersion raw "$published/Info.plist")" = 92
+          test "$(plutil -extract CFBundleShortVersionString raw "$published/Info.plist")" = 1.10.0
+          echo "- Published Agent 91 (build 92): $(grep MakeWork-signed.zip <<< "$sums")" | tee -a rollback-pins.txt >> "$GITHUB_STEP_SUMMARY"
+          rm -r "$published"
+      - *toolchain
+      - *require
+      - *download
+      - *integrity
+      - name: Require the same synthetic verifier in both versions
+        run: |
+          set -euo pipefail
+          verifier=Tests/RepoPromptTests/App/UpgradeAndBackTests.swift
+          for root in old new; do
+            git -C "$root" ls-files --error-unmatch -- "$verifier" > /dev/null
+            [[ -f "$root/$verifier" && ! -L "$root/$verifier" ]]
+            test "$(git -C "$root" rev-parse "HEAD:$verifier")" = 098ad9e2bf75a965d65098a1dcb4f747742cf7bf
+          done
+          cmp "new/$verifier" "old/$verifier"
+          old_state=$(git -C old status --porcelain=v1 --untracked-files=all --ignore-submodules=none)
+          new_state=$(git -C new status --porcelain=v1 --untracked-files=all --ignore-submodules=none)
+          [[ -z "$old_state" && -z "$new_state" ]]
+          echo "- Both versions use their own unchanged $verifier" | tee -a rollback-pins.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Compile Agent 91 test bundles only
+        working-directory: old
+        run: |
+          set -euo pipefail
+          python3 Scripts/ci_resolve_packages.py
+          swift build --build-tests -Xswiftc -gnone -Xswiftc -DMINIBRAIN_AGENT > ../build.log 2>&1
+      - *errors
+      - name: Run sandboxed rollback on a generated profile
+        run: |
+          set -euo pipefail
+          tar -xzf candidate/products.tgz -C new
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, 'new/Scripts')
+          from modularization_ci_artifact import product_directory
+          for root in (Path('old').resolve(), Path('new').resolve()):
+              products = product_directory(root)
+              if products is None:
+                  sys.exit(f'Missing or ambiguous test products in {root.name}')
+              scratch = root / '.build/measure/upgrade'
+              scratch.mkdir(parents=True)
+              # The harness selects one app bundle and resolves it beside its dependencies.
+              for bundle in products.glob('*.xctest'):
+                  (scratch / bundle.name).symlink_to(bundle.resolve(strict=True))
+          PY
+          export CFFIXED_USER_HOME="$RUNNER_TEMP/rollback-home"
+          mkdir -p "$CFFIXED_USER_HOME"
+          python3 new/Scripts/upgrade_and_back.py --old old --new new --output rollback
+          grep -Fxq 'PASSED: nothing was lost' rollback/report.txt
+      - name: Record rollback XCTest counts
+        if: always()
+        run: |
+          for log in rollback/[0-4].log; do
+            [[ -f "$log" ]] || continue
+            grep -HEo 'Executed [0-9]+ tests?, with [0-9]+ failures?' "$log" | tail -1 >> rollback-counts.txt
+          done
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: rollback-91-92
+          path: |
+            rollback-pins.txt
+            rollback-counts.txt
+            rollback/report.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Compile arm64 Agent app and CLI
+    if: *round
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - *checkout
+      - *verified
+      - *toolchain
+      - name: Build both release products without signing, packaging or launching
+        env:
+          MAKEWORK_PRODUCT: minibrain-agent
+          REPOPROMPT_GENERATE_DSYMS: '1'
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/agent-products"
+          Scripts/build_swiftpm_release_products.sh "$out" arm64 > build.log 2>&1
+          for product in RepoPrompt repoprompt-mcp; do
+            test -x "$out/$product"
+            shasum -a 256 "$out/$product" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+      - *errors
+
+  report:
+    name: Verify coverage and list failures
+    needs: [build, test]
+    if: ${{ !cancelled() && needs.build.result == 'success' && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - *verified
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: l*-minibrain*
+          path: results
+      - name: List failed tests
+        run: |
+          python3 - <<'PY'
+          import json, re, sys
+          from pathlib import Path
+          sys.path.insert(0, 'Scripts')
+          from ci_test_coverage import listed_tests, verify_shards
+          root = Path('results')
+          metadata = root / 'list-minibrain'
+          listed = listed_tests((metadata / 'tests.txt').read_text())
+          targets = json.loads((metadata / 'targets.json').read_text())
+          status, begun = {}, set()
+          for log in root.glob('log-minibrain-*/*.log'):
+              for line in log.read_text().splitlines():
+                  suite, method, outcome = re.fullmatch(r"Test Case '-\[(\S+) (\S+)\]' (\w+)", line).groups()
+                  test = f'{suite}/{method}'
+                  if outcome == 'started':
+                      begun.add(test)
+                  else:
+                      status[test] = outcome
+          out = Path('failed-tests')
+          out.mkdir()
+          print(f'{len(listed)} listed, {len(status)} completed')
+          for title, tests in (
+              ('failed', {t for t, outcome in status.items() if outcome == 'failed'}),
+              ('skipped', {t for t, outcome in status.items() if outcome == 'skipped'}),
+              ('unfinished', begun - status.keys()),
+              ('not-run', set(listed) - status.keys() - begun),
+          ):
+              print(f'{len(tests)} {title}')
+              (out / f'{title}.txt').write_text(''.join(f'{test}\n' for test in sorted(tests)))
+          receipts = [json.loads(p.read_text()) for p in root.glob('log-minibrain-*/shard-*.json')]
+          verify_shards(listed, targets, receipts, 4)
+          PY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: failed-tests
+          path: failed-tests
+          if-no-files-found: ignore
+          retention-days: 7
+
+  python-tests:
+    name: Offline fixtures, guardrails and lint
+    if: *round
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+          fetch-depth: 0
+      - *verified
+      - *toolchain
+      - name: Isolate fixture preferences
+        run: |
+          home="$RUNNER_TEMP/fixture-home"
+          mkdir -p "$home"
+          echo "HOME=$home" >> "$GITHUB_ENV"
+          echo "CFFIXED_USER_HOME=$home" >> "$GITHUB_ENV"
+      - name: Run offline provider fixtures once
+        run: |
+          set -euo pipefail
+          suites=(ClaudeAutoCompactWindowTests ClaudeSDKNDJSONTranslatorTests ClaudeSDKProtocolCodecTests
+                  ClaudeCompatibleRuntimeSupportTests ProviderEndpointConsentTests)
+          filter=$(IFS='|'; echo "${suites[*]}")
+          swift test --package-path Packages/RepoPromptAgentProviders \
+            --filter "^RepoPromptClaudeCompatibleProviderTests\.($filter)/" > provider.log 2>&1
+          for suite in "${suites[@]}"; do
+            grep -Eq "Test Case .*\.$suite [^ ]+.* passed " provider.log || { echo "::error::Missing $suite"; exit 1; }
+          done
+          grep -Eq 'Executed [1-9][0-9]* tests?, with [0-9]+ failures?' provider.log || {
+            echo "::error::No positive provider test count"
+            exit 1
+          }
+      - name: Run offline Python tests
+        if: &checked ${{ !cancelled() && steps.verified.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          code=0
+          for test in test_makework_artifact.py test_minibrain_identity.py test_release_tooling.py \
+                      test_rollback_agent.py; do
+            echo "== $test"
+            status=0
+            python3 "Scripts/$test" > "$test.log" 2>&1 || status=$?
+            grep -E '^(Ran [0-9]+ tests?|OK$|FAILED |FAIL: test|ERROR: test)' "$test.log" | cut -c1-200 || true
+            grep -Eq '^Ran [1-9][0-9]* tests? ' "$test.log" || status=1
+            echo "$test: exit $status" | tee -a "$GITHUB_STEP_SUMMARY"
+            if (( status != 0 )); then code=1; fi
+          done
+          exit "$code"
+      - name: Guardrails
+        if: *checked
+        run: |
+          git fetch --no-tags https://github.com/make-work/agent.git refs/heads/main:refs/remotes/origin/main
+          make guardrails
+      - name: Lint with preinstalled tools
+        if: *checked
+        run: |
+          if Scripts/install_format_tools.sh check; then
+            make lint
+          else
+            echo "::warning::Lint unavailable. Requires SwiftFormat 0.61.1 and SwiftLint."
+            echo "Lint did not run. Verify separately before release." >> "$GITHUB_STEP_SUMMARY"
+          fi
