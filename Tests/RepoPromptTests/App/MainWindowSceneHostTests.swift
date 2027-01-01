@@ -1057,6 +1057,7 @@ final class MainWindowSceneHostTests: XCTestCase {
             let workspace = WorkspaceModel(name: "Current", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
             await seedAgentDetailWorkspace(workspace, in: target.state)
             let presentation = AgentOnboardingPresentationCoordinator()
+            presentation.updateProgress(provider: false, project: false)
             let settings = SettingsWindowCoordinator(presentation: presentation)
             let pending = MinibrainProfileBootstrap.pendingSetupTransaction
             let first = try XCTUnwrap(settings.route(windowState: other.state, selectedTab: .agentModels))
@@ -1077,6 +1078,7 @@ final class MainWindowSceneHostTests: XCTestCase {
                 try agentDetailScene(in: windows) { host, _ in host.automaticProviderModelDiscoveryEnabledForTesting = false }.state
             }
             let presentation = AgentOnboardingPresentationCoordinator()
+            presentation.updateProgress(provider: false, project: false)
             let settings = SettingsWindowCoordinator(presentation: presentation)
             let owner = states[17]
             let editor = try XCTUnwrap(settings.route(windowState: states[0], selectedTab: .agentPermissions))
@@ -1151,6 +1153,85 @@ final class MainWindowSceneHostTests: XCTestCase {
             XCTAssertFalse(reopened.model === normal.model, "An existing standalone wizard must be retired at claim")
         }
     #endif
+
+    func testSetupWizardIsOfferedOnlyBeforeAProviderOrAProject() async throws {
+        let (state, presentation, suite) = try await setupWizardWindow()
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        for (provider, project) in [(false, false), (true, false), (false, true), (true, true)] {
+            setUp(state, provider: provider, project: project)
+            let offered = !provider && !project
+            let page = offered ? SettingsTab.setupWizard : .cliProviders
+            for (requested, saved) in [(nil, nil), (nil, "setupWizard"), (.setupWizard, nil), (.agentMode, nil)] as [(SettingsTab?, String?)] {
+                defaults.set(saved, forKey: "settings.lastPage")
+                let settings = SettingsWindowCoordinator(presentation: presentation, preferences: defaults)
+                let model = try XCTUnwrap(settings.route(windowState: state, selectedTab: requested)).model
+                XCTAssertEqual(model.selectedTab.destination, page, "\(provider) \(project) \(String(describing: requested)) \(saved ?? "")")
+                XCTAssertEqual(model.offersWizard, offered)
+            }
+            let editor = SettingsWindowCoordinator(presentation: presentation)
+            let model = try XCTUnwrap(editor.route(windowState: state, selectedTab: .chats)).model
+            XCTAssertEqual(SettingsView.listed(SettingsView.tabs(in: .setup), showsWizard: model.offersWizard).contains(.setupWizard), offered)
+            XCTAssertEqual(SettingsView.listed(SettingsView.searchResults(for: "setup guide"), showsWizard: model.offersWizard), offered ? [.setupWizard] : [])
+            XCTAssertEqual(try XCTUnwrap(editor.route(windowState: state, selectedTab: .setupWizard)).model.selectedTab, page, "An open window asked for the wizard")
+        }
+    }
+
+    func testAnOpenSetupWizardStaysUntilSetupIsFinished() async throws {
+        let (state, presentation, _) = try await setupWizardWindow()
+        setUp(state, provider: false, project: false)
+        let model = try XCTUnwrap(SettingsWindowCoordinator(presentation: presentation).route(windowState: state, selectedTab: .setupWizard)).model
+
+        setUp(state, provider: true, project: false)
+        model.select(.cliProviders)
+        XCTAssertTrue(model.offersWizard, "Step two is still to do")
+        model.select(.setupWizard)
+        XCTAssertEqual(model.selectedTab, .setupWizard)
+        let other = SettingsWindowModel(selectedTab: .chats, presentation: presentation)
+        XCTAssertFalse(other.offersWizard, "A window that never opened it does not gain it")
+
+        setUp(state, provider: true, project: true)
+        XCTAssertEqual(model.selectedTab, .setupWizard, "Finishing does not replace the page on screen")
+        model.select(.cliProviders)
+        XCTAssertFalse(model.offersWizard)
+        model.select(.setupWizard)
+        XCTAssertEqual(model.selectedTab, .cliProviders)
+    }
+
+    func testCheckingProvidersNeitherShowsNorHidesTheSetupWizard() async throws {
+        let (state, presentation, _) = try await setupWizardWindow()
+        for offered in [true, false] {
+            setUp(state, provider: !offered, project: false)
+            let before = presentation.progress
+            state.apiSettingsViewModel.isCodexConnected = false
+            state.apiSettingsViewModel.setIsContextBuilderProviderValidationComplete(false)
+            state.apiSettingsViewModel.refreshDirectConnectedCLIProviders()
+            XCTAssertNil(state.apiSettingsViewModel.hasConnectedProvider)
+            XCTAssertEqual(presentation.progress, before)
+            XCTAssertEqual(before == .notStarted, offered)
+        }
+    }
+
+    /// A real window whose provider checks are stopped, so each test sets what they found.
+    private func setupWizardWindow() async throws -> (WindowState, AgentOnboardingPresentationCoordinator, String) {
+        let state = try agentDetailScene(in: manager()).state
+        state.apiSettingsViewModel.prepareForWindowClose()
+        await seedAgentDetailWorkspace(WorkspaceModel(name: "Current", repoPaths: []), in: state)
+        let suite = "SetupWizard.\(UUID())"
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+        return (state, .shared, suite)
+    }
+
+    private func setUp(_ state: WindowState, provider: Bool, project: Bool) {
+        let settings = state.apiSettingsViewModel
+        settings.isClaudeCodeConnected = false
+        settings.isOpenCodeConnected = false
+        settings.isCursorConnected = false
+        settings.isGrokBuildConnected = false
+        settings.isCodexConnected = provider
+        settings.setIsContextBuilderProviderValidationComplete(true)
+        settings.refreshDirectConnectedCLIProviders()
+        state.workspaceManager.workspaces[0].repoPaths = project ? ["/Projects/app"] : []
+    }
 
     func testEmbeddedSetupHasNoLaunchActionsAndProviderNavigationKeepsCurrentWorkspace() async throws {
         let windows = manager()

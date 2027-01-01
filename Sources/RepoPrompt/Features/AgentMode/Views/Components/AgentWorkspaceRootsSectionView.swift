@@ -735,7 +735,7 @@ struct AgentWorkspaceRootsSectionView: View {
     ///   - Models: opens Agent Models settings
     ///   - Permissions popover: sub-agent sandbox policy + deep links to the
     ///     full Agent Permissions page
-    ///   - Gear: opens the Agent Mode settings Overview for everything else
+    ///   - Gear: opens Settings at Providers
     private var bottomBar: some View {
         HStack(spacing: bottomBarSpacing) {
             // Models button (Oracle + Context Builder + Role Defaults)
@@ -786,8 +786,8 @@ struct AgentWorkspaceRootsSectionView: View {
                     .font(.system(size: gearIconSize))
             }
             .buttonStyle(CustomButtonStyle(verticalPadding: 0, horizontalPadding: 6, height: 24))
-            .accessibilityLabel("Open Setup Wizard")
-            .hoverTooltip("Setup Wizard", .top)
+            .accessibilityLabel("Open Providers")
+            .hoverTooltip("Providers", .top)
         }
     }
 }

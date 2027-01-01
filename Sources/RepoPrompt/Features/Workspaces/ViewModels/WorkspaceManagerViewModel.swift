@@ -1488,6 +1488,7 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     func markInitialized() {
         isInitialized = true
+        onRoutingFactsChange?()
     }
 
     func setTabsWithActiveChat(_ tabIDs: Set<UUID>) {

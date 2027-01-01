@@ -91,6 +91,18 @@ final class AgentOnboardingPresentationCoordinator: ObservableObject {
     }
 
     @Published private(set) var isFinishing = false
+
+    /// The Setup Wizard connects a provider and opens a project, so it is offered until either exists.
+    enum Progress { case notStarted, started, finished }
+    @Published private(set) var progress = Progress.started
+
+    /// Nil means still being checked. It keeps the last answer, so the wizard never flashes in or out.
+    func updateProgress(provider: Bool?, project: Bool?) {
+        guard let provider, let project else { return }
+        let next: Progress = provider && project ? .finished : provider || project ? .started : .notStarted
+        if next != progress { progress = next }
+    }
+
     private var hasExplicitDestination = false
 
     func noteExplicitDestination() {

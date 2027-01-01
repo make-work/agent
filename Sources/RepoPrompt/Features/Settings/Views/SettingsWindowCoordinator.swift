@@ -10,14 +10,22 @@ final class SettingsWindowModel: ObservableObject {
     private weak var presentation: AgentOnboardingPresentationCoordinator?
 
     @Published var selectedTab: SettingsTab {
-        didSet { rememberPage() }
+        didSet {
+            if selectedTab.destination == .setupWizard { openedWizard = true }
+            rememberPage()
+        }
     }
+
+    /// An opened wizard stays listed until setup is finished or this window closes.
+    private var openedWizard = false
 
     init(selectedTab: SettingsTab? = nil, preferences: UserDefaults? = nil, presentation: AgentOnboardingPresentationCoordinator? = nil) {
         self.presentation = presentation
         self.preferences = preferences
         let saved = preferences?.string(forKey: Self.lastPageKey).flatMap(SettingsTab.init(rawValue:))
-        self.selectedTab = selectedTab ?? saved ?? .setupWizard
+        let page = selectedTab ?? saved ?? .setupWizard
+        openedWizard = page.destination == .setupWizard && (presentation?.progress ?? .notStarted) == .notStarted
+        self.selectedTab = page.destination == .setupWizard && !openedWizard ? .cliProviders : page
         if selectedTab != nil {
             rememberPage()
         }
@@ -26,7 +34,13 @@ final class SettingsWindowModel: ObservableObject {
     /// An editor can stay open alongside first launch. Its wizard row returns to the claimant.
     func select(_ page: SettingsTab) {
         if page.destination == .setupWizard, presentation?.routeSettings(.setupWizard) == true { return }
-        selectedTab = page
+        selectedTab = page.destination == .setupWizard && !offersWizard ? .cliProviders : page
+    }
+
+    /// First launch has no presentation here, so its own wizard is always offered.
+    var offersWizard: Bool {
+        guard let progress = presentation?.progress else { return true }
+        return progress == .notStarted || (openedWizard && progress != .finished)
     }
 
     private func rememberPage() {
@@ -263,7 +277,7 @@ final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDeleg
     private func ensureModel(selectedTab: SettingsTab?) -> SettingsWindowModel {
         if let model {
             if let selectedTab {
-                model.selectedTab = selectedTab
+                model.select(selectedTab)
             }
             return model
         }

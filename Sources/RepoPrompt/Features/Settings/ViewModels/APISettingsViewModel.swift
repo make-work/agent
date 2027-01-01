@@ -202,6 +202,7 @@ public class APISettingsViewModel: ObservableObject {
 
     @Published private(set) var isDevinRuntimeInstalled = false
     @Published private(set) var directConnectedCLIProviders: Set<AgentProviderKind> = []
+    var onConnectionsChange: (() -> Void)?
 
     /// CLI connection flags are persisted configuration hints, not proof that the provider is
     /// usable in the current process. Context Builder restoration waits for this validation pass
@@ -447,6 +448,7 @@ public class APISettingsViewModel: ObservableObject {
     }
 
     func refreshDirectConnectedCLIProviders() {
+        defer { onConnectionsChange?() }
         var providers: Set<AgentProviderKind> = []
         if isCodexConnected { providers.insert(.codexExec) }
         if isClaudeCodeConnected { providers.insert(.claudeCode) }
@@ -483,7 +485,8 @@ public class APISettingsViewModel: ObservableObject {
             $isDevinRuntimeInstalled.map { _ in () }.eraseToAnyPublisher(),
             $claudeCodeCLIStatus.map { _ in () }.eraseToAnyPublisher(),
             $compatibleBackendConfigs.map { _ in () }.eraseToAnyPublisher(),
-            $compatibleBackendSecretPresence.map { _ in () }.eraseToAnyPublisher()
+            $compatibleBackendSecretPresence.map { _ in () }.eraseToAnyPublisher(),
+            $isContextBuilderProviderValidationComplete.map { _ in () }.eraseToAnyPublisher()
         ])
         .receive(on: DispatchQueue.main)
         .sink { [weak self] _ in
