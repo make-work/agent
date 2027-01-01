@@ -352,10 +352,14 @@ struct AgentOraclePill: View {
         if rowCache.snapshotInputs == inputs, let snapshot = rowCache.snapshot {
             return snapshot
         }
-        let sessions = currentTabID.map(oracleViewModel.sessions(forTabID:)) ?? []
+        let listed = currentTabID.map(oracleViewModel.sessions(forTabID:)) ?? []
+        // A list load and a headless run can both add one chat. Show it once, as last listed.
+        let byID = Dictionary(listed.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        var unseen = byID
+        let sessions = listed.compactMap { unseen.removeValue(forKey: $0.id) }
         let snapshot = TabSnapshot(
             sessions: sessions,
-            byID: Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) }),
+            byID: byID,
             groupsByID: Dictionary(
                 grouping: sessions.compactMap { session -> (UUID, ChatSession)? in
                     guard let groupID = session.oracleGroupID else { return nil }

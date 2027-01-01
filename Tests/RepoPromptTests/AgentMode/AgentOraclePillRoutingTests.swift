@@ -2155,6 +2155,35 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertEqual(vm.tabSessionReads, 2)
     }
 
+    func testAChatListedTwiceIsShownOnce() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let vm = CountingOraclePillViewModel(
+            aiQueriesService: fixture.composition.aiQueriesService,
+            promptViewModel: fixture.composition.promptManager,
+            workspaceManager: fixture.composition.workspaceManager,
+            chatData: fixture.composition.chatDataService
+        )
+        let agentID = UUID()
+        let start = Date(timeIntervalSince1970: 7000)
+        let chat = ChatSession(
+            workspaceID: fixture.workspace.id,
+            composeTabID: fixture.tabID,
+            agentModeSessionID: agentID,
+            name: "Listed twice",
+            savedAt: start.addingTimeInterval(10),
+            messages: [StoredMessage(isUser: true, rawText: "question", timestamp: start, sequenceIndex: 0)]
+        )
+        vm.sessions = [chat, chat]
+        let pill = AgentOraclePill(
+            oracleViewModel: vm, windowID: -1, currentTabID: fixture.tabID,
+            activeAgentSessionID: agentID, activeRunID: nil
+        )
+        vm.snapshotReads = 0
+        pill.refreshRow()
+        XCTAssertEqual(vm.snapshotReads, 1, "One chat, however often it is listed")
+    }
+
     func testFailedFollowUpStaysInItsOverlapRowWithRunningOracle() async throws {
         let fixture = try await makeFixture()
         defer { fixture.cleanup() }
