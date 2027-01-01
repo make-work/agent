@@ -12525,6 +12525,8 @@ import XCTest
             projectionObserversByWindowID.removeAll()
             for manager in managers {
                 await manager.debugDrainScheduledSaves()
+                // As when a window closes. Otherwise a surviving model still writes the shared GLM flag.
+                manager.promptViewModel.apiSettingsViewModel?.prepareForWindowClose()
                 manager.prepareForWindowClose()
                 await manager.awaitRootReconciliationShutdown()
             }
