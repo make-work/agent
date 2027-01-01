@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptAgentProviderContracts
 @testable import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
@@ -57,6 +58,64 @@ final class OracleBackgroundRuntimeTests: XCTestCase {
         XCTAssertFalse(registry.wantsWake(owner, wakeID: nil), "Stop ends every wake")
         XCTAssertFalse(registry.wantsWake(owner, wakeID: firstWake))
         XCTAssertEqual(registry.owedTurnIDs(for: owner), [first])
+    }
+
+    /// History keeps 64 results per chat and 256 in all. One nobody has heard about does not count.
+    @AgentSessionActor
+    func testHistoryKeepsEveryResultItStillOwes() async throws {
+        typealias Registry = OracleBackgroundInvocationRegistry
+        let clock = OSAllocatedUnfairLock(initialState: 0)
+        let registry = Registry(now: {
+            Date(timeIntervalSince1970: Double(clock.withLock { tick -> Int in
+                tick += 1
+                return tick
+            }))
+        })
+        func makeOwner() -> Registry.Owner {
+            .init(workspaceID: UUID(), binding: AgentPersistentSessionBindingIdentity(tabID: UUID(), sessionID: UUID()))
+        }
+        func finishOne(_ owner: Registry.Owner, saved: Bool = true) async throws -> Registry.SingleHandle {
+            let handle = Registry.SingleHandle(chatID: UUID(), turnID: OracleBackgroundContract.makeStandaloneTurnID())
+            let reference = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }) { job in
+                try job.reserveSingle(handle, mode: "chat")
+                try await job.preparedSingle()
+                job.recordSingleOutcome(.completed("answer", saved: saved))
+            }
+            try await registry.join(owner: owner, reference: reference)
+            return handle
+        }
+
+        let stopped = makeOwner()
+        let stoppedResult = try await finishOne(stopped)
+        await registry.close(stopped).value
+
+        // One chat with 65 owed results, the first of them only in memory.
+        let busy = makeOwner()
+        let unsaved = try await finishOne(busy, saved: false)
+        for _ in 0 ..< Registry.inactiveSessionLimit {
+            _ = try await finishOne(busy)
+        }
+        // 257 chats with one each, as after a pause.
+        var paused: [(Registry.Owner, Registry.SingleHandle)] = []
+        for _ in 0 ... Registry.inactiveProcessLimit {
+            let owner = makeOwner()
+            try await paused.append((owner, finishOne(owner)))
+        }
+
+        XCTAssertEqual(registry.owedTurnIDs(for: busy).count, Registry.inactiveSessionLimit + 1)
+        XCTAssertNotNil(registry.singleSnapshot(unsaved, owner: busy), "The unsaved answer has no other copy")
+        XCTAssertEqual(paused.count(where: { registry.wantsWake($0.0, wakeID: nil) }), paused.count, "Every chat still gets its turn")
+        XCTAssertNotNil(registry.singleSnapshot(stoppedResult, owner: stopped), "Owed results do not use the history up")
+
+        // Results the agent heard about, or stopped, are history again.
+        for (owner, handle) in paused {
+            registry.markTold([handle.turnID], owner: owner)
+        }
+        _ = try await finishOne(makeOwner())
+        XCTAssertNil(registry.singleSnapshot(stoppedResult, owner: stopped), "A stopped result leaves with its age")
+        XCTAssertNil(registry.singleSnapshot(paused[0].1, owner: paused[0].0))
+        XCTAssertNotNil(registry.singleSnapshot(paused[paused.count - 1].1, owner: paused[paused.count - 1].0))
+        XCTAssertNotNil(registry.singleSnapshot(unsaved, owner: busy))
     }
 
     /// Each case is one order of his message, the end of the Oracle, and the end of its call.

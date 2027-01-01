@@ -3284,6 +3284,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         hold.release()
         for reference in active {
             try await registry.join(owner: owner, reference: reference)
+            registry.markTold([reference.turnID.rawValue], owner: owner)
         }
         let complete: @AgentSessionActor @Sendable (Registry.Job) async throws -> Void = { job in
             let document = try self.registryPrepared(job)
@@ -3293,9 +3294,11 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         for _ in 0 ..< 65 {
             let reference = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }, operation: complete)
             try await registry.join(owner: owner, reference: reference)
+            registry.markTold([reference.turnID.rawValue], owner: owner)
         }
         let retained = registry.snapshot(for: owner)
-        XCTAssertEqual(retained.invocations.count, 64)
+        // One more than the history keeps: the newest was heard of after the last pruning.
+        XCTAssertEqual(retained.invocations.count, 65)
         XCTAssertTrue(retained.historyTruncated)
         XCTAssertFalse(retained.invocations.contains { $0.reference == active[0] })
         let pin = OracleFoundationGate()
@@ -3313,10 +3316,11 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             for _ in 0 ..< 64 {
                 let reference = try await registry.start(owner: another, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }, operation: complete)
                 try await registry.join(owner: another, reference: reference)
+                registry.markTold([reference.turnID.rawValue], owner: another)
             }
         }
         let total = owners.flatMap { registry.snapshot(for: $0).invocations }
-        XCTAssertEqual(total.count(where: { !$0.phase.isLive }), 256)
+        XCTAssertEqual(total.count(where: { !$0.phase.isLive }), 257)
         XCTAssertTrue(total.contains { $0.reference == pinned && $0.phase.isLive }, "Live execution must not be evicted")
         XCTAssertTrue(registry.snapshot(for: owner).historyTruncated)
         let finalDrain = registry.close(owner)
@@ -3366,6 +3370,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
                 for _ in 0 ..< (Registry.inactiveSessionLimit + (owner == target ? 1 : 0)) {
                     let reference = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }, operation: complete)
                     try await registry.join(owner: owner, reference: reference)
+                    registry.markTold([reference.turnID.rawValue], owner: owner)
                 }
             }
             for owner in owners {
@@ -3407,7 +3412,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             XCTAssertNil(empty)
             XCTAssertEqual((empty?.text ?? "").utf8.count, 0)
             XCTAssertNil(registry.awarenessVersion(for: emptyOwner).epoch, "An empty lookup must not create an owner")
-            let text = "Oracle: 64 finished, 4 running. Collect without IDs to list them."
+            let text = "Oracle: 0 finished, 4 running. Collect without IDs to list them."
             let targetSession = session(for: target)
             let awareness = OracleBackgroundAwareness()
             let reservation = try XCTUnwrap(awareness.reserve(session: targetSession, providerID: providerID, registry: registry))

@@ -767,12 +767,15 @@ package final class OracleBackgroundInvocationRegistry {
         }
     }
 
+    /// Stop gives a finished Oracle this wake ID, so no wake starts for it and history may drop it.
+    private static let stoppedWake = UUID()
+
     /// Synchronous Stop fence, including idle sessions and starts still preparing. The returned
     /// coalesced ticket joins full worker exit, not merely a lane/group progress event.
     package func close(_ owner: Owner) -> Task<Void, Never> {
         // An answer that is already there must not wake a stopped chat. No wake has this ID.
         for entry in finished(owner) where entry.notice != .told {
-            entry.notice = .attempted(UUID())
+            entry.notice = .attempted(Self.stoppedWake)
         }
         let state = ownerState(owner)
         if let drain = state.drain { return drain }
@@ -1167,9 +1170,11 @@ package final class OracleBackgroundInvocationRegistry {
     private func prune() {
         var retained: [SessionKey: Int] = [:]
         var total = 0
-        let ordered = entries.values.filter { !$0.phase.isLive }.sorted { lhs, rhs in
-            (lhs.notice == .told) == (rhs.notice == .told) ? older(lhs, rhs) : lhs.notice == .told
-        }
+        // A result still owed, or reserved by a wake, may be the only copy and is the only reason to wake.
+        // It stays outside the history budget until the agent hears of it or a Stop ends it.
+        let ordered = entries.values.filter {
+            !$0.phase.isLive && ($0.notice == .told || $0.notice == .attempted(Self.stoppedWake))
+        }.sorted(by: older)
         for entry in ordered.reversed() {
             let key = entry.job.owner.sessionKey
             if retained[key, default: 0] >= Self.inactiveSessionLimit || total >= Self.inactiveProcessLimit {
