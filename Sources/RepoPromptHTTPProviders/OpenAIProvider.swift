@@ -128,13 +128,13 @@ package class OpenAIProvider: AIProvider {
         let explicitOrProviderMax = configuredMaxTokens
             ?? maxTokens
             ?? providerSpecificMaxTokens(for: model)
-        if case .openaiCustomResponses = model {
+        switch model {
+        // `defaultMaxTokens` returns 2048 for "no limit", but this path would send it as a real one.
+        case .openaiCustomResponses, .openaiCustomReasoning, .customProvider, .customProviderUser:
             return explicitOrProviderMax
+        default:
+            return explicitOrProviderMax ?? defaultMaxTokens(for: model)
         }
-        if case .openaiCustomReasoning = model {
-            return explicitOrProviderMax
-        }
-        return explicitOrProviderMax ?? defaultMaxTokens(for: model)
     }
 
     private func shouldOmitMaxOutputTokens(for model: AIModel) -> Bool {

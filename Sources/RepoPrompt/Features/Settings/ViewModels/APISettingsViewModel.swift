@@ -65,7 +65,6 @@ public class APISettingsViewModel: ObservableObject {
     @Published var availableCustomModels: [String] = []
     // Cached set for quick lookup – avoids repeated UserDefaults decoding
     @Published private(set) var customEnabledModelSet: Set<String> = []
-    @Published var customProviderMaxTokensString: String = "8192" // Add the missing property with default
     @Published var customProviderUserModel: String = UserDefaults.standard.string(forKey: "customProviderUserModel") ?? ""
     @Published var customProviderIncludeContentType: Bool = false
 

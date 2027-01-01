@@ -698,10 +698,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         let old = try CustomProviderConfiguration(url: "https://old.invalid", defaultModel: "old", headers: [:], name: "Custom")
         try CustomProviderConfiguration.save(old)
         model.customProviderURL = old.url
-        model.customProviderMaxTokensString = "1024"
-        try await model.saveCustomProviderMaxTokens()
         await model.toggleCustomModel("old")
-        XCTAssertEqual(try CustomProviderConfiguration.load().maxTokens, 1024)
         XCTAssertEqual(try CustomProviderConfiguration.load().enabledModels, ["old"])
 
         let new = try CustomProviderConfiguration(url: "https://new.invalid", defaultModel: "new", headers: [:], name: "Custom")
@@ -711,7 +708,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         started.expectedFulfillmentCount = 2
         let edit = Task {
             started.fulfill()
-            try await model.saveCustomProviderMaxTokens()
+            await model.toggleCustomModel("old")
         }
         let creation = Task {
             started.fulfill()
@@ -721,10 +718,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         await fulfillment(of: [started], timeout: 5)
         release.signal()
         try await save.value
-        do {
-            try await edit.value
-            XCTFail("A stale window must not edit the replacement")
-        } catch AIProviderError.providerNotConfigured {}
+        await edit.value
         await model.toggleCustomModel("old")
         XCTAssertEqual(try CustomProviderConfiguration.load(), new)
         try await creation.value
@@ -762,6 +756,22 @@ final class ProviderFeatureSwitchTests: XCTestCase {
             _ = try await AIProviderFactory.createProvider(for: .customProvider, keyManager: keys)
             XCTFail("A saved key cannot restore revoked consent")
         } catch ProviderEndpointConsent.ValidationError.consentRequired {}
+    }
+
+    func testSavedCustomOutputLimitStillLoadsAndIsNotSent() async throws {
+        preserveDefaults(["CustomProviderConfig"])
+        turn(.customEndpoint, on: true)
+        let pool = DisposableProviderPool(keyManager: KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend())))
+        for (url, usesSharedProvider) in [("https://provider.invalid", false), ("https://provider.invalid/v1", true)] {
+            for limit in ["", #","maxTokens":0"#, #","maxTokens":1024"#] {
+                let saved = #"{"url":"\#(url)","defaultModel":"mine","headers":{},"name":"Custom","enabledModels":[]\#(limit)}"#
+                UserDefaults.standard.set(Data(saved.utf8), forKey: "CustomProviderConfig")
+                let provider = try await pool.createProvider(for: .customProviderUser(name: "mine"))
+                XCTAssertEqual(provider is OpenAIProvider, usesSharedProvider)
+                let configured = try XCTUnwrap(Mirror(reflecting: provider).children.first { $0.label == "configuredMaxTokens" })
+                XCTAssertNil(configured.value as? Int)
+            }
+        }
     }
 
     private func assertCustomProvider(_ provider: AIProvider, url: String, key: String) {

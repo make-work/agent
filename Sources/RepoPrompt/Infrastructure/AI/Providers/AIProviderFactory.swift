@@ -201,12 +201,6 @@ class AIProviderFactory {
 
         try ProviderEndpointConsent.validate(baseStr, credentialBearing: ProviderEndpointConsent.hasCredentials(apiKey: key, customHeaders: config.headers), consentEndpoint: config.httpCredentialConsentEndpoint)
 
-        // Read the configured maxTokens, defaulting as before
-        var configuredMaxTokens = config.maxTokens ?? 8192
-        if configuredMaxTokens == 0 {
-            configuredMaxTokens = 2048
-        }
-
         // Prefer the SwiftOpenAI-backed OpenAIProvider for any OpenAI-style API version: ^v\d+(...)? (e.g., v1, v1-beta, v4, v4.1, etc.)
         let openAIStyleVersion: Bool = {
             guard let v = version?.lowercased() else { return false }
@@ -221,7 +215,6 @@ class AIProviderFactory {
                 host: OpenAIProviderAppHost(),
                 apiKey: key,
                 baseURL: baseURL,
-                configuredMaxTokens: configuredMaxTokens,
                 overrideVersion: version,
                 includeUsageInStream: false,
                 httpCredentialConsentEndpoint: config.httpCredentialConsentEndpoint
@@ -235,7 +228,6 @@ class AIProviderFactory {
             defaultModel: config.defaultModel,
             defaultTemperature: 0, // Keep deterministic by default; configurable later if needed
             customHeaders: config.headers,
-            configuredMaxTokens: configuredMaxTokens,
             includeContentTypeHeader: config.includeContentTypeHeader,
             apiVersion: version,
             httpCredentialConsentEndpoint: config.httpCredentialConsentEndpoint

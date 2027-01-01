@@ -46,14 +46,12 @@ extension APISettingsViewModel {
             customProviderApiKey = key
             availableCustomModels = Array(customConfig.enabledModels).sorted()
             setCustomEnabledModelSet(customConfig.enabledModels)
-            customProviderMaxTokensString = String(customConfig.maxTokens ?? 8192)
             customProviderIncludeContentType = customConfig.includeContentTypeHeader
             isCustomProviderValid = true
         } else {
             customProviderURL = ""
             availableCustomModels = []
             setCustomEnabledModelSet([])
-            customProviderMaxTokensString = "8192"
             isCustomProviderValid = false
         }
         customProviderUserModel = UserDefaults.standard.string(forKey: "customProviderUserModel") ?? ""
