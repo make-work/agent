@@ -6,6 +6,25 @@ public enum WorkflowPromptVariant: Sendable {
     case cli // rpce-cli command line
     case agent // Agent mode – MCP syntax, auto-mapped workspace, uses ask_oracle
 
+    var oracleTool: String {
+        self == .agent ? "ask_oracle" : "oracle_send"
+    }
+
+    var routing: String {
+        switch self {
+        case .agent:
+            ""
+        case .mcp:
+            """
+            Verify the target workspace and worktree. If `bind_context` is available, keep a correct binding (`op=status`) or bind with `op=bind` and `working_dirs` as an array of absolute project paths. If no window matches, use `manage_workspaces` where offered to find the project and, when authorized, open it in a new window and bind again. Confirm the target with `get_file_tree type=roots`.
+            """
+        case .cli:
+            """
+            Run `rpce-cli -e 'windows'`. Verify the target with `rpce-cli -w <window_id> -e 'tree --type roots'`. Each call is a new connection. Repeat `-w <window_id>` or use `--context-id <uuid>` to pin a specific tab. Use `-e 'describe <tool>'` for the schema and `-e 'call <tool> <json>'` to invoke it. Allow at least 2700 seconds for long planning calls.
+            """
+        }
+    }
+
     var preamble: String {
         switch self {
         case .mcp, .agent:

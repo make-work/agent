@@ -44,7 +44,7 @@ public enum WorkflowPromptCatalog {
         ),
         WorkflowPromptDescriptor(
             id: .deepPlan,
-            description: "Deep planning workflow that ends at a polished `docs/plans/<topic>-<YYYY-MM-DD>.md` document (no implementation). First action asks the user how involved they want to be (up front / mid-flow / hands-off). Explore agents map seams and optional external research; context_builder produces a complete implementation-ready specification as the preservation baseline; the orchestrator preserves supported implementation-bearing detail while allowing evidence-backed correction and lossless consolidation; a design agent performs a bounded completeness and correctness critique; and a final fidelity check confirms coverage before cleanup.",
+            description: "Write a reviewed implementation plan at the user’s chosen level of autonomy. Stop before implementation.",
             arguments: [
                 WorkflowPromptArgument(
                     name: "topic",

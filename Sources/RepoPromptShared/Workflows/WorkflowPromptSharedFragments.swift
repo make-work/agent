@@ -1,6 +1,29 @@
 import Foundation
 
 extension RepoPromptWorkflowPrompts {
+	/// The skill header and MCP listing share a description. Only invocations with an argument
+	/// get a substitution point. Keep transport-specific routing outside the task instructions.
+	static func workflow(_ id: RepoPromptWorkflowID, title: String, variant: WorkflowPromptVariant, _ sections: String...) -> String {
+		let descriptor = WorkflowPromptCatalog.descriptor(for: id)
+		let header = frontmatter(id: id, description: descriptor.description, variant: variant)
+		let request = descriptor.arguments.isEmpty ? "" : "$ARGUMENTS"
+		return ([header, "# \(title)", request, variant.routing] + sections)
+			.filter { !$0.isEmpty }
+			.joined(separator: "\n\n")
+	}
+
+	/// Recovery and supervision apply even when optional cleanup reminders are off.
+	static func childGuidance(_ housekeeping: Housekeeping) -> String {
+		let recovery = housekeeping.includesSessionCleanup
+			? "If control expires, check `agent_manage op=list_sessions` once and resume the existing session if possible. Where offered, `agent_manage op=cleanup_sessions` can dismiss your finished children after you record results. If cleanup is interrupted, check once. An absent session needs no action. Cleanup never blocks delivery."
+			: "If control expires, check `agent_run op=poll` by session ID before restarting."
+		return """
+		Before a paid call, verify the checkout and any selection or files it needs. For parallel starts use `detach: true`. `agent_run op=wait` can return when just one child finishes or needs input. Handle authorized prompts, escalate the rest and collect every result.
+
+		After interruption, check the operation, session and worktree. Never replay a committed or uncertain mutation. Retry once only after fixing a confirmed failure. \(recovery)
+		"""
+	}
+
 	// MARK: - Example Generators
 
 	/// Returns the appropriate code example based on variant.

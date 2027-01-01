@@ -58,7 +58,7 @@ extension RepoPromptWorkflowPrompts {
         rpInvestigate(variant: .agent, housekeeping: .init(enabled: includeSessionCleanupGuidance))
     }
 
-    /// Agent variant of rp-deep-plan - no Phase 0, uses ask_user / ask_oracle / agent_run.
+    /// Agent variant of Deep Plan with automatic workspace routing.
     static var rpDeepPlanAgent: String {
         rpDeepPlanAgent(includeSessionCleanupGuidance: true)
     }

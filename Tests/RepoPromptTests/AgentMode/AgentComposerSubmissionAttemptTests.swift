@@ -1418,7 +1418,7 @@ final class WorkflowAvailabilityTests: XCTestCase {
             XCTAssertFalse(rendered.contains("cleanup_sessions"), workflow.rawValue)
             XCTAssertFalse(rendered.contains("agent_manage list_sessions"), workflow.rawValue)
             if [.deepPlan, .orchestrate, .optimize].contains(workflow) {
-                XCTAssertTrue(rendered.contains("file_actions.delete"), workflow.rawValue)
+                XCTAssertTrue(rendered.contains(workflow == .deepPlan ? "action: \"delete\"" : "file_actions.delete"), workflow.rawValue)
                 XCTAssertTrue(workflow.definition.wrapUserText("Task").contains("cleanup_sessions"))
             }
             if workflow == .investigate {
@@ -1431,9 +1431,31 @@ final class WorkflowAvailabilityTests: XCTestCase {
         }
     }
 
+    func testDeepPlanCanAskInChatAndUseDirectPlanningAfterDiscovery() {
+        let support = MCPRouteToolSupport.restricted(
+            supportedToolNames: ["context_builder", "ask_oracle", "file_actions", "agent_run", "read_file"],
+            projections: ["file_actions": .init(operations: ["create"])],
+            contextBuilderCapabilities: .init(responseTypes: [.clarify], supportsExport: false)
+        )
+        XCTAssertEqual(AgentWorkflowAvailability.evaluate(
+            .deepPlan, routeToolSupport: support, disabledToolNames: ["ask_user"], isMCPEnabled: true
+        ), .available)
+        XCTAssertEqual(AgentWorkflowAvailability.evaluate(
+            .deepPlan, routeToolSupport: support, disabledToolNames: ["ask_oracle"], isMCPEnabled: true
+        ), .unavailable(.disabledTools(["ask_oracle"])))
+        let request = "Plan the migration with just one Oracle"
+        let message = AgentWorkflow.deepPlan.definition.wrapUserText(request, housekeeping: support.workflowHousekeeping(enabled: true))
+        XCTAssertEqual(message.components(separatedBy: request).count, 2)
+        XCTAssertTrue(message.contains("`ask_oracle`"))
+        XCTAssertTrue(message.contains("additional_oracles: []"))
+        XCTAssertFalse(message.contains("response_type: \"plan\""))
+        XCTAssertFalse(message.contains("action: \"delete\""))
+        XCTAssertFalse(message.contains("ask_user"))
+    }
+
     func testWorkflowAvailabilityUsesDeclaredCapabilities() {
         let expected: [AgentWorkflow: [AgentWorkflow.Requirement]] = [
-            .deepPlan: [.contextBuilder([.plan], export: true), .fileActions(["create", "delete"]), .agentRun(["start", "wait"]), .askUser, .readFile],
+            .deepPlan: [.contextBuilder([.clarify]), .askOracle, .fileActions(["create"]), .agentRun(["start", "wait"]), .readFile],
             .investigate: [.contextBuilder([.question]), .askOracle, .agentRun(["start", "wait"]), .manageSelection(["add", "remove"])],
             .refactor: [.contextBuilder([.review, .plan], export: true), .agentRun(["start", "wait", "steer"]), .readFile],
             .review: [.contextBuilder([.review]), .git(["status", "log", "diff"])],
