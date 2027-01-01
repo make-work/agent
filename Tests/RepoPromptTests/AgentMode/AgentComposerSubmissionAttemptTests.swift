@@ -1528,6 +1528,27 @@ final class WorkflowAvailabilityTests: XCTestCase {
         XCTAssertEqual(AgentWorkflowAvailability.evaluate(custom.builtInWorkflow, routeToolSupport: .none, disabledToolNames: ["ask_oracle"], isMCPEnabled: false), .available)
     }
 
+    func testWorkflowDecisionBoundariesAcrossClients() {
+        for variant in [WorkflowPromptVariant.agent, .mcp, .cli] {
+            let plan = RepoPromptWorkflowPrompts.render(id: .deepPlan, variant: variant)
+            XCTAssertTrue(plan.contains("additional_oracles: []"))
+            XCTAssertTrue(plan.contains("An explicit limit of one round rules out follow-ups"))
+            XCTAssertTrue(plan.contains("additional_context_required"))
+            XCTAssertFalse(plan.contains("ask_user"))
+            let optimize = RepoPromptWorkflowPrompts.render(id: .optimize, variant: variant)
+            XCTAssertTrue(optimize.contains("Before a sixth optimization attempt"))
+            XCTAssertTrue(optimize.contains("explicit user approval for a new limit"))
+            for id in [RepoPromptWorkflowID.review, .oracleExport] {
+                let review = RepoPromptWorkflowPrompts.render(id: id, variant: variant)
+                XCTAssertTrue(review.contains("all uncommitted changes"))
+                XCTAssertTrue(review.contains("If the intended diff is missing or empty"))
+            }
+            let export = RepoPromptWorkflowPrompts.render(id: .oracleExport, variant: variant)
+            XCTAssertTrue(export.contains("response_type: \"clarify\""))
+            XCTAssertFalse(export.contains("response_type: \"review\""))
+        }
+    }
+
     func testBuiltInWorkflowsNameTheSwitchedOffFeature() {
         let refusal = "Context Builder is turned off. Turn it on in Settings → Context Builder."
         let features = OptionalFeatureSnapshot(stored: [.contextBuilder: false])

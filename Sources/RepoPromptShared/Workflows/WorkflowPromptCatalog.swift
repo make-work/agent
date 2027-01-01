@@ -71,7 +71,7 @@ public enum WorkflowPromptCatalog {
         ),
         WorkflowPromptDescriptor(
             id: .review,
-            description: "Code review workflow using the git tool and context_builder. Assesses change scope, gathers context, and provides structured review feedback for PRs, commits, or uncommitted changes.",
+            description: "Review a change for material regressions and risks. Report verified findings and gaps in coverage.",
             arguments: [
                 WorkflowPromptArgument(
                     name: "scope",

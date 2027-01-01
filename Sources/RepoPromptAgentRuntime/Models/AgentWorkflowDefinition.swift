@@ -32,7 +32,7 @@ extension AgentWorkflow {
         case .build:
             "Describe your task — the agent will research, plan with oracle, and implement."
         case .review:
-            "Describe what to review — the agent will surface issues across branches."
+            "Name the change or focus. Review defaults to all uncommitted changes."
         case .refactor:
             "Name the code to simplify and any behavior to protect."
         case .investigate:
