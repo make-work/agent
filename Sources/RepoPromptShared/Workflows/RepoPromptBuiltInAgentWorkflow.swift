@@ -49,8 +49,8 @@ public enum RepoPromptBuiltInAgentWorkflow: String, Codable, CaseIterable, Hasha
                 id: canonicalID,
                 displayName: "Plan & Build",
                 iconName: "hammer.fill",
-                tooltipText: "Deep-research, plan, and implement complex tasks",
-                descriptionText: "Researches the code, makes a plan, and implements the change step by step."
+                tooltipText: "Plan, implement and verify a change",
+                descriptionText: "Checks the code, reuses or develops a plan, implements the change and verifies it."
             )
         case .review:
             Metadata(

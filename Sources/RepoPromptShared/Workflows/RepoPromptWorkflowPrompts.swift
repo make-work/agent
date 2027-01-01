@@ -76,7 +76,8 @@ public enum RepoPromptWorkflowPrompts {
     /// Version 70: Refactor scopes changes around observable behavior and verification.
     /// Version 71: ChatGPT Export packages the underlying task for the intended recipient.
     /// Version 72: Review states the comparison and verifies concrete findings.
-    public static let skillsVersion = 72
+    /// Version 73: Plan & Build reuses sound plans and verifies the requested change.
+    public static let skillsVersion = 73
 
     public struct Housekeeping: Sendable {
         public let enabled: Bool

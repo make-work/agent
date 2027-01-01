@@ -38,7 +38,7 @@ public extension RepoPromptBuiltInAgentWorkflow {
         case .investigate: [.contextBuilder([.question]), .askOracle, .agentRun(["start", "wait"]), .manageSelection(["add", "remove"])]
         case .refactor: [.contextBuilder([.plan], export: true), .agentRun(["start", "wait", "steer"]), .readFile]
         case .review: [.contextBuilder([.review]), .git(["status", "log", "diff"])]
-        case .build: [.contextBuilder([.plan]), .fileTree, .applyEdits]
+        case .build: [.contextBuilder([.plan]), .applyEdits]
         case .orchestrate: [.contextBuilder([.plan], export: true), .agentRun(["start", "wait", "steer"]), .agentManage(["list_agents"])]
         case .optimize: [.contextBuilder([.plan], export: true), .agentRun(["start", "wait", "steer"]), .manageSelection(["set"]), .askOracle]
         case .oracleExport: [.contextBuilder([.clarify]), .prompt(["export"])]

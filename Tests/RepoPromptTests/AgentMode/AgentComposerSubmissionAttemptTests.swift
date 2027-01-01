@@ -1472,7 +1472,7 @@ final class WorkflowAvailabilityTests: XCTestCase {
             .investigate: [.contextBuilder([.question]), .askOracle, .agentRun(["start", "wait"]), .manageSelection(["add", "remove"])],
             .refactor: [.contextBuilder([.plan], export: true), .agentRun(["start", "wait", "steer"]), .readFile],
             .review: [.contextBuilder([.review]), .git(["status", "log", "diff"])],
-            .build: [.contextBuilder([.plan]), .fileTree, .applyEdits],
+            .build: [.contextBuilder([.plan]), .applyEdits],
             .orchestrate: [.contextBuilder([.plan], export: true), .agentRun(["start", "wait", "steer"]), .agentManage(["list_agents"])],
             .optimize: [.contextBuilder([.plan], export: true), .agentRun(["start", "wait", "steer"]), .manageSelection(["set"]), .askOracle],
             .oracleExport: [.contextBuilder([.clarify]), .prompt(["export"])]

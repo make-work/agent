@@ -30,7 +30,7 @@ extension AgentWorkflow {
     package var composerGuidanceText: String {
         switch self {
         case .build:
-            "Describe your task — the agent will research, plan with oracle, and implement."
+            "Describe the change, any existing plan and how to verify it."
         case .review:
             "Name the change or focus. Review defaults to all uncommitted changes."
         case .refactor:

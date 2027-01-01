@@ -22,7 +22,7 @@ public enum WorkflowPromptCatalog {
     public static let descriptors: [WorkflowPromptDescriptor] = [
         WorkflowPromptDescriptor(
             id: .build,
-            description: "Build with RepoPrompt MCP context_builder plan → implement. A structured workflow for implementing features using deep codebase context.",
+            description: "Plan, implement and verify a change using the project’s code and conventions.",
             arguments: [
                 WorkflowPromptArgument(
                     name: "task",
