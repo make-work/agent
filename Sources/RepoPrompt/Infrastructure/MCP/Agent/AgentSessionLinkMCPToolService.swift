@@ -148,6 +148,7 @@ struct AgentSessionLinkMCPToolService {
 
     var resolveCanonicalObserverEndpoint: ((RequestMetadata) async -> DomainAgentSessionLinkEndpointIdentity?)?
     var captureWaitInput: () -> DomainAgentSessionLinkWaitInput? = { AgentSessionLinkWaitCallOrigin.current }
+    var waitSliceSeconds: TimeInterval = 60
     // Deliberately fail-closed by default: never fall back to the generic recovery resolver.
     var resolveModelObserverEndpoint: (RequestMetadata) async -> DomainAgentSessionLinkEndpointIdentity? = { _ in nil }
     typealias MessageOrigin = @AgentSessionActor (DomainAgentSessionLinkEndpointIdentity) -> Bool
@@ -1231,19 +1232,29 @@ struct AgentSessionLinkMCPToolService {
         // Only the leases cross into the heartbeat closure. They are the whole authorization proof
         // and are already `Sendable`, unlike the live candidates their `AuthorizedTarget`s carry.
         let leases = targets.map(\.lease)
+        let sliceSeconds = waitSliceSeconds
         return try await withHeartbeat(
             metadata.connectionID,
             toolName,
             "wait",
             "Waiting for overseen session activity"
         ) {
-            let waitResult = await bridge.wait(
-                requests: waitRequests,
-                until: predicate,
-                timeoutSeconds: requestedTimeoutSeconds,
-                deadline: deadline,
-                observerInput: observerInput
-            )
+            let clock = ContinuousClock()
+            let end = clock.now.advanced(by: .seconds(requestedTimeoutSeconds))
+            var requests = waitRequests, willWake = false
+            var waitResult: DomainAgentSessionLinkWaitResult
+            while true {
+                let left = max(0, AgentRunMCPToolService.timeInterval(from: clock.now.duration(to: end)))
+                waitResult = await bridge.wait(
+                    requests: requests, until: predicate,
+                    timeoutSeconds: predicate == .sendable ? left : min(left, sliceSeconds),
+                    deadline: deadline, observerInput: observerInput
+                )
+                guard predicate != .sendable, waitResult.outcome == .timedOut, requestedTimeoutSeconds > 0 else { break }
+                willWake = await bridge.statusWakeReferences(leases: leases, states: waitResult.targets).count == leases.count
+                if willWake || clock.now >= end || deadline.map({ clock.now >= $0 }) == true { break }
+                requests = zip(leases, waitResult.targets).map { .init(lease: $0, cursor: $1.waitCursor) }
+            }
             if waitResult.interruptedByLocalInput {
                 let pendingSends = await bridge.pendingSendProjections(for: leases)
                 // Keep the survivor proof as the last suspension before rendering.
@@ -1298,7 +1309,8 @@ struct AgentSessionLinkMCPToolService {
                     ),
                     pendingSends: pendingSends,
                     isSingle: isSingle,
-                    managedTargets: Set(observation.inspections.keys)
+                    managedTargets: Set(observation.inspections.keys),
+                    willWake: willWake
                 ),
                 inspections: observation.inspections,
                 isSingle: isSingle

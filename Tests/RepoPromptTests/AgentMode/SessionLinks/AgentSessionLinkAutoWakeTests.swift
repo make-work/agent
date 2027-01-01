@@ -19817,6 +19817,44 @@ extension AgentSessionLinkAutoWakeTests {
         )
     }
 
+    func testUsedUpTurnBudgetDropsStatusWake() async throws {
+        let settings = await MainActor.run { GlobalSettingsStore.shared }
+        let previousLimit = await MainActor.run { settings.automaticLinkTurnLimit() }
+        let backing = InMemoryAgentSessionLinkTurnBudgetBacking()
+        AgentSessionLinkRuntimeBridge.shared.turnBudget.test_installBacking(backing)
+        addTeardownBlock { @MainActor in
+            settings.setAutomaticLinkTurnLimit(previousLimit, commit: false)
+        }
+        defer {
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_installBacking(InMemoryAgentSessionLinkTurnBudgetBacking())
+            AgentSessionLinkRuntimeBridge.shared.turnBudget.test_resetCachedState()
+        }
+
+        let f = try await makeFixture()
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(f.viewModel, tabID: f.tabID)
+        let runtime = f.viewModel.test_linkExecution
+        f.session.runState = .running
+        f.session.oversight.autoWakeOnUpdates = true
+        try publishInventory(f, revision: 1, targetCount: 1)
+        let snapshot = AgentSessionLinkAutoWakeTests.laneSnapshot(observerEndpoint: endpoint, targetIndices: [], laneIndices: [0])
+        let lane = try XCTUnwrap(snapshot.autoWakeLanes.first)
+        runtime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: endpoint)
+        func covered() -> Bool {
+            runtime.statusWakeLanes(for: endpoint, queueEpoch: snapshot.queueEpoch, queueRevision: snapshot.queueRevision)[lane.reference] == lane.targetEndpoint
+        }
+        XCTAssertTrue(covered())
+
+        await MainActor.run { _ = settings.setAutomaticLinkTurnLimit(1, commit: false) }
+        let pair = try XCTUnwrap(DomainAgentSessionLinkPairKey(endpoint.sessionID, lane.targetSessionID))
+        _ = await AgentSessionLinkRuntimeBridge.shared.turnBudget.spendTurn(
+            pair: pair,
+            logicalDispatchID: "seed-status-wake",
+            cause: .directSend(idempotencyKey: "seed-status-wake")
+        )
+        XCTAssertTrue(AgentSessionLinkRuntimeBridge.shared.turnBudget.isKnownHeld(pair: pair))
+        XCTAssertFalse(covered(), "A held pair must not promise a status wake")
+    }
+
     // MARK: - Operator presence lock-backed value & off-main wake command prep
 
     func testOperatorPresenceLockBackedValueReadsWhileMainThreadIsBlocked() async throws {

@@ -2345,7 +2345,7 @@ package enum MCPDomainCanonicalToolDefinitions {
                     ["change", "idle", "sendable"]
                 ),
                 "timeout_seconds": .object([
-                    "description": .string("[wait] Max seconds; default 60; 0 polls immediately."),
+                    "description": .string("[wait] Max seconds; default 60; 0 polls. Ends at 60 if every target will wake you."),
                     "type": .string("number")
                 ]),
                 "from": enumStringSchema(
