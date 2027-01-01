@@ -2145,6 +2145,14 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             vm.snapshotReads > firstSnapshotReads
         }
         XCTAssertEqual(vm.tabSessionReads, 1, "Unchanged chats are not scanned again")
+
+        // A chat saved later changes no streaming state.
+        let readsBeforeLateSave = vm.snapshotReads
+        vm.sessions.append(session(tabID: fixture.tabID, index: overlapping.count))
+        let rowReads = readsBeforeLateSave + overlapping.count + 1
+        try? await AsyncTestWait.waitUntil("the row takes in the late chat") { vm.snapshotReads >= rowReads }
+        XCTAssertGreaterThanOrEqual(vm.snapshotReads, rowReads, "The row takes in the late chat")
+        XCTAssertEqual(vm.tabSessionReads, 2)
     }
 
     func testFailedFollowUpStaysInItsOverlapRowWithRunningOracle() async throws {

@@ -532,6 +532,10 @@ struct AgentOraclePill: View {
         .onChange(of: oracleViewModel.streamingSessions) { _, _ in
             refreshRow()
         }
+        // A chat can be saved after streaming has stopped changing.
+        .onChange(of: oracleViewModel.sessionsRevision) { _, _ in
+            refreshRow()
+        }
     }
 
     private var isPopoverPresented: Binding<Bool> {
