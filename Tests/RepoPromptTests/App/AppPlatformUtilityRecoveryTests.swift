@@ -763,6 +763,28 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         XCTAssertTrue(notice.accessibilityHint.localizedCaseInsensitiveContains("relaunch"))
     }
 
+    func testUpdateNoticeNamesTheReleaseFromItsTag() {
+        func notice(_ channel: UpdateChannel, tag: String) -> AvailableUpdateNotice {
+            AvailableUpdateNotice(
+                channel: channel, version: "1.10.0", buildNumber: "90", shortCommitSHA: nil, date: nil, releaseNotes: nil,
+                downloadURL: URL(string: "https://github.com/make-work/agent/releases/download/\(tag)/MakeWork-signed.zip")
+            )
+        }
+        let alpha = notice(.alpha, tag: "v1.10.0-b89.2-b0e8a8b0")
+        XCTAssertEqual(alpha.toolbarLabel, "Update to 89-alpha.2")
+        XCTAssertEqual(alpha.availabilityStatus, "Version 89-alpha.2 is available")
+        XCTAssertEqual(alpha.menuInstallTitle, "Update & Relaunch to 89-alpha.2…")
+        // Promotion keeps the alpha's tag and download.
+        let stable = notice(.stable, tag: "v1.10.0-b89.2-b0e8a8b0")
+        XCTAssertEqual(stable.toolbarLabel, "Update to 89")
+        XCTAssertEqual(stable.availabilityStatus, "Version 89 is available")
+        XCTAssertEqual(stable.menuInstallTitle, "Update & Relaunch to 89…")
+        // Older and custom tags name only the build.
+        for tag in ["v1.10.0-b88-b0e8a8b0", "v1.10.0"] {
+            XCTAssertEqual(notice(.alpha, tag: tag).toolbarLabel, "Update to alpha build 90")
+        }
+    }
+
     func testTipAndMissingBuildLabelsDoNotFallBackToMarketingVersions() {
         func notice(_ channel: UpdateChannel, _ build: String?) -> AvailableUpdateNotice {
             AvailableUpdateNotice(
