@@ -343,7 +343,7 @@ extension AgentTranscriptProjectionBuilder {
     ) -> Int {
         let turn = excludingQuiet ? AgentTranscriptIO.quietLocalProjectionTurn(turn) : turn
         var count = turn.request == nil ? 0 : 1
-        let info = replyPresentation ? replyPresentationInfo(in: turn, excludingQuiet: excludingQuiet, detailedToolTailLimit: detailedToolTailLimit) : nil
+        let info = replyPresentation ? replyPresentationInfo(in: turn, excludingQuiet: excludingQuiet) : nil
         let replies = info?.ids ?? [:]
         var emittedConclusionActivityIDs = Set<UUID>()
         for span in turn.responseSpans {

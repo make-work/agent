@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 @testable import RepoPromptAgentRuntime
+import RepoPromptDomainRuntime
 import XCTest
 
 final class AgentTranscriptReplyPresentationTests: XCTestCase {
@@ -320,7 +321,7 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
         let (answeredFirst, firstAnswer, narration) = try make(true)
         let answeredProjection = AgentTranscriptProjectionBuilder.buildWithCaches(from: answeredFirst, turnCaches: [:], replyPresentation: true).projection
         XCTAssertTrue(answeredProjection.workingBlocks.contains { $0.kind == .standaloneAssistant && $0.activityIDs.contains(firstAnswer) })
-        XCTAssertTrue(answeredProjection.workingBlocks.contains { $0.kind == .groupedHistory && $0.activityIDs.contains(narration) })
+        XCTAssertTrue(answeredProjection.workingBlocks.contains { $0.kind == .standaloneAssistant && $0.activityIDs.contains(narration) })
     }
 
     func testPresentationCountWithoutRequestMatchesRenderedRows() {
@@ -831,8 +832,8 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
             transcript.turns[0].conclusionActivityID = nil
             let blocks = AgentTranscriptProjectionBuilder.buildWithCaches(from: transcript, turnCaches: [:], replyPresentation: true).projection.workingBlocks
             XCTAssertTrue(blocks.contains { $0.kind == .standaloneAssistant && $0.activityIDs.contains(answer.id) })
-            XCTAssertFalse(blocks.contains { $0.kind == .standaloneAssistant && $0.activityIDs.contains(narration.id) })
-            XCTAssertTrue(blocks.contains { $0.kind == .groupedHistory && $0.activityIDs.contains(narration.id) })
+            XCTAssertTrue(blocks.contains { $0.kind == .standaloneAssistant && $0.activityIDs.contains(narration.id) })
+            XCTAssertFalse(blocks.contains { $0.kind == .groupedHistory && $0.activityIDs.contains(narration.id) })
         }
     }
 
@@ -922,6 +923,80 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
                     }
                 }
             }
+        }
+    }
+
+    private let longAnswer = "Answer. " + String(repeating: "Every word of this stays. ", count: 20) + "End."
+
+    private func appendTools(_ count: Int, to items: inout [AgentChatItem]) {
+        for _ in 0 ..< count {
+            let id = UUID()
+            items.append(.toolCall(name: "read_file", invocationID: id, argsJSON: "{}", sequenceIndex: items.count))
+            items.append(.toolResult(name: "read_file", invocationID: id, resultJSON: "{}", isError: false, sequenceIndex: items.count))
+        }
+    }
+
+    /// A request, three messages with three tools after each, and a long answer unless the turn ends in a tool.
+    private func turnItems(endsInTool: Bool) -> [AgentChatItem] {
+        var items: [AgentChatItem] = [.user("Question", sequenceIndex: 0)]
+        for note in 0 ..< 3 {
+            items.append(.assistant("Note \(note)", sequenceIndex: items.count))
+            appendTools(3, to: &items)
+        }
+        if !endsInTool { items.append(.assistant(longAnswer, sequenceIndex: items.count)) }
+        return items
+    }
+
+    private func appendLaterTurns(to items: inout [AgentChatItem]) {
+        for turn in 0 ..< 2 {
+            items.append(.user("Later \(turn)", sequenceIndex: items.count))
+            appendTools(9, to: &items)
+            items.append(.assistant("Done", sequenceIndex: items.count))
+        }
+    }
+
+    private func present(
+        _ transcript: AgentTranscript, after previous: AgentBuiltTranscriptPresentation? = nil, isColdLoad: Bool = false
+    ) -> AgentBuiltTranscriptPresentation {
+        AgentSessionTranscriptBuilder.buildTranscriptPresentation(
+            from: transcript, sourceItems: [], selectedAgent: .claudeCode,
+            previousPerformanceSnapshot: previous?.performanceSnapshot ?? .empty,
+            previousSanitizedTranscript: previous?.transcript, previousBaseProjection: previous?.baseProjection,
+            previousWorkingProjection: previous?.workingProjection, previousArchivedSnapshot: previous?.archivedSnapshot,
+            previousTurnProjectionCaches: previous?.turnProjectionCaches ?? [:],
+            isCompressedHistoryRevealed: true, isColdLoad: isColdLoad
+        )
+    }
+
+    private func blocks(ofFirstTurnIn transcript: AgentTranscript) -> [AgentTranscriptRenderBlock] {
+        let projection = present(transcript, isColdLoad: true).projection
+        return (projection.archivedBlocks + projection.workingBlocks).filter { $0.turnID == transcript.turns[0].id }
+    }
+
+    private func messages(in blocks: [AgentTranscriptRenderBlock]) -> [String] {
+        blocks.filter { $0.kind == .standaloneAssistant || $0.kind == .conclusion }.flatMap(\.rows)
+            .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    }
+
+    private let shortened: [AgentTranscriptRetentionTier] = [.condensed, .summary, .archived]
+
+    func testMessagesBetweenToolsStayOutsideTheirCards() {
+        for state in [AgentSessionRunState.running, .completed] {
+            var items: [AgentChatItem] = [.user("Question", sequenceIndex: 0)]
+            var messages: [UUID] = []
+            for note in 0 ..< 5 {
+                items.append(.assistant("Note \(note)", sequenceIndex: items.count))
+                messages.append(items[items.count - 1].id)
+                appendTools(4, to: &items)
+            }
+            let blocks = AgentSessionTranscriptBuilder.buildTranscriptPresentation(
+                from: AgentTranscriptIO.buildTranscript(from: items, terminalState: state), sourceItems: items,
+                selectedAgent: .claudeCode, previousPerformanceSnapshot: .empty
+            ).projection.workingBlocks
+            XCTAssertEqual(blocks.filter { $0.kind == .standaloneAssistant }.flatMap(\.activityIDs), messages)
+            let folded = Set(blocks.filter { $0.kind == .groupedHistory }.flatMap(\.activityIDs))
+            XCTAssertFalse(folded.isEmpty, "Older tools still fold")
+            XCTAssertTrue(folded.isDisjoint(with: messages))
         }
     }
 }

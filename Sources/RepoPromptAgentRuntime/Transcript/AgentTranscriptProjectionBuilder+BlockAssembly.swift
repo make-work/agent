@@ -82,9 +82,8 @@ extension AgentTranscriptProjectionBuilder {
     ) -> [AgentTranscriptRenderBlock] {
         var blocks = requestBlocks(for: turn, archived: archived)
         var emittedConclusionActivityIDs = Set<UUID>()
-        context.replyState = turn.request == nil ? .inactive : .awaitingReply
         let replyInfo = context.replyPresentation && turn.responseSpans.count > 1
-            ? replyPresentationInfo(in: turn, excludingQuiet: context.excludingQuiet, detailedToolTailLimit: detailedToolTailLimit) : nil
+            ? replyPresentationInfo(in: turn, excludingQuiet: context.excludingQuiet) : nil
         let repliesBySpan = replyInfo?.ids
         context.activityReplyBuckets = replyInfo?.buckets ?? [:]
         context.activityToolSlots = replyInfo?.toolSlots ?? [:]
@@ -138,7 +137,7 @@ extension AgentTranscriptProjectionBuilder {
         blocks.append(contentsOf: recoveryDiagnosticBlocks(for: turn, archived: archived))
         let fixedHeaderCount = blocks.count
         let replyInfo = context.replyPresentation
-            ? replyPresentationInfo(in: turn, excludingQuiet: context.excludingQuiet, detailedToolTailLimit: 0) : nil
+            ? replyPresentationInfo(in: turn, excludingQuiet: context.excludingQuiet) : nil
         context.activityReplyBuckets = replyInfo?.buckets ?? [:]
         context.activityToolSlots = replyInfo?.toolSlots ?? [:]
         var emittedConclusionActivityIDs = Set<UUID>()
@@ -236,7 +235,7 @@ extension AgentTranscriptProjectionBuilder {
     ) -> [AgentTranscriptRenderBlock] {
         var blocks = compactedBlocks(for: turn, archived: archived, context: context)
         guard turn.responseSpans.contains(where: { !$0.activities.isEmpty }) else { return blocks }
-        let info = replyPresentationInfo(in: turn, excludingQuiet: context.excludingQuiet, detailedToolTailLimit: 0)
+        let info = replyPresentationInfo(in: turn, excludingQuiet: context.excludingQuiet)
         for span in turn.responseSpans {
             let ids = info.ids[span.id] ?? []
             for activity in info.orderedBySpan[span.id] ?? [] where ids.contains(activity.id) && activity.id != turn.conclusionActivityID {
@@ -343,15 +342,8 @@ extension AgentTranscriptProjectionBuilder {
         #endif
         for activity in orderedActivities {
             guard !(context.excludingQuiet && turn.quietLocal != nil && activity.quietCheckInWakeID != nil) else { continue }
-            if isSuppressedActivity(activity, excludingQuiet: context.excludingQuiet) {
-                if context.replyPresentation, !repliesPreclassified,
-                   activity.itemKind == .toolCall || activity.itemKind == .toolResult
-                {
-                    _ = context.replyState.consume(activity)
-                }
-                continue
-            }
-            if context.replyPresentation, !repliesPreclassified, context.replyState.consume(activity) {
+            guard !isSuppressedActivity(activity, excludingQuiet: context.excludingQuiet) else { continue }
+            if context.replyPresentation, !repliesPreclassified, AgentTranscriptReplyClassifier.isReply(activity) {
                 context.spanReplyIDs.insert(activity.id)
             }
             let renderClass = classify(activity: activity, in: turn)
