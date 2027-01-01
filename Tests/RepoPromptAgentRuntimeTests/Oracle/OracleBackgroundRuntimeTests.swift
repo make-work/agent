@@ -59,6 +59,105 @@ final class OracleBackgroundRuntimeTests: XCTestCase {
         XCTAssertEqual(registry.owedTurnIDs(for: owner), [first])
     }
 
+    /// Each case is one order of his message, the end of the Oracle, and the end of its call.
+    @AgentSessionActor
+    func testHisMessageReleasesAWaitingCallInEveryOrder() async throws {
+        let beforeCommit = WaitingOracle(wrote: true)
+        try await beforeCommit.start()
+        try await assertReleasedAndOwed(beforeCommit, "before the job was committed")
+
+        let beforeWait = WaitingOracle()
+        try await beforeWait.start()
+        beforeWait.hisMessage()
+        try await assertReleasedAndOwed(beforeWait, "before the call waits")
+
+        let whileWaiting = WaitingOracle()
+        try await whileWaiting.start()
+        let waiter = Task { try await whileWaiting.end() }
+        for _ in 0 ..< 10 {
+            await Task { @AgentSessionActor in }.value
+        }
+        whileWaiting.hisMessage()
+        guard case .released = try await waiter.value else { return XCTFail("The waiting call must return") }
+        whileWaiting.registry.cancelAttached(whileWaiting.call)
+        try await assertReleasedAndOwed(whileWaiting, "the request ended after the release")
+
+        let whileSaving = WaitingOracle()
+        try await whileSaving.start()
+        whileSaving.answer()
+        try await whileSaving.savesStarted()
+        whileSaving.hisMessage()
+        try await assertReleasedAndOwed(whileSaving, "during the last saves")
+    }
+
+    @AgentSessionActor
+    private func assertReleasedAndOwed(_ oracle: WaitingOracle, _ order: String, line: UInt = #line) async throws {
+        guard case .released = oracle.call.end else { return XCTFail("Not released: \(order)", line: line) }
+        XCTAssertEqual(oracle.registry.liveInvocations(for: oracle.owner).count, 1, order, line: line)
+        XCTAssertFalse(oracle.registry.wantsWake(oracle.owner, wakeID: nil), order, line: line)
+        oracle.answer()
+        oracle.finishSaving()
+        try await oracle.join()
+        XCTAssertTrue(oracle.registry.wantsWake(oracle.owner, wakeID: nil), order, line: line)
+        XCTAssertEqual(oracle.registry.owedTurnIDs(for: oracle.owner), [oracle.handle.turnID], order, line: line)
+    }
+
+    @AgentSessionActor
+    func testHisMessageChangesNothingAfterTheEndOrForAnotherRun() async throws {
+        let ended = WaitingOracle()
+        try await ended.start()
+        ended.answer()
+        ended.finishSaving()
+        _ = try await ended.end()
+        ended.hisMessage()
+        guard case .settled(nil) = ended.call.end else { return XCTFail("The call keeps its answer") }
+        XCTAssertTrue(ended.registry.owedTurnIDs(for: ended.owner).isEmpty)
+
+        for isStop in [false, true] {
+            let stopped = WaitingOracle()
+            try await stopped.start()
+            if isStop { _ = stopped.registry.close(stopped.owner) } else { stopped.registry.cancelAttached(stopped.call) }
+            stopped.hisMessage()
+            stopped.finishSaving()
+            guard case .settled(.some) = try await stopped.end() else { return XCTFail("A stopped Oracle gives no handle, isStop=\(isStop)") }
+            XCTAssertTrue(stopped.registry.owedTurnIDs(for: stopped.owner).isEmpty)
+        }
+
+        let other = WaitingOracle()
+        try await other.start()
+        other.registry.releaseAttached(other.owner, runID: UUID())
+        XCTAssertTrue(other.call.isWaiting, "Another run's message leaves this call waiting")
+        other.hisMessage()
+        other.finishSaving()
+        try await other.stop()
+        XCTAssertFalse(other.registry.wantsWake(other.owner, wakeID: nil), "Stop still cancels a released Oracle")
+        XCTAssertTrue(other.registry.owedTurnIDs(for: other.owner).isEmpty)
+    }
+
+    /// The call's own check can fail because the release ended the call.
+    @AgentSessionActor
+    func testACheckThatFailsAfterTheReleaseLeavesTheOracleRunning() async throws {
+        struct Refused: Error {}
+        let oracle = WaitingOracle()
+        try await oracle.start()
+        var backgroundChecks = 0
+        let background: @AgentSessionActor @Sendable () async throws -> Void = { backgroundChecks += 1 }
+        do {
+            try await oracle.call.authorize(asCall: { throw Refused() }, asBackground: background)
+            XCTFail("A waiting call's check decides")
+        } catch { XCTAssertTrue(error is Refused) }
+        XCTAssertEqual(backgroundChecks, 0)
+        try await oracle.call.authorize(asCall: {
+            await oracle.hisMessage()
+            throw Refused()
+        }, asBackground: background)
+        XCTAssertEqual(backgroundChecks, 1)
+        try await oracle.call.authorize(asCall: { XCTFail("The call is over") }, asBackground: background)
+        XCTAssertEqual(backgroundChecks, 2)
+        oracle.finishSaving()
+        try await oracle.stop()
+    }
+
     @AgentSessionActor
     func testDeletionFenceBlocksBackgroundInvocationStart() async {
         let sessionID = UUID()
@@ -86,5 +185,85 @@ final class OracleBackgroundRuntimeTests: XCTestCase {
         } catch {
             XCTFail("Unexpected error: \(error)")
         }
+    }
+}
+
+/// A blocking call's Oracle that answers and saves only when the test lets it.
+@AgentSessionActor
+private final class WaitingOracle {
+    let registry = OracleBackgroundInvocationRegistry()
+    let owner = OracleBackgroundInvocationRegistry.Owner(
+        workspaceID: UUID(), binding: AgentPersistentSessionBindingIdentity(tabID: UUID(), sessionID: UUID())
+    )
+    let handle = OracleBackgroundInvocationRegistry.SingleHandle(chatID: UUID(), turnID: OracleBackgroundContract.makeStandaloneTurnID())
+    let call: OracleBackgroundInvocationRegistry.AttachedCall
+    private let runID = UUID()
+    private let answers = AsyncStream<Void>.makeStream()
+    private let saves = AsyncStream<Void>.makeStream()
+    private let started = AsyncStream<Void>.makeStream()
+    private var reference: OracleBackgroundInvocationRegistry.Reference?
+
+    init(wrote: Bool = false) {
+        call = .init { wrote }
+    }
+
+    func start() async throws {
+        let (handle, answers, saves) = (handle, answers.stream, saves.stream)
+        reference = try await registry.start(
+            owner: owner, runID: runID, invocationID: UUID(), admissionIsCurrent: { true }, attached: call
+        ) { job in
+            try job.reserveSingle(handle, mode: "chat", drainSaves: {
+                self.started.continuation.finish()
+                for await _ in saves {}
+            })
+            try await job.preparedSingle()
+            for await _ in answers {}
+            try Task.checkCancellation()
+            job.recordSingleOutcome(.completed("answer", saved: true))
+        }
+    }
+
+    func hisMessage() {
+        registry.releaseAttached(owner, runID: runID)
+    }
+
+    func answer() {
+        answers.continuation.finish()
+    }
+
+    func savesStarted() async throws {
+        let started = started.stream
+        try await within10Seconds { for await _ in started {} }
+    }
+
+    func end() async throws -> OracleBackgroundInvocationRegistry.AttachedCall.End {
+        try await within10Seconds { await self.call.wait() }
+    }
+
+    func stop() async throws {
+        try await within10Seconds { await self.registry.close(self.owner).value }
+    }
+
+    func finishSaving() {
+        saves.continuation.finish()
+    }
+
+    func join() async throws {
+        let reference = try XCTUnwrap(reference)
+        try await within10Seconds { try await self.registry.join(owner: self.owner, reference: reference) }
+    }
+
+    /// A wait that never ends fails its test instead of holding the whole run.
+    private func within10Seconds<Value: Sendable>(_ wait: @escaping @AgentSessionActor @Sendable () async throws -> Value) async throws -> Value {
+        let ended = XCTestExpectation(description: "the wait ends")
+        let task = Task {
+            defer { ended.fulfill() }
+            return try await wait()
+        }
+        guard await XCTWaiter().fulfillment(of: [ended], timeout: 10) == .completed else {
+            task.cancel()
+            throw CancellationError()
+        }
+        return try await task.value
     }
 }

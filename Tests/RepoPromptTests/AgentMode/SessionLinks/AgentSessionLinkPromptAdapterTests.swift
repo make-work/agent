@@ -5255,6 +5255,14 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
                 try await AsyncTestWait.waitUntil("the first message to wait for its route", timeout: 10) {
                     routeChecks >= 3
                 }
+                let sending = XCTestExpectation(description: "the message waits for running tools")
+                if outcome == .routeArrives {
+                    let oracle = try await session.startWaitingOracle(workspaceID: endpoint.workspaceID)
+                    viewModel.test_runtimeHost.w25Aux.testBeforeACPToolIdleWait = { @AgentSessionActor in
+                        guard case .released = oracle.end else { return XCTFail("The Oracle call must return before the message goes out") }
+                        sending.fulfill()
+                    }
+                }
                 let steers = ["steer one", "steer two"]
                 for steer in steers {
                     let steerSubmission = await viewModel.submitUserTurn(text: steer, tabID: tabID)
@@ -5268,6 +5276,9 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
                     try await AsyncTestWait.waitUntil("all three messages to go out", timeout: 10) {
                         await controller.sentCount >= 3
                     }
+                    await fulfillment(of: [sending], timeout: 1)
+                    viewModel.test_runtimeHost.w25Aux.testBeforeACPToolIdleWait = nil
+                    try await session.endWaitingOracles()
                 case .stopped:
                     await viewModel.cancelAgentRun(tabID: tabID)
                     fallthrough

@@ -25,6 +25,7 @@ extension AgentSessionRuntimeHost {
         }
         let workspace = try WorkspaceModel.sessionWorkspace(from: origin.lease.snapshot.document)
         let session = origin.command.writer.session
+        let attemptID = session.activeRunAttemptID
         let history = OracleConversationHistory(
             workspace: workspace,
             data: ChatDataService(workspaceStorageDirectory: route.workspaceStorageDirectory),
@@ -79,7 +80,7 @@ extension AgentSessionRuntimeHost {
         } else {
             nil
         }
-        let call = OracleBackgroundInvocationRegistry.AttachedCall()
+        let call = OracleBackgroundInvocationRegistry.AttachedCall { session.inputArrived(runID: runID, attemptID: attemptID) }
         let requireWorker: @Sendable () async throws -> Void = {
             try await call.authorize(asCall: origin.requireCurrent, asBackground: { _ = try await origin.requireRetainedWorkspace() })
         }
@@ -116,7 +117,7 @@ extension AgentSessionRuntimeHost {
                     try await control.start(args: args, caller: caller, invocationID: id, publicationHandoff: publicationHandoff, exporting: exporting, prepare: { try await executionAdapter.prepareBackground(args, context: context) })
                 },
                 sendAttached: { args, context, caller, id, exporting, direct in
-                    try await control.sendAttached(caller: caller, invocationID: id, call: call, exporting: exporting, prepare: { try await executionAdapter.prepareBackground(args, context: context) }, direct: direct)
+                    try await control.sendAttached(args: args, caller: caller, invocationID: id, call: call, exporting: exporting, prepare: { try await executionAdapter.prepareBackground(args, context: context) }, direct: direct)
                 },
                 busyContinuation: control.backgroundBusyContinuation,
                 busyAfterClaim: control.backgroundBusyAfterClaim,

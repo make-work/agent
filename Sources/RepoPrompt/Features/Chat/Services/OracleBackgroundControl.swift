@@ -121,17 +121,7 @@ struct OracleBackgroundControl {
                 publicationHandoff: publicationHandoff,
                 operation: Self.operation(prepared, exporting: exporting)
             )
-            var receipt = OracleBackgroundControl.backgroundIdentity(reference, caller: caller)
-            if case .single = reference.target {
-                receipt["status"] = .string("running")
-                return .object(receipt)
-            }
-            receipt.merge([
-                "status": .string("running"), "chat_id": .string(reference.members[0].publicChatID),
-                "oracle_count": .int(reference.members.count), "mode": args["mode"] ?? .string("chat"),
-                "lanes": .array(reference.members.map { member in .object(OracleBackgroundControl.backgroundLane(member, status: "running")) })
-            ]) { _, new in new }
-            return .object(receipt)
+            return .object(Self.runningReceipt(reference, args: args, caller: caller))
         } catch let error as ChatToolError where error.code == .invalidParams { throw error }
         catch let error as OracleBackgroundInvocationRegistry.RegistryError {
             return OracleBackgroundControl.backgroundEnvelope(error == .limit ? .limit : error == .staleOwner ? .unsupported : error == .busy ? .busy : .unavailable, caller: caller, reason: error == .staleOwner ? "session" : nil)
@@ -140,9 +130,24 @@ struct OracleBackgroundControl {
         catch { return OracleBackgroundControl.backgroundEnvelope(.unavailable, caller: caller) }
     }
 
+    private static func runningReceipt(
+        _ reference: OracleBackgroundInvocationRegistry.Reference, args: [String: Value], caller: OracleBackgroundCaller
+    ) -> [String: Value] {
+        var receipt = backgroundIdentity(reference, caller: caller)
+        receipt["status"] = .string("running")
+        if case .single = reference.target { return receipt }
+        receipt.merge([
+            "chat_id": .string(reference.members[0].publicChatID),
+            "oracle_count": .int(reference.members.count), "mode": args["mode"] ?? .string("chat"),
+            "lanes": .array(reference.members.map { member in .object(backgroundLane(member, status: "running")) })
+        ]) { _, new in new }
+        return receipt
+    }
+
     /// A blocking call: the same job as `start`, and the call waits for its end. `direct` runs only when
     /// nothing was registered, because a second run after that would be paid for twice.
     func sendAttached(
+        args: [String: Value],
         caller: OracleBackgroundCaller,
         invocationID: UUID,
         call: OracleBackgroundInvocationRegistry.AttachedCall,
@@ -154,11 +159,12 @@ struct OracleBackgroundControl {
         let prepared = try await prepare()
         guard await caller.installStopOwner() else { return try await direct() }
         let answer = OSAllocatedUnfairLock<[String: Value]?>(initialState: nil)
+        var reference: OracleBackgroundInvocationRegistry.Reference?
         do {
             if await registry.admissionIsClosed(for: caller.owner) {
                 try await registry.reopen(caller.owner, admissionIsCurrent: caller.admitsStart)
             }
-            _ = try await registry.start(
+            reference = try await registry.start(
                 owner: caller.owner,
                 runID: caller.runID,
                 invocationID: invocationID,
@@ -183,6 +189,13 @@ struct OracleBackgroundControl {
         case .settled(nil):
             guard let fields = answer.withLock({ $0 }) else { throw ChatToolError.internalError("Oracle ended without a result") }
             return fields
+        case .released:
+            // Only a started Oracle is released, so its reference is there.
+            guard let reference else { throw CancellationError() }
+            return Self.runningReceipt(reference, args: args, caller: caller).merging([
+                "detail": .string("The user wrote. This Oracle keeps running and wakes you when it finishes."),
+                "_meta": .object(["wake_reason": .string("local_user_input")])
+            ]) { _, new in new }
         }
     }
 

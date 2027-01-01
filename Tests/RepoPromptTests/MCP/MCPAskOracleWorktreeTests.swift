@@ -564,7 +564,7 @@ import XCTest
                         sendAttached: { chatArgs, tabContext, caller, invocationID, exporting, direct in
                             let (execution, context) = try await jobExecution(tabContext, caller: caller)
                             return try await backgroundControl.sendAttached(
-                                caller: caller, invocationID: invocationID, call: .init(), exporting: exporting,
+                                args: chatArgs, caller: caller, invocationID: invocationID, call: .init(), exporting: exporting,
                                 prepare: { try await execution.prepareBackground(chatArgs, context: context, worker: execution) }, direct: direct
                             )
                         },

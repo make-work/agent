@@ -1870,6 +1870,89 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         }()
     }
 
+    /// The same calls as in the app: his message returns the handle, and then the Oracle no longer
+    /// depends on the turn that started it.
+    @MainActor
+    func testHisMessageReleasesTheRealBlockingCallAndItsOracleOutlivesTheTurn() async throws {
+        let oracle = ControlledHostOracleTransport()
+        await oracle.registerHeldTag("RELEASED_ORACLE")
+        let sessionID = UUID()
+        let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID, oracle: oracle)
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: fixture.workspace, owner: fixture.owner, activations: fixture.activations,
+            resources: fixture.resources, apiSettings: fixture.apiSettings, settingsStore: fixture.settingsStore,
+            runtime: fixture.runtime
+        ) { host, roots in
+            try await self.installTestVisibleExecution(host, roots: roots, settings: fixture.settingsStore, service: fixture.mcpService)
+        }
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+        let tab = try XCTUnwrap(fixture.workspace.composeTabs.first)
+        let (session, _, metadata) = try await bindAgentRun(host: host, tab: tab, sessionID: sessionID, workspaceID: fixture.workspace.id)
+        fixture.apiSettings.isOpenAIKeyValid = true
+        let connectionID = try XCTUnwrap(metadata.connectionID)
+        let origin = try await AgentSessionActor.run {
+            _ = session.beginRunAttempt(source: "released-oracle-test")
+            session.runState = .running
+            return try AgentSelfMCPCallOrigin(
+                endpoint: XCTUnwrap(host.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: session.tabID)),
+                runID: XCTUnwrap(session.runID), runAttemptID: XCTUnwrap(session.activeRunAttemptID)
+            )
+        }
+        func ask() async throws -> Value {
+            try await AgentSelfMCPCallOrigin.currentTaskLocal.withValue(origin) {
+                try await host.executeHostOracle(
+                    name: MCPWindowToolName.askOracle,
+                    args: ["message": .string("RELEASED_ORACLE"), "model": .string(AIModel.gpt54Mini.rawValue), "additional_oracles": .array([])],
+                    invocation: .trustedLocal(toolName: MCPWindowToolName.askOracle, metadata: .init(
+                        connectionID: connectionID, clientName: nil, windowID: metadata.windowID, invocationID: UUID()
+                    ))
+                )
+            }
+        }
+        let call = Task { try await ask() }
+        defer { call.cancel() }
+        try await AsyncTestWait.waitUntil("the Oracle reached its provider") {
+            await oracle.calls(matching: "RELEASED_ORACLE").count == 1
+        }
+        await AgentSessionActor.run {
+            host.scope.submissions.releaseInputWaits(for: session, message: "my message", host: host)
+        }
+        let receipt = try await call.value(within: 10)
+        XCTAssertEqual(receipt.objectValue?["status"], .string("running"))
+        XCTAssertEqual(receipt.objectValue?["_meta"], .object(["wake_reason": .string("local_user_input")]))
+        let second = try await Task { try await ask() }.value(within: 10)
+        XCTAssertEqual(second.objectValue?["status"], .string("running"), "He wrote during this turn, so its next call returns at once")
+        try await AsyncTestWait.waitUntil("the second Oracle reached its provider") {
+            await oracle.calls(matching: "RELEASED_ORACLE").count == 2
+        }
+
+        try await { @AgentSessionActor in
+            session.endCurrentRunAttempt(source: "released-oracle-test")
+            _ = session.beginRunAttempt(source: "released-oracle-test-successor")
+            defer {
+                session.oversight.retirePeriodicScheduling()
+                session.endCurrentRunAttempt(source: "released-oracle-test-successor")
+                session.runState = .idle
+            }
+            let owner = try XCTUnwrap(session.oracleBackgroundOwner)
+            let registry = OracleBackgroundInvocationRegistry.shared
+            let references = registry.snapshot(for: owner).invocations.map(\.reference)
+            XCTAssertEqual(references.count, 2)
+            for call in await oracle.calls(matching: "RELEASED_ORACLE") {
+                try await oracle.complete(callID: call.id, text: "The answer")
+            }
+            for reference in references {
+                try await registry.join(owner: owner, reference: reference)
+            }
+            let cancelled = await oracle.cancelledCallIDs
+            XCTAssertTrue(cancelled.isEmpty)
+            XCTAssertEqual(registry.owedTurnIDs(for: owner).count, 2)
+            XCTAssertNotNil(session.oversight.periodicObservation, "The chat is woken when this turn ends")
+            await registry.close(owner).value
+            try registry.remove(owner)
+        }()
+    }
+
     /// A blocking call's Oracle may do what the call may do, and no more, wherever it runs.
     @MainActor
     func testBlockingOracleStopsWhenItsCallLosesItsAuthority() async throws {

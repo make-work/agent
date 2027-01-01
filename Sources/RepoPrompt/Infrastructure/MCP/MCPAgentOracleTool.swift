@@ -152,6 +152,7 @@ struct MCPAgentOracleTool<Caller> {
         }
         result = Self.addingCodeMapNotice(to: result, selection: tabContext.packaging.selection)
 
+        if result["status"] == .string("running") { return .object(result) }
         await sendStageProgress(connectionID, askOracleToolName, "complete", "Oracle complete")
         return .object(result)
     }

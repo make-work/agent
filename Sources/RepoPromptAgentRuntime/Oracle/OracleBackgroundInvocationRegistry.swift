@@ -164,13 +164,22 @@ package final class OracleBackgroundInvocationRegistry {
     /// matter whether the Oracle finishes before or after the call starts to wait.
     @AgentSessionActor
     package final class AttachedCall {
-        package enum End { case settled(Error?) }
+        package enum End {
+            case settled(Error?)
+            /// The user wrote, so the call returns and the Oracle goes on in the background.
+            case released
+        }
+
         package fileprivate(set) var end: End?
         package fileprivate(set) var isRegistered = false
         private var waiter: CheckedContinuation<End, Never>?
         private let origin = AgentSelfMCPCallOrigin.current
+        fileprivate let inputArrived: @AgentSessionActor () -> Bool
 
-        package init() {}
+        /// `inputArrived` tells whether the user wrote before the Oracle could be released.
+        package init(inputArrived: @escaping @AgentSessionActor () -> Bool = { false }) {
+            self.inputArrived = inputArrived
+        }
 
         package var isWaiting: Bool {
             isRegistered && end == nil
@@ -191,8 +200,15 @@ package final class OracleBackgroundInvocationRegistry {
         package func authorize(
             asCall: @Sendable () async throws -> Void, asBackground: @Sendable () async throws -> Void
         ) async throws {
-            guard isWaiting else { return try await asBackground() }
-            try await AgentSelfMCPCallOrigin.currentTaskLocal.withValue(origin) { try await asCall() }
+            if isWaiting {
+                do {
+                    return try await AgentSelfMCPCallOrigin.currentTaskLocal.withValue(origin) { try await asCall() }
+                } catch {
+                    // He wrote during this check. Its failure says nothing about the Oracle then.
+                    guard !isWaiting else { throw error }
+                }
+            }
+            try await asBackground()
         }
 
         package func wait() async -> End {
@@ -723,6 +739,7 @@ package final class OracleBackgroundInvocationRegistry {
                     guard !Task.isCancelled, mayStart(), self.owners[owner] === state, !state.closed,
                           job.handoff.commit() else { throw CancellationError() }
                     entry.phase = .running
+                    if let attached, attached.inputArrived() { attached.decide(.released) }
                     self.changed(owner)
                 }
                 if case .single = reference.target, let publicationHandoff {
@@ -871,6 +888,17 @@ package final class OracleBackgroundInvocationRegistry {
     package func cancelAttached(_ call: AttachedCall) {
         guard call.isWaiting, let entry = entries.values.first(where: { $0.attached === call }) else { return }
         cancel(entry)
+    }
+
+    /// The user wrote: this run's waiting calls return, and their Oracles go on. They count towards the
+    /// limit from now on, but are never refused for it.
+    package func releaseAttached(_ owner: Owner, runID: UUID) {
+        let released = (owners[owner]?.liveInvocationIDs ?? []).compactMap { entries[$0] }.filter {
+            $0.job.provenance.agentRunID == runID && $0.job.handoff.isCommitted && !$0.job.isCancellationRequested
+                && $0.attached?.isWaiting == true
+        }
+        released.forEach { $0.attached?.decide(.released) }
+        if !released.isEmpty { changed(owner) }
     }
 
     package nonisolated func hasLiveOwnerSnapshot(_ owner: Owner) -> Bool {

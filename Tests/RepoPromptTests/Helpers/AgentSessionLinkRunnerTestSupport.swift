@@ -1363,3 +1363,28 @@ enum AgentSessionLinkACPServerScript {
         return receipt
     }
 #endif
+
+extension AgentTabSession {
+    /// A blocking Oracle of the current run that never answers.
+    func startWaitingOracle(workspaceID: UUID) async throws -> OracleBackgroundInvocationRegistry.AttachedCall {
+        let owner = try OracleBackgroundInvocationRegistry.Owner(workspaceID: workspaceID, binding: XCTUnwrap(persistentSessionBindingIdentity))
+        XCTAssertTrue(installOracleBackgroundOwnerIfDrained(owner))
+        let call = OracleBackgroundInvocationRegistry.AttachedCall()
+        _ = try await OracleBackgroundInvocationRegistry.shared.start(
+            owner: owner, runID: XCTUnwrap(runID), invocationID: UUID(), admissionIsCurrent: { true }, attached: call
+        ) { job in
+            try job.reserveSingle(.init(chatID: UUID(), turnID: OracleBackgroundContract.makeStandaloneTurnID()), mode: "chat")
+            try await job.preparedSingle()
+            // Ends only when the task is cancelled.
+            for await _ in AsyncStream<Never>(Never.self, { _ in }) {}
+        }
+        return call
+    }
+
+    func endWaitingOracles() async throws {
+        let owner = try XCTUnwrap(oracleBackgroundOwner)
+        await OracleBackgroundInvocationRegistry.shared.close(owner).value
+        try OracleBackgroundInvocationRegistry.shared.remove(owner)
+        oracleBackgroundOwner = nil
+    }
+}
