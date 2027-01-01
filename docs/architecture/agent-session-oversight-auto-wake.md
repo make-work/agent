@@ -1570,6 +1570,31 @@ execution ownership even without a notification claim. ACP's ordinary instructio
 its exact acquired reservation, because ACP reports acceptance only after its prompt completes;
 optional notification receipts still belong to that captured completion callback.
 
+### A finished background Oracle
+
+A background Oracle that finishes starts one turn in its own chat through the same reservation, with
+the basis `.oracleFinished`. It needs no link and works with Keep-alive off. The turn receives:
+
+> [Background Oracle finished. Collect it and continue the work it was for.]
+
+The Oracle registry owns the debt. Each finished result is *owed*, *attempted* by one exact wake, or
+*told*. A reservation turns everything owed into attempted, so one result causes at most one wake. The
+accepted provider input, or collecting the result, makes it told. Nothing makes a told result owed
+again.
+
+`agentSessionLinkReconcileOracleWake` runs when an Oracle finishes, when a wake that did not start frees
+the slot, and on Resume. While a result is owed, the chat's readiness observation repeats the check. There
+is no timer and no walk over other chats. A chat that owes nothing keeps no observation for it.
+
+A wake that did not start gives its results back only when the next check waits for what stopped it:
+a pause, a draft, the user's own message, or a chat that is not ready. If the chat was ready and the
+start still failed, the results stay attempted: a provider that cannot start is tried once, and the
+next input mentions them. Stop marks every finished result as attempted. An owed result keeps the chat
+loaded.
+
+This turn gets no quiet check-in offer. When Claude maintenance runs first and is not verified, the
+wake continues, because maintenance runs once per conversation.
+
 ## The `.cancelledBeforeDispatch` tombstone is a fence, not bookkeeping
 
 When a snooze or selection loss retracts a routine wake that is already in `.preparingDispatch`, or

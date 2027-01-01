@@ -20,7 +20,7 @@ import RepoPromptTestSupport
 import XCTest
 
 private actor AutoWakeCatalogAuthorityGate {
-    private var entered = false
+    private(set) var entered = false
     private var isOpen = false
     private var entryWaiters: [CheckedContinuation<Void, Never>] = []
     private var openWaiters: [CheckedContinuation<Bool, Never>] = []
@@ -8249,6 +8249,71 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
     }
 
+    func testWindowFreeOracleWakeStartsAfterUnverifiedClaudeMaintenanceUnlessStopped() async throws {
+        for stops in [false, true] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("OracleWakeCompact-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let workspace = WorkspaceModel(name: "Oracle wake maintenance", repoPaths: [], customStoragePath: root)
+            let conversation = "monitor-native-session"
+            var starts: [String] = []
+            var stop: () -> Void = {}
+            let f = try fixture(workspace: workspace, start: { session, text, outcome in
+                starts.append(text)
+                outcome?.recordAccepted()
+                guard text == "/compact" else { return }
+                outcome?.claudeWakeCompactionTask = Task { @AgentSessionActor [weak outcome] in
+                    await Task.yield()
+                    if stops { stop() }
+                    outcome?.claudeWakeCompactionVerified = false
+                    session.invalidateClaudeWakeUsage()
+                }
+            })
+            let session = f.session
+            stop = {
+                f.scope.interactions(routeID: f.endpoint.windowID, approvalStore: ApplyEditsApprovalStore())
+                    .prepareRunCancellation(session: session, intent: .userStop, origin: .explicitStop, links: f.runtime)
+            }
+            f.runtime.agentSessionLinkPeriodicObserverIsLive = { $0 == f.endpoint }
+            session.selectedAgent = .claudeCode
+            session.providerSessionID = conversation
+            session.claudeController = MonitorFakeNativeController()
+            session.runState = .completed
+            _ = f.scope.usage.ingestNonCodexUsageReport(
+                promptTokens: nil, completionTokens: nil, contextUsedTokens: 850_000,
+                modelContextWindow: 900_000, session: session
+            )
+            f.scope.persistence.saver = { payload, workspace, count in
+                try await AgentSessionDataService.shared.saveAgentSession(payload, for: AgentSessionWorkspaceDescriptor(workspace), preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
+            }
+            let registry = OracleBackgroundInvocationRegistry.shared
+            let owner = try OracleBackgroundInvocationRegistry.Owner(
+                workspaceID: f.endpoint.workspaceID, binding: XCTUnwrap(session.persistentSessionBindingIdentity)
+            )
+            XCTAssertTrue(session.installOracleBackgroundOwnerIfDrained(owner))
+            let reference = try await registry.start(
+                owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true },
+                settled: { f.runtime.agentSessionLinkReconcileOracleWake(session) }
+            ) { job in
+                try job.reserveSingle(.init(chatID: UUID(), turnID: OracleBackgroundContract.makeStandaloneTurnID()), mode: "chat")
+                try await job.preparedSingle()
+                job.recordSingleOutcome(.completed("answer", saved: true))
+            }
+            try await registry.join(owner: owner, reference: reference)
+            try await AsyncTestWait.waitUntil("the wake ends", timeout: 10) {
+                !starts.isEmpty && session.oversight.pendingAutoWake == nil && session.activeComposerSubmitAttempt == nil
+            }
+            for _ in 0 ..< 10 {
+                await Task { @AgentSessionActor in }.value
+            }
+            XCTAssertEqual(starts, stops ? ["/compact"] : ["/compact", AgentSessionLinkExecutionRuntime.oracleFinishedWakeMessage])
+            XCTAssertNil(session.oversight.pendingAutoWake)
+            session.oversight.retirePeriodicScheduling()
+            session.saveDebounceTask?.cancel()
+            await registry.close(owner).value
+            try registry.remove(owner)
+        }
+    }
+
     func testWindowFreePartialSendWriteRequiresDurableCompensationAndRestoresAnchors() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("M9SendRollback-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -16057,52 +16122,10 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         reply: String = "immediate-steer-reply",
         history: (AgentModeViewModel, AgentTabSession) -> Void = { _, _ in }
     ) async throws -> (session: AgentTabSession, wakeID: UUID, sends: [String]) {
-        // Startup can reload connection flags. Use the test runner's isolated defaults, never
-        // a real CLI connection or the user's defaults, and restore the fixture flag on exit.
-        let defaults = UserDefaults.standard
-        let previousConnection = defaults.object(forKey: "ClaudeCodeConnected")
-        defaults.set(true, forKey: "ClaudeCodeConnected")
-        defer { defaults.set(previousConnection, forKey: "ClaudeCodeConnected") }
-        let tabID = UUID()
-        let controller = MonitorFakeNativeController()
-        await controller.setImmediateReplyDuringSend(true, text: reply)
-        let (manager, viewModel) = await { @MainActor () async -> (WorkspaceManagerViewModel, AgentModeViewModel) in
-            let manager = AgentSessionLinkEndpointTestSupport.makeWorkspace(tabID: tabID, name: "Unlinked Keep-alive")
-            let viewModel = AgentModeViewModel(
-                testWindowID: 41,
-                codexControllerFactory: { _, _, _, _, _, _ in fatalError("Unexpected Codex startup") },
-                claudeControllerFactory: { _, _, _, _ in controller },
-                // Stands in for the provider's own connection, which a run waits for before it reads the reply.
-                connectionPolicyInstaller: { _, _, _, _, _, _, _, runID, _, _, _, _, _ in
-                    if let runID { await MCPRoutingWaiter.notifyRouted(runID: runID) }
-                },
-                mcpServerEnabler: { true },
-                testPromptManager: manager.promptViewModel,
-                testWorkspaceManager: manager
-            )
-            viewModel.test_setCurrentTabIDOverride(tabID)
-            await viewModel.test_ensureRuntimeBootstrapped()
-            await viewModel.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
-            return (manager, viewModel)
-        }()
-        retained.append(viewModel)
-        defer { withExtendedLifetime(manager) {} }
-        let session = await viewModel.session(for: tabID)
-        session.selectedAgent = .claudeCode
-        session.hasLoadedPersistedState = true
-        let sessionID = UUID()
-        let installedBinding = await viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: true)
-        _ = try XCTUnwrap(installedBinding)
-        session.recordRestorationAuthoritative(.persistedPayloadApplied)
-        history(viewModel, session)
+        let (fixture, endpoint) = try await makeUnlinkedClaudeChat(reply: reply, history: history)
+        let (viewModel, session, controller) = (fixture.viewModel, fixture.session, fixture.nativeController)
         let runtime = viewModel.test_linkExecution
-        let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(viewModel, tabID: tabID)
-        viewModel.test_linkExecution.agentSessionLinkPeriodicObserverIsLive = { $0 == endpoint }
-        XCTAssertNotNil(runtime.admit(endpoint: endpoint))
-        let claudeAvailability = await MainActor.run { viewModel.agentAvailabilityContext }
-        XCTAssertTrue(AgentModelCatalog.isAgentAvailable(.claudeCode, availability: claudeAvailability))
-        XCTAssertTrue(AgentSessionLinkExecutionRuntime.agentSessionLinkPeriodicWakeSessionIsIdle(session))
-        let clock = await installSnoozeClock(.init(viewModel: viewModel, session: session, sessionID: sessionID, tabID: tabID, workspaceManager: manager, nativeController: controller))
+        let clock = await installSnoozeClock(fixture)
         XCTAssertTrue(viewModel.test_runtimeHost.w25SetWakePolicySync(.periodicIdle(.intervalSeconds(600)), for: endpoint))
         XCTAssertTrue(viewModel.test_runtimeHost.w25SetWakePolicySync(.periodicIdle(.enabled(true)), for: endpoint))
         let deadline = try XCTUnwrap(session.oversight.periodicDeadline, "A restored chat does not need outbound links or a catalog to arm Keep-alive")
@@ -16118,6 +16141,60 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             !session.runState.isActive && session.lastTerminalCommitRevision != nil
         }
         return await (session, reservation.wakeID, controller.sentMessages)
+    }
+
+    /// A restored Claude chat without links, on a fake native provider.
+    private func makeUnlinkedClaudeChat(
+        reply: String = "immediate-steer-reply",
+        preparing: @escaping @Sendable () async -> Void = {},
+        history: (AgentModeViewModel, AgentTabSession) -> Void = { _, _ in }
+    ) async throws -> (fixture: Fixture, endpoint: DomainAgentSessionLinkEndpointIdentity) {
+        // Startup can reload connection flags. Use the test runner's isolated defaults, never
+        // a real CLI connection or the user's defaults, and restore the fixture flag after the test.
+        let defaults = UserDefaults.standard
+        let previousConnection = defaults.object(forKey: "ClaudeCodeConnected") as? Bool
+        defaults.set(true, forKey: "ClaudeCodeConnected")
+        addTeardownBlock { UserDefaults.standard.set(previousConnection, forKey: "ClaudeCodeConnected") }
+        let tabID = UUID()
+        let controller = MonitorFakeNativeController()
+        await controller.setImmediateReplyDuringSend(true, text: reply)
+        let (manager, viewModel) = await { @MainActor () async -> (WorkspaceManagerViewModel, AgentModeViewModel) in
+            let manager = AgentSessionLinkEndpointTestSupport.makeWorkspace(tabID: tabID, name: "Unlinked Keep-alive")
+            let viewModel = AgentModeViewModel(
+                testWindowID: 41,
+                codexControllerFactory: { _, _, _, _, _, _ in fatalError("Unexpected Codex startup") },
+                claudeControllerFactory: { _, _, _, _ in controller },
+                // Stands in for the provider's own connection, which a run waits for before it reads the reply.
+                connectionPolicyInstaller: { _, _, _, _, _, _, _, runID, _, _, _, _, _ in
+                    await preparing()
+                    if let runID { await MCPRoutingWaiter.notifyRouted(runID: runID) }
+                },
+                mcpServerEnabler: { true },
+                testPromptManager: manager.promptViewModel,
+                testWorkspaceManager: manager
+            )
+            viewModel.test_setCurrentTabIDOverride(tabID)
+            await viewModel.test_ensureRuntimeBootstrapped()
+            await viewModel.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
+            return (manager, viewModel)
+        }()
+        retained.append(viewModel)
+        let session = await viewModel.session(for: tabID)
+        session.selectedAgent = .claudeCode
+        session.hasLoadedPersistedState = true
+        let sessionID = UUID()
+        let installedBinding = await viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: true)
+        _ = try XCTUnwrap(installedBinding)
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        history(viewModel, session)
+        let runtime = viewModel.test_linkExecution
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpointOnSessionActor(viewModel, tabID: tabID)
+        viewModel.test_linkExecution.agentSessionLinkPeriodicObserverIsLive = { $0 == endpoint }
+        XCTAssertNotNil(runtime.admit(endpoint: endpoint))
+        let claudeAvailability = await MainActor.run { viewModel.agentAvailabilityContext }
+        XCTAssertTrue(AgentModelCatalog.isAgentAvailable(.claudeCode, availability: claudeAvailability))
+        XCTAssertTrue(AgentSessionLinkExecutionRuntime.agentSessionLinkPeriodicWakeSessionIsIdle(session))
+        return (Fixture(viewModel: viewModel, session: session, sessionID: sessionID, tabID: tabID, workspaceManager: manager, nativeController: controller), endpoint)
     }
 
     func testKeepAliveProjectionDoesNotArmOrReplaceDeadlinesAcross300Chats() async throws {
@@ -19939,5 +20016,468 @@ extension AgentSessionLinkAutoWakeTests {
         XCTAssertTrue(result.0)
         XCTAssertEqual(result.1, .refused(.noPendingUpdates))
         XCTAssertTrue(result.2)
+    }
+}
+
+// MARK: - Finished background Oracle
+
+extension AgentSessionLinkAutoWakeTests {
+    private struct HeldOracle {
+        let turnID: UUID
+        let finish: () async throws -> Void
+    }
+
+    /// Starts a background Oracle of this chat. Its answer waits for `finish`.
+    private func startOracle(_ fixture: Fixture) async throws -> HeldOracle {
+        let session = fixture.session
+        let links = fixture.viewModel.test_linkExecution
+        let registry = OracleBackgroundInvocationRegistry.shared
+        let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
+        let workspaceID = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: session.tabID)).workspaceID
+        let owner = OracleBackgroundInvocationRegistry.Owner(workspaceID: workspaceID, binding: binding)
+        XCTAssertTrue(session.installOracleBackgroundOwnerIfDrained(owner))
+        let handle = OracleBackgroundInvocationRegistry.SingleHandle(chatID: UUID(), turnID: OracleBackgroundContract.makeStandaloneTurnID())
+        let (answered, answer) = AsyncStream<Void>.makeStream()
+        let reference = try await registry.start(
+            owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true },
+            settled: { links.agentSessionLinkReconcileOracleWake(session) }
+        ) { job in
+            try job.reserveSingle(handle, mode: "chat")
+            try await job.preparedSingle()
+            for await _ in answered {
+                break
+            }
+            try Task.checkCancellation()
+            job.recordSingleOutcome(.completed("answer", saved: true))
+        }
+        addTeardownBlock { @AgentSessionActor in
+            await registry.close(owner).value
+            try? registry.remove(owner)
+        }
+        return HeldOracle(turnID: handle.turnID) {
+            answer.yield()
+            try await registry.join(owner: owner, reference: reference)
+        }
+    }
+
+    /// The number of turns is final once every readiness check that was queued has run.
+    private func expectTurns(_ expected: Int, _ fixture: Fixture, _ message: String = "", line: UInt = #line) async throws {
+        try await AsyncTestWait.waitUntil("\(expected) turns started and ended. \(message)", timeout: 10) {
+            await fixture.nativeController.sentCount >= expected && !fixture.session.runState.isActive
+                && fixture.session.oversight.pendingAutoWake == nil && !fixture.session.terminalCommitInProgress
+        }
+        for _ in 0 ..< 10 {
+            await Task { @AgentSessionActor in }.value
+        }
+        let sent = await fixture.nativeController.sentCount
+        XCTAssertEqual(sent, expected, message, line: line)
+        XCTAssertNil(fixture.session.oversight.pendingAutoWake, message, line: line)
+    }
+
+    func testFinishedOracleStartsOneTurnInAnIdleChatWithoutLinks() async throws {
+        let (fixture, _) = try await makeUnlinkedClaudeChat()
+        XCTAssertFalse(fixture.session.oversight.periodicIdleWakeEnabled)
+        fixture.session.runState = .running
+        let oracle = try await startOracle(fixture)
+        fixture.session.runState = .completed
+        try await oracle.finish()
+        try await expectTurns(1, fixture)
+        let sends = await fixture.nativeController.sentMessages
+        let line = AgentSessionLinkPromptBudgets.oracleAwarenessText(finished: 1, running: 0)
+        XCTAssertEqual(sends, ["[Background Oracle finished. Collect it and continue the work it was for.]\n\n" + line])
+    }
+
+    private static func oracleTurn(finished: Int, running: Int = 0) -> String {
+        AgentSessionLinkExecutionRuntime.oracleFinishedWakeMessage + "\n\n"
+            + AgentSessionLinkPromptBudgets.oracleAwarenessText(finished: finished, running: running)
+    }
+
+    /// An idle chat that owes one result, with its wake reserved and not yet running.
+    private func reserveOracleWake(_ fixture: Fixture) async throws -> HeldOracle {
+        fixture.session.runState = .running
+        let oracle = try await startOracle(fixture)
+        try await oracle.finish()
+        fixture.session.runState = .completed
+        fixture.viewModel.test_linkExecution.agentSessionLinkReconcileOracleWake(fixture.session)
+        let attempt = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
+        XCTAssertTrue(attempt.isOracleFinished)
+        XCTAssertEqual(attempt.phase, .scheduled)
+        return oracle
+    }
+
+    private func setAutomaticWakesPaused(_ paused: Bool) async {
+        await MainActor.run { GlobalSettingsStore.shared.setAutomaticWakesPaused(paused, commit: false) }
+    }
+
+    private func keepPauseSetting() async {
+        let previous = await MainActor.run { GlobalSettingsStore.shared.scalarPreferences.agentMode?.automaticWakesPaused }
+        await setAutomaticWakesPaused(false)
+        addTeardownBlock { @MainActor in
+            GlobalSettingsStore.shared.updateAgentModeScalar(commit: false) { $0.automaticWakesPaused = previous }
+        }
+    }
+
+    func testOraclesThatFinishBeforeTheTurnStartsShareIt() async throws {
+        let (fixture, _) = try await makeUnlinkedClaudeChat()
+        fixture.session.runState = .running
+        let first = try await startOracle(fixture)
+        let second = try await startOracle(fixture)
+        try await first.finish()
+        try await second.finish()
+        fixture.session.runState = .completed
+        try await expectTurns(1, fixture)
+        let sends = await fixture.nativeController.sentMessages
+        XCTAssertEqual(sends, [Self.oracleTurn(finished: 2)])
+    }
+
+    func testOracleThatFinishesAfterTheLineWasWrittenGetsItsOwnTurn() async throws {
+        let (fixture, _) = try await makeUnlinkedClaudeChat()
+        let sending = AutoWakeCatalogAuthorityGate()
+        addTeardownBlock { await sending.open() }
+        await fixture.nativeController.setSendSuspension { _ = await sending.requirement() }
+        fixture.session.runState = .running
+        let first = try await startOracle(fixture)
+        let second = try await startOracle(fixture)
+        try await first.finish()
+        fixture.session.runState = .completed
+        try await AsyncTestWait.waitUntil("the wake is being prepared", timeout: 10) { await sending.entered }
+        try await second.finish()
+        await sending.open()
+        try await expectTurns(2, fixture)
+        let sends = await fixture.nativeController.sentMessages
+        XCTAssertEqual(sends, [Self.oracleTurn(finished: 1, running: 1), Self.oracleTurn(finished: 1)])
+    }
+
+    func testOracleCollectedDuringTheTurnStartsNone() async throws {
+        let (fixture, _) = try await makeUnlinkedClaudeChat()
+        fixture.session.runState = .running
+        let oracle = try await startOracle(fixture)
+        try await oracle.finish()
+        let owner = try XCTUnwrap(fixture.session.oracleBackgroundOwner)
+        OracleBackgroundInvocationRegistry.shared.markTold([oracle.turnID], owner: owner)
+        fixture.session.runState = .completed
+        try await expectTurns(0, fixture)
+        XCTAssertNil(fixture.session.oversight.periodicObservation, "Nothing is owed, so nothing is watched")
+    }
+
+    func testDraftDelaysTheOracleTurnUntilItIsGone() async throws {
+        let preparing = AutoWakeCatalogAuthorityGate()
+        addTeardownBlock { await preparing.open() }
+        for stage in ["before", "reserved", "preparing"] {
+            let holds = stage == "preparing"
+            let (fixture, _) = try await makeUnlinkedClaudeChat(preparing: { if holds { _ = await preparing.requirement() } })
+            switch stage {
+            case "before":
+                fixture.session.draftText = "My own message"
+                try await startOracle(fixture).finish()
+            case "reserved":
+                _ = try await reserveOracleWake(fixture)
+                fixture.session.draftText = "My own message"
+            default:
+                _ = try await reserveOracleWake(fixture)
+                try await AsyncTestWait.waitUntil("the wake is being prepared", timeout: 10) { await preparing.entered }
+                XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.phase, .preparingDispatch)
+                fixture.session.draftText = "My own message"
+                try await AsyncTestWait.waitUntil("the draft withdraws the wake") {
+                    fixture.session.oversight.pendingAutoWake?.phase != .preparingDispatch
+                }
+                await preparing.open()
+            }
+            try await expectTurns(0, fixture, stage)
+            fixture.session.draftText = ""
+            try await expectTurns(1, fixture, stage)
+        }
+    }
+
+    /// The start can end before the check that a new draft asks for has run.
+    func testDraftSeenOnlyByTheStartStillGivesTheResultBack() async throws {
+        let (fixture, endpoint) = try await makeUnlinkedClaudeChat()
+        _ = try await reserveOracleWake(fixture)
+        let wakeID = try XCTUnwrap(fixture.session.oversight.pendingAutoWake?.wakeID)
+        fixture.session.oversight.pendingAutoWake?.task?.cancel()
+        fixture.session.oversight.pendingAutoWake?.task = nil
+        fixture.session.oversight.pendingAutoWake?.phase = .preparingDispatch
+        fixture.session.oversight.pendingAutoWake?.periodicStartReturned = true
+        fixture.session.oversight.periodicObservation = nil
+        fixture.session.draftText = "My own message"
+        await fixture.viewModel.test_linkExecution.agentSessionLinkAwaitPhysicalDispatchSettlement(wakeID: wakeID, endpoint: endpoint)
+        XCTAssertNil(fixture.session.oversight.pendingAutoWake)
+        XCTAssertTrue(fixture.session.wantsOracleWake())
+    }
+
+    func testPauseDelaysTheOracleTurnUntilResume() async throws {
+        await keepPauseSetting()
+        let preparing = AutoWakeCatalogAuthorityGate()
+        addTeardownBlock { await preparing.open() }
+        for holds in [false, true] {
+            let (fixture, _) = try await makeUnlinkedClaudeChat(preparing: { if holds { _ = await preparing.requirement() } })
+            if holds {
+                _ = try await reserveOracleWake(fixture)
+                try await AsyncTestWait.waitUntil("the wake is being prepared", timeout: 10) { await preparing.entered }
+                await setAutomaticWakesPaused(true)
+                try await AsyncTestWait.waitUntil("the pause withdraws the wake") {
+                    fixture.session.oversight.pendingAutoWake?.phase != .preparingDispatch
+                }
+                await preparing.open()
+            } else {
+                await setAutomaticWakesPaused(true)
+                try await startOracle(fixture).finish()
+            }
+            try await expectTurns(0, fixture, "preparing=\(holds)")
+            await setAutomaticWakesPaused(false)
+            try await expectTurns(1, fixture, "preparing=\(holds)")
+        }
+    }
+
+    func testLinkWakeThatGivesUpTheSlotLeavesItToTheOracle() async throws {
+        let (fixture, endpoint) = try await makeUnlinkedClaudeChat()
+        fixture.session.oversight.pendingAutoWake = AgentSessionLinkAutoWakeAttempt(
+            wakeID: UUID(), observerEndpoint: endpoint, queueEpoch: nil, queueRevision: 0, wakeFingerprint: nil,
+            admissionBasis: .routineStatusOrOverflow, attemptedFingerprint: nil,
+            physicalOutcome: .notAttempted, phase: .scheduled, task: nil
+        )
+        try await startOracle(fixture).finish()
+        XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.isOracleFinished, false)
+        fixture.viewModel.test_linkExecution.cancelAgentSessionLinkAutoWake(for: endpoint, reason: .queueCleared)
+        try await expectTurns(1, fixture)
+    }
+
+    func testDueKeepAliveCarriesAnOwedResultPastADraft() async throws {
+        let (fixture, endpoint) = try await makeUnlinkedClaudeChat()
+        let clock = await installSnoozeClock(fixture)
+        let host = fixture.viewModel.test_runtimeHost
+        XCTAssertTrue(host.w25SetWakePolicySync(.periodicIdle(.intervalSeconds(600)), for: endpoint))
+        XCTAssertTrue(host.w25SetWakePolicySync(.periodicIdle(.enabled(true)), for: endpoint))
+        fixture.session.draftText = "My own message"
+        try await startOracle(fixture).finish()
+        try await expectTurns(0, fixture)
+        let deadline = try XCTUnwrap(fixture.session.oversight.periodicDeadline)
+        let token = try XCTUnwrap(fixture.session.oversight.periodicDeadlineToken)
+        clock.advanceWithoutFiring(seconds: 600)
+        fixture.viewModel.test_linkExecution.agentSessionLinkPeriodicWakeDeadline(endpoint: endpoint, token: token, deadline: deadline)
+        try await expectTurns(1, fixture)
+        let sends = await fixture.nativeController.sentMessages
+        XCTAssertTrue(sends[0].hasPrefix(AgentSessionLinkExecutionRuntime.periodicWakeMessage))
+        XCTAssertTrue(sends[0].contains(AgentSessionLinkPromptBudgets.oracleAwarenessText(finished: 1, running: 0)))
+        fixture.session.draftText = ""
+        try await expectTurns(1, fixture, "The Keep-alive turn already told it")
+    }
+
+    private func pressStop(_ fixture: Fixture, _ endpoint: DomainAgentSessionLinkEndpointIdentity) throws {
+        let links = fixture.viewModel.test_linkExecution
+        let scope = try XCTUnwrap(links.scope)
+        let interactions = scope.installedInteractions ?? scope.interactions(routeID: endpoint.windowID, approvalStore: ApplyEditsApprovalStore())
+        interactions.prepareRunCancellation(session: fixture.session, intent: .userStop, origin: .explicitStop, links: links)
+    }
+
+    func testStopAfterTheOracleFinishedStartsNoTurn() async throws {
+        let preparing = AutoWakeCatalogAuthorityGate()
+        addTeardownBlock { await preparing.open() }
+        for stage in ["turn", "reserved", "preparing"] {
+            let holds = stage == "preparing"
+            let (fixture, endpoint) = try await makeUnlinkedClaudeChat(preparing: { if holds { _ = await preparing.requirement() } })
+            let oracle: HeldOracle
+            if stage == "turn" {
+                fixture.session.runState = .running
+                oracle = try await startOracle(fixture)
+                try await oracle.finish()
+            } else {
+                oracle = try await reserveOracleWake(fixture)
+            }
+            if holds { try await AsyncTestWait.waitUntil("the wake is being prepared", timeout: 10) { await preparing.entered } }
+            try pressStop(fixture, endpoint)
+            if stage == "turn" { fixture.session.runState = .cancelled }
+            await preparing.open()
+            try await expectTurns(0, fixture, stage)
+            let owner = try XCTUnwrap(fixture.session.oracleBackgroundOwner)
+            XCTAssertEqual(OracleBackgroundInvocationRegistry.shared.owedTurnIDs(for: owner), [oracle.turnID], "The answer stays listed")
+        }
+    }
+
+    func testHisMessageTakesTheOracleResultWithIt() async throws {
+        let preparing = AutoWakeCatalogAuthorityGate()
+        addTeardownBlock { await preparing.open() }
+        for wakeFirst in [false, true] {
+            let (fixture, _) = try await makeUnlinkedClaudeChat(preparing: { _ = await preparing.requirement() })
+            let (viewModel, tabID, session) = (fixture.viewModel, fixture.tabID, fixture.session)
+            if wakeFirst {
+                _ = try await reserveOracleWake(fixture)
+                try fixture.viewModel.test_linkExecution.cancelAgentSessionLinkAutoWake(
+                    for: XCTUnwrap(session.oversight.pendingAutoWake).observerEndpoint, reason: .localUserWon
+                )
+                XCTAssertNil(session.oversight.pendingAutoWake, "His own message needs no wake")
+                XCTAssertTrue(session.wantsOracleWake())
+                session.draftText = "My own message"
+            }
+            let oracle = wakeFirst ? nil : try await startOracle(fixture)
+            let submission = Task { await viewModel.submitUserTurn(text: "My own message", tabID: tabID) }
+            if let oracle {
+                try await AsyncTestWait.waitUntil("the wake is being prepared", timeout: 10) { await preparing.entered }
+                try await oracle.finish()
+                XCTAssertNil(session.oversight.pendingAutoWake, "His turn is starting")
+            }
+            await preparing.open()
+            let result = await submission.value
+            XCTAssertEqual(result, .submitted)
+            try await AsyncTestWait.waitUntil("his turn starts", timeout: 10) { await fixture.nativeController.sentCount == 1 }
+            session.draftText = ""
+            try await expectTurns(1, fixture, "wakeFirst=\(wakeFirst)")
+            let sends = await fixture.nativeController.sentMessages
+            XCTAssertTrue(sends[0].contains("My own message"))
+            XCTAssertTrue(sends[0].contains(AgentSessionLinkPromptBudgets.oracleAwarenessText(finished: 1, running: 0)))
+        }
+    }
+
+    func testProviderThatCannotStartIsTriedOnce() async throws {
+        let starts = OSAllocatedUnfairLock(initialState: 0)
+        let (fixture, _) = try await makeUnlinkedClaudeChat(preparing: { starts.withLock { $0 += 1 } })
+        await fixture.nativeController.setRejectStart(true)
+        fixture.session.runState = .running
+        let oracle = try await startOracle(fixture)
+        fixture.session.runState = .completed
+        try await oracle.finish()
+        try await AsyncTestWait.waitUntil("the wake tried to start", timeout: 10) { starts.withLock { $0 } > 0 }
+        try await expectTurns(0, fixture)
+        XCTAssertEqual(starts.withLock { $0 }, 1)
+        fixture.viewModel.test_linkExecution.agentSessionLinkReconcileOracleWake(fixture.session)
+        XCTAssertNil(fixture.session.oversight.pendingAutoWake, "No further check may try again")
+        await fixture.nativeController.setRejectStart(false)
+        let result = await fixture.viewModel.submitUserTurn(text: "My own message", tabID: fixture.tabID)
+        XCTAssertEqual(result, .submitted)
+        try await expectTurns(1, fixture)
+        let sends = await fixture.nativeController.sentMessages
+        XCTAssertTrue(sends[0].contains(AgentSessionLinkPromptBudgets.oracleAwarenessText(finished: 1, running: 0)))
+    }
+
+    /// A rebind or a refused one gives the chat a new endpoint. A switch of provider holds the composer.
+    func testOracleFinishingAroundAnEndpointChangeStillStartsOneTurn() async throws {
+        let start = AutoWakeCatalogAuthorityGate()
+        addTeardownBlock { await start.open() }
+        for stage in ["reserved", "preparing", "running", "moving", "moved", "composer held"] {
+            let (fixture, endpoint) = try await makeUnlinkedClaudeChat()
+            let (viewModel, session) = (fixture.viewModel, fixture.session)
+            let links = viewModel.test_linkExecution
+            links.agentSessionLinkPeriodicObserverIsLive = { _ in true }
+            let host = await viewModel.runtimeHost
+            if stage == "preparing" {
+                await MainActor.run { viewModel.test_providerSwitchStart = { _, _, _ in _ = await start.requirement() } }
+            }
+            var oracle: HeldOracle?
+            if stage == "reserved" || stage == "preparing" {
+                _ = try await reserveOracleWake(fixture)
+            } else {
+                session.runState = .running
+                oracle = try await startOracle(fixture)
+                if stage == "running" { try await oracle?.finish() }
+                if stage == "composer held" {
+                    session.runState = .completed
+                    let target = try XCTUnwrap(links.makeComposerSubmitTarget(tabID: session.tabID, session: session))
+                    let claim = try XCTUnwrap(links.claimComposerSubmitAttempt(.init(
+                        id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "", draftOrigin: .providerSwitch
+                    )))
+                    try await oracle?.finish()
+                    XCTAssertNil(session.oversight.pendingAutoWake)
+                    XCTAssertTrue(links.releaseComposerSubmitClaim(claim))
+                    try await expectTurns(1, fixture, stage)
+                    continue
+                }
+            }
+            if stage == "preparing" {
+                try await AsyncTestWait.waitUntil("the wake is being prepared", timeout: 10) { await start.entered }
+                XCTAssertEqual(session.oversight.pendingAutoWake?.phase, .preparingDispatch)
+            }
+            if oracle != nil { session.runState = .completed }
+            // Nothing suspends between the end of the turn, or the reservation, and the start of the move.
+            let begun = await host.w25BeginRouteBindingTransition(session: session, tabID: session.tabID, workspaceID: endpoint.workspaceID)
+            guard case let .started(previousReadiness, generation, token, membership, _, _, _) = begun.status else {
+                return XCTFail("The chat must start to move, \(stage)")
+            }
+            if stage == "moving" { try await oracle?.finish() }
+            for _ in 0 ..< 10 {
+                await Task { @AgentSessionActor in }.value
+            }
+            if stage != "preparing" {
+                XCTAssertNil(session.oversight.pendingAutoWake, "No wake may hold a chat that moves, \(stage)")
+                XCTAssertEqual(session.wantsOracleWake(), stage != "moved", stage)
+            }
+            await host.w25FinishRouteBindingTransition(
+                session: session, generation: generation, previousReadiness: previousReadiness, transitionToken: token,
+                membership: membership, workspaceMatches: true, carrierSessionID: endpoint.sessionID
+            )
+            XCTAssertNotEqual(links.agentSessionLinkObserverEndpoint(tabID: session.tabID), endpoint)
+            if stage == "moved" { try await oracle?.finish() }
+            if stage == "preparing" {
+                await MainActor.run { viewModel.test_providerSwitchStart = nil }
+                await start.open()
+            }
+            try await expectTurns(1, fixture, stage)
+        }
+    }
+
+    func testAChatWithoutAnOracleOwnerHasNothingToWakeFor() async throws {
+        let (fixture, endpoint) = try await makeUnlinkedClaudeChat()
+        try await startOracle(fixture).finish()
+        try await expectTurns(1, fixture)
+        // A restart starts with an empty registry and no owner. The saved answer is found by its IDs.
+        fixture.session.oracleBackgroundOwner = nil
+        fixture.viewModel.test_linkExecution.agentSessionLinkReconcileOracleWake(fixture.session)
+        fixture.viewModel.test_linkExecution.agentSessionLinkReconcilePeriodicWake(for: endpoint)
+        try await expectTurns(1, fixture)
+        XCTAssertNil(fixture.session.oversight.periodicObservation)
+    }
+
+    func testAnOwedResultKeepsTheChatLoaded() async throws {
+        let (fixture, _) = try await makeUnlinkedClaudeChat()
+        fixture.session.draftText = "My own message"
+        try await startOracle(fixture).finish()
+        let owner = try XCTUnwrap(fixture.session.oracleBackgroundOwner)
+        let scope = try XCTUnwrap(fixture.viewModel.test_linkExecution.scope)
+        XCTAssertFalse(OracleBackgroundInvocationRegistry.shared.hasLiveOwner(owner))
+        XCTAssertTrue(scope.settlement(for: fixture.session).blockers.contains(.provider))
+        fixture.session.draftText = ""
+        try await expectTurns(1, fixture)
+        XCTAssertFalse(fixture.session.wantsOracleWake(), "Nothing holds the chat once its turn has run")
+    }
+
+    func testTwelveFinishesAcross300ChatsCheckOnlyTheirOwnChat() async throws {
+        let (fixture, endpoint) = try await makeUnlinkedClaudeChat()
+        let links = fixture.viewModel.test_linkExecution
+        let scope = try XCTUnwrap(links.scope)
+        let original = scope.sessions
+        var chats = original
+        var busy: [Fixture] = []
+        for index in 1 ..< 300 {
+            let chat = AgentTabSession(tabID: UUID())
+            chat.installPersistentSessionBinding(.init(tabID: chat.tabID, sessionID: UUID(), workspaceID: endpoint.workspaceID))
+            chat.recordRestorationAuthoritative(.persistedPayloadApplied)
+            chat.hasLoadedPersistedState = true
+            chats[chat.tabID] = chat
+            guard index <= 12 else { continue }
+            chat.runState = .running
+            try busy.append(.init(
+                viewModel: fixture.viewModel, session: chat, sessionID: XCTUnwrap(chat.activeAgentSessionID), tabID: chat.tabID,
+                workspaceManager: fixture.workspaceManager, nativeController: fixture.nativeController
+            ))
+        }
+        scope.replaceSessions(chats)
+        defer {
+            chats.values.forEach { $0.oversight.retirePeriodicScheduling() }
+            scope.replaceSessions(original)
+        }
+        XCTAssertEqual(scope.sessions.count, 300)
+        var oracles: [HeldOracle] = []
+        for chat in busy {
+            try await oracles.append(startOracle(chat))
+        }
+        var reads = 0
+        links.test_endpointRead = { reads += 1 }
+        defer { links.test_endpointRead = nil }
+        for oracle in oracles {
+            try await oracle.finish()
+        }
+        // One finish reads its own chat's endpoint twice: to address the check, and inside it.
+        XCTAssertEqual(reads, 24)
+        XCTAssertEqual(chats.values.count { $0.oversight.periodicObservation != nil }, 12)
+        XCTAssertTrue(busy.allSatisfy { $0.session.wantsOracleWake() })
     }
 }

@@ -40,6 +40,7 @@ extension AgentSessionRuntimeHost {
                 runID: runID,
                 bindingTransitionGeneration: session.bindingTransitionGeneration,
                 stopFence: .init(session: session), settled: { [weak scope] in
+                    scope?.linkExecution?.agentSessionLinkReconcileOracleWake(session)
                     scope?.noteSettlementChanged()
                     Task { await W25AppHostMainActorBridge.schedulePreparedOversightCleanup() }
                 }

@@ -1078,11 +1078,13 @@ package enum AgentSessionLinkPromptClaimOutcome: Equatable {
 package struct AgentSessionLinkDispatchContext: Equatable {
     package let dispatchID: AgentSessionLinkPromptDispatchID
     package let isPeriodic: Bool
+    package let isOracleFinished: Bool
     package var markerPlacement: AgentSessionLinkHostMarkerPlacement?
 
-    package init(dispatchID: AgentSessionLinkPromptDispatchID, isPeriodic: Bool) {
+    package init(dispatchID: AgentSessionLinkPromptDispatchID, isPeriodic: Bool, isOracleFinished: Bool = false) {
         self.dispatchID = dispatchID
         self.isPeriodic = isPeriodic
+        self.isOracleFinished = isOracleFinished
     }
 }
 

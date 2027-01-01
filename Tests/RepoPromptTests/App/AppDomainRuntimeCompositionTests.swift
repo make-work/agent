@@ -1812,6 +1812,64 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         await retireVisibleHost(host)
     }
 
+    /// The real `ask_oracle` handler tells its chat when the answer is there. The turn is still
+    /// running, so the chat keeps watching for its end instead of starting another one.
+    @MainActor
+    func testFinishedBackgroundOracleMakesItsChatWatchForTheEndOfTheTurn() async throws {
+        let oracle = ControlledHostOracleTransport()
+        await oracle.registerHeldTag("BACKGROUND_WAKE")
+        let sessionID = UUID()
+        let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID, oracle: oracle)
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: fixture.workspace, owner: fixture.owner, activations: fixture.activations,
+            resources: fixture.resources, apiSettings: fixture.apiSettings, settingsStore: fixture.settingsStore,
+            runtime: fixture.runtime
+        ) { host, roots in
+            try await self.installTestVisibleExecution(host, roots: roots, settings: fixture.settingsStore, service: fixture.mcpService)
+        }
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+        let tab = try XCTUnwrap(fixture.workspace.composeTabs.first)
+        let (session, _, metadata) = try await bindAgentRun(host: host, tab: tab, sessionID: sessionID, workspaceID: fixture.workspace.id)
+        fixture.apiSettings.isOpenAIKeyValid = true
+        let connectionID = try XCTUnwrap(metadata.connectionID)
+        try await { @AgentSessionActor in
+            _ = session.beginRunAttempt(source: "oracle-wake-test")
+            session.runState = .running
+            defer {
+                session.oversight.retirePeriodicScheduling()
+                session.endCurrentRunAttempt(source: "oracle-wake-test")
+                session.runState = .idle
+            }
+            XCTAssertFalse(session.oversight.periodicIdleWakeEnabled)
+            let receipt = try await host.executeHostOracle(
+                name: MCPWindowToolName.askOracle,
+                args: [
+                    "message": .string("BACKGROUND_WAKE"), "model": .string(AIModel.gpt54Mini.rawValue),
+                    "additional_oracles": .array([]), "background": .bool(true)
+                ],
+                invocation: .trustedLocal(toolName: MCPWindowToolName.askOracle, metadata: .init(
+                    connectionID: connectionID, clientName: nil, windowID: host.routeID, invocationID: UUID()
+                ))
+            )
+            XCTAssertEqual(receipt.objectValue?["status"], .string("running"))
+            XCTAssertNil(session.oversight.periodicObservation)
+            try await AsyncTestWait.waitUntil("the Oracle reached its provider") {
+                await oracle.calls(matching: "BACKGROUND_WAKE").count == 1
+            }
+            let owner = try XCTUnwrap(session.oracleBackgroundOwner)
+            let registry = OracleBackgroundInvocationRegistry.shared
+            let reference = try XCTUnwrap(registry.snapshot(for: owner).invocations.first?.reference)
+            let calls = await oracle.calls(matching: "BACKGROUND_WAKE")
+            try await oracle.complete(callID: XCTUnwrap(calls.first).id, text: "The answer")
+            try await registry.join(owner: owner, reference: reference)
+            XCTAssertNotNil(session.oversight.periodicObservation)
+            XCTAssertEqual(session.oversight.periodicEndpoint, host.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: session.tabID))
+            XCTAssertNil(session.oversight.pendingAutoWake)
+            await registry.close(owner).value
+            try registry.remove(owner)
+        }()
+    }
+
     @MainActor
     func testCanonicalCarrierAdmissionAndWorktreePreparationNormalizeWhitespaceAndDuplicateRepoPaths() async throws {
         let oracle = ControlledHostOracleTransport()

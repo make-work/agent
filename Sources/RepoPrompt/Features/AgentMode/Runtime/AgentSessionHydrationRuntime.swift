@@ -157,7 +157,7 @@ enum AgentSessionHydrationRuntime {
             }
             scope.persistence.savePendingName(for: session)
             scope.installedInteractions?.adoptReadyApprovalPayload(for: session)
-            if attempt.ownsBinding, session.oversight.periodicIdleWakeEnabled,
+            if attempt.ownsBinding, session.oversight.periodicIdleWakeEnabled || session.wantsOracleWake(),
                let runtime = scope.linkExecution,
                let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: session.tabID)
             {

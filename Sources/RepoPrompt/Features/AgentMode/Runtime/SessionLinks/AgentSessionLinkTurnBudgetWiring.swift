@@ -385,7 +385,7 @@ enum AgentSessionLinkTurnBudgetWiring {
         observerSessionID: UUID
     ) -> (pair: DomainAgentSessionLinkPairKey, peerSessionID: UUID, cause: AgentSessionLinkTurnBudgetCause)? {
         switch basis {
-        case .manual, .periodic:
+        case .manual, .periodic, .oracleFinished:
             return nil
         case let .purposefulOverseerMessage(occurrence):
             guard let message = snapshot.overseerMessages.first(where: { $0.occurrence == occurrence }),

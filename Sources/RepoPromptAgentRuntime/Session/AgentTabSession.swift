@@ -2592,6 +2592,12 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     package var oracleBackgroundDrain: Task<Void, Never>?
     package var oracleBackgroundAwareness = OracleBackgroundAwareness()
 
+    /// A finished Oracle of this chat may start a turn: none was started for it yet, or the wake `wakeID` was.
+    package func wantsOracleWake(_ wakeID: UUID? = nil) -> Bool {
+        guard let owner = oracleBackgroundOwner, owner.binding == persistentSessionBindingIdentity else { return false }
+        return OracleBackgroundInvocationRegistry.shared.wantsWake(owner, wakeID: wakeID)
+    }
+
     package func installOracleBackgroundOwnerIfDrained(_ owner: OracleBackgroundInvocationRegistry.Owner) -> Bool {
         if let previous = oracleBackgroundOwner, previous != owner,
            !OracleBackgroundInvocationRegistry.shared.isDrained(previous) { return false }

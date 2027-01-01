@@ -152,8 +152,12 @@ package final class OracleBackgroundInvocationRegistry {
         }
     }
 
+    /// Whether the agent knows that this Oracle finished.
     package enum Notice: Equatable {
-        case owed, told
+        case owed
+        /// The wake with this ID was started for it. The next input still mentions it.
+        case attempted(UUID)
+        case told
     }
 
     package struct SingleHandle: Hashable {
@@ -685,6 +689,10 @@ package final class OracleBackgroundInvocationRegistry {
     /// Synchronous Stop fence, including idle sessions and starts still preparing. The returned
     /// coalesced ticket joins full worker exit, not merely a lane/group progress event.
     package func close(_ owner: Owner) -> Task<Void, Never> {
+        // An answer that is already there must not wake a stopped chat. No wake has this ID.
+        for entry in finished(owner) where entry.notice != .told {
+            entry.notice = .attempted(UUID())
+        }
         let state = ownerState(owner)
         if let drain = state.drain { return drain }
         state.closed = true
@@ -841,17 +849,38 @@ package final class OracleBackgroundInvocationRegistry {
 
     package func owedTurnIDs(for owner: Owner) -> Set<UUID> {
         Set((discovery[owner.sessionKey]?.invocationIDs ?? []).compactMap { id in
-            guard let entry = entries[id], !entry.phase.isLive, entry.notice == .owed,
+            guard let entry = entries[id], !entry.phase.isLive, entry.notice != .told,
                   let reference = entry.reference else { return nil }
             return reference.turnID.rawValue
         })
+    }
+
+    /// True when a finished Oracle may start a turn: no wake was started for it yet, or `wakeID` was.
+    package func wantsWake(_ owner: Owner, wakeID: UUID?) -> Bool {
+        finished(owner).contains { $0.notice == .owed || $0.notice == wakeID.map(Notice.attempted) }
+    }
+
+    package func markAttempted(_ owner: Owner, wakeID: UUID) {
+        for entry in finished(owner) where entry.notice == .owed {
+            entry.notice = .attempted(wakeID)
+        }
+    }
+
+    package func restoreOwed(_ owner: Owner, wakeID: UUID) {
+        for entry in finished(owner) where entry.notice == .attempted(wakeID) {
+            entry.notice = .owed
+        }
+    }
+
+    private func finished(_ owner: Owner) -> [Entry] {
+        (discovery[owner.sessionKey]?.invocationIDs ?? []).compactMap { entries[$0] }.filter { !$0.phase.isLive }
     }
 
     package func markTold(_ turnIDs: Set<UUID>, owner: Owner) {
         guard !turnIDs.isEmpty else { return }
         var marked = false
         for id in discovery[owner.sessionKey]?.invocationIDs ?? [] {
-            guard let entry = entries[id], !entry.phase.isLive, entry.notice == .owed,
+            guard let entry = entries[id], !entry.phase.isLive, entry.notice != .told,
                   let reference = entry.reference, turnIDs.contains(reference.turnID.rawValue) else { continue }
             entry.notice = .told
             marked = true
