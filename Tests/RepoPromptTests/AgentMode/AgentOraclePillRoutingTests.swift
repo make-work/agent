@@ -2069,6 +2069,73 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         return nextFixtureWindowID
     }
 
+    @MainActor
+    private final class CountingOraclePillViewModel: OracleViewModel {
+        var tabSessionReads = 0
+        var snapshotReads = 0
+
+        override func sessions(forTabID tabID: UUID?) -> [ChatSession] {
+            tabSessionReads += 1
+            return super.sessions(forTabID: tabID)
+        }
+
+        override func messagesSnapshot(for sessionID: UUID?) -> [AIChatMessage] {
+            snapshotReads += 1
+            return super.messagesSnapshot(for: sessionID)
+        }
+    }
+
+    func testOraclePillRowRefreshSnapshotsTabOnceAndSkipsUnchangedInputs() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let vm = CountingOraclePillViewModel(
+            aiQueriesService: fixture.composition.aiQueriesService,
+            promptViewModel: fixture.composition.promptManager,
+            workspaceManager: fixture.composition.workspaceManager,
+            chatData: fixture.composition.chatDataService
+        )
+        let agentID = UUID()
+        let base = Date(timeIntervalSince1970: 8000)
+        func session(id: UUID = UUID(), tabID: UUID, index: Int) -> ChatSession {
+            let start = base.addingTimeInterval(TimeInterval(index))
+            return ChatSession(
+                id: id,
+                workspaceID: fixture.workspace.id,
+                composeTabID: tabID,
+                agentModeSessionID: agentID,
+                name: "Oracle \(index)",
+                savedAt: start.addingTimeInterval(100),
+                messages: [
+                    StoredMessage(isUser: true, rawText: "question \(index)", timestamp: start, sequenceIndex: 0),
+                    StoredMessage(isUser: false, rawText: "answer \(index)", timestamp: start.addingTimeInterval(40), sequenceIndex: 1)
+                ]
+            )
+        }
+        let overlapping = (0 ..< 20).map { session(tabID: fixture.tabID, index: $0) }
+        let unrelated = (0 ..< 280).map { session(tabID: fixture.otherTabID, index: $0) }
+        vm.sessions = overlapping + unrelated
+        let pill = AgentOraclePill(
+            oracleViewModel: vm, windowID: -1, currentTabID: fixture.tabID,
+            activeAgentSessionID: agentID, activeRunID: nil
+        )
+        vm.tabSessionReads = 0
+        vm.snapshotReads = 0
+        pill.refreshRow()
+        XCTAssertEqual(vm.tabSessionReads, 1, "One refresh reads the tab snapshot once for all overlapping keys")
+        let firstSnapshotReads = vm.snapshotReads
+        XCTAssertEqual(firstSnapshotReads, 20)
+
+        pill.refreshRow()
+        XCTAssertEqual(vm.tabSessionReads, 1, "Unchanged inputs must not scan the workspace again")
+        XCTAssertEqual(vm.snapshotReads, firstSnapshotReads, "Unchanged inputs must not rebuild spans")
+
+        vm.setSessionStreaming(overlapping[0].id, queryId: UUID(), streamId: nil)
+        defer { vm.clearSessionStreaming(overlapping[0].id) }
+        pill.refreshRow()
+        XCTAssertEqual(vm.tabSessionReads, 2)
+        XCTAssertGreaterThan(vm.snapshotReads, firstSnapshotReads)
+    }
+
     private func makeFixture() async throws -> Fixture {
         let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
         GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)

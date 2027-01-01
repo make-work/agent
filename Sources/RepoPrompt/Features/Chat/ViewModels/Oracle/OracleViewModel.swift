@@ -94,8 +94,10 @@ class OracleViewModel: ObservableObject {
     let workspaceSwitchChatStubLoadConcurrency = ContentReadConcurrencyCapacity.maximumConcurrentReads
 
     /// Session management
+    private(set) var sessionsRevision: UInt64 = 0
     @Published var sessions: [ChatSession] = [] {
         didSet {
+            sessionsRevision &+= 1
             pruneOracleGroupPresentations()
             refreshSessionLists()
         }
