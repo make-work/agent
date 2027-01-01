@@ -3519,6 +3519,10 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let tabID = try XCTUnwrap(workspace.activeComposeTabID)
         XCTAssertEqual(agent.workspaceAdoption?.missingFolder, root)
         XCTAssertEqual(agent.makeComposerProps(tabID: tabID).submitDisabledReason, "Missing folder: \(root)")
+        guard case let .invalidParams(refusal)? = agent.workspaceActivationRefusalMCPError(expectedWorkspaceID: workspace.id) else {
+            return XCTFail("Tools must be refused")
+        }
+        XCTAssertEqual(refusal, "Missing folder: \(root). Agent Mode can’t start for this workspace until the folder is relocated in the app. Then run this command again.")
         agent.storeDraftText(for: tabID, "Keep this draft")
 
         do {
@@ -3571,6 +3575,10 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             agent.makeComposerProps(tabID: workspace.activeComposeTabID).submitDisabledReason,
             AgentModeViewModel.workspaceActivationFailureMessage
         )
+        guard case let .invalidParams(refusal)? = agent.workspaceActivationRefusalMCPError(expectedWorkspaceID: workspace.id) else {
+            return XCTFail("Tools must be refused")
+        }
+        XCTAssertEqual(refusal, "Agent Mode could not start for this workspace. Use Retry in Agent Mode, then run this command again.")
         let disconnected = await WorkspaceOpeningAvailability.firstMissingFolder(in: ["/Volumes/\(UUID())/project"])
         XCTAssertNil(disconnected)
 
