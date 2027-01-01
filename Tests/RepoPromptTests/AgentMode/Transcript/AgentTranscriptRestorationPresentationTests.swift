@@ -5095,23 +5095,18 @@ final class AgentReadableActivityPresentationTests: XCTestCase {
         XCTAssertEqual(restored.turns.first?.retentionTier, .full)
         let expected = items.filter { $0.kind == .assistant }
         let warm = localProjection(restored, cold: false).workingBlocks
-        let actionable = try XCTUnwrap(warm.first { $0.kind == .groupedHistory && !$0.rows.isEmpty })
+        let actionable = try XCTUnwrap(warm.first { $0.kind == .groupedHistory })
         XCTAssertTrue(actionable.supportsActivityExpansion)
         XCTAssertEqual(actionable.defaultPresentation, .collapsed)
-        XCTAssertFalse(actionable.showsInlineAssistantRows(locked: false))
-        let expanded = warm.flatMap { block in
-            block.groupedHistory?.sections.flatMap(\.childBlocks).flatMap(\.rows) ?? block.rows
-        }
-        try assertLinkedRows(expanded, expected: expected)
+        try assertLinkedRows(warm.flatMap(\.rows), expected: expected)
         let cold = localProjection(restored, cold: true).workingBlocks
         let degraded = try XCTUnwrap(cold.first { $0.id == actionable.id })
         XCTAssertFalse(degraded.supportsActivityExpansion)
-        XCTAssertTrue(degraded.showsInlineAssistantRows(locked: false))
         XCTAssertEqual(degraded.primaryAnchor, actionable.primaryAnchor)
         let groups = cold.compactMap(\.groupedHistory)
         XCTAssertFalse(groups.isEmpty)
         XCTAssertTrue(groups.allSatisfy(\.sections.isEmpty))
-        XCTAssertTrue(cold.filter { $0.kind == .groupedHistory }.flatMap(\.rows).allSatisfy { $0.kind == .assistant || $0.kind == .assistantInline })
+        XCTAssertTrue(cold.filter { $0.kind == .groupedHistory }.allSatisfy(\.rows.isEmpty))
         try assertLinkedRows(cold.flatMap(\.rows), expected: expected)
     }
 
@@ -5123,9 +5118,7 @@ final class AgentReadableActivityPresentationTests: XCTestCase {
         let projection = localProjection(input, cold: false)
         let blocks = projection.workingBlocks
         XCTAssertTrue(blocks.contains { $0.turnID == turn.id && $0.kind == .groupedHistory })
-        let group = try XCTUnwrap(blocks.first { $0.kind == .groupedHistory && !$0.rows.isEmpty })
-        XCTAssertTrue(group.showsInlineAssistantRows(locked: true))
-        XCTAssertFalse(group.showsInlineAssistantRows(locked: false))
+        XCTAssertTrue(blocks.filter { $0.kind == .groupedHistory }.allSatisfy(\.rows.isEmpty))
         // The active latest turn's summary is locked; no section disclosure can be required.
         try assertLinkedRows(blocks.flatMap(\.rows), expected: items.filter { $0.kind == .assistant })
     }
@@ -5141,7 +5134,7 @@ final class AgentReadableActivityPresentationTests: XCTestCase {
         let historical = AgentTranscriptProjectionBuilder.build(from: restored)
         XCTAssertNotEqual(historical.archivedRows.first { $0.id == answer.id }?.text, answer.text)
         let local = localProjection(restored, cold: true)
-        try assertLinkedRows(local.archivedBlocks.flatMap(\.rows), expected: [answer])
+        try assertLinkedRows(local.archivedBlocks.flatMap(\.rows), expected: items.filter { $0.kind == .assistant })
         XCTAssertEqual(AgentTranscriptProjectionBuilder.build(from: restored), historical)
     }
 
@@ -5188,29 +5181,8 @@ final class AgentReadableActivityPresentationTests: XCTestCase {
         XCTAssertEqual(history.summary.hiddenToolCardCount, 17)
         XCTAssertEqual(history.summary.toolSummary?.shortNarration, "**Review both results**…")
         XCTAssertTrue(history.sections.isEmpty)
-        XCTAssertFalse(blocks.contains { $0.supportsActivityExpansion || $0.showsInlineAssistantRows(locked: false) })
+        XCTAssertFalse(blocks.contains { $0.supportsActivityExpansion })
         XCTAssertFalse(blocks.contains { $0.kind == .conclusion || $0.kind == .standaloneAssistant })
-    }
-
-    func testReadableActivityLocalFallbackUsesOnlyPublicFields() throws {
-        let items = linkedMessages()
-        let linked = try XCTUnwrap(items.last { $0.kind == .assistant })
-        var input = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed)
-        let index = try XCTUnwrap(input.turns[0].responseSpans[0].activities.firstIndex { $0.id == linked.id })
-        input.turns[0].responseSpans[0].activities[index].reasoning = "private"
-        input.turns[0].responseSpans[0].activities[index].attachments = [.init(source: .url("https://example.invalid/private"))]
-        let compacted = AgentTranscriptCompactor.compact(input)
-        let historical = AgentTranscriptProjectionBuilder.build(from: compacted)
-        XCTAssertTrue(historical.workingBlocks.filter { $0.kind == .groupedHistory }.allSatisfy(\.rows.isEmpty))
-        let local = localProjection(compacted, cold: true)
-        let fallback = local.workingBlocks.filter { $0.showsInlineAssistantRows(locked: false) }.flatMap(\.rows)
-        XCTAssertEqual(fallback.map(\.id), [linked.id])
-        let row = try XCTUnwrap(fallback.first)
-        XCTAssertEqual(row.text, linked.text)
-        XCTAssertNil(row.reasoning)
-        XCTAssertTrue(row.attachments.isEmpty)
-        XCTAssertNil(row.toolResultJSON)
-        XCTAssertFalse(local.workingRows.contains { $0.id == linked.id })
     }
 
     func testReadableActivityLargeHistoryPreservesProjectionBudgetAndReuse() {

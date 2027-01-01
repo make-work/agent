@@ -5223,6 +5223,10 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let back = #""action":"announce","bring_to_front":true,"targets":[{"presence_aware":true}]"#
         // A draft keeps the chat busy, so the message is skipped while the window still opens.
         await AgentSessionActor.run { session.draftText = "reply" }
+        try await AsyncTestWait.waitUntil("the retained chat is ready to share presence") { @MainActor in
+            guard let record = index.records[sessionID] else { return false }
+            return index.shares(record)
+        }
 
         for (count, moment) in Moment.allCases.enumerated() {
             superseded = moment

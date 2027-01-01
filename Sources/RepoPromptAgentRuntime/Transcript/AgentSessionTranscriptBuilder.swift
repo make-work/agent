@@ -330,18 +330,6 @@ package enum AgentSessionTranscriptBuilder {
                     }
                 }
             }
-            if filtered.count < capturedPayloadRevisionByItemID.count {
-                for block in baseProjection.archivedBlocks {
-                    for row in block.rows where row.kind == .toolResult {
-                        if let revision = capturedPayloadRevisionByItemID[row.id] {
-                            filtered[row.id] = revision
-                        }
-                    }
-                    if filtered.count == capturedPayloadRevisionByItemID.count {
-                        break
-                    }
-                }
-            }
             rawToolResultPayloadRenderRevisionByItemID = filtered
         }
         let fullProjection = degradeCollapsedTranscriptBlocksIfNeeded(

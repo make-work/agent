@@ -17,12 +17,6 @@ extension AgentTranscriptRenderBlock {
             false
         }
     }
-
-    /// A deliberate collapse still owns its children. Only an inert header needs
-    /// a separate message surface, outside the disclosure button's hit target.
-    func showsInlineAssistantRows(locked: Bool) -> Bool {
-        kind == .groupedHistory && !rows.isEmpty && (locked || !supportsActivityExpansion)
-    }
 }
 
 extension AgentTranscriptPaneView {
@@ -985,7 +979,6 @@ extension AgentTranscriptPaneView {
         case .activityCluster:
             return isTranscriptBlockExpanded(block) ? block.rows : []
         case .groupedHistory:
-            if block.showsInlineAssistantRows(locked: isDynamicSummaryLockTarget(block)) { return block.rows }
             guard isTranscriptBlockExpanded(block), let groupedHistory = block.groupedHistory else { return [] }
             return groupedHistory.sections.flatMap { section in
                 section.childBlocks.flatMap { renderedRows(for: $0) }

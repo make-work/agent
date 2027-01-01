@@ -6,37 +6,11 @@ import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
 package enum AgentTranscriptReplyClassifier {
-    package enum State {
-        case inactive, awaitingReply, inReply
-
-        package mutating func consume(_ activity: AgentTranscriptActivity) -> Bool {
-            switch activity.itemKind {
-            case .user:
-                self = .awaitingReply
-            case .assistant, .assistantInline:
-                guard AgentDisplayableText.hasDisplayableBody(activity.text),
-                      !AgentQuietCheckInMode.hidesReply(activity.text, isStreaming: activity.isStreaming),
-                      self != .inactive
-                else { return false }
-                self = .inReply
-                return true
-            case .toolCall, .toolResult:
-                if self == .inReply { self = .inactive }
-            default:
-                break
-            }
-            return false
-        }
-    }
-
-    /// Classifies ordered activities without inferring intent from their text or length.
-    package static func replyActivityIDs(in activities: [AgentTranscriptActivity], startsAfterUser: Bool = false) -> Set<UUID> {
-        var state: State = startsAfterUser ? .awaitingReply : .inactive
-        var ids = Set<UUID>()
-        for activity in activities where state.consume(activity) {
-            ids.insert(activity.id)
-        }
-        return ids
+    /// Every message an agent writes for a person is a reply, wherever its tool calls are.
+    package static func isReply(_ activity: AgentTranscriptActivity) -> Bool {
+        (activity.itemKind == .assistant || activity.itemKind == .assistantInline)
+            && AgentDisplayableText.hasDisplayableBody(activity.text)
+            && !AgentQuietCheckInMode.hidesReply(activity.text, isStreaming: activity.isStreaming)
     }
 }
 
@@ -863,7 +837,8 @@ package enum AgentTranscriptProjectionBuilder {
         var cacheHitCount = 0
 
         for canonicalTurn in transcript.turns.dropFirst(reusablePrefix?.turnCount ?? 0) {
-            let turn = excludingQuiet ? AgentTranscriptIO.quietLocalProjectionTurn(canonicalTurn) : canonicalTurn
+            let source = replyPresentation ? canonicalTurn : canonicalTurn.withoutKeptMessages
+            let turn = excludingQuiet ? AgentTranscriptIO.quietLocalProjectionTurn(source) : source
             if let cachedProjection = cachedProjection(
                 for: turn,
                 turnCaches: updatedTurnCaches,
@@ -1545,8 +1520,7 @@ package enum AgentTranscriptProjectionBuilder {
         return state.slot
     }
 
-    static func replyPresentationInfo(in turn: AgentTranscriptTurn, excludingQuiet: Bool, detailedToolTailLimit: Int) -> (ids: [UUID: Set<UUID>], buckets: [UUID: Int], toolSlots: [UUID: Int], ordinals: [UUID: Int], orderedBySpan: [UUID: [AgentTranscriptActivity]]) {
-        var state: AgentTranscriptReplyClassifier.State = turn.request == nil ? .inactive : .awaitingReply
+    static func replyPresentationInfo(in turn: AgentTranscriptTurn, excludingQuiet: Bool) -> (ids: [UUID: Set<UUID>], buckets: [UUID: Int], toolSlots: [UUID: Int], ordinals: [UUID: Int], orderedBySpan: [UUID: [AgentTranscriptActivity]]) {
         var result: [UUID: Set<UUID>] = [:]
         var buckets: [UUID: Int] = [:]
         var orderedBySpan: [UUID: [AgentTranscriptActivity]] = [:]
@@ -1574,50 +1548,20 @@ package enum AgentTranscriptProjectionBuilder {
         for entry in ordered {
             orderedBySpan[entry.spanID, default: []].append(entry.activity)
         }
-        var visibleAssistants = Set<UUID>()
-        if turn.responseSpans.count > 1 {
-            for span in turn.responseSpans {
-                let activities = orderedBySpan[span.id] ?? []
-                var emitted = Set<UUID>()
-                let descriptors = fullSpanLeafDescriptors(for: span, in: turn, emittedConclusionActivityIDs: &emitted, excludingQuiet: excludingQuiet, preorderedActivities: activities)
-                let content = descriptors.filter { $0.kind != .conclusion }
-                let toolIndices = content.indices.filter { content[$0].kind == .standaloneTool || content[$0].kind == .activityCluster }
-                var end = 0
-                if !toolIndices.isEmpty {
-                    if detailedToolTailLimit <= 0 {
-                        end = content.count
-                    } else if toolIndices.count > detailedToolTailLimit {
-                        end = toolIndices[toolIndices.count - detailedToolTailLimit]
-                        while end > 0, content[end - 1].kind != .standaloneTool, content[end - 1].kind != .activityCluster {
-                            end -= 1
-                        }
-                    }
-                }
-                if turn.request == nil, end > 0, shouldBufferLeadingAssistant(in: content.prefix(end)), let id = content.first?.activityID {
-                    visibleAssistants.insert(id)
-                }
-                for descriptor in content.dropFirst(end) where descriptor.kind == .standaloneAssistant {
-                    if let id = descriptor.activityID { visibleAssistants.insert(id) }
-                }
-            }
-        }
         for (ordinal, entry) in ordered.enumerated() {
             let activity = entry.activity
             ordinals[activity.id] = ordinal
             guard !(excludingQuiet && turn.quietLocal != nil && activity.quietCheckInWakeID != nil) else { continue }
-            if isSuppressedActivity(activity, excludingQuiet: excludingQuiet) {
-                if activity.itemKind == .toolCall || activity.itemKind == .toolResult { _ = state.consume(activity) }
-                continue
-            }
+            guard !isSuppressedActivity(activity, excludingQuiet: excludingQuiet) else { continue }
             if turn.responseSpans.count > 1,
                let slot = updateReplySpanToolState(&spanToolStates[entry.spanID, default: ReplySpanToolState()], activity: activity, turn: turn)
             {
                 toolSlots[activity.id] = slot
             }
             buckets[activity.id] = bucket
-            let isReply = state.consume(activity)
+            let isReply = AgentTranscriptReplyClassifier.isReply(activity)
             if isReply { result[entry.spanID, default: []].insert(activity.id) }
-            if isReply || visibleAssistants.contains(activity.id) || (activity.id == turn.conclusionActivityID && AgentDisplayableText.hasDisplayableBody(activity.text)) {
+            if isReply || (activity.id == turn.conclusionActivityID && AgentDisplayableText.hasDisplayableBody(activity.text)) {
                 bucket += 1
             }
         }

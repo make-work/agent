@@ -101,7 +101,7 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
 
     func testCondensedSameMaskNowPreservesDistinctSourceKindsAndNarrationWithoutRawRows() async throws {
         let turnID = UUID(), spanID = UUID(), firstID = UUID(), quietID = UUID()
-        let assignments: [(AgentChatItemKind, AgentChatItemKind)] = [(.assistant, .thinking), (.thinking, .assistant)]
+        let assignments: [(AgentChatItemKind, AgentChatItemKind)] = [(.system, .thinking), (.thinking, .system)]
         var originalNormalBlock: AgentTranscriptRenderBlock?
         for (firstKind, quietKind) in assignments {
             let rows = [
@@ -119,9 +119,9 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
             let masked = AgentTranscriptProjectionBuilder.maskForLocalDisplay(presentation(base), archivedBlocks: base.workingBlocks, hiddenSourceIDs: [quietID])
             let block = try XCTUnwrap(masked.presentation.visibleBlocks.first)
             let summary = try XCTUnwrap(block.groupedHistory?.summary)
-            XCTAssertEqual(summary.hiddenAssistantCount, firstKind == .assistant ? 1 : 0)
+            XCTAssertEqual(summary.hiddenNoteCount, firstKind == .system ? 1 : 0)
             XCTAssertEqual(summary.hiddenProgressCount, firstKind == .thinking ? 1 : 0)
-            XCTAssertEqual(summary.toolSummary?.shortNarration, "[ack]")
+            XCTAssertEqual(summary.toolSummary?.shortNarration, firstKind == .thinking ? "[ack]" : nil)
             XCTAssertEqual(block.activityIDs, [firstID])
             XCTAssertEqual(block.anchorActivityID, firstID)
             XCTAssertNil(masked.presentation.rowAnchorIndex[quietID])
@@ -146,7 +146,7 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
 
     func testHiddenAnchorCannotDropOrdinarySiblingAndEmptyGroupShellsDisappear() async {
         let first = AgentChatItem(kind: .thinking, text: "quiet", sequenceIndex: 0)
-        let ordinary = AgentChatItem(kind: .assistant, text: "ordinary", sequenceIndex: 1)
+        let ordinary = AgentChatItem(kind: .thinking, text: "ordinary", sequenceIndex: 1)
         let base = projection([first, ordinary])
         let masked = AgentTranscriptProjectionBuilder.maskForLocalDisplay(presentation(base), archivedBlocks: [], hiddenSourceIDs: [first.id])
         XCTAssertEqual(masked.presentation.visibleBlocks.count, 1)
@@ -235,12 +235,12 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
         let old = try AgentTranscriptProjectionBuilder.buildWithCaches(from: XCTUnwrap(source), turnCaches: [:])
         let compacted = try AgentTranscriptCompactor.compact(XCTUnwrap(source))
         source = nil
-        XCTAssertTrue(compacted.allActivities.isEmpty)
+        XCTAssertEqual(compacted.allActivities.map(\.itemKind), Array(repeating: .assistant, count: 8))
         let inputs = old.updatedTurnCaches.values.flatMap(\.workingBlocks).flatMap(\.displaySummaryInputs)
         let rows = inputs.flatMap(\.rows)
-        XCTAssertEqual(rows.count, 400)
+        XCTAssertEqual(rows.count, 392)
         let narrationBytes = rows.reduce(0) { $0 + ($1.narration?.utf8.count ?? 0) }
-        XCTAssertEqual(narrationBytes, 16 * (120 + "…".utf8.count))
+        XCTAssertEqual(narrationBytes, 8 * (120 + "…".utf8.count))
         XCTAssertTrue(rows.allSatisfy { ($0.narration?.count ?? 0) <= 121 })
         let masked = AgentTranscriptProjectionBuilder.maskForLocalDisplay(
             presentation(old.projection),
@@ -248,7 +248,7 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
             hiddenSourceIDs: Set(rows.filter { $0.kind == .thinking }.map(\.id))
         )
         XCTAssertTrue(masked.presentation.visibleBlocks.allSatisfy { $0.groupedHistory?.summary.hiddenToolCardCount == 24 })
-        XCTAssertTrue(masked.presentation.visibleBlocks.allSatisfy { $0.groupedHistory?.summary.toolSummary?.shortNarration == String(String(repeating: "ordinary explanation ", count: 800).prefix(120)) + "…" })
+        XCTAssertTrue(masked.presentation.visibleBlocks.allSatisfy { $0.groupedHistory?.summary.toolSummary?.shortNarration == nil })
         let replacement = AgentTranscriptProjectionBuilder.buildWithCaches(from: compacted, turnCaches: old.updatedTurnCaches)
         XCTAssertTrue(replacement.projection.workingBlocks.flatMap(\.displaySummaryInputs).isEmpty)
         let blockIDBytes = inputs.reduce(0) { $0 + $1.blockID.utf8.count }
@@ -1345,7 +1345,14 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
             reference.turns[index].responseSpans[span].fullRenderGroupedHistoryCache = nil
             reference.turns[index].responseSpans[span].collapsedSummary = origin.responseSpans[span].collapsedSummary
         }
-        XCTAssertEqual(canonical.allActivities.filter { !members.contains($0.id) }, reference.allActivities)
+        if reference.turns[index].retentionTier == .full {
+            XCTAssertEqual(canonical.allActivities.filter { !members.contains($0.id) }, reference.allActivities)
+        } else {
+            let conclusionID = canonical.turns[index].conclusionActivityID
+            for span in reference.turns[index].responseSpans.indices {
+                reference.turns[index].responseSpans[span].activities.removeAll { $0.id != conclusionID }
+            }
+        }
         return reference
     }
 
@@ -1984,7 +1991,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
         AgentTranscriptIO.test_installQuietLocalBaseline(baseline, in: &transcript)
         transcript.turns[0].retentionTier = .condensed
         transcript = AgentTranscriptCompactor.compact(transcript)
-        XCTAssertEqual(transcript.turns[0].responseSpans[0].activities.count, 1, "Only the canonical conclusion remains in this retained span")
+        XCTAssertEqual(transcript.turns[0].responseSpans[0].activities.map(\.itemKind), [.assistant, .assistant, .assistant], "Messages remain in this retained span")
         XCTAssertNotNil(transcript.turns[0].responseSpans[0].collapsedSummary)
         XCTAssertNotNil(transcript.turns[0].responseSpans[0].quietLocal)
         var withoutLocalMetadata = transcript
@@ -2057,8 +2064,8 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
             if damage == "retained-stamp" {
                 var spans = try XCTUnwrap(turns[0]["responseSpans"] as? [[String: Any]])
                 var activities = try XCTUnwrap(spans[0]["activities"] as? [[String: Any]])
-                XCTAssertEqual(activities.count, 1, "The normal retained canonical conclusion is the witness")
-                activities[0]["quietCheckInWakeID"] = "not-a-uuid"
+                XCTAssertEqual(activities.count, 3, "The normal retained canonical conclusion is the witness")
+                activities[2]["quietCheckInWakeID"] = "not-a-uuid"
                 spans[0]["activities"] = activities
                 turns[0]["responseSpans"] = spans
             }
