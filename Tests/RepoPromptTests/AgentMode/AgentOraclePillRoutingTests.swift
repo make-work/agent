@@ -2631,6 +2631,110 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertEqual(Set(AgentOraclePillLogic.sideBySide(spans, with: savedAnchor.id)), expectedLoadedIDs)
     }
 
+    func testCopyAllHoldsAGroupAndASingleInRowOrder() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let vm = fixture.oracleViewModel
+        let prepared = try makeCanonicalOracleGroup(fixture: fixture).group
+        let store = AppDomainRuntimeComposition.shared.oracleConversationStore
+        try await store.create(prepared)
+        addTeardownBlock { try? await self.deleteCanonicalOracleGroup(prepared) }
+        let terminal = try terminalGroup(prepared, secondaryStatus: .failed)
+        _ = try await OracleGroupTerminalPublisher.publish(
+            terminal: terminal,
+            expectedRevision: prepared.revision,
+            store: store
+        )
+        let projections = prepared.members.map { makeProjection(member: $0, group: prepared, fixture: fixture) }
+        let singleStart = Date(timeIntervalSince1970: 2000)
+        let single = ChatSession(
+            workspaceID: fixture.workspace.id,
+            composeTabID: fixture.tabID,
+            name: "Single Oracle",
+            savedAt: singleStart.addingTimeInterval(20),
+            messages: [
+                StoredMessage(isUser: true, rawText: "single question", timestamp: singleStart, sequenceIndex: 0),
+                StoredMessage(isUser: false, rawText: "Saved single answer", timestamp: singleStart.addingTimeInterval(5), sequenceIndex: 1)
+            ],
+            preferredAIModel: AIModel.gpt54.rawValue,
+            shortID: "single-chat"
+        )
+        vm.sessions = projections + [single]
+        vm.messageStore[single.id] = [
+            AIChatMessage(content: "single question", isUser: true, timestamp: singleStart),
+            AIChatMessage(content: "Single answer", isUser: false, timestamp: singleStart.addingTimeInterval(5), modelName: "Recorded Model")
+        ]
+
+        let payload = try await vm.oracleRowCopyPayload(projections + [single])
+        XCTAssertEqual(payload.lanes.map(\.laneIndex), [0, 1, 2])
+        XCTAssertEqual(OracleLaneMarkdownFormatter.format(payload), """
+        ### Oracle
+        - Status: Completed
+        - Provider: Provider default / not specified
+        - Model: `model-a`
+        - Effective effort: Provider default / not specified
+        - Chat: `\(projections[0].shortID)`
+
+        Completed sibling answer
+
+        ### Oracle 2
+        - Status: Failed
+        - Provider: Provider default / not specified
+        - Model: `model-b`
+        - Effective effort: Provider default / not specified
+        - Chat: `\(projections[1].shortID)`
+
+        Partial response:
+        Unmarked partial answer
+
+        Error [provider_failed]: Synthetic lane failure
+
+        ### Oracle 3
+        - Status: Completed
+        - Provider: `openAI`
+        - Model: `Recorded Model`
+        - Effective effort: Provider default / not specified
+        - Chat: `single-chat`
+
+        Single answer
+        """)
+    }
+
+    func testCopyAllFailsIfAGroupInTheRowCannotBeRead() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let agentID = UUID()
+        let single = ChatSession(
+            workspaceID: fixture.workspace.id,
+            composeTabID: fixture.tabID,
+            agentModeSessionID: agentID,
+            name: "Single",
+            savedAt: Date(timeIntervalSince1970: 1000),
+            messages: [
+                StoredMessage(isUser: true, rawText: "question", timestamp: Date(timeIntervalSince1970: 900), sequenceIndex: 0),
+                StoredMessage(isUser: false, rawText: "answer", timestamp: Date(timeIntervalSince1970: 950), sequenceIndex: 1)
+            ],
+            preferredAIModel: AIModel.gpt54.rawValue,
+            shortID: "single-only"
+        )
+        let missingGroup = ChatSession(
+            workspaceID: fixture.workspace.id,
+            composeTabID: fixture.tabID,
+            agentModeSessionID: agentID,
+            oracleGroupID: UUID(),
+            oracleLaneIndex: 0,
+            oracleGroupSize: 2,
+            name: "Missing Group",
+            savedAt: Date(timeIntervalSince1970: 1100),
+            shortID: "missing-group"
+        )
+        fixture.oracleViewModel.sessions = [missingGroup, single]
+        do {
+            _ = try await fixture.oracleViewModel.oracleRowCopyPayload([missingGroup, single])
+            XCTFail("A row with an unreadable group must fail the whole copy")
+        } catch {}
+    }
+
     @MainActor
     private struct Fixture {
         let composition: WindowStateComposition

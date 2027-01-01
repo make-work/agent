@@ -1010,6 +1010,65 @@ extension OracleViewModel {
         )
     }
 
+    @MainActor
+    func oracleRowCopyPayload(_ row: [ChatSession]) async throws -> OracleLaneMarkdownPayload {
+        var lanes: [OracleLaneMarkdownPayload.Lane] = []
+        var copiedGroups: Set<UUID> = []
+        for session in row {
+            if let groupID = session.oracleGroupID {
+                guard copiedGroups.insert(groupID).inserted else { continue }
+                let groupPayload = try await oracleGroupCopyPayload(containing: session)
+                lanes.append(contentsOf: groupPayload.lanes)
+                continue
+            }
+            let presentation = oracleRowPresentation(for: session)
+            let status: OracleLaneMarkdownPayload.Status = switch presentation.status {
+            case .streaming: .running
+            case .completed: .completed
+            default: .unavailable
+            }
+            let snapshot = messagesSnapshot(for: session.id)
+            let answerText: String? = if let last = snapshot.last {
+                (!last.isUser && !last.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? last.content : nil
+            } else if let last = session.messages.last {
+                (!last.isUser && !last.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? last.rawText : nil
+            } else {
+                nil
+            }
+            let popoverModel = AgentOraclePillLogic.singleOracleModelName(
+                messages: snapshot,
+                activeQueryID: activeQueryId(for: session.id),
+                isStreaming: isSessionStreaming(session.id)
+            )
+            lanes.append(OracleLaneMarkdownPayload.Lane(
+                laneIndex: lanes.count,
+                chatID: session.shortID,
+                providerID: presentation.providerID,
+                modelID: popoverModel ?? session.preferredAIModel ?? "",
+                effectiveReasoningEffort: nil,
+                status: status,
+                response: status == .completed ? answerText : nil,
+                partialResponse: status == .running ? answerText : nil,
+                errorCode: nil,
+                errorMessage: nil
+            ))
+        }
+        return OracleLaneMarkdownPayload(lanes: lanes.enumerated().map { index, lane in
+            OracleLaneMarkdownPayload.Lane(
+                laneIndex: index,
+                chatID: lane.chatID,
+                providerID: lane.providerID,
+                modelID: lane.modelID,
+                effectiveReasoningEffort: lane.effectiveReasoningEffort,
+                status: lane.status,
+                response: lane.response,
+                partialResponse: lane.partialResponse,
+                errorCode: lane.errorCode,
+                errorMessage: lane.errorMessage
+            )
+        })
+    }
+
     static func backgroundOracleContext(_ context: OracleSendTabContext) -> OracleSendTabContext {
         var background = context
         background.activationPolicy = .background

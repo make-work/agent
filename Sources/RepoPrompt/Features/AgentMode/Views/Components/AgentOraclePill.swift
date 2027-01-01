@@ -516,6 +516,7 @@ struct AgentOraclePill: View {
         let popoverWidth = fontPreset.scaledClamped(800, max: 1040)
         let popoverHeight = fontPreset.scaledClamped(580, max: 760)
         VStack(alignment: .leading, spacing: 8) {
+            let row = rowChats
             HStack(spacing: 6) {
                 Text("Oracle")
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 13, weight: .semibold))
@@ -529,11 +530,9 @@ struct AgentOraclePill: View {
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                if let session = presentedSession(for: presentation),
-                   AgentOraclePillLogic.canCopyAll(session)
-                {
+                if row.count > 1 || row.contains(where: AgentOraclePillLogic.canCopyAll) {
                     Button(copyAllFeedback?.rawValue ?? "Copy All") {
-                        copyAllLanes(containing: session)
+                        copyAllLanes(row: row)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -542,7 +541,7 @@ struct AgentOraclePill: View {
             }
 
             if let presented = presentedSession(for: presentation) {
-                let members = rowChats
+                let members = row
                 if members.count > 1 {
                     ScrollView(.horizontal) {
                         HStack(spacing: 6) {
@@ -629,12 +628,12 @@ struct AgentOraclePill: View {
         .frame(width: popoverWidth, height: popoverHeight)
     }
 
-    private func copyAllLanes(containing session: ChatSession) {
+    private func copyAllLanes(row: [ChatSession]) {
         copyAllFeedback = .copying
         Task { @MainActor in
             let feedback: CopyAllFeedback
             do {
-                let payload = try await oracleViewModel.oracleGroupCopyPayload(containing: session)
+                let payload = try await oracleViewModel.oracleRowCopyPayload(row)
                 let markdown = OracleLaneMarkdownFormatter.format(payload)
                 let pasteboard = NSPasteboard.general
                 pasteboard.clearContents()
