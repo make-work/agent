@@ -1527,8 +1527,15 @@ extension CodexAgentModeCoordinator {
                 expectedOwnership: completionOwnership
             )
             logCodex("[AgentModeVM][CodexUI] turnCompleted turnID=\(turnID ?? "nil") status=\(status) items=\(session.items.count) runState=\(session.runState)")
+        case .contextCompactionStarted:
+            setRunningStatus("Compacting context…", source: .transport, session: session, urgent: true)
         case .contextCompacted:
             markCodexContextCompacted(session)
+            if session.runningStatusSource == .transport,
+               session.runningStatusText == "Compacting context…"
+            {
+                setRunningStatus("Thinking…", source: .transport, session: session, urgent: true)
+            }
         case let .livenessActivity(activity):
             guard session.runState.isActive else { return }
             if !activity.activeFlags.isEmpty {

@@ -831,6 +831,14 @@ extension CodexNativeSessionController {
             let typeRaw = item.map { normalizedTypeString(from: $0) } ?? ""
             let scope = item.flatMap { Self.canonicalItemScope(from: params, item: $0) }
 
+            if method == "item/started",
+               ["contextcompaction", "context_compaction"].contains(typeRaw),
+               let scope
+            {
+                await emit(.contextCompactionStarted(turnID: scope.turnID))
+                return
+            }
+
             if method == "item/completed", let item, let scope {
                 switch typeRaw {
                 case "agentmessage", "agent_message":

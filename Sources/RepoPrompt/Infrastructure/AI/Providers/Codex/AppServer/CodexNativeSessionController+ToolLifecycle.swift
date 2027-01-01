@@ -61,6 +61,8 @@ extension CodexNativeSessionController {
             "turnStarted turnID=\(turnID ?? "nil")"
         case let .turnCompleted(turnID, status, failure):
             "turnCompleted turnID=\(turnID ?? "nil") status=\(status) failure=\(failure != nil)"
+        case let .contextCompactionStarted(turnID):
+            "contextCompactionStarted turnID=\(turnID ?? "nil")"
         case let .contextCompacted(turnID):
             "contextCompacted turnID=\(turnID ?? "nil")"
         case .responseUsage:

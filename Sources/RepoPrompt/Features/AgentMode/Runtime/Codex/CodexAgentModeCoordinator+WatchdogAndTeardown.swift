@@ -242,6 +242,7 @@ extension CodexAgentModeCoordinator {
             case .commandExecutionRunning: "commandExecutionRunning"
             case .turnStarted: "turnStarted"
             case .turnCompleted: "turnCompleted"
+            case .contextCompactionStarted: "contextCompactionStarted"
             case .contextCompacted: "contextCompacted"
             case .livenessActivity: "livenessActivity"
             case .errorNotification: "errorNotification"
@@ -287,6 +288,8 @@ extension CodexAgentModeCoordinator {
             "turnStarted turnID=\(turnID ?? "nil")"
         case let .turnCompleted(turnID, status, failure):
             "turnCompleted turnID=\(turnID ?? "nil") status=\(status) failure=\(failure != nil)"
+        case let .contextCompactionStarted(turnID):
+            "contextCompactionStarted turnID=\(turnID ?? "nil")"
         case let .contextCompacted(turnID):
             "contextCompacted turnID=\(turnID ?? "nil")"
         case let .livenessActivity(activity):

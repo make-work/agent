@@ -527,6 +527,7 @@ extension CodexNativeSessionController {
         case responseUsage(threadID: String, turnID: String, responseID: String?, usage: ResponseUsage?)
         case turnStarted(turnID: String?)
         case turnCompleted(turnID: String?, status: TurnStatus, failure: TurnFailure? = nil)
+        case contextCompactionStarted(turnID: String?)
         case contextCompacted(turnID: String?)
         case approvalRequest(AgentApprovalRequest)
         case permissionsRequest(AgentPermissionsRequest)

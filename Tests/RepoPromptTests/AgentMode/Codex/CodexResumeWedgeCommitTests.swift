@@ -7549,11 +7549,21 @@ extension CodexResumeWedgeCommitTests {
             session: fixture.session,
             sourceController: controller0
         )
+        XCTAssertEqual(fixture.session.runningStatusText, "Thinking…")
+        await fixture.coordinator.test_handleCodexNativeEvent(
+            .contextCompactionStarted(turnID: "active-turn-1"),
+            session: fixture.session,
+            sourceController: controller0
+        )
+        XCTAssertEqual(fixture.session.runningStatusText, "Compacting context…")
+        XCTAssertEqual(fixture.session.runningStatusSource, .transport)
         await fixture.coordinator.test_handleCodexNativeEvent(
             .contextCompacted(turnID: "active-turn-1"),
             session: fixture.session,
             sourceController: controller0
         )
+        XCTAssertEqual(fixture.session.runningStatusText, "Thinking…")
+        XCTAssertEqual(fixture.session.runningStatusSource, .transport)
         XCTAssertFalse(fixture.session.codexNeedsReconnect, "Compaction is not a transport failure")
         XCTAssertEqual(fixture.session.codexTurnState.compactionReconnect?.attemptID, fixture.session.activeRunAttemptID)
 
