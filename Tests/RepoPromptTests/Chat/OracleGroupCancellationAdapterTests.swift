@@ -2540,6 +2540,70 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         XCTAssertEqual(owed, [], "The agent has read this answer")
     }
 
+    func testBackgroundSliceOfOneLaneSaysWhenTheGroupHasFinished() async throws {
+        let storageRoot = FileManager.default.temporaryDirectory.appendingPathComponent("OracleLaneSlice-\(UUID().uuidString)", isDirectory: true)
+        let store = Self.makeOracleNoticeStore(storageRoot)
+        let registry = OracleBackgroundInvocationRegistry.shared
+        let owner = registryOwner()
+        let runID = UUID()
+        let held = OracleHeldJob()
+        addTeardownBlock { @AgentSessionActor in
+            held.finish()
+            await registry.close(owner).value
+            try? registry.remove(owner)
+            try? FileManager.default.removeItem(at: storageRoot)
+        }
+        let running = expectation(description: "first lane answered")
+        let firstLaneChat = OSAllocatedUnfairLock(initialState: "")
+        let control = OracleBackgroundControl(
+            store: store,
+            projectionMatches: { _, _, _ in true },
+            querySnapshot: { _, _ in .init(outcome: .providerCompleted, finalized: true, text: "answer") }
+        )
+        let caller = OracleBackgroundCaller(
+            owner: owner, runID: runID, validate: { true }, bindingIsCurrent: { true },
+            admitsStart: { true }, installStopOwner: { true }, settled: {}
+        )
+        let receipt = try await control.start(args: ["message": .string("fixture")], caller: caller, invocationID: UUID(), exporting: nil, prepare: {
+            .init(isGrouped: true, existingGroup: nil, singleChatID: nil, historyIsOpen: { true }, execute: { job in
+                let document = try await self.registryPrepared(job)
+                try await store.create(document)
+                try await job.prepared(document)
+                let query = await OracleBackgroundInvocationRegistry.QueryIdentity(sessionID: document.members[0].memberID.rawValue, queryID: UUID())
+                try await job.registerQuery(laneIndex: 0, identity: query, isCurrent: { $0 == query }, cancel: { _ in })
+                await job.recordLaneOutcome(.completed, laneIndex: 0, sequence: 1)
+                firstLaneChat.withLock { $0 = document.members[0].publicChatID }
+                running.fulfill()
+                await held.wait()
+                let settled = try self.registryTerminal(document)
+                try await store.save(settled, expectedRevision: document.revision)
+                try await job.recordPublishedTurn(settled)
+                return [:]
+            })
+        })
+        await fulfillment(of: [running], timeout: 5)
+        let during = try await control.collectBackground(args: [
+            "op": .string("collect"),
+            "oracle_group_id": XCTUnwrap(receipt.objectValue?["oracle_group_id"]),
+            "oracle_turn_id": XCTUnwrap(receipt.objectValue?["oracle_turn_id"]),
+            "chat_id": .string(firstLaneChat.withLock { $0 }),
+            "page": .object(["offset": .int(0), "max_bytes": .int(4)])
+        ], caller: caller, requireCurrent: {})
+        XCTAssertEqual(during.objectValue?["status"]?.stringValue, "completed", "The lane's own status")
+        XCTAssertNil(during.objectValue?["group_status"], "The other lane is still running")
+        let nextSlice = try XCTUnwrap(during.objectValue?["next_action"]?.objectValue?["arguments"]?.objectValue)
+
+        await held.finish()
+        try await AsyncTestWait.waitUntil("the group settles") {
+            await registry.snapshot(for: owner).invocations.first?.phase.isLive == false
+        }
+        let after = try await control.collectBackground(args: nextSlice, caller: caller, requireCurrent: {})
+        XCTAssertEqual(after.objectValue?["status"]?.stringValue, "completed")
+        XCTAssertEqual(after.objectValue?["group_status"]?.stringValue, "completed")
+        let owed = await registry.owedTurnIDs(for: owner)
+        XCTAssertEqual(owed, [])
+    }
+
     @MainActor
     func testBackgroundExportIsWrittenBeforeTheOracleCountsAsFinished() async throws {
         let exportRoot = FileManager.default.temporaryDirectory.appendingPathComponent("OracleBackgroundExport-\(UUID().uuidString)", isDirectory: true)

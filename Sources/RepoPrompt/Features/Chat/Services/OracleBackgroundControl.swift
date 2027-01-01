@@ -764,7 +764,8 @@ struct OracleBackgroundControl {
         locator: OracleLogPage.BodyLocator?,
         offset: Int,
         maxBytes: Int,
-        explicitMaxBytes: Bool
+        explicitMaxBytes: Bool,
+        groupStatus: String? = nil
     ) async throws -> [String: Value]? {
         guard let source = chosen.source, let text = chosen.text else { return nil }
         let groupID = document.group.id.rawValue
@@ -774,6 +775,8 @@ struct OracleBackgroundControl {
         baseFields["lane_index"] = .int(chosen.member.laneID.index)
         baseFields["mode"] = .string(turn.input.mode.rawValue)
         baseFields["status"] = .string(chosen.status)
+        // `status` is this lane's. A slice shows one lane, so a finished group has to be named.
+        if let groupStatus { baseFields["group_status"] = .string(groupStatus) }
         baseFields["answer_ready"] = .bool(chosen.answerReady)
         baseFields["partial"] = .bool(chosen.partial)
         let nextBaseArgs: [String: Value] = [
@@ -1005,7 +1008,8 @@ struct OracleBackgroundControl {
             }
             guard let response = try await Self.buildPagedGroupSlice(
                 chosen: chosen, document: document, turn: turn, reference: reference, caller: caller,
-                locator: locator, offset: offset, maxBytes: maxBytes, explicitMaxBytes: explicitMaxBytes
+                locator: locator, offset: offset, maxBytes: maxBytes, explicitMaxBytes: explicitMaxBytes,
+                groupStatus: groupStatus.rawValue
             ) else {
                 return Self.pagedBackgroundFailure(.unavailable, reference: reference, caller: caller)
             }
