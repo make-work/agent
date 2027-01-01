@@ -104,29 +104,18 @@ struct OptimizedWorkspaceRow: View {
                             .truncationMode(.middle)
                             .hoverTooltip(path)
                         Spacer()
-                        Button("Relocate Folder…") {
-                            let panel = NSOpenPanel()
-                            panel.message = "Choose the new location of “\(path)”. Saved file selections and presets keep their previous paths."
-                            panel.canChooseDirectories = true
-                            panel.canChooseFiles = false
-                            panel.allowsMultipleSelection = false
-                            guard panel.runModal() == .OK, let url = panel.url else { return }
-                            isRelocating = true
-                            Task {
-                                defer { isRelocating = false }
-                                do { try await onRelocate(path, url) }
-                                catch {
-                                    relocationFailure = error.localizedDescription
-                                    let stillMissing = await Task.detached(priority: .utility) {
-                                        WorkspaceOpeningAvailability.isMissingFolder(path)
-                                    }.value
-                                    if !stillMissing {
-                                        missingPaths.removeAll { $0 == path }
-                                    }
+                        RelocateFolderButton(path: path, isRelocating: $isRelocating, failure: $relocationFailure) { path, url in
+                            do { try await onRelocate(path, url) }
+                            catch {
+                                let stillMissing = await Task.detached(priority: .utility) {
+                                    WorkspaceOpeningAvailability.isMissingFolder(path)
+                                }.value
+                                if !stillMissing {
+                                    missingPaths.removeAll { $0 == path }
                                 }
+                                throw error
                             }
                         }
-                        .disabled(isRelocating)
                     }
                 }
             }
@@ -163,18 +152,7 @@ struct OptimizedWorkspaceRow: View {
             guard !Task.isCancelled else { return }
             missingPaths = missing
         }
-        .alert("Couldn’t relocate folder", isPresented: Binding(
-            get: { relocationFailure != nil },
-            set: { presented in
-                if !presented {
-                    relocationFailure = nil
-                }
-            }
-        )) {
-            Button("OK") { relocationFailure = nil }
-        } message: {
-            Text(relocationFailure ?? "")
-        }
+        .relocationFailureAlert($relocationFailure)
     }
 
     /// The workspace sticker at row size; a click opens the swatch picker.

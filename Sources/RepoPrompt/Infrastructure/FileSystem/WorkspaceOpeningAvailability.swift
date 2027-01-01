@@ -51,6 +51,16 @@ enum WorkspaceOpeningAvailability: LocalizedError, Equatable {
         return info.st_mode & S_IFMT != S_IFDIR
     }
 
+    /// The first folder that is gone while its disk is there. A folder on a disconnected drive hasn't moved.
+    static func firstMissingFolder(in paths: [String]) async -> String? {
+        await Task.detached(priority: .userInitiated) {
+            paths.first { path in
+                let parts = path.split(separator: "/")
+                return isMissingFolder(path) && !(parts.count > 1 && parts[0] == "Volumes" && isMissingFolder("/Volumes/\(parts[1])"))
+            }
+        }.value
+    }
+
     static func requireAvailable(_ snapshot: DomainWorkspaceSnapshot) async throws {
         guard snapshot.health.acceptsMutations else { throw documentUnavailable }
         let availability = try await inspect(Target(snapshot))

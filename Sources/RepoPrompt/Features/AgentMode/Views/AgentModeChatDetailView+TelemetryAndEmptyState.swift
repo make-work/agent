@@ -824,11 +824,14 @@ extension AgentTranscriptPaneView {
 
     func workspaceActivationFailureView(owner: AgentWorkspaceSessionIndexStore.SessionIndexOwner) -> some View {
         VStack(spacing: 10) {
-            Text(AgentModeViewModel.workspaceActivationFailureMessage)
+            Text(agentModeVM.workspaceActivationFailureReason)
                 .font(fontPreset.swiftUIFont(sizeAtNormal: 14, weight: .medium))
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
+            if let folder = agentModeVM.workspaceAdoption?.missingFolder {
+                MissingFolderRelocation(path: folder, relocate: agentModeVM.relocateMissingFolder)
+            }
             Button("Retry") {
                 Task { await agentModeVM.retryWorkspaceActivation(owner) }
             }
@@ -912,5 +915,18 @@ private struct AgentEmptyStateWorkflowsObserverView: View {
             },
             editAction: editAction
         )
+    }
+}
+
+private struct MissingFolderRelocation: View {
+    let path: String
+    let relocate: @MainActor (String, URL) async throws -> Void
+    @State private var isRelocating = false
+    @State private var failure: String?
+
+    var body: some View {
+        RelocateFolderButton(path: path, isRelocating: $isRelocating, failure: $failure, relocate: relocate)
+            .buttonStyle(.borderedProminent)
+            .relocationFailureAlert($failure)
     }
 }

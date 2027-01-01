@@ -59,6 +59,8 @@ extension AgentModeViewModel {
         let owner: SessionIndexOwner
         let canJoin: Bool
         private(set) var result: Result?
+        /// Why this activation was refused, if a folder of the workspace is gone.
+        var missingFolder: String?
         private var waiters: [UUID: CheckedContinuation<Result, Never>] = [:]
 
         fileprivate init(owner: SessionIndexOwner, canJoin: Bool) {
@@ -554,6 +556,16 @@ extension AgentModeViewModel {
               let workspace = workspaceManager.activeWorkspace, workspace.id == owner.workspaceID
         else { return }
         await handleWorkspaceSwitch(workspace)
+    }
+
+    var workspaceActivationFailureReason: String {
+        workspaceAdoption?.missingFolder.map { "Missing folder: \($0)" } ?? Self.workspaceActivationFailureMessage
+    }
+
+    func relocateMissingFolder(_ path: String, to url: URL) async throws {
+        guard let workspaceManager, let workspaceID = refusedWorkspaceActivationOwner?.workspaceID else { return }
+        try await workspaceManager.relocateFolder(path, to: url, workspaceID: workspaceID)
+        if let owner = refusedWorkspaceActivationOwner { await retryWorkspaceActivation(owner) }
     }
 
     func workspaceAdoptionMCPError(expectedWorkspaceID: UUID?) -> MCPError {
