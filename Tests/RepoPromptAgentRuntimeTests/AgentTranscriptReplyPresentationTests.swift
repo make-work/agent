@@ -1009,4 +1009,32 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
         XCTAssertEqual(messages(in: archived).last, longAnswer)
         XCTAssertFalse(archived.flatMap(\.rows).contains { $0.kind == .toolCall || $0.kind == .toolResult })
     }
+
+    func testOtherReadersSeeAShortenedTurnAsItsConclusion() throws {
+        for tier in shortened {
+            for endsInTool in [false, true] {
+                let label = "\(tier), ends in tool: \(endsInTool)"
+                var items = turnItems(endsInTool: endsInTool)
+                appendLaterTurns(to: &items)
+                var source = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed, compact: false)
+                source.turns[0].retentionTier = tier
+                var kept = AgentTranscriptCompactor.compact(source)
+                var conclusionOnly = kept
+                for span in kept.turns[0].responseSpans.indices {
+                    let stored = source.turns[0].responseSpans[span].activities.filter { $0.itemKind == .assistant }
+                    kept.turns[0].responseSpans[span].activities = stored
+                    conclusionOnly.turns[0].responseSpans[span].activities = stored.filter { $0.id == kept.turns[0].conclusionActivityID }
+                }
+                XCTAssertEqual(kept.turns[0].allActivities.count, endsInTool ? 3 : 4, label)
+                XCTAssertEqual(conclusionOnly.turns[0].allActivities.count, endsInTool ? 0 : 1, label)
+
+                XCTAssertEqual(AgentTranscriptProjectionBuilder.build(from: kept), AgentTranscriptProjectionBuilder.build(from: conclusionOnly), label)
+                XCTAssertEqual(AgentTranscriptIO.buildSpartanLogXML(from: kept), AgentTranscriptIO.buildSpartanLogXML(from: conclusionOnly), label)
+                XCTAssertEqual(try String(describing: AgentProviderHandover.project(kept)), try String(describing: AgentProviderHandover.project(conclusionOnly)), label)
+                XCTAssertEqual(AgentTranscriptProjectionBuilder.estimatedWorkingUnitCount(for: kept), AgentTranscriptProjectionBuilder.estimatedWorkingUnitCount(for: conclusionOnly), label)
+                XCTAssertEqual(AgentTranscriptProjectionBuilder.projectionCounts(for: kept), AgentTranscriptProjectionBuilder.projectionCounts(for: conclusionOnly), label)
+                XCTAssertFalse(AgentTranscriptQualityRepair.terminalMetadataRepairNeeded(in: kept), label)
+            }
+        }
+    }
 }

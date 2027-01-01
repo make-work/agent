@@ -1158,6 +1158,22 @@ package enum AgentTranscriptCompactor {
     }
 }
 
+extension AgentTranscriptTurn {
+    /// The turn as everything except the chat sees it: a shortened turn without the messages it keeps
+    /// besides its conclusion.
+    var withoutKeptMessages: AgentTranscriptTurn {
+        guard retentionTier != .full else { return self }
+        func isKept(_ activity: AgentTranscriptActivity) -> Bool {
+            activity.id != conclusionActivityID && (activity.itemKind == .assistant || activity.itemKind == .assistantInline)
+        }
+        var turn = self
+        for index in responseSpans.indices where responseSpans[index].activities.contains(where: isKept) {
+            turn.responseSpans[index].activities.removeAll(where: isKept)
+        }
+        return turn
+    }
+}
+
 package struct AgentTranscriptTurnProjectionCache: Equatable {
     package struct ValidationToken: Equatable {
         package let turnID: UUID

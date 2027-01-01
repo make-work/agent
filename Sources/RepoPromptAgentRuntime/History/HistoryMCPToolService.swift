@@ -570,7 +570,7 @@ package enum HistoryMCPToolService {
             }
 
             var completedSession = true
-            for (turnIndex, turn) in transcript.turns.enumerated() {
+            for (turnIndex, storedTurn) in transcript.turns.enumerated() {
                 if let diagnostic = try await cooperativeCheckpoint(
                     requestBudget: requestBudget,
                     turnsProcessed: turnsProcessed,
@@ -582,6 +582,7 @@ package enum HistoryMCPToolService {
                     break
                 }
                 turnsProcessed += 1
+                let turn = storedTurn.withoutKeptMessages
                 var turnMatches: [HistorySearchMatch] = []
 
                 // Search activity text. `source:"activities"` is the activity subset of

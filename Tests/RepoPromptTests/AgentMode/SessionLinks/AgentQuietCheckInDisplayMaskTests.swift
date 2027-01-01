@@ -101,7 +101,7 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
 
     func testCondensedSameMaskNowPreservesDistinctSourceKindsAndNarrationWithoutRawRows() async throws {
         let turnID = UUID(), spanID = UUID(), firstID = UUID(), quietID = UUID()
-        let assignments: [(AgentChatItemKind, AgentChatItemKind)] = [(.assistant, .thinking), (.thinking, .assistant)]
+        let assignments: [(AgentChatItemKind, AgentChatItemKind)] = [(.system, .thinking), (.thinking, .system)]
         var originalNormalBlock: AgentTranscriptRenderBlock?
         for (firstKind, quietKind) in assignments {
             let rows = [
@@ -119,9 +119,9 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
             let masked = AgentTranscriptProjectionBuilder.maskForLocalDisplay(presentation(base), archivedBlocks: base.workingBlocks, hiddenSourceIDs: [quietID])
             let block = try XCTUnwrap(masked.presentation.visibleBlocks.first)
             let summary = try XCTUnwrap(block.groupedHistory?.summary)
-            XCTAssertEqual(summary.hiddenAssistantCount, firstKind == .assistant ? 1 : 0)
+            XCTAssertEqual(summary.hiddenNoteCount, firstKind == .system ? 1 : 0)
             XCTAssertEqual(summary.hiddenProgressCount, firstKind == .thinking ? 1 : 0)
-            XCTAssertEqual(summary.toolSummary?.shortNarration, "[ack]")
+            XCTAssertEqual(summary.toolSummary?.shortNarration, firstKind == .thinking ? "[ack]" : nil)
             XCTAssertEqual(block.activityIDs, [firstID])
             XCTAssertEqual(block.anchorActivityID, firstID)
             XCTAssertNil(masked.presentation.rowAnchorIndex[quietID])
@@ -146,7 +146,7 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
 
     func testHiddenAnchorCannotDropOrdinarySiblingAndEmptyGroupShellsDisappear() async {
         let first = AgentChatItem(kind: .thinking, text: "quiet", sequenceIndex: 0)
-        let ordinary = AgentChatItem(kind: .assistant, text: "ordinary", sequenceIndex: 1)
+        let ordinary = AgentChatItem(kind: .thinking, text: "ordinary", sequenceIndex: 1)
         let base = projection([first, ordinary])
         let masked = AgentTranscriptProjectionBuilder.maskForLocalDisplay(presentation(base), archivedBlocks: [], hiddenSourceIDs: [first.id])
         XCTAssertEqual(masked.presentation.visibleBlocks.count, 1)
@@ -238,9 +238,9 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
         XCTAssertTrue(compacted.allActivities.isEmpty)
         let inputs = old.updatedTurnCaches.values.flatMap(\.workingBlocks).flatMap(\.displaySummaryInputs)
         let rows = inputs.flatMap(\.rows)
-        XCTAssertEqual(rows.count, 400)
+        XCTAssertEqual(rows.count, 392)
         let narrationBytes = rows.reduce(0) { $0 + ($1.narration?.utf8.count ?? 0) }
-        XCTAssertEqual(narrationBytes, 16 * (120 + "…".utf8.count))
+        XCTAssertEqual(narrationBytes, 8 * (120 + "…".utf8.count))
         XCTAssertTrue(rows.allSatisfy { ($0.narration?.count ?? 0) <= 121 })
         let masked = AgentTranscriptProjectionBuilder.maskForLocalDisplay(
             presentation(old.projection),
@@ -248,7 +248,7 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
             hiddenSourceIDs: Set(rows.filter { $0.kind == .thinking }.map(\.id))
         )
         XCTAssertTrue(masked.presentation.visibleBlocks.allSatisfy { $0.groupedHistory?.summary.hiddenToolCardCount == 24 })
-        XCTAssertTrue(masked.presentation.visibleBlocks.allSatisfy { $0.groupedHistory?.summary.toolSummary?.shortNarration == String(String(repeating: "ordinary explanation ", count: 800).prefix(120)) + "…" })
+        XCTAssertTrue(masked.presentation.visibleBlocks.allSatisfy { $0.groupedHistory?.summary.toolSummary?.shortNarration == nil })
         let replacement = AgentTranscriptProjectionBuilder.buildWithCaches(from: compacted, turnCaches: old.updatedTurnCaches)
         XCTAssertTrue(replacement.projection.workingBlocks.flatMap(\.displaySummaryInputs).isEmpty)
         let blockIDBytes = inputs.reduce(0) { $0 + $1.blockID.utf8.count }

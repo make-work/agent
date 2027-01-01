@@ -45,6 +45,7 @@ package enum AgentTranscriptQualityRepair {
     }
 
     private static func terminalMetadataRepairNeeded(in turn: AgentTranscriptTurn) -> Bool {
+        let turn = turn.withoutKeptMessages
         let activities = turn.allActivities
         let expectedConclusionID = recomputedConclusionActivity(in: turn)?.id
         if turn.conclusionActivityID != expectedConclusionID {

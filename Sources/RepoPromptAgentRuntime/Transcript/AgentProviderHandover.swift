@@ -263,6 +263,7 @@ package enum AgentProviderHandover {
     }
 
     private static func projectTurn(_ turn: AgentTranscriptTurn, index: Int) throws -> Turn {
+        let turn = turn.withoutKeptMessages
         var elements: [String] = []
         if let request = turn.request {
             try elements.append(userMessage(request.text, origin: request.userInputOrigin, attribution: request.crossSessionAttribution, external: request.externalInputMetadata))

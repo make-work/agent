@@ -837,7 +837,8 @@ package enum AgentTranscriptProjectionBuilder {
         var cacheHitCount = 0
 
         for canonicalTurn in transcript.turns.dropFirst(reusablePrefix?.turnCount ?? 0) {
-            let turn = excludingQuiet ? AgentTranscriptIO.quietLocalProjectionTurn(canonicalTurn) : canonicalTurn
+            let source = replyPresentation ? canonicalTurn : canonicalTurn.withoutKeptMessages
+            let turn = excludingQuiet ? AgentTranscriptIO.quietLocalProjectionTurn(source) : source
             if let cachedProjection = cachedProjection(
                 for: turn,
                 turnCaches: updatedTurnCaches,

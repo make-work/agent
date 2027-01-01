@@ -11624,8 +11624,8 @@ extension AgentSessionLinkRuntimeBridgeTests {
         sources[299].transcript = AgentTranscriptCompactor.compact(dormant)
         XCTAssertTrue(sources[299].transcript.allActivities.isEmpty)
         let dormantInputs = dormantOldCache.updatedTurnCaches.values.flatMap(\.workingBlocks).flatMap(\.displaySummaryInputs)
-        XCTAssertEqual(dormantInputs.flatMap(\.rows).count, 400)
-        XCTAssertEqual(dormantInputs.flatMap(\.rows).reduce(0) { $0 + ($1.narration?.utf8.count ?? 0) }, 1968)
+        XCTAssertEqual(dormantInputs.flatMap(\.rows).count, 392)
+        XCTAssertEqual(dormantInputs.flatMap(\.rows).reduce(0) { $0 + ($1.narration?.utf8.count ?? 0) }, 984)
         fixture.host.candidates = candidates
         for candidate in candidates {
             fixture.host.runFacts[candidate.sessionID] = .zero
