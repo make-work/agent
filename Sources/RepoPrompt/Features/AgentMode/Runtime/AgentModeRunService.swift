@@ -731,14 +731,21 @@ final class AgentModeRunService {
         timeoutSeconds: TimeInterval? = nil
     ) async -> Bool {
         let timeoutSeconds = timeoutSeconds ?? dependencies.childAgentRunWaitDrainTimeoutSeconds
-        let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int64(timeoutSeconds * 1000)))
+        let scope: AgentSessionRuntimeStore.Scope? = session.persistentSessionBindingIdentity.flatMap { binding in
+            guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+                sessionID: binding.sessionID, expectedWorkspaceID: binding.workspaceID
+            ) else { return nil }
+            return writer.scope
+        }
+        var deadline = ContinuousClock.now.advanced(by: .milliseconds(Int64(timeoutSeconds * 1000)))
         while dependencies.activeAgentRunWaitQuery(runID) {
             guard isCurrentClaudeSteeringAttempt(session: session, runID: runID, runAttemptID: runAttemptID) else {
                 return false
             }
-            guard ContinuousClock.now < deadline else {
-                steeringDebugLog("[AgentRunSteeringWake] Claude flush child agent_run wait drain timed out tab=\(session.tabID) runID=\(runID) attempt=\(runAttemptID)")
-                return false
+            if ContinuousClock.now >= deadline {
+                // A later call of the same batch can start a wait after the first wake.
+                _ = await scope?.executableHost?.makeChildAgentRunWaitDrain(timeoutSeconds: 0)(runID, runAttemptID, "claude-steer", nil)
+                deadline = ContinuousClock.now.advanced(by: .milliseconds(Int64(timeoutSeconds * 1000)))
             }
             do {
                 try await Task.sleep(nanoseconds: 25_000_000)

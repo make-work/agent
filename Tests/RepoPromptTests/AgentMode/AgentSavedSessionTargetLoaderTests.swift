@@ -1281,20 +1281,23 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
         addTeardownBlock { await transport.fullShutdown() }
         let promptGate = try AgentSessionLinkACPResponseGate(directory: directory)
         let childGate = try AgentSessionLinkACPResponseGate(directory: directory, name: "child-response-gate")
+        let secondChildGate = try AgentSessionLinkACPResponseGate(directory: directory, name: "second-child-response-gate")
         let continuationGate = try AgentSessionLinkACPResponseGate(directory: directory, name: "continuation-response-gate")
         let cancelledGate = try AgentSessionLinkACPResponseGate(directory: directory, name: "cancelled-response-gate")
         let releaseGates: @Sendable () -> Void = {
             promptGate.release()
             childGate.release()
+            secondChildGate.release()
             continuationGate.release()
             cancelledGate.release()
         }
         defer { releaseGates() }
         let childMessage = "Run the independent child witness"
+        let secondChildMessage = "Run the second independent child witness"
         let followUp = "Continue the completed independent child"
         let cancelledMessage = "Hold the explicitly bound independent child"
         let exploreMessage = "Inspect the Deep Plan fixture"
-        let promptGates = try JSONEncoder().encode([exploreMessage: "", childMessage: childGate.path, followUp: continuationGate.path, cancelledMessage: cancelledGate.path])
+        let promptGates = try JSONEncoder().encode([exploreMessage: "", childMessage: childGate.path, secondChildMessage: secondChildGate.path, followUp: continuationGate.path, cancelledMessage: cancelledGate.path])
         let provider = AgentSessionLinkCapturingACPProvider(
             providerID: .openCode, commandPath: script.path, environment: [
                 "ACP_ASSISTANT_TEXT_ON_PROMPT": assistantText,
@@ -2271,6 +2274,73 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                                 throw error
                             }
                             childSession.runState = priorState
+                        }
+                        if scenario == .restoration {
+                            let secondOutcome = try await invoke(MCPWindowToolName.agentRun, [
+                                "op": .string("start"), "_tabID": .string(unparented.id.uuidString),
+                                "message": .string(secondChildMessage), "model_id": .string(modelID),
+                                "timeout": .int(10), "detach": .bool(true)
+                            ])
+                            let secondRawID = try XCTUnwrap(secondOutcome.objectValue?["session_id"]?.stringValue)
+                            let secondID = try XCTUnwrap(UUID(uuidString: secondRawID))
+                            guard case let .unique(secondWriter) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: secondID),
+                                  let secondHost = secondWriter.scope.executableHost
+                            else { throw MCPFileToolAuthorityFailure.unavailable }
+                            let secondReference = Value.string(secondID.uuidString)
+                            _ = try await connectChild(secondHost, writer: secondWriter)
+                            try await secondChildGate.waitUntilEntered()
+                            let waitBoth = Task { @AgentSessionActor in
+                                try await invoke(MCPWindowToolName.agentRun, [
+                                    "op": .string("wait"),
+                                    "session_ids": .array([reference, secondReference]),
+                                    "timeout": .int(10)
+                                ])
+                            }
+                            defer { waitBoth.cancel() }
+                            try await AsyncTestWait.waitUntil("registered wait belongs to the still-running saved parent") { @AgentSessionActor in
+                                host.route.toolExecutionRuntime.hasActiveChildAgentRunWaits(runID: receipt.runID)
+                            }
+                            let parentEndpoint = try XCTUnwrap(
+                                host.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: writer.session.tabID)
+                            )
+                            let candidate = try XCTUnwrap(
+                                linksHost.agentSessionLinkCandidate(for: parentEndpoint, includeLocation: false)
+                            )
+                            let otherOrigin = AgentSelfMCPCallOrigin(
+                                endpoint: DomainAgentSessionLinkEndpointIdentity(
+                                    windowID: 99, workspaceID: workspace.id, tabID: UUID(), sessionID: UUID(),
+                                    persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+                                ),
+                                runID: UUID(), runAttemptID: UUID()
+                            )
+                            let steerRequest = AgentSessionLinkSendRequest(
+                                linkID: UUID(), linkGeneration: 1, observerEndpoint: otherOrigin.endpoint,
+                                observerDisplayName: "Overseer", message: "Steer the waiting parent", workflow: nil
+                            )
+                            let steeredWhileWaiting = await AgentSelfMCPCallOrigin.currentTaskLocal.withValue(otherOrigin) {
+                                await linksHost.agentSessionLinkPerformSteer(
+                                    to: candidate, request: steerRequest,
+                                    liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
+                                    commitAuthorization: { .committed }
+                                )
+                            }
+                            guard case .delivered = steeredWhileWaiting else {
+                                return XCTFail("Expected the parent steer to be accepted: \(steeredWhileWaiting)")
+                            }
+                            let interrupted = try await waitBoth.value
+                            XCTAssertEqual(interrupted.objectValue?["wait"]?.objectValue?["result"], .string("interrupted_by_steering"), "\(interrupted)")
+                            await AgentSessionActor.run {
+                                XCTAssertTrue(childSession.runState.isActive)
+                                XCTAssertTrue(secondWriter.session.runState.isActive)
+                            }
+                            await AgentSessionActor.run {
+                                host.scope.linkExecution?.withdrawQueuedWorkForManagedStop(session: writer.session)
+                            }
+                            _ = try? await invoke(MCPWindowToolName.agentRun, [
+                                "op": .string("cancel"), "session_id": secondReference
+                            ])
+                            secondChildGate.release()
+                            await secondWriter.session.agentTask?.value
                         }
                         let terminalWait = Task { @AgentSessionActor in
                             try await invoke(MCPWindowToolName.agentRun, ["op": .string("wait"), "session_id": reference, "timeout": .int(10)])

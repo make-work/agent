@@ -1,5 +1,7 @@
+import os
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
+import RepoPromptDomainRuntime
 import XCTest
 
 final class AgentSessionMessageDeliveryTests: XCTestCase {
@@ -36,6 +38,27 @@ final class AgentSessionMessageDeliveryTests: XCTestCase {
         XCTAssertEqual(received, ["submitted input"])
         XCTAssertEqual(presentationDraft, "new typing")
         XCTAssertFalse(delivery.hasPending())
+    }
+
+    @AgentSessionActor
+    func testRetainedWorkDoesNotRunAsItsCaller() async {
+        let delivery = AgentSessionMessageDelivery()
+        let session = NSObject()
+        let origin = AgentSelfMCPCallOrigin(
+            endpoint: DomainAgentSessionLinkEndpointIdentity(
+                windowID: 1, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+                persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+            ),
+            runID: UUID(), runAttemptID: UUID()
+        )
+        let seen = OSAllocatedUnfairLock<AgentSelfMCPCallOrigin?>(initialState: nil)
+        let task = await AgentSelfMCPCallOrigin.currentTaskLocal.withValue(origin) {
+            delivery.retain(for: ObjectIdentifier(session), onSettled: {}) {
+                seen.withLock { $0 = AgentSelfMCPCallOrigin.current }
+            }
+        }
+        await task.value
+        XCTAssertNil(seen.withLock { $0 })
     }
 
     @AgentSessionActor

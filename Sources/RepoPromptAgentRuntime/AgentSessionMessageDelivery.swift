@@ -102,7 +102,7 @@ package final class AgentSessionMessageDelivery {
                 effects.removeValue(forKey: id)
                 onSettled()
             }
-            return await operation()
+            return await AgentSelfMCPCallOrigin.currentTaskLocal.withValue(nil) { await operation() }
         }
         effects[id] = .init(session: session, join: { _ = await task.value })
         return task
