@@ -5134,7 +5134,7 @@ final class AgentReadableActivityPresentationTests: XCTestCase {
         let historical = AgentTranscriptProjectionBuilder.build(from: restored)
         XCTAssertNotEqual(historical.archivedRows.first { $0.id == answer.id }?.text, answer.text)
         let local = localProjection(restored, cold: true)
-        try assertLinkedRows(local.archivedBlocks.flatMap(\.rows), expected: [answer])
+        try assertLinkedRows(local.archivedBlocks.flatMap(\.rows), expected: items.filter { $0.kind == .assistant })
         XCTAssertEqual(AgentTranscriptProjectionBuilder.build(from: restored), historical)
     }
 

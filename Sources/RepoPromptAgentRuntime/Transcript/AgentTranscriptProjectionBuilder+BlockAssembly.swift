@@ -146,6 +146,9 @@ extension AgentTranscriptProjectionBuilder {
             if context.excludingQuiet, turn.quietLocal != nil {
                 span.collapsedSummary = span.quietLocal?.collapsedSummary
             }
+            if replyInfo?.ids[span.id]?.contains(where: { $0 != turn.conclusionActivityID }) == true {
+                span.collapsedSummary = span.collapsedSummary.flatMap(summaryOfHiddenWork)
+            }
             if span.activities.isEmpty {
                 if let collapsedSummary = span.collapsedSummary {
                     blocks.append(groupedHistoryBlock(
@@ -228,6 +231,20 @@ extension AgentTranscriptProjectionBuilder {
         return blocks
     }
 
+    /// The card of a shortened turn that keeps its messages. It names only the work that stays hidden.
+    static func summaryOfHiddenWork(_ summary: AgentTranscriptGroupedHistorySummary) -> AgentTranscriptGroupedHistorySummary? {
+        guard summary.hiddenToolCardCount + summary.hiddenProgressCount + summary.hiddenNoteCount > 0 else { return nil }
+        let tools = displaySummary(for: [], preservingTools: summary).toolSummary
+        func hidden(_ display: AgentTranscriptCollapsedSummaryDisplay?) -> AgentTranscriptGroupedHistorySummary {
+            .init(
+                hiddenToolCardCount: summary.hiddenToolCardCount, hiddenAssistantCount: 0,
+                hiddenProgressCount: summary.hiddenProgressCount, hiddenNoteCount: summary.hiddenNoteCount,
+                toolSummary: tools, collapsedDisplay: display
+            )
+        }
+        return hidden(AgentTranscriptSummaryTextFormatter.collapsedDisplay(summary: hidden(nil)))
+    }
+
     static func archivedReplyBlocks(
         for turn: AgentTranscriptTurn,
         archived: Bool,
@@ -236,16 +253,18 @@ extension AgentTranscriptProjectionBuilder {
         var blocks = compactedBlocks(for: turn, archived: archived, context: context)
         guard turn.responseSpans.contains(where: { !$0.activities.isEmpty }) else { return blocks }
         let info = replyPresentationInfo(in: turn, excludingQuiet: context.excludingQuiet)
-        for span in turn.responseSpans {
-            let ids = info.ids[span.id] ?? []
-            for activity in info.orderedBySpan[span.id] ?? [] where ids.contains(activity.id) && activity.id != turn.conclusionActivityID {
-                blocks.append(standaloneBlock(for: activity, renderClass: .standaloneAssistant, turn: turn, spanID: span.id, archived: archived))
-            }
-        }
-        return blocks.enumerated().sorted { lhs, rhs in
-            let left = blockSequenceIndex(lhs.element), right = blockSequenceIndex(rhs.element)
-            return left == right ? lhs.offset < rhs.offset : left < right
-        }.map(\.element)
+        let messages = turn.responseSpans.flatMap { span in
+            (info.orderedBySpan[span.id] ?? [])
+                .filter { info.ids[span.id]?.contains($0.id) == true && $0.id != turn.conclusionActivityID }
+                .map { (activity: $0, spanID: span.id) }
+        }.sorted { info.ordinals[$0.activity.id] ?? .max < info.ordinals[$1.activity.id] ?? .max }
+        blocks.insert(
+            contentsOf: messages.map {
+                standaloneBlock(for: $0.activity, renderClass: .standaloneAssistant, turn: turn, spanID: $0.spanID, archived: archived)
+            },
+            at: blocks.lastIndex { $0.kind == .conclusion } ?? blocks.endIndex
+        )
+        return blocks
     }
 
     static func compactedBlocks(

@@ -235,7 +235,7 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
         let old = try AgentTranscriptProjectionBuilder.buildWithCaches(from: XCTUnwrap(source), turnCaches: [:])
         let compacted = try AgentTranscriptCompactor.compact(XCTUnwrap(source))
         source = nil
-        XCTAssertTrue(compacted.allActivities.isEmpty)
+        XCTAssertEqual(compacted.allActivities.map(\.itemKind), Array(repeating: .assistant, count: 8))
         let inputs = old.updatedTurnCaches.values.flatMap(\.workingBlocks).flatMap(\.displaySummaryInputs)
         let rows = inputs.flatMap(\.rows)
         XCTAssertEqual(rows.count, 392)
@@ -1345,7 +1345,14 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
             reference.turns[index].responseSpans[span].fullRenderGroupedHistoryCache = nil
             reference.turns[index].responseSpans[span].collapsedSummary = origin.responseSpans[span].collapsedSummary
         }
-        XCTAssertEqual(canonical.allActivities.filter { !members.contains($0.id) }, reference.allActivities)
+        if reference.turns[index].retentionTier == .full {
+            XCTAssertEqual(canonical.allActivities.filter { !members.contains($0.id) }, reference.allActivities)
+        } else {
+            let conclusionID = canonical.turns[index].conclusionActivityID
+            for span in reference.turns[index].responseSpans.indices {
+                reference.turns[index].responseSpans[span].activities.removeAll { $0.id != conclusionID }
+            }
+        }
         return reference
     }
 
@@ -1984,7 +1991,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
         AgentTranscriptIO.test_installQuietLocalBaseline(baseline, in: &transcript)
         transcript.turns[0].retentionTier = .condensed
         transcript = AgentTranscriptCompactor.compact(transcript)
-        XCTAssertEqual(transcript.turns[0].responseSpans[0].activities.count, 1, "Only the canonical conclusion remains in this retained span")
+        XCTAssertEqual(transcript.turns[0].responseSpans[0].activities.map(\.itemKind), [.assistant, .assistant, .assistant], "Messages remain in this retained span")
         XCTAssertNotNil(transcript.turns[0].responseSpans[0].collapsedSummary)
         XCTAssertNotNil(transcript.turns[0].responseSpans[0].quietLocal)
         var withoutLocalMetadata = transcript
@@ -2057,8 +2064,8 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
             if damage == "retained-stamp" {
                 var spans = try XCTUnwrap(turns[0]["responseSpans"] as? [[String: Any]])
                 var activities = try XCTUnwrap(spans[0]["activities"] as? [[String: Any]])
-                XCTAssertEqual(activities.count, 1, "The normal retained canonical conclusion is the witness")
-                activities[0]["quietCheckInWakeID"] = "not-a-uuid"
+                XCTAssertEqual(activities.count, 3, "The normal retained canonical conclusion is the witness")
+                activities[2]["quietCheckInWakeID"] = "not-a-uuid"
                 spans[0]["activities"] = activities
                 turns[0]["responseSpans"] = spans
             }

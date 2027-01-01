@@ -1127,14 +1127,20 @@ package enum AgentTranscriptCompactor {
             if span.collapsedSummary == nil {
                 span.collapsedSummary = AgentTranscriptIO.buildCollapsedSummary(for: span, in: turn)
             }
-            let conclusionID = turn.conclusionActivityID
-            span.activities = span.activities.filter { $0.id == conclusionID }
+            span.activities.removeAll { !isStoredAfterShortening($0, in: turn) }
         case .archived:
             span.fullRenderGroupedHistoryCache = nil
             span.collapsedSummary = nil
-            let conclusionID = turn.conclusionActivityID
-            span.activities = span.activities.filter { $0.id == conclusionID }
+            span.activities.removeAll { !isStoredAfterShortening($0, in: turn) }
         }
+    }
+
+    /// A shortened turn stores its conclusion and every message that the chat shows.
+    private static func isStoredAfterShortening(_ activity: AgentTranscriptActivity, in turn: AgentTranscriptTurn) -> Bool {
+        if activity.id == turn.conclusionActivityID { return true }
+        // The chat hides a quiet row only while the turn can prove what came before it.
+        let isHiddenQuietRow = activity.quietCheckInWakeID != nil && turn.quietLocal?.completedAt != nil
+        return !isHiddenQuietRow && AgentTranscriptReplyClassifier.isReply(activity)
     }
 
     private static func normalizeSummaryForRetention(
