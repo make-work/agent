@@ -38,7 +38,7 @@ extension AgentWorkflow {
         case .investigate:
             "Describe the question or symptoms and any evidence you have."
         case .oracleExport:
-            "Describe your task — the agent will build a rich prompt for ChatGPT."
+            "Describe what you want ChatGPT to answer, plan or review."
         case .orchestrate:
             "Describe the work to delegate, any constraints and what counts as done."
         case .optimize:

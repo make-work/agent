@@ -12,6 +12,10 @@ extension RepoPromptWorkflowPrompts {
 			.joined(separator: "\n\n")
 	}
 
+	static let reviewScope = """
+	Honor an explicit PR, branch, revision, range, path or focus. Verify the repository, worktree and comparison with the project’s version control. For an unspecified diff, use all uncommitted changes. Check staged, unstaged and relevant untracked files. State the comparison. Ask only if remaining ambiguity would materially change the review. If the intended diff is missing or empty, say so, suggest a likely comparison if you can and stop.
+	"""
+
 	static let assignmentGuidance = """
 	Keep related work with one agent. Start fresh for independent work, a different specialty or a crowded context. Parallelize only independent changes with disjoint ownership. Name sibling responsibilities and ask agents to flag conflicts before editing.
 

@@ -60,7 +60,7 @@ public enum WorkflowPromptCatalog {
         ),
         WorkflowPromptDescriptor(
             id: .oracleExport,
-            description: "Export a ChatGPT-ready prompt file. Determines whether the task is a Question, Plan, or Review (confirming only when needed), uses a fast path for simple tasks, reviews the selection/prompt, and writes a unique export file.",
+            description: "Export a local ChatGPT prompt with the relevant code and context for a question, plan or diff review.",
             arguments: [
                 WorkflowPromptArgument(
                     name: "problem",
