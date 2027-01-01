@@ -473,6 +473,9 @@ final class ProviderFeatureSwitchTests: XCTestCase {
     }
 
     func testGLMKeepsWorkingWhileOtherHTTPIsOff() async throws {
+        // Settings models left over from other tests follow the shared switches and would clear the flag.
+        turn(.glmZAI, on: false)
+        turn(.otherHTTP, on: false)
         let settings = try makeSettings(on: [.glmZAI], values: [.zAIAPI: "zai-key"])
         ClaudeCodeGLMIntegration.setConfigured(false)
         await settings.model.loadAllKeys()
