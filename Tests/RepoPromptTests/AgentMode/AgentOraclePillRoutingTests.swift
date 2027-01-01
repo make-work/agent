@@ -2114,22 +2114,37 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         let overlapping = (0 ..< 20).map { session(tabID: fixture.tabID, index: $0) }
         let unrelated = (0 ..< 280).map { session(tabID: fixture.otherTabID, index: $0) }
         vm.sessions = overlapping + unrelated
-        let pill = AgentOraclePill(
-            oracleViewModel: vm, windowID: -1, currentTabID: fixture.tabID,
-            activeAgentSessionID: agentID, activeRunID: nil
-        )
         vm.tabSessionReads = 0
         vm.snapshotReads = 0
-        pill.refreshRow()
-        XCTAssertEqual(vm.tabSessionReads, 1, "One refresh reads the tab snapshot once for all overlapping keys")
+        // The row cache is view state, so only an installed view keeps it between refreshes.
+        let host = NSHostingView(rootView: AgentOraclePill(
+            oracleViewModel: vm, windowID: -1, currentTabID: fixture.tabID,
+            activeAgentSessionID: agentID, activeRunID: nil
+        ))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 240, height: 60),
+            styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+        host.layoutSubtreeIfNeeded()
+        try await AsyncTestWait.waitUntil("the appearing pill reads every overlapping chat") {
+            vm.snapshotReads >= 20
+        }
+        XCTAssertEqual(vm.tabSessionReads, 1, "One tab snapshot serves the body and the refresh")
         let firstSnapshotReads = vm.snapshotReads
         XCTAssertEqual(firstSnapshotReads, 20)
 
         vm.setSessionStreaming(overlapping[0].id, queryId: UUID(), streamId: nil)
         defer { vm.clearSessionStreaming(overlapping[0].id) }
-        pill.refreshRow()
-        XCTAssertEqual(vm.tabSessionReads, 2)
-        XCTAssertGreaterThan(vm.snapshotReads, firstSnapshotReads)
+        try await AsyncTestWait.waitUntil("the changed streaming state refreshes the row") {
+            vm.snapshotReads > firstSnapshotReads
+        }
+        XCTAssertEqual(vm.tabSessionReads, 1, "Unchanged chats are not scanned again")
     }
 
     func testFailedFollowUpStaysInItsOverlapRowWithRunningOracle() async throws {
