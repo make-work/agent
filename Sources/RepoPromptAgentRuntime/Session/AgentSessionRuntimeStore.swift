@@ -855,7 +855,7 @@ package final class AgentSessionRuntimeStore {
             isRepairedByPresenter: scope.appHooks.isRepairedByPresenter(),
             title: scope.directoryTitle(for: session),
             runState: session.runState,
-            runningStatusText: session.runningStatusText,
+            runningStatusText: session.shownStatusText,
             isMCPControlled: session.mcpControlContext != nil,
             hasPendingInteraction: hasPendingInteraction,
             hasLoadedPersistedState: session.hasLoadedPersistedState,

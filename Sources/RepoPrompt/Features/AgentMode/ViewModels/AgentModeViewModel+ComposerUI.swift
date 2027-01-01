@@ -15,7 +15,10 @@ extension AgentModeViewModel {
         // Publish the registry epoch immediately; the actor hop only gates the UI refresh.
         oracleBackgroundLiveEpochs[owner] = epoch
         if epoch == nil {
-            if owner.binding.tabID == currentTabID { syncComposerUIState(tabID: owner.binding.tabID) }
+            if owner.binding.tabID == currentTabID {
+                syncComposerUIState(tabID: owner.binding.tabID)
+                syncRunInteractionUIState()
+            }
             return
         }
         Task { [weak self] in
@@ -25,7 +28,10 @@ extension AgentModeViewModel {
             )
             guard let self, runtimeHost === host, oracleBackgroundLiveEpochs[owner] == epoch else { return }
             if !sessionOwnsWork { oracleBackgroundLiveEpochs[owner] = nil }
-            if owner.binding.tabID == currentTabID { syncComposerUIState(tabID: owner.binding.tabID) }
+            if owner.binding.tabID == currentTabID {
+                syncComposerUIState(tabID: owner.binding.tabID)
+                syncRunInteractionUIState()
+            }
         }
     }
 

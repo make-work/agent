@@ -118,7 +118,9 @@ extension AgentSessionRuntimeHost {
                     await ServerNetworkManager.shared.sendProgress(for: connection, tool: tool, kind: .stage, stage: stage, message: message)
                 },
                 withHeartbeat: { connection, tool, stage, message, operation in
-                    try await MCPToolHeartbeat.runProgress(connectionID: connection, tool: tool, stage: stage, message: message, invocation: invocation, operation: operation)
+                    try await self.showingWait(AgentWaitText.oracle, for: origin.command) {
+                        try await MCPToolHeartbeat.runProgress(connectionID: connection, tool: tool, stage: stage, message: message, invocation: invocation, operation: operation)
+                    }
                 },
                 export: { request in
                     try await origin.requireCurrent()

@@ -1935,17 +1935,24 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         fixture.apiSettings.isOpenAIKeyValid = true
         let ask = ToolInvocationContext.trustedLocal(toolName: MCPWindowToolName.askOracle, metadata: .init(connectionID: connectionID, clientName: nil, windowID: hostRouteID, invocationID: UUID()))
         let request: [String: Value] = ["message": .string("Hold Oracle across workspace switch"), "model": .string(AIModel.gpt54Mini.rawValue), "additional_oracles": .array([])]
+        await AgentSessionActor.run { session.runningStatusText = "Thinking…" }
         let accepted = Task { @MainActor in try await host.executeHostOracle(name: MCPWindowToolName.askOracle, args: request, invocation: ask) }
         defer { accepted.cancel() }
         try await AsyncTestWait.waitUntil("visible host stream is open") { await oracle.isWaitingForSwitch }
+        let oracleStatus = await AgentSessionActor.run { session.shownStatusText }
+        XCTAssertEqual(oracleStatus, AgentWaitText.oracle)
         fixture.apiSettings.prepareForWindowClose()
         await oracle.finishSwitch()
         let answer = try await accepted.value
         XCTAssertEqual(answer.objectValue?["response"], .string("Workspace A"))
+        let restoredStatus = await AgentSessionActor.run { session.shownStatusText }
+        XCTAssertEqual(restoredStatus, "Thinking…")
         func assertRevoked(_ reason: String, beforeLateResponse: @escaping @MainActor @Sendable () async throws -> Void) async throws {
             let rejected = Task { @MainActor in try await host.executeHostOracle(name: MCPWindowToolName.askOracle, args: request, invocation: ask) }
             defer { rejected.cancel() }
             try await AsyncTestWait.waitUntil("Oracle has started before " + reason) { await oracle.isWaitingForSwitch }
+            let rejectedStatus = await AgentSessionActor.run { session.shownStatusText }
+            XCTAssertEqual(rejectedStatus, AgentWaitText.oracle)
             let discovery = ParkedHostDiscovery()
             host.discoveryProviderForTesting = { _, _, _ in discovery }
             defer { host.discoveryProviderForTesting = nil }
@@ -1998,6 +2005,8 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
                 _ = try await rejected.value
                 XCTFail("Revocation must fence an in-flight Oracle: " + reason)
             } catch let error as MCPFileToolAuthorityFailure { XCTAssertEqual(error, .superseded) }
+            let failedStatus = await AgentSessionActor.run { session.shownStatusText }
+            XCTAssertEqual(failedStatus, "Thinking…")
             do {
                 _ = try await building.value
                 XCTFail("Discovery accepted a revoked origin: " + reason)

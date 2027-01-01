@@ -1148,7 +1148,7 @@ enum AgentsMapDirectSendRouting {
             ? currentTurnRequestID(for: session)?.uuidString
             : nil
         let currentStep: String? = session.runState.isActive
-            ? AgentsMapLiveStateProjection.sanitizeCurrentStep(session.runningStatusText)
+            ? AgentsMapLiveStateProjection.sanitizeCurrentStep(session.shownStatusText)
             : nil
 
         let contextUsed = session.contextUsageSnapshot?.used

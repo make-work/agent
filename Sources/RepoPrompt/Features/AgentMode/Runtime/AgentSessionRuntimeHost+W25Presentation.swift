@@ -191,7 +191,7 @@ extension AgentSessionRuntimeStore {
         } else {
             writer.hasDetachedCanonicalHost
         }
-        let runningStatus = session.runningStatusText?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let runningStatus = session.shownStatusText?.trimmingCharacters(in: .whitespacesAndNewlines)
         return AgentRunningSessionTranscript.Snapshot(
             archivedRows: w25DisplayRows(archive.rows, blocks: archive.blocks, anchors: archive.rowAnchorIndex, hidden: hidden),
             workingRows: w25DisplayRows(working.workingRows, blocks: working.workingBlocks, anchors: working.rowAnchorIndex, hidden: hidden),
@@ -752,7 +752,7 @@ extension AgentSessionRuntimeHost {
             bashLiveExecutionByTranscriptItemID: session.bashLiveExecutionByTranscriptItemID,
             runtimeFootersByItemID: session.agentMessageRuntimeFootersByItemID,
             runState: session.runState, uiWaitingPrompt: session.uiWaitingPrompt,
-            runningStatusText: session.runningStatusText, activeAgentRunStartedAt: session.activeAgentRunStartedAt,
+            runningStatusText: session.shownStatusText, activeAgentRunStartedAt: session.activeAgentRunStartedAt,
             uiPendingAskUser: session.uiPendingAskUser, uiPendingUserInputRequest: session.uiPendingUserInputRequest,
             uiPendingApproval: session.uiPendingApproval, uiPendingPermissionsRequest: session.uiPendingPermissionsRequest,
             uiPendingMCPElicitationRequest: session.uiPendingMCPElicitationRequest,
@@ -879,7 +879,7 @@ extension AgentSessionRuntimeHost {
             archivedBlocks: session.archivedTranscriptSnapshot.blocks,
             displayMaskRevision: session.quietLedger.displayMaskRevision,
             restorationRecoveryNotice: session.restorationRecoveryNotice,
-            runState: session.runState, runningStatusText: session.runningStatusText,
+            runState: session.runState, runningStatusText: session.shownStatusText,
             activeAgentRunStartedAt: session.activeAgentRunStartedAt
         )
         return (visible, w25BuildBindingsSnapshot(for: session, revision: nextRevision, restorationStore: restorationStore))

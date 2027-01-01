@@ -1237,7 +1237,7 @@ struct AgentSessionLinkMCPToolService {
             metadata.connectionID,
             toolName,
             "wait",
-            "Waiting for overseen session activity"
+            AgentWaitText.agents(leases.count)
         ) {
             let clock = ContinuousClock()
             let end = clock.now.advanced(by: .seconds(requestedTimeoutSeconds))

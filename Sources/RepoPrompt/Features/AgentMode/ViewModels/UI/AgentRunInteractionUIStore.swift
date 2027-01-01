@@ -9,6 +9,7 @@ struct AgentRunInteractionUISnapshot: Equatable {
     var currentTabID: UUID?
     var runState: AgentSessionRunState
     var runningStatusText: String?
+    var oracleRunsWhileIdle = false
     var activeAgentRunStartedAt: Date?
     var waitingPrompt: String?
     var pendingAskUser: AgentAskUserPendingState?
@@ -37,6 +38,7 @@ struct AgentRunInteractionUISnapshot: Equatable {
     }
 
     func runningIndicatorText(in transcript: AgentTranscriptPresentationSnapshot) -> String {
+        if oracleRunsWhileIdle { return AgentWaitText.oracle }
         // Retained rows can belong to a previous attempt, even within the same tab.
         if selectedAgent == .antigravity, transcript.tabID != currentTabID {
             return "Thinking…"

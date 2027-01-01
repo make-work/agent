@@ -416,7 +416,7 @@ package final class AgentSessionPresentationRuntime {
             sessionID: session.activeAgentSessionID,
             workspaceID: session.persistentSessionBindingIdentity?.workspaceID,
             runState: session.runState,
-            runningStatusText: session.runningStatusText,
+            runningStatusText: session.shownStatusText,
             activeAgentRunStartedAt: session.activeAgentRunStartedAt,
             selectedAgentRaw: session.selectedAgent.rawValue,
             selectedModelRaw: session.selectedModelRaw,

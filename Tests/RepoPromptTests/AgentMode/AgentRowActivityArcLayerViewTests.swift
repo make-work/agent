@@ -183,6 +183,14 @@ final class AgentRowActivityArcLayerViewTests: XCTestCase {
         return points
     }
 
+    func testIdleOracleWaitTextIsShownAsRunning() {
+        var run = AgentRunInteractionUISnapshot.empty
+        run.currentTabID = UUID()
+        run.runState = .idle
+        run.oracleRunsWhileIdle = true
+        XCTAssertEqual(run.runningIndicatorText(in: .empty), "Waiting for Oracle…")
+    }
+
     private func arcViews(in view: NSView) -> [AgentRowActivityArcLayerView] {
         let own: [AgentRowActivityArcLayerView] = (view as? AgentRowActivityArcLayerView).map { [$0] } ?? []
         return own + view.subviews.flatMap { arcViews(in: $0) }

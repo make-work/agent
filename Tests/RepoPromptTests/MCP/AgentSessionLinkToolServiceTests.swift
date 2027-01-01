@@ -3303,6 +3303,52 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertEqual(result["detail"]?.stringValue, "These sessions will wake you. End the turn unless other work remains.")
     }
 
+    func testWaitHeartbeatNamesWaitedAgents() async throws {
+        let fixture = try await makeReadReleaseFixture(running: true)
+        defer { fixture.tearDown() }
+        let events = OSAllocatedUnfairLock<[(stage: String, message: String)]>(initialState: [])
+        let recording = AgentSessionLinkMCPToolService(
+            toolName: MCPWindowToolName.agentSessionLink,
+            captureRequestMetadata: {
+                MCPServerViewModel.RequestMetadata(
+                    connectionID: UUID(),
+                    clientName: "agent-session-link-tool-service-tests",
+                    windowID: fixture.windowID
+                )
+            },
+            requireTargetWindow: { fixture.window },
+            resolveObserverEndpoint: { _, _ in fixture.observer.domainEndpoint },
+            withHeartbeat: { _, _, stage, message, operation in
+                events.withLock { $0.append((stage: stage, message: message)) }
+                return try await operation()
+            },
+            captureWaitInput: { fixture.bridge.captureWaitInput(for: fixture.observer.domainEndpoint) },
+            resolveModelObserverEndpoint: { _ in fixture.observer.domainEndpoint },
+            bridge: fixture.bridge
+        )
+        _ = try await Self.executeObject(recording, args: [
+            "op": .string("wait"),
+            "session_id": .string(fixture.target.sessionID.uuidString),
+            "timeout_seconds": .int(0)
+        ])
+        XCTAssertEqual(events.withLock { $0.last?.stage }, "wait")
+        XCTAssertEqual(events.withLock { $0.last?.message }, "Waiting for another agent…")
+
+        let second = makeCandidate(windowID: 3, displayName: "Second")
+        fixture.host.candidates.append(second)
+        guard case .added = await fixture.bridge.addMonitorLink(
+            observerSessionID: fixture.observer.sessionID,
+            rawTargetSessionID: second.sessionID.uuidString
+        ) else { return XCTFail("Expected the second managed link") }
+        _ = try await Self.executeObject(recording, args: [
+            "op": .string("wait"),
+            "session_ids": .array([.string(fixture.target.sessionID.uuidString), .string(second.sessionID.uuidString)]),
+            "timeout_seconds": .int(0)
+        ])
+        XCTAssertEqual(events.withLock { $0.last?.stage }, "wait")
+        XCTAssertEqual(events.withLock { $0.last?.message }, "Waiting for 2 agents…")
+    }
+
     func testPollCarriesTheObserverLocalSnoozeAndDeniesWhenItCannotBeResolved() async throws {
         let fixture = try await makeReadReleaseFixture()
         defer { fixture.tearDown() }

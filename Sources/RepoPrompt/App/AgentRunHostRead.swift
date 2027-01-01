@@ -641,7 +641,8 @@ extension AgentRunHostAdmission {
         waitTargets: [ReadTarget] = [], waitOperation: DomainAgentSessionTargetOperation = .runWait
     ) async -> AgentRunMCPToolService {
         let metadata = invocation.metadata
-        let parentTabID = agent?.command.writer.session.tabID
+        let agentCommand = agent?.command
+        let parentTabID = agentCommand?.writer.session.tabID
         let parentSessionID = parentSessionID
         let invocation = invocation
         let route = route
@@ -660,9 +661,26 @@ extension AgentRunHostAdmission {
                     )
                 },
                 beginAgentRunWait: { _, sessionIDs, timeout in
-                    await self.beginReadWait(matching: sessionIDs, in: waitTargets, timeoutSeconds: timeout, operation: waitOperation)
+                    let registration = await self.beginReadWait(
+                        matching: sessionIDs, in: waitTargets, timeoutSeconds: timeout, operation: waitOperation
+                    )
+                    if let registration, let command = agentCommand {
+                        await AgentSessionActor.run {
+                            let session = command.writer.session
+                            session.beginWaitStatus(AgentWaitText.agents(sessionIDs.count), id: registration.token)
+                            command.writer.scope.presentation.requestUIRefresh(for: session, urgent: true)
+                        }
+                    }
+                    return registration
                 },
                 endAgentRunWait: { token, completion in
+                    if let command = agentCommand {
+                        await AgentSessionActor.run {
+                            let session = command.writer.session
+                            session.endWaitStatus(token)
+                            command.writer.scope.presentation.requestUIRefresh(for: session, urgent: true)
+                        }
+                    }
                     await route.toolExecutionRuntime.endAgentRunWaitScope(token, completion: completion)
                 },
                 startRun: { _, _, _, _, _, _, _, _, _, _, _ in

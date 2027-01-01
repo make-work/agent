@@ -21,6 +21,13 @@ package extension AgentQuietMarkerProducerLifetime {
     }
 }
 
+package enum AgentWaitText {
+    package static let oracle = "Waiting for Oracle…"
+    package static func agents(_ count: Int) -> String {
+        count == 1 ? "Waiting for another agent…" : "Waiting for \(count) agents…"
+    }
+}
+
 // MARK: - Agent Tab Session
 
 /// Authoritative per-tab Agent Mode state for session binding, creation, runs, and the transcript.
@@ -368,7 +375,7 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
             selectedModelRaw: selectedModelRaw,
             selectedReasoningEffortRaw: selectedReasoningEffortRaw,
             runState: runState,
-            runningStatusText: runningStatusText,
+            runningStatusText: shownStatusText,
             parentSessionID: parentSessionID,
             createdByOverseerSessionID: createdByOverseerSessionID,
             isMCPOriginated: isMCPOriginated,
@@ -586,12 +593,33 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     /// Reply evidence is local to the accepted prompt attempt, never inferred from retained rows.
     package var antigravityReplyAttempt: UUID?
 
+    /// What this chat's own blocking tool calls wait for, oldest first. Never saved.
+    private var waitStatuses: [(id: UUID, text: String)] = []
+    package var shownStatusText: String? {
+        waitStatuses.last?.text ?? runningStatusText
+    }
+
+    package func beginWaitStatus(_ text: String, id: UUID) {
+        waitStatuses.append((id: id, text: text))
+        notifyRunningStatusTextChanged()
+    }
+
+    package func endWaitStatus(_ id: UUID) {
+        guard let index = waitStatuses.firstIndex(where: { $0.id == id }) else { return }
+        waitStatuses.remove(at: index)
+        notifyRunningStatusTextChanged()
+    }
+
+    private func notifyRunningStatusTextChanged() {
+        syncLiveProjectionMirror()
+        runningStatusTextDidChangeSignal.send(())
+        stateChangeSignal.send(())
+    }
+
     package var runningStatusText: String? {
         didSet {
             guard runningStatusText != oldValue else { return }
-            syncLiveProjectionMirror()
-            runningStatusTextDidChangeSignal.send(())
-            stateChangeSignal.send(())
+            notifyRunningStatusTextChanged()
         }
     }
 
