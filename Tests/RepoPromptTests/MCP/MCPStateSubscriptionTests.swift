@@ -1183,12 +1183,13 @@ final class MCPStateSubscriptionTests: XCTestCase {
               case let .text(restrictedText) = restrictedPrompt.messages.first?.content,
               case let .text(externalText) = externalPrompt.messages.first?.content else { return XCTFail("Missing Orchestrate prompt") }
         XCTAssertFalse(agentText.contains("cleanup_sessions"))
-        XCTAssertFalse(agentText.contains("agent_manage list_sessions"))
-        XCTAssertTrue(agentText.contains("agent_run poll"))
-        XCTAssertEqual(agentText.contains("file_actions.delete"), support.supports(.fileActions(["delete"])))
-        XCTAssertFalse(restrictedText.contains("file_actions.delete"))
+        XCTAssertFalse(agentText.contains("list_sessions"))
+        XCTAssertTrue(agentText.contains("agent_run op=poll"))
+        XCTAssertEqual(agentText.contains("action: \"delete\""), support.supports(.fileActions(["delete"])))
+        XCTAssertFalse(restrictedText.contains("action: \"delete\""))
+        XCTAssertTrue(restrictedText.contains("Never replay a committed or uncertain mutation"))
         XCTAssertTrue(externalText.contains("cleanup_sessions"))
-        XCTAssertTrue(externalText.contains("file_actions.delete"))
+        XCTAssertTrue(externalText.contains("action: \"delete\""))
     }
 
     @MainActor

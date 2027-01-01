@@ -1750,7 +1750,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         let originalDisabled = await MainActor.run { ToolAvailabilityStore.shared.disabledTools }
                         let availableIDs = Set(listed.compactMap { $0.objectValue?["id"]?.stringValue })
                         for (tool, removed): (String, [AgentWorkflow]) in [
-                            ("file_actions", [.deepPlan]), ("apply_edits", [.build, .orchestrate])
+                            ("file_actions", [.deepPlan]), ("apply_edits", [.build])
                         ] {
                             await ToolAvailabilityStore.shared.toggle(tool, enabled: false)
                             let filtered: Value

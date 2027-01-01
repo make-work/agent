@@ -93,7 +93,7 @@ public enum WorkflowPromptCatalog {
         ),
         WorkflowPromptDescriptor(
             id: .orchestrate,
-            description: "Plan, decompose, and delegate complex tasks across multiple agents. Coordinates planning, work breakdown, dispatch, monitoring, and final rollup.",
+            description: "Delegate work to one or more agents, coordinate dependencies and verify the combined result.",
             arguments: [
                 WorkflowPromptArgument(
                     name: "task",

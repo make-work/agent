@@ -70,7 +70,8 @@ public enum RepoPromptWorkflowPrompts {
     /// Version 64: rp-orchestrate — distinguish managed direction from coordination; reconcile binding/start failures, exact prompts, and validation receipts before continuing.
     /// Version 65: Build creates files with apply_edits and Investigate conditions Pair fan-out on its tool catalog.
     /// Version 66: Deep Plan follows project conventions and separates discovery from the lead’s planning request.
-    public static let skillsVersion = 66
+    /// Version 67: Orchestrate keeps related work together and verifies delivery and authority.
+    public static let skillsVersion = 67
 
     public struct Housekeeping: Sendable {
         public let enabled: Bool

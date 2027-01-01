@@ -1416,17 +1416,18 @@ final class WorkflowAvailabilityTests: XCTestCase {
         for workflow in AgentWorkflow.allCases {
             let rendered = workflow.definition.wrapUserText("Task", housekeeping: support.workflowHousekeeping(enabled: true))
             XCTAssertFalse(rendered.contains("cleanup_sessions"), workflow.rawValue)
-            XCTAssertFalse(rendered.contains("agent_manage list_sessions"), workflow.rawValue)
-            if [.deepPlan, .orchestrate, .optimize].contains(workflow) {
-                XCTAssertTrue(rendered.contains(workflow == .deepPlan ? "action: \"delete\"" : "file_actions.delete"), workflow.rawValue)
-                XCTAssertTrue(workflow.definition.wrapUserText("Task").contains("cleanup_sessions"))
+            XCTAssertFalse(rendered.contains("list_sessions"), workflow.rawValue)
+            if [.deepPlan, .orchestrate].contains(workflow) {
+                XCTAssertEqual(rendered.components(separatedBy: "action: \"delete\"").count, 2, workflow.rawValue)
+                XCTAssertEqual(workflow.definition.wrapUserText("Task").components(separatedBy: "cleanup_sessions").count, 2, workflow.rawValue)
+            }
+            if workflow == .optimize {
+                XCTAssertTrue(rendered.contains("file_actions.delete"))
+                XCTAssertFalse(rendered.contains("Same session-cleanup hygiene as Phase 3."))
+                XCTAssertTrue(workflow.definition.wrapUserText("Task").contains("Same session-cleanup hygiene as Phase 3."))
             }
             if workflow == .investigate {
                 XCTAssertTrue(rendered.contains("if its route offers `agent_explore`. Otherwise it performs those checks itself."))
-            }
-            if workflow == .optimize {
-                XCTAssertFalse(rendered.contains("Same session-cleanup hygiene as Phase 3."))
-                XCTAssertTrue(workflow.definition.wrapUserText("Task").contains("Same session-cleanup hygiene as Phase 3."))
             }
         }
     }
@@ -1453,6 +1454,23 @@ final class WorkflowAvailabilityTests: XCTestCase {
         XCTAssertFalse(message.contains("ask_user"))
     }
 
+    func testCoordinatorCanDelegateWithoutEditingOrPolling() {
+        let support = MCPRouteToolSupport.restricted(
+            supportedToolNames: ["context_builder", "agent_manage", "agent_run"],
+            projections: [
+                "agent_manage": .init(operations: ["list_agents"]),
+                "agent_run": .init(operations: ["start", "wait", "steer"])
+            ],
+            contextBuilderCapabilities: .init(responseTypes: [.plan], supportsExport: true)
+        )
+        XCTAssertEqual(AgentWorkflowAvailability.evaluate(
+            .orchestrate, routeToolSupport: support, disabledToolNames: ["apply_edits"], isMCPEnabled: true
+        ), .available)
+        let message = AgentWorkflow.orchestrate.definition.wrapUserText("Task", housekeeping: support.workflowHousekeeping(enabled: true))
+        XCTAssertTrue(message.contains("`agent_run op=poll` where available"))
+        XCTAssertTrue(message.contains("Never restart while its state is uncertain"))
+    }
+
     func testWorkflowAvailabilityUsesDeclaredCapabilities() {
         let expected: [AgentWorkflow: [AgentWorkflow.Requirement]] = [
             .deepPlan: [.contextBuilder([.clarify]), .askOracle, .fileActions(["create"]), .agentRun(["start", "wait"]), .readFile],
@@ -1460,12 +1478,12 @@ final class WorkflowAvailabilityTests: XCTestCase {
             .refactor: [.contextBuilder([.review, .plan], export: true), .agentRun(["start", "wait", "steer"]), .readFile],
             .review: [.contextBuilder([.review]), .git(["status", "log", "diff"])],
             .build: [.contextBuilder([.plan]), .fileTree, .applyEdits],
-            .orchestrate: [.contextBuilder([.plan], export: true), .agentRun(["start", "wait", "steer"]), .agentManage(["list_agents"]), .applyEdits],
+            .orchestrate: [.contextBuilder([.plan], export: true), .agentRun(["start", "wait", "steer"]), .agentManage(["list_agents"])],
             .optimize: [.contextBuilder([.plan], export: true), .agentRun(["start", "wait", "steer"]), .manageSelection(["set"]), .askOracle],
             .oracleExport: [.contextBuilder([.clarify]), .prompt(["export"])]
         ]
         for (workflow, tools): (AgentWorkflow, [String]) in [
-            (.build, ["apply_edits"]), (.orchestrate, ["apply_edits"]), (.investigate, ["manage_selection"]), (.refactor, ["read_file"]), (.optimize, ["manage_selection", "ask_oracle", "agent_run"])
+            (.build, ["apply_edits"]), (.orchestrate, ["agent_run", "agent_manage"]), (.investigate, ["manage_selection"]), (.refactor, ["read_file"]), (.optimize, ["manage_selection", "ask_oracle", "agent_run"])
         ] {
             for tool in tools {
                 XCTAssertEqual(AgentWorkflowAvailability.evaluate(
@@ -1535,26 +1553,37 @@ final class WorkflowAvailabilityTests: XCTestCase {
     func testWorkflowHousekeepingRespectsPreferenceAndIndividualCapabilities() {
         let support = MCPIndependentHostCapabilities.independentRouteToolSupport.workflowHousekeeping(enabled: true)
         let hosted = AgentWorkflow.orchestrate.definition.wrapUserText("Task", housekeeping: support)
-        XCTAssertFalse(hosted.contains("agent_manage list_sessions"))
+        XCTAssertFalse(hosted.contains("list_sessions"))
         XCTAssertFalse(hosted.contains("cleanup_sessions"))
-        XCTAssertTrue(hosted.contains("file_actions.delete"))
-        XCTAssertTrue(hosted.contains("do not replay the mutation"))
+        XCTAssertTrue(hosted.contains("action: \"delete\""))
+        XCTAssertTrue(hosted.contains("Never replay a committed or uncertain mutation"))
 
         for enabled in [false, true] {
             for sessions in [false, true] {
                 for files in [false, true] {
-                    for id: RepoPromptWorkflowID in [.orchestrate, .optimize] {
+                    for id: RepoPromptWorkflowID in [.orchestrate, .optimize, .deepPlan] {
                         let text = RepoPromptWorkflowPrompts.render(
                             id: id,
                             variant: .agent,
                             housekeeping: .init(enabled: enabled, sessionCleanupAvailable: sessions, fileDeletionAvailable: files)
                         )
-                        XCTAssertEqual(text.contains("Before a paid agent or Oracle call"), enabled)
-                        XCTAssertEqual(text.contains("do not replay the mutation"), enabled)
-                        XCTAssertEqual(text.contains("stop retrying"), enabled)
-                        XCTAssertEqual(text.contains("agent_manage list_sessions"), enabled && sessions)
-                        XCTAssertEqual(text.contains("cleanup_sessions"), enabled && sessions)
-                        XCTAssertEqual(text.contains("file_actions.delete"), enabled && files)
+                        if id == .optimize {
+                            XCTAssertEqual(text.contains("Before a paid agent or Oracle call"), enabled)
+                            XCTAssertEqual(text.contains("do not replay the mutation"), enabled)
+                            XCTAssertEqual(text.contains("stop retrying"), enabled)
+                            XCTAssertEqual(text.contains("agent_manage list_sessions"), enabled && sessions)
+                            XCTAssertEqual(text.contains("cleanup_sessions"), enabled && sessions)
+                            XCTAssertEqual(text.contains("file_actions.delete"), enabled && files)
+                            continue
+                        }
+                        XCTAssertTrue(text.contains("Before a paid call"), id.rawValue)
+                        XCTAssertTrue(text.contains("Never replay a committed or uncertain mutation"), id.rawValue)
+                        XCTAssertTrue(text.contains("Retry once only"), id.rawValue)
+                        XCTAssertEqual(text.contains("agent_run op=poll"), !(enabled && sessions), id.rawValue)
+                        XCTAssertEqual(text.contains("list_sessions"), enabled && sessions, id.rawValue)
+                        XCTAssertEqual(text.contains("cleanup_sessions"), enabled && sessions, id.rawValue)
+                        let cleansExports = id == .deepPlan || (enabled && [.orchestrate, .optimize].contains(id))
+                        XCTAssertEqual(text.contains("action: \"delete\""), cleansExports && files, id.rawValue)
                     }
                 }
             }

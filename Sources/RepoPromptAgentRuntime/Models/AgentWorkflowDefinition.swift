@@ -40,11 +40,11 @@ extension AgentWorkflow {
         case .oracleExport:
             "Describe your task — the agent will build a rich prompt for ChatGPT."
         case .orchestrate:
-            "Describe a complex task — the agent will plan, decompose, and delegate to sub-agents."
+            "Describe the work to delegate, any constraints and what counts as done."
         case .optimize:
             "Describe what to optimize and how to measure it — the agent will instrument, baseline, and iterate."
         case .deepPlan:
-            "Describe what you want planned — the agent will ask how involved you want to be, then research and write a polished plan."
+            "Describe what to plan and how involved you want to be."
         }
     }
 

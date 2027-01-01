@@ -89,8 +89,8 @@ public enum RepoPromptBuiltInAgentWorkflow: String, Codable, CaseIterable, Hasha
                 id: canonicalID,
                 displayName: "Orchestrate",
                 iconName: "arrow.triangle.branch",
-                tooltipText: "Plan, decompose, and delegate tasks across multiple agents",
-                descriptionText: "Breaks a complex request into smaller tasks, sends agents to do the work, and checks each result."
+                tooltipText: "Coordinate delegated work",
+                descriptionText: "Assigns work to one or more agents, coordinates dependencies and checks the combined result."
             )
         case .optimize:
             Metadata(
@@ -105,8 +105,8 @@ public enum RepoPromptBuiltInAgentWorkflow: String, Codable, CaseIterable, Hasha
                 id: canonicalID,
                 displayName: "Deep Plan",
                 iconName: "text.book.closed.fill",
-                tooltipText: "Deeply research and shape a polished plan document",
-                descriptionText: "Researches the code, asks how hands-on you want to be, and writes a clear implementation plan."
+                tooltipText: "Research and write an implementation plan",
+                descriptionText: "Checks the evidence, involves you in key decisions and delivers a reviewed plan before implementation."
             )
         }
     }
