@@ -2487,6 +2487,59 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         XCTAssertEqual(after.objectValue?["oracle_export_path"]?.stringValue, "/export.md")
     }
 
+    func testBackgroundGroupCollectedBeforeItsWorkerSettlesOwesNoWake() async throws {
+        let storageRoot = FileManager.default.temporaryDirectory.appendingPathComponent("OracleEarlyCollect-\(UUID().uuidString)", isDirectory: true)
+        let store = Self.makeOracleNoticeStore(storageRoot)
+        let registry = OracleBackgroundInvocationRegistry.shared
+        let owner = registryOwner()
+        let runID = UUID()
+        let held = OracleHeldJob()
+        addTeardownBlock { @AgentSessionActor in
+            held.finish()
+            await registry.close(owner).value
+            try? registry.remove(owner)
+            try? FileManager.default.removeItem(at: storageRoot)
+        }
+        let published = expectation(description: "answer published")
+        let control = OracleBackgroundControl(
+            store: store,
+            projectionMatches: { _, _, _ in true },
+            querySnapshot: { _, _ in .init(outcome: nil, finalized: false, text: nil) }
+        )
+        let caller = OracleBackgroundCaller(
+            owner: owner, runID: runID, validate: { true }, bindingIsCurrent: { true },
+            admitsStart: { true }, installStopOwner: { true }, settled: {}
+        )
+        let receipt = try await control.start(args: ["message": .string("fixture")], caller: caller, invocationID: UUID(), exporting: nil, prepare: {
+            .init(isGrouped: true, existingGroup: nil, singleChatID: nil, historyIsOpen: { true }, execute: { job in
+                let document = try await self.registryPrepared(job)
+                try await store.create(document)
+                try await job.prepared(document)
+                let settled = try self.registryTerminal(document)
+                try await store.save(settled, expectedRevision: document.revision)
+                try await job.recordPublishedTurn(settled)
+                published.fulfill()
+                await held.wait()
+                return [:]
+            })
+        })
+        await fulfillment(of: [published], timeout: 5)
+        let args: [String: Value] = try [
+            "op": .string("collect"),
+            "oracle_group_id": XCTUnwrap(receipt.objectValue?["oracle_group_id"]),
+            "oracle_turn_id": XCTUnwrap(receipt.objectValue?["oracle_turn_id"])
+        ]
+        let early = try await control.collectBackground(args: args, caller: caller, requireCurrent: {})
+        XCTAssertEqual(early.objectValue?["status"]?.stringValue, "completed")
+
+        await held.finish()
+        try await AsyncTestWait.waitUntil("the worker settles") {
+            await registry.snapshot(for: owner).invocations.first?.phase.isLive == false
+        }
+        let owed = await registry.owedTurnIDs(for: owner)
+        XCTAssertEqual(owed, [], "The agent has read this answer")
+    }
+
     @MainActor
     func testBackgroundExportIsWrittenBeforeTheOracleCountsAsFinished() async throws {
         let exportRoot = FileManager.default.temporaryDirectory.appendingPathComponent("OracleBackgroundExport-\(UUID().uuidString)", isDirectory: true)

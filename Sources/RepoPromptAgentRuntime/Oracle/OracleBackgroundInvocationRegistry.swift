@@ -538,6 +538,8 @@ package final class OracleBackgroundInvocationRegistry {
         var groupStatus: OracleGroupStatus?
         var singleOutcome: SingleOutcome?
         var notice = Notice.told
+        /// A collect read the answer before this call settled.
+        var heard = false
         var export: Export?
         var expectsExport = false
         var drainSaves: (@AgentSessionActor () async -> Void)?
@@ -981,8 +983,12 @@ package final class OracleBackgroundInvocationRegistry {
         guard !turnIDs.isEmpty else { return }
         var marked = false
         for id in discovery[owner.sessionKey]?.invocationIDs ?? [] {
-            guard let entry = entries[id], !entry.phase.isLive, entry.notice != .told,
-                  let reference = entry.reference, turnIDs.contains(reference.turnID.rawValue) else { continue }
+            guard let entry = entries[id], let reference = entry.reference, turnIDs.contains(reference.turnID.rawValue) else { continue }
+            if entry.phase.isLive {
+                entry.heard = true
+                continue
+            }
+            guard entry.notice != .told else { continue }
             entry.notice = .told
             marked = true
         }
@@ -1140,7 +1146,7 @@ package final class OracleBackgroundInvocationRegistry {
         entry.attached = nil
         if job.handoff.isCommitted, !answersCall {
             entry.phase = entry.published || entry.singleOutcome != nil ? .settled : .orphaned
-            entry.notice = job.isCancellationRequested ? .told : .owed
+            entry.notice = job.isCancellationRequested || entry.heard ? .told : .owed
             changed(job.owner)
         } else {
             discard(entry)
