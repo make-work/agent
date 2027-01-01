@@ -542,7 +542,7 @@ import XCTest
                                 args: controlArgs, caller: backgroundCaller(invocation: invocation), cancel: cancel
                             )
                         },
-                        startBackground: { chatArgs, tabContext, caller, invocationID, handoff in
+                        startBackground: { chatArgs, tabContext, caller, invocationID, handoff, exporting in
                             let context = OracleViewModel.backgroundOracleContext(tabContext)
                             let scopeCheck = context.worktreeScopeIsCurrent
                             let execution = try window.oracleViewModel.agentOracleExecution(context: context) {
@@ -553,7 +553,7 @@ import XCTest
                                 guard await caller.bindingIsCurrent() else { throw MCPFileToolAuthorityFailure.superseded }
                             }
                             return try await backgroundControl.start(
-                                args: chatArgs, caller: caller, invocationID: invocationID, publicationHandoff: handoff,
+                                args: chatArgs, caller: caller, invocationID: invocationID, publicationHandoff: handoff, exporting: exporting,
                                 prepare: { try await execution.prepareBackground(chatArgs, context: context, worker: execution) }
                             )
                         },
@@ -562,6 +562,9 @@ import XCTest
                         sendStageProgress: { _, _, _, _ in },
                         withHeartbeat: { _, _, _, _, operation in try await operation() },
                         export: { request in
+                            try await GeneratedOracleExportFileWriter(store: store).exportOracleResponse(request)
+                        },
+                        exportRetained: { request in
                             try await GeneratedOracleExportFileWriter(store: store).exportOracleResponse(request)
                         }
                     )

@@ -88,6 +88,13 @@ extension AgentSessionRuntimeHost {
             requireRetained: { _ = try await origin.requireRetainedWorkspace() }
         )
         let routeID = routeID
+        let exportRetained: MCPOracleToolService.ExportOracleResponse = { request in
+            _ = try await origin.requireRetainedWorkspace()
+            return try await GeneratedOracleExportFileWriter(
+                store: origin.lease.resources.files,
+                requireCreateAuthority: { _ = try await origin.requireRetainedWorkspace() }
+            ).exportOracleResponse(request)
+        }
         let tool = await MainActor.run {
             MCPAgentOracleTool(
                 capture: { [self] request in
@@ -106,8 +113,8 @@ extension AgentSessionRuntimeHost {
                 backgroundControl: { args, _, cancel in
                     try await control.executeBackgroundOracleControl(args: args, caller: caller, cancel: cancel)
                 },
-                startBackground: { args, context, caller, id, publicationHandoff in
-                    try await control.start(args: args, caller: caller, invocationID: id, publicationHandoff: publicationHandoff, prepare: {
+                startBackground: { args, context, caller, id, publicationHandoff, exporting in
+                    try await control.start(args: args, caller: caller, invocationID: id, publicationHandoff: publicationHandoff, exporting: exporting, prepare: {
                         try await executionAdapter.prepareBackground(args, context: context)
                     })
                 },
@@ -123,7 +130,8 @@ extension AgentSessionRuntimeHost {
                 export: { request in
                     try await origin.requireCurrent()
                     return try await GeneratedOracleExportFileWriter(store: origin.lease.resources.files, requireCreateAuthority: origin.requireCurrent).exportOracleResponse(request)
-                }
+                },
+                exportRetained: exportRetained
             )
         }
         let result = try await tool.executeAskOracle(args: args, invocationContext: invocation)

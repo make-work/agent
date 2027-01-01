@@ -166,6 +166,18 @@ package final class OracleBackgroundInvocationRegistry {
         }
     }
 
+    package struct Export: Equatable {
+        package let path: String?
+        package let instruction: String?
+        package let error: String?
+
+        package init(path: String? = nil, instruction: String? = nil, error: String? = nil) {
+            self.path = path
+            self.instruction = instruction
+            self.error = error
+        }
+    }
+
     package struct Reference: Equatable {
         package enum Target: Equatable {
             case grouped(OracleGroupID, OracleTurnID, [OracleGroupMember])
@@ -235,6 +247,7 @@ package final class OracleBackgroundInvocationRegistry {
         package let queries: [Int: QueryIdentity]
         package let groupStatus: OracleGroupStatus?
         package let singleOutcome: SingleOutcome?
+        package let export: Export?
 
         package init(
             reference: Reference,
@@ -243,7 +256,8 @@ package final class OracleBackgroundInvocationRegistry {
             laneOutcomes: [Int: OracleLaneResultStatus],
             queries: [Int: QueryIdentity],
             groupStatus: OracleGroupStatus?,
-            singleOutcome: SingleOutcome?
+            singleOutcome: SingleOutcome?,
+            export: Export? = nil
         ) {
             self.reference = reference
             self.phase = phase
@@ -252,6 +266,7 @@ package final class OracleBackgroundInvocationRegistry {
             self.queries = queries
             self.groupStatus = groupStatus
             self.singleOutcome = singleOutcome
+            self.export = export
         }
     }
 
@@ -318,6 +333,11 @@ package final class OracleBackgroundInvocationRegistry {
                   let reference = entry.reference, case .single = reference.target else { return }
             if case .completed? = entry.singleOutcome { return }
             entry.singleOutcome = outcome
+        }
+
+        package func recordExport(_ export: Export) {
+            guard let registry, let entry = registry.entry(for: self) else { return }
+            entry.export = export
         }
 
         /// Called from the existing onQueryCreated hook. The capability must target this exact
@@ -441,6 +461,7 @@ package final class OracleBackgroundInvocationRegistry {
         var groupStatus: OracleGroupStatus?
         var singleOutcome: SingleOutcome?
         var notice = Notice.told
+        var export: Export?
         var drainSaves: (@AgentSessionActor () async -> Void)?
         init(job: Job, createdAt: Date) {
             self.job = job
@@ -846,7 +867,7 @@ package final class OracleBackgroundInvocationRegistry {
                 Snapshot(reference: $0, phase: entry.phase, createdAt: entry.createdAt, laneOutcomes: entry.outcomes, queries: Dictionary(uniqueKeysWithValues: entry.queries.compactMap { slot, query in
                     guard case let .lane(index) = slot else { return nil }
                     return (index, query.identity)
-                }), groupStatus: entry.groupStatus, singleOutcome: entry.singleOutcome)
+                }), groupStatus: entry.groupStatus, singleOutcome: entry.singleOutcome, export: entry.export)
             }
         }
     }

@@ -146,7 +146,7 @@ struct OracleConversationExecution {
         let existingGroup: OracleGroupID? = if case let .continuation(target)? = prepared.group { target.group.id } else { nil }
         let singleChatID = prepared.group == nil ? prepared.lanes.first?.session.id : nil
         return .init(isGrouped: prepared.group != nil, existingGroup: existingGroup, singleChatID: singleChatID, historyIsOpen: { OracleHistoryAdmission.shared.isCurrent(prepared.ticket, groupID: prepared.lanes.first?.session.oracleGroupID) }) { job in
-            _ = try await worker.execute(prepared, args: args, context: context, job: job)
+            try await worker.execute(prepared, args: args, context: context, job: job).fields
         }
     }
 

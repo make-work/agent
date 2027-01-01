@@ -1125,6 +1125,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             }
             defer { streams.values.forEach { $0.finish() } }
             let args: [String: Value] = ["message": .string("fixture"), "mode": .string("chat"), "new_chat": .bool(true), "model": .string(AIModel.gpt54Mini.rawValue), "background": .bool(true)]
+            var targetedReceipt: Value?
             if schedule == "targeted" {
                 let before = window.oracleViewModel.sessions.map(\.id)
                 scopeAvailable = false
@@ -1133,16 +1134,21 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
                 XCTAssertEqual(stale.objectValue?["reason"]?.stringValue, "session")
                 scopeAvailable = true
                 XCTAssertEqual(window.oracleViewModel.sessions.map(\.id), before)
-                let refusal = try await service.executeAskOracle(args: args.merging(["export_response": .bool(true)]) { _, new in new }, invocationContext: invocation())
-                XCTAssertEqual(refusal.objectValue?["code"]?.stringValue, "oracle_background_unsupported")
-                XCTAssertEqual(refusal.objectValue?["reason"]?.stringValue, "export")
-                XCTAssertEqual(window.oracleViewModel.sessions.map(\.id), before)
+                let exported = try await service.executeAskOracle(args: args.merging(["export_response": .bool(true)]) { _, new in new }, invocationContext: invocation())
+                XCTAssertEqual(exported.objectValue?["status"]?.stringValue, "running")
+                XCTAssertNil(exported.objectValue?["code"])
+                XCTAssertNil(exported.objectValue?["reason"])
+                targetedReceipt = exported
                 do { _ = try await service.executeAskOracle(args: args.merging(["background": .string("true")]) { _, new in new }, invocationContext: invocation())
                     XCTFail("Wrong type must refuse")
                 } catch let MCPError.invalidParams(message) { XCTAssertEqual(message, "Invalid background; expected boolean.") }
             }
             let initialHeartbeats = heartbeats
-            let receipt = try await service.executeAskOracle(args: args, invocationContext: invocation())
+            let receipt: Value = if let targetedReceipt {
+                targetedReceipt
+            } else {
+                try await service.executeAskOracle(args: args, invocationContext: invocation())
+            }
             XCTAssertEqual(receipt.objectValue?["status"]?.stringValue, "running")
             XCTAssertNil(receipt.objectValue?["response"])
             XCTAssertEqual(receipt.objectValue?["lanes"]?.arrayValue?.count, 2)
@@ -2327,6 +2333,215 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         XCTAssertNil(reserve())
     }
 
+    @MainActor
+    func testBackgroundExportIsWrittenBeforeTheOracleCountsAsFinished() async throws {
+        let exportRoot = FileManager.default.temporaryDirectory.appendingPathComponent("OracleBackgroundExport-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportRoot, withIntermediateDirectories: true)
+        let fixture = try await AgentRunMCPControlledSessionContext.make(
+            workspaceNamePrefix: "Background Oracle export", workspaceSwitchReason: "oracle export fixture",
+            clientName: "oracle-export", unusedStartRunMessage: "No parent provider", repoPaths: [exportRoot.path]
+        )
+        addTeardownBlock {
+            await fixture.cleanup()
+            try? FileManager.default.removeItem(at: exportRoot)
+        }
+        let window = fixture.window, session = fixture.session
+        let registry = await OracleBackgroundInvocationRegistry.shared
+        let workspaceID = try XCTUnwrap(window.workspaceManager.activeWorkspaceID)
+        let settings = GlobalSettingsStore.shared, priorAdditional = settings.additionalOracleModelRaws()
+        try settings.setAdditionalOracleModelRaws([], commit: false)
+        defer {
+            try? settings.setAdditionalOracleModelRaws(priorAdditional, commit: false)
+            window.oracleViewModel.setOraclePostPackagingTransportOverrideForTesting(nil)
+        }
+        window.apiSettingsViewModel.openAIApiKey = "test-key"
+        window.apiSettingsViewModel.isOpenAIKeyValid = true
+        let connectionID = UUID()
+        let sessionTabID = session.tabID
+        func snapshot() async -> MCPTabContextSnapshot {
+            let runID = await AgentSessionActor.run { session.runID }
+            return .init(
+                tabID: sessionTabID, windowID: window.windowID, workspaceID: workspaceID,
+                promptText: "", selection: StoredSelection(), selectedMetaPromptIDs: [],
+                tabName: "Oracle export fixture", runID: runID,
+                activeAgentSessionID: fixture.sessionID, frozenLookupContext: .visibleWorkspace,
+                explicitlyBound: true
+            )
+        }
+        let exportStarted = expectation(description: "export closure entered")
+        let exportGate = OracleFoundationGate()
+        defer { exportGate.release() }
+        let service = HostOracleAdapterTestDriver(
+            window: window,
+            oracleVM: window.oracleViewModel,
+            tabID: sessionTabID,
+            liveRunPurpose: { id in id == connectionID ? .agentModeRun : .unknown },
+            requireCurrentTabContext: { _ in await snapshot() },
+            withHeartbeat: { _, _, _, _, operation in try await operation() },
+            sendChat: { args, context in
+                try await window.oracleViewModel.agentOracleExecution(
+                    context: context, requireCurrent: { try Task.checkCancellation() }
+                ).send(args, context: context)
+            },
+            export: { request in
+                exportStarted.fulfill()
+                await exportGate.wait()
+                return try await GeneratedOracleExportFileWriter(store: window.promptManager.workspaceFileContextStore).exportOracleResponse(request)
+            }
+        )
+        func invocation() -> ToolInvocationContext {
+            .trustedLocal(toolName: "ask_oracle", metadata: .init(connectionID: connectionID, clientName: "oracle-export", windowID: window.windowID, invocationID: UUID()))
+        }
+        await AgentSessionActor.run {
+            session.installRunID(UUID())
+            _ = session.beginRunAttempt(source: "oracle-export-fixture")
+            session.runState = .running
+        }
+        var streams: [AIModel: AsyncThrowingStream<ChatStreamOutput, Error>.Continuation] = [:]
+        let dispatched = expectation(description: "oracle lane dispatched")
+        window.oracleViewModel.setOraclePostPackagingTransportOverrideForTesting { _, model in
+            let stream = AsyncThrowingStream<ChatStreamOutput, Error> { continuation in
+                streams[model] = continuation
+            }
+            dispatched.fulfill()
+            return (UUID(), stream)
+        }
+        defer { streams.values.forEach { $0.finish() } }
+        let args: [String: Value] = [
+            "message": .string("export fixture"),
+            "mode": .string("chat"),
+            "new_chat": .bool(true),
+            "model": .string(AIModel.gpt54Mini.rawValue),
+            "background": .bool(true),
+            "export_response": .bool(true)
+        ]
+        let receipt = try await service.executeAskOracle(args: args, invocationContext: invocation())
+        XCTAssertEqual(receipt.objectValue?["status"]?.stringValue, "running", "Background export must start")
+        XCTAssertNil(receipt.objectValue?["code"])
+        await fulfillment(of: [dispatched], timeout: 3)
+        let (owner, reference) = await AgentSessionActor.run {
+            let owner = session.oracleBackgroundOwner!
+            let reference = registry.snapshot(for: owner).invocations.first { $0.phase.isLive }!.reference
+            return (owner, reference)
+        }
+        for stream in streams.values {
+            stream.yield(.init(text: "exported answer", reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
+            stream.finish()
+        }
+        await fulfillment(of: [exportStarted], timeout: 5)
+        let owedWhileExporting = await AgentSessionActor.run { registry.owedTurnIDs(for: owner) }
+        XCTAssertTrue(owedWhileExporting.isEmpty, "An Oracle is not owed until its export is written")
+        exportGate.release()
+        try await registry.join(owner: owner, reference: reference)
+        let owed = await AgentSessionActor.run { registry.owedTurnIDs(for: owner) }
+        XCTAssertEqual(owed, [reference.turnID.rawValue])
+        let handle: [String: Value] = try [
+            "op": .string("collect"),
+            "chat_id": XCTUnwrap(receipt.objectValue?["chat_id"]),
+            "oracle_turn_id": XCTUnwrap(receipt.objectValue?["oracle_turn_id"])
+        ]
+        let collected = try await service.executeOracleChatLog(args: handle, invocationContext: invocation())
+        let exportPath = try XCTUnwrap(collected.objectValue?["oracle_export_path"]?.stringValue)
+        XCTAssertNil(collected.objectValue?["oracle_export_error"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: exportPath), "Export file must exist at \(exportPath)")
+        XCTAssertTrue(try String(contentsOfFile: exportPath, encoding: .utf8).contains("exported answer"))
+    }
+
+    @MainActor
+    func testBackgroundExportWhenWorkspaceIsGoneKeepsTheAnswerAndReportsError() async throws {
+        let exportRoot = FileManager.default.temporaryDirectory.appendingPathComponent("OracleBackgroundExport-\(UUID().uuidString)", isDirectory: true)
+        let (window, session, service, invocation) = try await makeBackgroundExportHarness(exportRoot: exportRoot, export: { _ in
+            throw MCPFileToolAuthorityFailure.unavailable
+        })
+        let registry = await OracleBackgroundInvocationRegistry.shared
+        var streams: [AIModel: AsyncThrowingStream<ChatStreamOutput, Error>.Continuation] = [:]
+        let dispatched = expectation(description: "oracle lane dispatched")
+        window.oracleViewModel.setOraclePostPackagingTransportOverrideForTesting { _, model in
+            let stream = AsyncThrowingStream<ChatStreamOutput, Error> { continuation in
+                streams[model] = continuation
+            }
+            dispatched.fulfill()
+            return (UUID(), stream)
+        }
+        defer { streams.values.forEach { $0.finish() } }
+        let args: [String: Value] = [
+            "message": .string("export fixture"), "mode": .string("chat"), "new_chat": .bool(true),
+            "model": .string(AIModel.gpt54Mini.rawValue), "background": .bool(true), "export_response": .bool(true)
+        ]
+        let receipt = try await service.executeAskOracle(args: args, invocationContext: invocation())
+        XCTAssertEqual(receipt.objectValue?["status"]?.stringValue, "running")
+        await fulfillment(of: [dispatched], timeout: 3)
+        let owner = try await AgentSessionActor.run { try XCTUnwrap(session.oracleBackgroundOwner) }
+        let reference = try await AgentSessionActor.run {
+            try XCTUnwrap(registry.snapshot(for: owner).invocations.first { $0.phase.isLive }?.reference)
+        }
+        for stream in streams.values {
+            stream.yield(.init(text: "exported answer", reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
+            stream.finish()
+        }
+        try await registry.join(owner: owner, reference: reference)
+        let handle: [String: Value] = try [
+            "op": .string("collect"),
+            "chat_id": XCTUnwrap(receipt.objectValue?["chat_id"]),
+            "oracle_turn_id": XCTUnwrap(receipt.objectValue?["oracle_turn_id"])
+        ]
+        let collected = try await service.executeOracleChatLog(args: handle, invocationContext: invocation())
+        XCTAssertEqual(collected.objectValue?["answer"]?.stringValue, "exported answer")
+        XCTAssertEqual(collected.objectValue?["status"]?.stringValue, "completed")
+        XCTAssertNil(collected.objectValue?["oracle_export_path"])
+        XCTAssertNotNil(collected.objectValue?["oracle_export_error"])
+    }
+
+    @MainActor
+    func testStoppingDuringBackgroundExportLeavesNothingOwed() async throws {
+        let exportStarted = expectation(description: "export closure entered")
+        let exportGate = OracleFoundationGate()
+        defer { exportGate.release() }
+        let exportRoot = FileManager.default.temporaryDirectory.appendingPathComponent("OracleBackgroundExport-\(UUID().uuidString)", isDirectory: true)
+        let (window, session, service, invocation) = try await makeBackgroundExportHarness(exportRoot: exportRoot, export: { _ in
+            exportStarted.fulfill()
+            await exportGate.wait()
+            throw CancellationError()
+        })
+        let registry = await OracleBackgroundInvocationRegistry.shared
+        var streams: [AIModel: AsyncThrowingStream<ChatStreamOutput, Error>.Continuation] = [:]
+        let dispatched = expectation(description: "oracle lane dispatched")
+        window.oracleViewModel.setOraclePostPackagingTransportOverrideForTesting { _, model in
+            let stream = AsyncThrowingStream<ChatStreamOutput, Error> { continuation in
+                streams[model] = continuation
+            }
+            dispatched.fulfill()
+            return (UUID(), stream)
+        }
+        defer { streams.values.forEach { $0.finish() } }
+        let args: [String: Value] = [
+            "message": .string("export fixture"), "mode": .string("chat"), "new_chat": .bool(true),
+            "model": .string(AIModel.gpt54Mini.rawValue), "background": .bool(true), "export_response": .bool(true)
+        ]
+        let receipt = try await service.executeAskOracle(args: args, invocationContext: invocation())
+        XCTAssertEqual(receipt.objectValue?["status"]?.stringValue, "running")
+        await fulfillment(of: [dispatched], timeout: 3)
+        let owner = try await AgentSessionActor.run { try XCTUnwrap(session.oracleBackgroundOwner) }
+        let reference = try await AgentSessionActor.run {
+            try XCTUnwrap(registry.snapshot(for: owner).invocations.first { $0.phase.isLive }?.reference)
+        }
+        for stream in streams.values {
+            stream.yield(.init(text: "exported answer", reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
+            stream.finish()
+        }
+        await fulfillment(of: [exportStarted], timeout: 5)
+        let handle: [String: Value] = try [
+            "chat_id": XCTUnwrap(receipt.objectValue?["chat_id"]),
+            "oracle_turn_id": XCTUnwrap(receipt.objectValue?["oracle_turn_id"])
+        ]
+        let cancelled = try await service.executeAskOracle(args: handle.merging(["op": .string("cancel")]) { _, new in new }, invocationContext: invocation())
+        XCTAssertEqual(cancelled.objectValue?["status"]?.stringValue, "cancelling")
+        exportGate.release()
+        try await registry.join(owner: owner, reference: reference)
+        let owed = await AgentSessionActor.run { registry.owedTurnIDs(for: owner) }
+        XCTAssertTrue(owed.isEmpty, "A stopped Oracle is not owed even if its export had begun")
+    }
+
     @AgentSessionActor
     func testAwarenessReservationsHeadlessRetryAndReceiptFormatting() async throws {
         let fixture = try await AgentRunMCPControlledSessionContext.make(workspaceNamePrefix: "Oracle awareness", workspaceSwitchReason: "oracle awareness fixture", clientName: "oracle-awareness", unusedStartRunMessage: "No provider")
@@ -2743,6 +2958,70 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
     }
 
     @MainActor
+    private func makeBackgroundExportHarness(
+        exportRoot: URL,
+        export: @escaping MCPOracleToolService.ExportOracleResponse
+    ) async throws -> (
+        window: WindowState,
+        session: AgentModeViewModel.TabSession,
+        service: HostOracleAdapterTestDriver,
+        invocation: () -> ToolInvocationContext
+    ) {
+        try FileManager.default.createDirectory(at: exportRoot, withIntermediateDirectories: true)
+        let fixture = try await AgentRunMCPControlledSessionContext.make(
+            workspaceNamePrefix: "Background Oracle export", workspaceSwitchReason: "oracle export fixture",
+            clientName: "oracle-export", unusedStartRunMessage: "No parent provider", repoPaths: [exportRoot.path]
+        )
+        let settings = GlobalSettingsStore.shared, priorAdditional = settings.additionalOracleModelRaws()
+        try settings.setAdditionalOracleModelRaws([], commit: false)
+        let window = fixture.window, session = fixture.session
+        addTeardownBlock { @MainActor in
+            window.oracleViewModel.setOraclePostPackagingTransportOverrideForTesting(nil)
+            try? settings.setAdditionalOracleModelRaws(priorAdditional, commit: false)
+            await fixture.cleanup()
+            try? FileManager.default.removeItem(at: exportRoot)
+        }
+        let workspaceID = try XCTUnwrap(window.workspaceManager.activeWorkspaceID)
+        window.apiSettingsViewModel.openAIApiKey = "test-key"
+        window.apiSettingsViewModel.isOpenAIKeyValid = true
+        let connectionID = UUID()
+        let sessionTabID = session.tabID
+        func snapshot() async -> MCPTabContextSnapshot {
+            let runID = await AgentSessionActor.run { session.runID }
+            return .init(
+                tabID: sessionTabID, windowID: window.windowID, workspaceID: workspaceID,
+                promptText: "", selection: StoredSelection(), selectedMetaPromptIDs: [],
+                tabName: "Oracle export fixture", runID: runID,
+                activeAgentSessionID: fixture.sessionID, frozenLookupContext: .visibleWorkspace,
+                explicitlyBound: true
+            )
+        }
+        let service = HostOracleAdapterTestDriver(
+            window: window,
+            oracleVM: window.oracleViewModel,
+            tabID: sessionTabID,
+            liveRunPurpose: { id in id == connectionID ? .agentModeRun : .unknown },
+            requireCurrentTabContext: { _ in await snapshot() },
+            withHeartbeat: { _, _, _, _, operation in try await operation() },
+            sendChat: { args, context in
+                try await window.oracleViewModel.agentOracleExecution(
+                    context: context, requireCurrent: { try Task.checkCancellation() }
+                ).send(args, context: context)
+            },
+            export: export
+        )
+        func invocation() -> ToolInvocationContext {
+            .trustedLocal(toolName: "ask_oracle", metadata: .init(connectionID: connectionID, clientName: "oracle-export", windowID: window.windowID, invocationID: UUID()))
+        }
+        await AgentSessionActor.run {
+            session.installRunID(UUID())
+            _ = session.beginRunAttempt(source: "oracle-export-fixture")
+            session.runState = .running
+        }
+        return (window, session, service, invocation)
+    }
+
+    @MainActor
     private static func collectBackgroundNotice(
         store: DomainOracleConversationStore,
         owner: OracleBackgroundInvocationRegistry.Owner,
@@ -3009,17 +3288,12 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             "background": .bool(true)
         ]
 
-        // Background export_response refusal stays unchanged.
-        let exportRefusal = try await service.executeAskOracle(
+        let receipt = try await service.executeAskOracle(
             args: startArgs.merging(["export_response": .bool(true)]) { _, new in new },
             invocationContext: invocation()
         )
-        XCTAssertEqual(exportRefusal.objectValue?["status"], .string("refused"))
-        XCTAssertEqual(exportRefusal.objectValue?["code"], .string("oracle_background_unsupported"))
-        XCTAssertEqual(exportRefusal.objectValue?["reason"], .string("export"))
-
-        let receipt = try await service.executeAskOracle(args: startArgs, invocationContext: invocation())
         XCTAssertEqual(receipt.objectValue?["status"], .string("running"))
+        XCTAssertNil(receipt.objectValue?["code"])
         XCTAssertEqual(receipt.objectValue?["lanes"]?.arrayValue?.count, 3)
         await fulfillment(of: [dispatched], timeout: 3)
 
@@ -3644,6 +3918,7 @@ final class StandaloneOracleBackgroundTests: XCTestCase {
                 if includeChatID { XCTFail("The pre-preparation foreground-turn fence must fire first") }
                 return .init(isGrouped: false, existingGroup: nil, singleChatID: chatID, historyIsOpen: { true }) { _ in
                     XCTFail("Busy foreground work must never dispatch a background lane")
+                    return [:]
                 }
             }
             XCTAssertEqual(result.objectValue?["status"], .string("busy"), "includeChatID=\(includeChatID)")
@@ -4286,6 +4561,7 @@ private struct HostOracleAdapterTestDriver {
     let requireCurrentTabContext: (String) async throws -> MCPTabContextSnapshot
     let withHeartbeat: (UUID?, String, String, String, @escaping MCPOracleToolService.ChatSendOperation) async throws -> [String: Value]
     let sendChat: @MainActor @Sendable ([String: Value], OracleSendTabContext) async throws -> [String: Value]
+    var export: MCPOracleToolService.ExportOracleResponse = { _ in throw CancellationError() }
 
     private func backgroundHistory(for caller: OracleBackgroundCaller) -> OracleConversationHistory? {
         guard let workspace = oracleVM.workspaceManager.workspace(withID: caller.owner.workspaceID) else { return nil }
@@ -4434,7 +4710,7 @@ private struct HostOracleAdapterTestDriver {
         let operation = try OracleBackgroundContract.operation(args, read: true)
         if operation == "collect" {
             let caller = try await backgroundCaller(args: args, invocation: invocationContext, tool: MCPWindowToolName.oracleChatLog)
-            return try await backgroundControl.executeBackgroundOracleControl(args: args, caller: caller, cancel: false)
+            return try await backgroundControl.collectBackground(args: args, caller: caller, requireCurrent: {})
         }
         var readArgs = args
         readArgs.removeValue(forKey: "op")
@@ -4493,7 +4769,7 @@ private struct HostOracleAdapterTestDriver {
             try OracleHistoryAdmission.shared.capture(workspaceID: id)
         } else { nil }
         let tool = MCPAgentOracleTool<OracleBackgroundCaller>(
-            capture: { _ in
+            capture: { request in
                 let context = try await requireCurrentTabContext(MCPWindowToolName.askOracle)
                 var tabContext = OracleSendTabContext(
                     tabID: context.tabID,
@@ -4516,7 +4792,15 @@ private struct HostOracleAdapterTestDriver {
                     attachments: []
                 )
                 tabContext.historyTicket = admission
-                return (tabContext, nil)
+                let destination: OracleExportDestination? = if request.exportResponse, let workspace = window.workspaceManager.activeWorkspace {
+                    try GeneratedOracleExportFileWriter.makeOracleExportDestination(
+                        workspaceID: workspace.id, repoPaths: workspace.repoPaths, windowID: window.windowID,
+                        tabID: context.tabID, lookupContext: context.frozenLookupContext ?? .visibleWorkspace
+                    )
+                } else {
+                    nil
+                }
+                return (tabContext, destination)
             },
             sendChat: sendChat,
             unsupportedBackground: { OracleBackgroundControl.backgroundEnvelope(.unsupported, reason: $0) },
@@ -4530,7 +4814,7 @@ private struct HostOracleAdapterTestDriver {
                 )
                 return try await backgroundControl.executeBackgroundOracleControl(args: controlArgs, caller: caller, cancel: cancel)
             },
-            startBackground: { chatArgs, tabContext, caller, invocationID, handoff in
+            startBackground: { chatArgs, tabContext, caller, invocationID, handoff, exporting in
                 let context = OracleViewModel.backgroundOracleContext(tabContext)
                 let execution = try oracleVM.agentOracleExecution(context: context) {
                     try Task.checkCancellation()
@@ -4541,6 +4825,7 @@ private struct HostOracleAdapterTestDriver {
                     caller: caller,
                     invocationID: invocationID,
                     publicationHandoff: handoff,
+                    exporting: exporting,
                     prepare: { try await execution.prepareBackground(chatArgs, context: context, worker: execution) }
                 )
             },
@@ -4548,7 +4833,8 @@ private struct HostOracleAdapterTestDriver {
             busyAfterClaim: backgroundBusyAfterClaim,
             sendStageProgress: { _, _, _, _ in },
             withHeartbeat: withHeartbeat,
-            export: { _ in throw CancellationError() }
+            export: export,
+            exportRetained: export
         )
         return try await tool.executeAskOracle(args: args, invocationContext: invocationContext)
     }

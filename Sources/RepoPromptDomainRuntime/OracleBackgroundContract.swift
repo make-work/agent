@@ -44,7 +44,7 @@ package enum OracleBackgroundContract {
         case unsupported, busy, notFound = "not_found", interrupted, notRunning = "not_running", cancelling, limit, unavailable, empty
         package var message: String {
             switch self {
-            case .unsupported: "Use app-backed Agent Mode with export_response=false, or use a blocking call."
+            case .unsupported: "Use app-backed Agent Mode or a blocking call."
             case .busy: "Oracle work is busy or stopping. Collect the returned handle, or wait and retry."
             case .notFound: "Oracle call not found for this session. Collect without IDs to list this process's calls."
             case .interrupted: "This Oracle call was interrupted. It cannot resume; start a new chat."

@@ -25,12 +25,13 @@ struct MCPAgentOracleTool<Caller> {
     let backgroundCaller: ([String: Value], ToolInvocationContext, String) async throws -> Caller?
     let admitsStart: (Caller) async -> Bool
     let backgroundControl: ([String: Value], ToolInvocationContext, Bool) async throws -> Value
-    let startBackground: ([String: Value], OracleSendTabContext, Caller, UUID, MCPToolPublicationHandoff?) async throws -> Value
+    let startBackground: ([String: Value], OracleSendTabContext, Caller, UUID, MCPToolPublicationHandoff?, (@Sendable ([String: Value]) async -> [String: Value])?) async throws -> Value
     let busyContinuation: (String, Caller) async -> Value?
     let busyAfterClaim: ([String: Value], Caller?) async -> Value?
     let sendStageProgress: (UUID?, String, String, String) async -> Void
     let withHeartbeat: (UUID?, String, String, String, @escaping MCPOracleToolService.ChatSendOperation) async throws -> [String: Value]
     let export: MCPOracleToolService.ExportOracleResponse
+    let exportRetained: MCPOracleToolService.ExportOracleResponse
 
     func executeAskOracle(args: [String: Value], invocationContext: ToolInvocationContext) async throws -> Value {
         let operation = try OracleBackgroundContract.operation(args, read: false)
@@ -57,7 +58,6 @@ struct MCPAgentOracleTool<Caller> {
         let message = (args["message"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let modeRaw = args["mode"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "chat"
         let exportResponse = try MCPOracleToolService.parseExportResponseFlag(args)
-        if background && exportResponse { return unsupportedBackground("export") }
         let newChat = args["new_chat"]?.boolValue ?? false
         let chatID = args["chat_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedChatID = (chatID?.isEmpty == false) ? chatID : nil
@@ -103,8 +103,27 @@ struct MCPAgentOracleTool<Caller> {
             chatArgs[OracleAdditionalOraclesContract.argumentName] = .array(additionalOracles.map(Value.string))
         }
 
+        let backgroundExporting: (@Sendable ([String: Value]) async -> [String: Value])?
+        if exportResponse {
+            let sourceTool = askOracleToolName
+            let retained = exportRetained
+            backgroundExporting = { fields in
+                do {
+                    return try await Self.exporting(
+                        fields, sourceTool: sourceTool, mode: modeRaw, message: message,
+                        chatID: continuationChatID, destination: exportDestination, export: retained
+                    )
+                } catch {
+                    var failed = fields
+                    failed["oracle_export_error"] = .string("Oracle export failed; output may remain. Recover the settled result using the returned chat IDs.")
+                    return failed
+                }
+            }
+        } else {
+            backgroundExporting = nil
+        }
         if let backgroundCaller, let invocationID = invocationContext.metadata.invocationID {
-            let started = try await startBackground(chatArgs, tabContext, backgroundCaller, invocationID, invocationContext.publicationHandoff)
+            let started = try await startBackground(chatArgs, tabContext, backgroundCaller, invocationID, invocationContext.publicationHandoff, backgroundExporting)
             return started.objectValue.map { .object(Self.addingCodeMapNotice(to: $0, selection: tabContext.packaging.selection)) } ?? started
         }
 
@@ -125,25 +144,42 @@ struct MCPAgentOracleTool<Caller> {
         result = Self.addingCodeMapNotice(to: result, selection: tabContext.packaging.selection)
 
         if exportResponse {
-            let groupResult = try MCPOracleToolService.decodeOracleGroupResultForExport(result)
-            if let groupResult, !groupResult.oracleResults.contains(where: { $0.status == .completed }) {
-                result["oracle_export_error"] = .string("No Oracle completed with an answer to export.")
-            } else {
-                result = try await MCPOracleToolService.exportSettledOracleResponse(result, export: export, request: OracleExportRequest(
-                    sourceTool: askOracleToolName,
-                    mode: modeRaw,
-                    message: message,
-                    chatID: result["chat_id"]?.stringValue ?? continuationChatID,
-                    response: result["response"]?.stringValue,
-                    groupResult: groupResult,
-                    reconciliationGuidance: result["oracle_reconciliation_guidance"]?.stringValue,
-                    destination: exportDestination
-                ))
-            }
+            result = try await Self.exporting(
+                result, sourceTool: askOracleToolName, mode: modeRaw, message: message,
+                chatID: continuationChatID, destination: exportDestination, export: export
+            )
         }
 
         await sendStageProgress(connectionID, askOracleToolName, "complete", "Oracle complete")
         return .object(result)
+    }
+
+    private nonisolated static func exporting(
+        _ fields: [String: Value],
+        sourceTool: String,
+        mode: String,
+        message: String,
+        chatID: String?,
+        destination: OracleExportDestination?,
+        export: MCPOracleToolService.ExportOracleResponse
+    ) async throws -> [String: Value] {
+        var result = fields
+        let groupResult = try MCPOracleToolService.decodeOracleGroupResultForExport(result)
+        if let groupResult, !groupResult.oracleResults.contains(where: { $0.status == .completed }) {
+            result["oracle_export_error"] = .string("No Oracle completed with an answer to export.")
+        } else {
+            result = try await MCPOracleToolService.exportSettledOracleResponse(result, export: export, request: OracleExportRequest(
+                sourceTool: sourceTool,
+                mode: mode,
+                message: message,
+                chatID: result["chat_id"]?.stringValue ?? chatID,
+                response: result["response"]?.stringValue,
+                groupResult: groupResult,
+                reconciliationGuidance: result["oracle_reconciliation_guidance"]?.stringValue,
+                destination: destination
+            ))
+        }
+        return result
     }
 
     nonisolated static func addingCodeMapNotice(to reply: [String: Value], selection: StoredSelection) -> [String: Value] {

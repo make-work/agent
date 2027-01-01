@@ -1079,12 +1079,13 @@ import XCTest
                 backgroundCaller: { _, _, _ in nil },
                 admitsStart: { _ in false },
                 backgroundControl: { _, _, _ in OracleBackgroundControl.backgroundEnvelope(.unsupported, reason: "session") },
-                startBackground: { _, _, _, _, _ in OracleBackgroundControl.backgroundEnvelope(.unsupported, reason: "session") },
+                startBackground: { _, _, _, _, _, _ in OracleBackgroundControl.backgroundEnvelope(.unsupported, reason: "session") },
                 busyContinuation: { _, _ in nil },
                 busyAfterClaim: { _, _ in nil },
                 sendStageProgress: { _, _, _, _ in },
                 withHeartbeat: { _, _, _, _, operation in try await operation() },
-                export: exportOracleResponse
+                export: exportOracleResponse,
+                exportRetained: exportOracleResponse
             )
             return try await tool.executeAskOracle(args: args, invocationContext: invocationContext)
         }

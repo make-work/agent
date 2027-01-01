@@ -68,7 +68,7 @@ struct OracleBackgroundControl {
         let existingGroup: OracleGroupID?
         let singleChatID: UUID?
         let historyIsOpen: @MainActor () -> Bool
-        let execute: @MainActor @Sendable (OracleBackgroundInvocationRegistry.Job) async throws -> Void
+        let execute: @MainActor @Sendable (OracleBackgroundInvocationRegistry.Job) async throws -> [String: Value]
     }
 
     func start(
@@ -76,6 +76,7 @@ struct OracleBackgroundControl {
         caller: OracleBackgroundCaller,
         invocationID: UUID,
         publicationHandoff: OracleBackgroundPublicationHandoff? = nil,
+        exporting: (@Sendable ([String: Value]) async -> [String: Value])? = nil,
         prepare: () async throws -> Prepared
     ) async throws -> Value {
         guard await caller.admitsStart() else { return OracleBackgroundControl.backgroundEnvelope(.unsupported, reason: "session") }
@@ -119,7 +120,15 @@ struct OracleBackgroundControl {
                 settled: settled,
                 publicationHandoff: publicationHandoff,
                 operation: { job in
-                    try await execute(job)
+                    let fields = try await execute(job)
+                    if let exporting {
+                        let exported = await exporting(fields)
+                        job.recordExport(OracleBackgroundInvocationRegistry.Export(
+                            path: exported["oracle_export_path"]?.stringValue,
+                            instruction: exported["oracle_export_instruction"]?.stringValue,
+                            error: exported["oracle_export_error"]?.stringValue
+                        ))
+                    }
                 }
             )
             var receipt = OracleBackgroundControl.backgroundIdentity(reference, caller: caller)
@@ -219,7 +228,15 @@ struct OracleBackgroundControl {
         if !told.isEmpty {
             await registry.markTold(told, owner: caller.owner)
         }
-        return result
+        var output = object
+        if let raw = object["oracle_turn_id"]?.stringValue, let turnID = UUID(uuidString: raw),
+           let export = await registry.snapshot(for: caller.owner).invocations.first(where: { $0.reference.turnID.rawValue == turnID })?.export
+        {
+            if let path = export.path { output["oracle_export_path"] = .string(path) }
+            if let instruction = export.instruction { output["oracle_export_instruction"] = .string(instruction) }
+            if let error = export.error { output["oracle_export_error"] = .string(error) }
+        }
+        return .object(output)
     }
 
     func executeBackgroundOracleControl(args: [String: Value], caller: OracleBackgroundCaller?, cancel: Bool) async throws -> Value {
