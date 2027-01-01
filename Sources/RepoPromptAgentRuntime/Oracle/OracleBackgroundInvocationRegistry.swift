@@ -525,7 +525,7 @@ package final class OracleBackgroundInvocationRegistry {
     private final class Entry {
         let job: Job
         let createdAt: Date
-        let attached: AttachedCall?
+        var attached: AttachedCall?
         var phase = Phase.preparing
         var reference: Reference?
         var task: Task<Void, Never>?
@@ -1136,6 +1136,8 @@ package final class OracleBackgroundInvocationRegistry {
         }
         // A waiting call takes the answer with it, so nothing is listed or owed.
         let answersCall = entry.attached?.decide(.settled(error)) == true
+        // The call holds its chat, and nothing asks it anything after this.
+        entry.attached = nil
         if job.handoff.isCommitted, !answersCall {
             entry.phase = entry.published || entry.singleOutcome != nil ? .settled : .orphaned
             entry.notice = job.isCancellationRequested ? .told : .owed

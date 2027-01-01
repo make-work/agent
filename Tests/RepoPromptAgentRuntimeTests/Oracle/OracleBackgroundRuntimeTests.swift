@@ -118,6 +118,42 @@ final class OracleBackgroundRuntimeTests: XCTestCase {
         XCTAssertNotNil(registry.singleSnapshot(unsaved, owner: busy))
     }
 
+    /// A released call stays listed, but what it could ask of its chat must not keep the chat alive.
+    @AgentSessionActor
+    func testASettledCallNoLongerHoldsItsChat() async throws {
+        final class Chat: Sendable {}
+        let registry = OracleBackgroundInvocationRegistry()
+        let owner = OracleBackgroundInvocationRegistry.Owner(
+            workspaceID: UUID(), binding: AgentPersistentSessionBindingIdentity(tabID: UUID(), sessionID: UUID())
+        )
+        let runID = UUID()
+        let handle = OracleBackgroundInvocationRegistry.SingleHandle(chatID: UUID(), turnID: OracleBackgroundContract.makeStandaloneTurnID())
+        weak var kept: Chat?
+        do {
+            let chat = Chat()
+            kept = chat
+            let (answers, answer) = AsyncStream<Void>.makeStream()
+            let call = OracleBackgroundInvocationRegistry.AttachedCall { [chat] in _ = chat
+                return false
+            }
+            let reference = try await registry.start(
+                owner: owner, runID: runID, invocationID: UUID(), admissionIsCurrent: { true }, attached: call
+            ) { job in
+                try job.reserveSingle(handle, mode: "chat")
+                try await job.preparedSingle()
+                for await _ in answers {}
+                job.recordSingleOutcome(.completed("answer", saved: true))
+            }
+            registry.releaseAttached(owner, runID: runID)
+            answer.finish()
+            try await registry.join(owner: owner, reference: reference)
+        }
+
+        XCTAssertNotNil(registry.singleSnapshot(handle, owner: owner), "The answer can still be collected")
+        XCTAssertNil(kept)
+        await registry.close(owner).value
+    }
+
     /// Each case is one order of his message, the end of the Oracle, and the end of its call.
     @AgentSessionActor
     func testHisMessageReleasesAWaitingCallInEveryOrder() async throws {
