@@ -819,6 +819,46 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
     }
 
     @MainActor
+    func testSparkleDialogUsesReleaseNamesAndInstalledRelease() {
+        func url(_ tag: String) -> URL {
+            URL(string: "https://github.com/make-work/agent/releases/download/\(tag)/MakeWork-signed.zip")!
+        }
+        var installed: NSString = "1.10.0"
+        let alphaAddress = url("v1.10.0-b92.1-b0e8a8b0")
+        let alpha = SparkleVersionDisplay.apply(
+            availableBuild: "93", channel: .alpha, availableDownloadURL: alphaAddress,
+            installedBuild: "92", installedRelease: "91", toInstalledDisplayVersion: &installed
+        )
+        XCTAssertEqual(alpha, "92-alpha.1")
+        XCTAssertEqual(installed, "91")
+
+        let stable = SparkleVersionDisplay.apply(
+            availableBuild: "93", channel: .stable, availableDownloadURL: alphaAddress,
+            installedBuild: "92", installedRelease: nil, toInstalledDisplayVersion: &installed
+        )
+        XCTAssertEqual(stable, "92")
+        XCTAssertEqual(installed, "build 92")
+
+        let bareAddress = url("v1.10.0-b93-b0e8a8b0")
+        let bareAlpha = SparkleVersionDisplay.apply(
+            availableBuild: "93", channel: .alpha, availableDownloadURL: bareAddress,
+            installedBuild: "92", installedRelease: "  ", toInstalledDisplayVersion: &installed
+        )
+        XCTAssertEqual(bareAlpha, "alpha build 93")
+        XCTAssertEqual(installed, "build 92")
+
+        let bareStable = SparkleVersionDisplay.apply(
+            availableBuild: "93", channel: .stable, availableDownloadURL: bareAddress,
+            installedBuild: "92", installedRelease: "91", toInstalledDisplayVersion: &installed
+        )
+        XCTAssertEqual(bareStable, "build 93")
+        XCTAssertEqual(installed, "91")
+
+        XCTAssertEqual(SparkleVersionDisplay.installedLabel(bundleVersion: "92", release: "91"), "91")
+        XCTAssertEqual(SparkleVersionDisplay.installedLabel(bundleVersion: "92", release: nil), "build 92")
+    }
+
+    @MainActor
     func testCleanCorruptPreferencesDoesNotWriteWhenUnadmitted() throws {
         let suiteName = "SparkleAdmissionCleanPrefsTests-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))

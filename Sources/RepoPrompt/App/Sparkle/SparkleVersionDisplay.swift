@@ -4,11 +4,28 @@ import Sparkle
 /// Only changes Sparkle's user-facing labels. The updater still compares the original versions.
 final class SparkleVersionDisplay: NSObject, SPUStandardUserDriverDelegate, SUVersionDisplay {
     static var installedBuildLabel: String {
-        buildLabel(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
+        installedLabel(
+            bundleVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+            release: installedRelease
+        )
+    }
+
+    private static var installedRelease: String? {
+        Bundle.main.object(forInfoDictionaryKey: "MakeWorkRelease") as? String
+    }
+
+    static func installedLabel(bundleVersion: String?, release: String?) -> String {
+        if let release = trimmed(release) { return release }
+        return buildLabel(bundleVersion)
+    }
+
+    private static func trimmed(_ value: String?) -> String? {
+        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+        return value
     }
 
     private static func buildLabel(_ number: String?) -> String {
-        guard let number = number?.trimmingCharacters(in: .whitespacesAndNewlines), !number.isEmpty else { return "" }
+        guard let number = trimmed(number) else { return "" }
         return "build \(number)"
     }
 
@@ -23,7 +40,7 @@ final class SparkleVersionDisplay: NSObject, SPUStandardUserDriverDelegate, SUVe
         withBundleVersion bundleVersion: String,
         matchingUpdate: SUAppcastItem?
     ) -> String {
-        Self.buildLabel(bundleVersion)
+        Self.installedLabel(bundleVersion: bundleVersion, release: Self.installedRelease)
     }
 
     func formatUpdateVersion(
@@ -33,20 +50,27 @@ final class SparkleVersionDisplay: NSObject, SPUStandardUserDriverDelegate, SUVe
     ) -> String {
         Self.apply(
             availableBuild: update.versionString,
-            isAlpha: MakeWorkReleasePolicy.releaseChannel(from: update) == .alpha,
+            channel: MakeWorkReleasePolicy.releaseChannel(from: update),
+            availableDownloadURL: update.fileURL,
             installedBuild: bundleVersion,
+            installedRelease: Self.installedRelease,
             toInstalledDisplayVersion: inOutBundleDisplayVersion
         )
     }
 
     static func apply(
         availableBuild: String,
-        isAlpha: Bool = false,
+        channel: UpdateChannel? = .stable,
+        availableDownloadURL: URL? = nil,
         installedBuild: String,
+        installedRelease: String? = nil,
         toInstalledDisplayVersion installedDisplayVersion: AutoreleasingUnsafeMutablePointer<NSString>
     ) -> String {
-        installedDisplayVersion.pointee = buildLabel(installedBuild) as NSString
+        installedDisplayVersion.pointee = installedLabel(bundleVersion: installedBuild, release: installedRelease) as NSString
+        if let channel, let releaseName = AvailableUpdateNotice.parsedReleaseName(from: availableDownloadURL, channel: channel) {
+            return releaseName
+        }
         let available = buildLabel(availableBuild)
-        return isAlpha ? "alpha \(available)" : available
+        return channel == .alpha ? "alpha \(available)" : available
     }
 }

@@ -20,6 +20,10 @@ struct AvailableUpdateNotice: Equatable {
     /// The name on the release page, such as "89-alpha.2" or "89". The feed title carries only the release and
     /// the build, but the release tag in the signed download address ends in `-b<release>.<alpha>-<commit>`.
     private var releaseName: String? {
+        Self.parsedReleaseName(from: downloadURL, channel: channel)
+    }
+
+    static func parsedReleaseName(from downloadURL: URL?, channel: UpdateChannel) -> String? {
         guard channel != .tip, let tag = downloadURL?.deletingLastPathComponent().lastPathComponent,
               let match = tag.firstMatch(of: #/-b([0-9]+)\.([0-9]+)-[0-9a-f]{8}$/#)
         else { return nil }
