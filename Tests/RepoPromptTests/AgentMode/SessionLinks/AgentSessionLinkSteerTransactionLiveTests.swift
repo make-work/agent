@@ -261,6 +261,18 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
         let fixture = try await makeFixture()
         let workflow = await stageComposerState(fixture)
         await makeRunning(fixture)
+        let session = fixture.session
+        // The send starts on its own as soon as the steer is accepted. A tool call still running holds
+        // it, so the queued entry can be read before the provider has it.
+        let toolID = UUID()
+        let tools = try await AgentSessionActor.run {
+            let tools = fixture.viewModel.test_runtimeHost.route.toolExecutionRuntime
+            try tools.registerToolExecution(
+                executionID: toolID, runID: XCTUnwrap(session.runID), connectionID: nil, toolName: "read_file", cancel: {}
+            )
+            return tools
+        }
+        defer { tools.unregisterToolExecution(executionID: toolID, countAsEnded: false) }
 
         let outcome = await steer(fixture)
 
@@ -277,6 +289,23 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
             let row = try XCTUnwrap(fixture.session.items.first { $0.id == delivery.targetItemID })
             XCTAssertEqual(row.text, Self.message)
             XCTAssertEqual(row.crossSessionAttribution?.sourceSessionID, Self.observerEndpoint.sessionID)
+            XCTAssertEqual(row.crossSessionAttribution?.sourceName, "Overseer")
+            XCTAssertTrue(fixture.providerLog.messages.isEmpty)
+        }
+        tools.unregisterToolExecution(executionID: toolID, countAsEnded: false)
+        try await AsyncTestWait.waitUntil("queued steer reaches provider", timeout: 10) {
+            await AgentSessionActor.run {
+                !fixture.providerLog.messages.isEmpty && session.claudeSteeringFlushTask == nil
+            }
+        }
+        await AgentSessionActor.run {
+            let sent = fixture.providerLog.messages
+            XCTAssertEqual(sent.count, 1)
+            XCTAssertTrue(sent.allSatisfy { $0.contains(Self.managedDelegation) })
+            XCTAssertTrue(sent.allSatisfy { $0.contains(AgentSessionLinkMessageEnvelope.escaped(Self.message)) })
+            XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
+            XCTAssertEqual(session.items.count(where: { $0.id == delivery.targetItemID }), 1)
+            XCTAssertFalse(session.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" })
         }
         await assertComposerUntouched(fixture, workflow: workflow)
     }
