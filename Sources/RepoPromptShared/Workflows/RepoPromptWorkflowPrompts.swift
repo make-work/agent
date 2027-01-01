@@ -77,7 +77,8 @@ public enum RepoPromptWorkflowPrompts {
     /// Version 71: ChatGPT Export packages the underlying task for the intended recipient.
     /// Version 72: Review states the comparison and verifies concrete findings.
     /// Version 73: Plan & Build reuses sound plans and verifies the requested change.
-    public static let skillsVersion = 73
+    /// Version 74: Reminder matches the current workflow and routing guidance.
+    public static let skillsVersion = 74
 
     public struct Housekeeping: Sendable {
         public let enabled: Bool

@@ -55,7 +55,7 @@ public enum WorkflowPromptCatalog {
         ),
         WorkflowPromptDescriptor(
             id: .reminder,
-            description: "Token-efficient reminder to use RepoPrompt MCP tools (file_search, read_file, apply_edits, file_actions) instead of built-in alternatives.",
+            description: "Prefer RepoPrompt tools for workspace files, context and authorized delegation.",
             arguments: []
         ),
         WorkflowPromptDescriptor(

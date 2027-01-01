@@ -54,7 +54,8 @@ enum MCPPromptRegistry {
 
         let resolvedArgs = resolveArgumentsText(from: arguments, definition: definition)
         let template: String
-        if let agent, RepoPromptBuiltInAgentWorkflow(rawValue: definition.id.rawValue) != nil {
+        // Reminder is also available to Agent sessions even though it has no picker entry.
+        if let agent {
             let housekeeping = AgentWorkflowAvailability.housekeeping(
                 routeToolSupport: agent.support, sessionPolicy: agent.sessionPolicy,
                 disabledToolNames: agent.disabledTools, enabled: agent.mcpEnabled
