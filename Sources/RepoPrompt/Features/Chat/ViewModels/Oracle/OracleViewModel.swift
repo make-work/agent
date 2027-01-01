@@ -45,7 +45,10 @@ class OracleViewModel: ObservableObject {
     var sessionIDByMessageId: [UUID: UUID] = [:]
 
     /// Per-session messages
-    var messageStore: [UUID: [AIChatMessage]] = [:]
+    private(set) var messageStoreRevision: UInt64 = 0
+    var messageStore: [UUID: [AIChatMessage]] = [:] {
+        didSet { messageStoreRevision &+= 1 }
+    }
 
     /// Per-session sequence numbering
     var nextSequenceIndexBySession: [UUID: Int] = [:]

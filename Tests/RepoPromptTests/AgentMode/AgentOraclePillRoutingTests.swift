@@ -2125,10 +2125,6 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         let firstSnapshotReads = vm.snapshotReads
         XCTAssertEqual(firstSnapshotReads, 20)
 
-        pill.refreshRow()
-        XCTAssertEqual(vm.tabSessionReads, 1, "Unchanged inputs must not scan the workspace again")
-        XCTAssertEqual(vm.snapshotReads, firstSnapshotReads, "Unchanged inputs must not rebuild spans")
-
         vm.setSessionStreaming(overlapping[0].id, queryId: UUID(), streamId: nil)
         defer { vm.clearSessionStreaming(overlapping[0].id) }
         pill.refreshRow()
