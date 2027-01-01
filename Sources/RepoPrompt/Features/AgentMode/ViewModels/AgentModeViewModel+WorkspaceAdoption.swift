@@ -255,6 +255,10 @@ extension AgentModeViewModel {
                         await test_afterPreparingWorkspaceHost?(owner)
                     #endif
                 } catch {
+                    if case .foldersUnavailable? = error as? WorkspaceOpeningAvailability {
+                        let folder = await WorkspaceOpeningAvailability.firstMissingFolder(in: workspace.repoPaths)
+                        if let adoption = workspaceAdoption, adoption.owner == owner { adoption.missingFolder = folder }
+                    }
                     settleRefusedDestination("host preparation failed (\(type(of: error)))")
                     return
                 }

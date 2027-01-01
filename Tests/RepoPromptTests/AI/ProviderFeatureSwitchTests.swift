@@ -473,6 +473,9 @@ final class ProviderFeatureSwitchTests: XCTestCase {
     }
 
     func testGLMKeepsWorkingWhileOtherHTTPIsOff() async throws {
+        // Settings models left over from other tests follow the shared switches and would clear the flag.
+        turn(.glmZAI, on: false)
+        turn(.otherHTTP, on: false)
         let settings = try makeSettings(on: [.glmZAI], values: [.zAIAPI: "zai-key"])
         ClaudeCodeGLMIntegration.setConfigured(false)
         await settings.model.loadAllKeys()
@@ -591,6 +594,83 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         }
     }
 
+    func testCustomModelIsSavedByAnEndpointThatRefusesAnOutputLimit() async throws {
+        preserveDefaults(["CustomProviderConfig", "customProviderUserModel"])
+        let server = try CompletionServer()
+        defer { server.stop() }
+        let model = try makeSettings(on: [.customEndpoint]).model
+        model.customProviderURL = "http://127.0.0.1:\(server.port)/v1"
+        model.customProviderApiKey = ""
+        model.customProviderUserModel = "mine"
+        let saved = try await model.validateCustomProvider()
+        XCTAssertTrue(saved)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: server.body) as? [String: Any])
+        XCTAssertEqual(body["model"] as? String, "mine")
+        XCTAssertEqual(body.keys.filter { $0.hasPrefix("max_") }, [])
+    }
+
+    /// Answers local chat requests, refusing any that carries an output limit.
+    private final class CompletionServer: @unchecked Sendable {
+        let port: UInt16
+        private let listener: Int32
+        private let received = OSAllocatedUnfairLock(initialState: Data())
+
+        var body: Data {
+            received.withLock { $0 }
+        }
+
+        init() throws {
+            let listener = socket(AF_INET, SOCK_STREAM, 0)
+            var address = sockaddr_in()
+            address.sin_family = sa_family_t(AF_INET)
+            address.sin_addr.s_addr = inet_addr("127.0.0.1")
+            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let isListening = withUnsafeMutablePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(listener, $0, length) == 0 && listen(listener, 1) == 0 && getsockname(listener, $0, &length) == 0
+                }
+            }
+            guard isListening else {
+                if listener >= 0 { close(listener) }
+                throw POSIXError(.EADDRNOTAVAIL)
+            }
+            self.listener = listener
+            port = UInt16(bigEndian: address.sin_port)
+            Thread.detachNewThread { [self] in while answer() {} }
+        }
+
+        func stop() {
+            shutdown(listener, SHUT_RDWR)
+            close(listener)
+        }
+
+        /// False once the server has stopped.
+        private func answer() -> Bool {
+            let connection = accept(listener, nil, nil)
+            guard connection >= 0 else { return false }
+            defer { close(connection) }
+            var request = Data()
+            var buffer = [UInt8](repeating: 0, count: 65536)
+            while true {
+                let count = read(connection, &buffer, buffer.count)
+                guard count > 0 else { return true }
+                request.append(contentsOf: buffer.prefix(count))
+                guard let end = request.range(of: Data("\r\n\r\n".utf8)) else { continue }
+                let head = String(decoding: request[..<end.lowerBound], as: UTF8.self).lowercased()
+                let length = head.components(separatedBy: "content-length:").last
+                    .flatMap { Int($0.drop(while: \.isWhitespace).prefix(while: \.isNumber)) } ?? 0
+                guard request.count - end.upperBound >= length else { continue }
+                received.withLock { $0 = Data(request[end.upperBound...]) }
+                break
+            }
+            let isLimited = String(decoding: body, as: UTF8.self).contains("max_")
+            let reply = #"{"id":"1","object":"chat.completion","created":1,"model":"mine","choices":[{"index":0,"message":{"role":"assistant","content":"Hello"},"finish_reason":"stop"}]}"#
+            let response = "HTTP/1.1 \(isLimited ? "400 Bad Request" : "200 OK")\r\nContent-Type: application/json\r\nContent-Length: \(reply.utf8.count)\r\nConnection: close\r\n\r\n\(reply)"
+            _ = response.withCString { write(connection, $0, strlen($0)) }
+            return true
+        }
+    }
+
     func testCustomProbeCannotPublishAKeyForAnotherEndpoint() async throws {
         let settings = try makeSettings(on: [.customEndpoint], values: [.customProviderAPI: "old"])
         let model = settings.model
@@ -698,10 +778,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         let old = try CustomProviderConfiguration(url: "https://old.invalid", defaultModel: "old", headers: [:], name: "Custom")
         try CustomProviderConfiguration.save(old)
         model.customProviderURL = old.url
-        model.customProviderMaxTokensString = "1024"
-        try await model.saveCustomProviderMaxTokens()
         await model.toggleCustomModel("old")
-        XCTAssertEqual(try CustomProviderConfiguration.load().maxTokens, 1024)
         XCTAssertEqual(try CustomProviderConfiguration.load().enabledModels, ["old"])
 
         let new = try CustomProviderConfiguration(url: "https://new.invalid", defaultModel: "new", headers: [:], name: "Custom")
@@ -711,7 +788,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         started.expectedFulfillmentCount = 2
         let edit = Task {
             started.fulfill()
-            try await model.saveCustomProviderMaxTokens()
+            await model.toggleCustomModel("old")
         }
         let creation = Task {
             started.fulfill()
@@ -721,10 +798,7 @@ final class ProviderFeatureSwitchTests: XCTestCase {
         await fulfillment(of: [started], timeout: 5)
         release.signal()
         try await save.value
-        do {
-            try await edit.value
-            XCTFail("A stale window must not edit the replacement")
-        } catch AIProviderError.providerNotConfigured {}
+        await edit.value
         await model.toggleCustomModel("old")
         XCTAssertEqual(try CustomProviderConfiguration.load(), new)
         try await creation.value
@@ -762,6 +836,22 @@ final class ProviderFeatureSwitchTests: XCTestCase {
             _ = try await AIProviderFactory.createProvider(for: .customProvider, keyManager: keys)
             XCTFail("A saved key cannot restore revoked consent")
         } catch ProviderEndpointConsent.ValidationError.consentRequired {}
+    }
+
+    func testSavedCustomOutputLimitStillLoadsAndIsNotSent() async throws {
+        preserveDefaults(["CustomProviderConfig"])
+        turn(.customEndpoint, on: true)
+        let pool = DisposableProviderPool(keyManager: KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend())))
+        for (url, usesSharedProvider) in [("https://provider.invalid", false), ("https://provider.invalid/v1", true)] {
+            for limit in ["", #","maxTokens":0"#, #","maxTokens":1024"#] {
+                let saved = #"{"url":"\#(url)","defaultModel":"mine","headers":{},"name":"Custom","enabledModels":[]\#(limit)}"#
+                UserDefaults.standard.set(Data(saved.utf8), forKey: "CustomProviderConfig")
+                let provider = try await pool.createProvider(for: .customProviderUser(name: "mine"))
+                XCTAssertEqual(provider is OpenAIProvider, usesSharedProvider)
+                let configured = try XCTUnwrap(Mirror(reflecting: provider).children.first { $0.label == "configuredMaxTokens" })
+                XCTAssertNil(configured.value as? Int)
+            }
+        }
     }
 
     private func assertCustomProvider(_ provider: AIProvider, url: String, key: String) {

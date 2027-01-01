@@ -372,6 +372,11 @@ enum AgentSessionLinkResponseRenderer {
             sendRejectedValue(rejection.sendRejection, targetSessionID: targetSessionID)
         }
         guard case var .object(payload) = rendered else { return rendered }
+        if result.outcome == .failed(.steerNotAccepted) {
+            // Taken back after its receipt, so the key is spent. A steer refused at once keeps its key.
+            payload["retryable"] = .bool(false)
+            payload["detail"] = .string("Not delivered. Other messages you sent around the same time may also have been dropped. Check the session before resending with a new idempotency_key.")
+        }
         payload["idempotency_key"] = .string(result.idempotencyKey)
         payload["settled_at"] = .string(AgentMCPToolHelpers.timestamp(result.settledAt))
         return .object(payload)

@@ -10,14 +10,20 @@ final class SettingsWindowModel: ObservableObject {
     private weak var presentation: AgentOnboardingPresentationCoordinator?
 
     @Published var selectedTab: SettingsTab {
-        didSet { rememberPage() }
+        didSet {
+            if selectedTab.destination == .setupWizard { presentation?.markWizardOpened(true) }
+            rememberPage()
+        }
     }
 
     init(selectedTab: SettingsTab? = nil, preferences: UserDefaults? = nil, presentation: AgentOnboardingPresentationCoordinator? = nil) {
         self.presentation = presentation
         self.preferences = preferences
         let saved = preferences?.string(forKey: Self.lastPageKey).flatMap(SettingsTab.init(rawValue:))
-        self.selectedTab = selectedTab ?? saved ?? .setupWizard
+        let page = selectedTab ?? saved ?? .setupWizard
+        let opensWizard = page.destination == .setupWizard && presentation?.offersWizard ?? true
+        self.selectedTab = page.destination == .setupWizard && !opensWizard ? .cliProviders : page
+        presentation?.markWizardOpened(opensWizard)
         if selectedTab != nil {
             rememberPage()
         }
@@ -26,7 +32,12 @@ final class SettingsWindowModel: ObservableObject {
     /// An editor can stay open alongside first launch. Its wizard row returns to the claimant.
     func select(_ page: SettingsTab) {
         if page.destination == .setupWizard, presentation?.routeSettings(.setupWizard) == true { return }
-        selectedTab = page
+        selectedTab = page.destination == .setupWizard && !offersWizard ? .cliProviders : page
+    }
+
+    /// First launch has no presentation here, so its own wizard is always offered.
+    var offersWizard: Bool {
+        presentation.map { $0.offersWizard || $0.isWizardOpened } ?? true
     }
 
     private func rememberPage() {
@@ -263,7 +274,7 @@ final class SettingsWindowCoordinator: NSObject, ObservableObject, NSWindowDeleg
     private func ensureModel(selectedTab: SettingsTab?) -> SettingsWindowModel {
         if let model {
             if let selectedTab {
-                model.selectedTab = selectedTab
+                model.select(selectedTab)
             }
             return model
         }

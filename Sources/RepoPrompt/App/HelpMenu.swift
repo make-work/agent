@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct HelpMenu: View {
+    @ObservedObject private var presentation = AgentOnboardingPresentationCoordinator.shared
+
     var body: some View {
         Group {
             Link(
@@ -8,8 +10,10 @@ struct HelpMenu: View {
                 destination: URL(string: "https://repoprompt.com/docs#s=changelog")!
             )
 
-            Button(AgentOnboardingGate.usesAgentSetup ? "Setup Wizard…" : "Setup Guide…") {
-                MCPBackgroundModeCoordinator.shared.showSetupGuide()
+            if !AgentOnboardingGate.usesAgentSetup || presentation.offersWizard {
+                Button(AgentOnboardingGate.usesAgentSetup ? "Setup Wizard…" : "Setup Guide…") {
+                    MCPBackgroundModeCoordinator.shared.showSetupGuide()
+                }
             }
 
             Link(

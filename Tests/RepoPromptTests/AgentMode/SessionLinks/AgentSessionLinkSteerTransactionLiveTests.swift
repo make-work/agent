@@ -321,6 +321,8 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
     /// Claude's withdrawn steer leaves its usual line, and the pick that waited beside it still applies.
     func testStopWithAWaitingSteerAndPickLeavesTheSameNoticeAndSwitches() async throws {
         for picks in [false, true] {
+            let taken = await AgentSessionActor.run { TakenBackMessages() }
+            addTeardownBlock { await taken.stop() }
             let fixture = try await makeFixture()
             let vm = fixture.viewModel, session = fixture.session
             await makeRunning(fixture)
@@ -351,6 +353,7 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
                     session.items.filter { $0.recoveryDiagnostic?.outcome == "notDispatched" }.map(\.text),
                     ["A message from Overseer was not delivered."], "picks: \(picks)"
                 )
+                XCTAssertEqual(taken.itemIDs, [receipt.targetItemID], "picks: \(picks)")
                 XCTAssertEqual(session.draftText, "")
                 XCTAssertTrue(fixture.providerLog.messages.isEmpty)
                 session.isMCPInstructionDispatchInProgress = false

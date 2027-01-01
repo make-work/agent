@@ -48,12 +48,23 @@ enum MCPRoutingStateStore {
         MCPFilesystemConstants.identity.routingStateURL()
     }
 
+    /// A one-off command is a single process with a new token that never comes back, so nothing can
+    /// use its record after it disconnects. Its record is kept in memory only.
+    static func isPersisted(clientKey: String) -> Bool {
+        MCPClientIdentity.normalized(clientKey)
+            != MCPClientIdentity.normalized(MCPFilesystemConstants.identity.cliExecClientName)
+    }
+
+    private static func persistedPart(of state: MCPRoutingState) -> MCPRoutingState {
+        MCPRoutingState(records: state.records.filter { isPersisted(clientKey: $0.key) })
+    }
+
     static func load() -> MCPRoutingState {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         guard
             let data = try? Data(contentsOf: url),
-            let state = try? decoder.decode(MCPRoutingState.self, from: data)
+            let state = (try? decoder.decode(MCPRoutingState.self, from: data)).map(persistedPart)
         else {
             #if DEBUG
                 if debugLoggingEnabled {
@@ -83,7 +94,7 @@ enum MCPRoutingStateStore {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
         encoder.dateEncodingStrategy = .iso8601
-        if let data = try? encoder.encode(state) {
+        if let data = try? encoder.encode(persistedPart(of: state)) {
             try? data.write(to: url, options: .atomic)
         }
     }

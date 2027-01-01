@@ -200,7 +200,7 @@ extension AgentModeViewModel {
 
     func composerSubmitDisabledReason(tabID: UUID?, snapshot: AgentComposerSessionSnapshot?) -> String? {
         if refusedWorkspaceActivationOwner != nil {
-            return Self.workspaceActivationFailureMessage
+            return workspaceActivationFailureReason
         }
         if canonicalWorkspaceHostPreparation != nil, isAwaitingWorkspaceAdoption {
             return "Wait for this workspace to finish loading."

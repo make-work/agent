@@ -4602,6 +4602,48 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             fixture.scheduler.complete(2, stopReason: "end_turn")
         }
 
+        /// The steer was accepted as a follow-up. Only the endings that drop it may report it.
+        func testAQueuedSteerIsReportedOnlyWhenStopOrAFailureTakesItBack() async throws {
+            for ending in ["stop", "failure", "delivery"] {
+                let fixture = try await makeRealFixture(providerID: .openCode)
+                let vm = fixture.viewModel, session = fixture.session
+                let taken = TakenBackMessages()
+                addTeardownBlock { await taken.stop() }
+                await vm.submitUserTurn(text: "Start working", tabID: session.tabID)
+                _ = try await fixture.scheduler.waitForPrompt(1)
+                let idleEntered = expectation(description: "the steer is held before its interrupt")
+                var releaseIdle: CheckedContinuation<Void, Never>?
+                vm.acpTest_beforeACPToolIdleWait = {
+                    idleEntered.fulfill()
+                    await withCheckedContinuation { releaseIdle = $0 }
+                }
+                defer { vm.acpTest_beforeACPToolIdleWait = nil }
+                let steer = Task { await managedSteer(fixture, "Managed direction") }
+                await fulfillment(of: [idleEntered], timeout: 3.0)
+                try await approveTool(fixture, prompt: 1)
+                releaseIdle?.resume()
+                guard case let .delivered(receipt) = await steer.value else { return XCTFail("The steer must be queued") }
+                XCTAssertEqual(receipt.deliveryState, .queuedFollowUp)
+                XCTAssertEqual(taken.itemIDs, [], ending)
+
+                switch ending {
+                case "stop": await vm.cancelAgentRun(tabID: session.tabID)
+                case "failure": fixture.scheduler.fail(1, message: "provider failed")
+                default:
+                    fixture.scheduler.complete(1, stopReason: "end_turn")
+                    let prompt = try await fixture.scheduler.waitForPrompt(2)
+                    XCTAssertTrue(prompt.text.contains("Managed direction"))
+                    fixture.scheduler.complete(2, stopReason: "end_turn")
+                }
+                try await AsyncTestWait.waitUntil("the run ends after \(ending)", timeout: 4.0) {
+                    !session.runState.isActive && session.pendingInstructions.isEmpty && session.scheduledACPFollowUp == nil
+                }
+                XCTAssertEqual(taken.itemIDs, ending == "delivery" ? [] : [receipt.targetItemID], ending)
+                XCTAssertEqual(session.items.contains { $0.id == receipt.targetItemID }, ending == "delivery", ending)
+                XCTAssertEqual(fixture.scheduler.hasPrompt(2), ending == "delivery", ending)
+            }
+        }
+
         func testSteerSentAfterAnApprovalStillInterrupts() async throws {
             let fixture = try await makeRealFixture(providerID: .openCode)
             let vm = fixture.viewModel

@@ -251,17 +251,19 @@ package enum AgentSessionOversightRestoreTopologyState: Equatable {
     case incompleteLeftoversAbandoned(count: Int)
     /// Visible execution settled, but dormant shells still own possible placements.
     case settledWithDormantShells(dormant: Int, abandoned: Int)
-    /// Window restoration is turned off. The manifest still loads; no automatic epoch starts.
+    /// Window restoration is turned off. The manifest still loads, but its links stay inactive.
     case dormantAutoRestoreDisabled
     /// Deterministic or persistence-suppressed launch.
     case suppressed
 
-    /// Whether an automatic launch pass may run at all.
+    /// Whether an automatic pass may run at all. With window restoration off, a pass returns only
+    /// links parked in this run.
     package var admitsAutomaticRestore: Bool {
         switch self {
-        case .completeAllEntriesConsumed, .incompleteLeftoversAbandoned, .settledWithDormantShells:
+        case .completeAllEntriesConsumed, .incompleteLeftoversAbandoned, .settledWithDormantShells,
+             .dormantAutoRestoreDisabled:
             true
-        case .pending, .dormantAutoRestoreDisabled, .suppressed:
+        case .pending, .suppressed:
             false
         }
     }

@@ -10,14 +10,13 @@ struct CustomProviderConfiguration: Codable, Equatable {
     let name: String
     var enabledModels: Set<String>
     private static let defaultTemperature = 0.3
-    var maxTokens: Int? // Add the new optional maxTokens property
     var userPreferredModel: String?
     var includeContentTypeHeader: Bool = false // Add flag for Content-Type header
     var httpCredentialConsentEndpoint: String? = nil
     var apiVersion: String? = nil // NEW: optional API version (e.g., "v1", "v4")
 
     enum CodingKeys: String, CodingKey {
-        case url, defaultModel, headers, name, enabledModels, maxTokens, userPreferredModel, includeContentTypeHeader, apiVersion, httpCredentialConsentEndpoint
+        case url, defaultModel, headers, name, enabledModels, userPreferredModel, includeContentTypeHeader, apiVersion, httpCredentialConsentEndpoint
     }
 
     /// Custom decoder to handle backwards compatibility
@@ -28,7 +27,6 @@ struct CustomProviderConfiguration: Codable, Equatable {
         headers = try container.decode([String: String].self, forKey: .headers)
         name = try container.decode(String.self, forKey: .name)
         enabledModels = try container.decode(Set<String>.self, forKey: .enabledModels)
-        maxTokens = try container.decodeIfPresent(Int.self, forKey: .maxTokens)
         userPreferredModel = try container.decodeIfPresent(String.self, forKey: .userPreferredModel)
         // Default to false for backwards compatibility
         includeContentTypeHeader = try container.decodeIfPresent(Bool.self, forKey: .includeContentTypeHeader) ?? false
@@ -37,7 +35,7 @@ struct CustomProviderConfiguration: Codable, Equatable {
     }
 
     /// Manual initializer
-    init(url: String, defaultModel: String, headers: [String: String], name: String, enabledModels: Set<String> = [], maxTokens: Int? = nil, userPreferredModel: String? = nil, includeContentTypeHeader: Bool = false, apiVersion: String? = nil, httpCredentialConsentEndpoint: String? = nil) throws { // Add maxTokens, includeContentTypeHeader, apiVersion
+    init(url: String, defaultModel: String, headers: [String: String], name: String, enabledModels: Set<String> = [], userPreferredModel: String? = nil, includeContentTypeHeader: Bool = false, apiVersion: String? = nil, httpCredentialConsentEndpoint: String? = nil) throws { // Add includeContentTypeHeader, apiVersion
         guard !url.isEmpty else {
             throw AIProviderError.missingURL
         }
@@ -53,7 +51,6 @@ struct CustomProviderConfiguration: Codable, Equatable {
         self.headers = headers
         self.name = name
         self.enabledModels = enabledModels
-        self.maxTokens = maxTokens // Initialize the new property
         self.userPreferredModel = userPreferredModel
         self.includeContentTypeHeader = includeContentTypeHeader // Initialize the new flag
         self.apiVersion = apiVersion
@@ -121,13 +118,8 @@ struct CustomProviderConfiguration: Codable, Equatable {
         UserDefaults.standard.removeObject(forKey: "CustomProviderConfig")
     }
 
-    enum MetadataEdit {
-        case maxTokens(Int?)
-        case toggleModel(String)
-    }
-
     /// Edit the latest record on the same actor as key replacement, never a window's saved copy.
-    static func update(_ edit: MetadataEdit, address: String, keyManager: isolated KeyManager) throws -> Self {
+    static func toggleModel(_ model: String, address: String, keyManager: isolated KeyManager) throws -> Self {
         try Task.checkCancellation()
         var config = try load()
         let typed = OpenAIURLHelper.splitBaseURLAndVersion(address)
@@ -135,25 +127,20 @@ struct CustomProviderConfiguration: Codable, Equatable {
         guard let base = typed.base, base == saved.base, typed.version == saved.version else {
             throw AIProviderError.providerNotConfigured
         }
-        switch edit {
-        case let .maxTokens(limit): config.maxTokens = limit
-        case let .toggleModel(model):
-            if config.enabledModels.remove(model) == nil { config.enabledModels.insert(model) }
-        }
+        if config.enabledModels.remove(model) == nil { config.enabledModels.insert(model) }
         try save(config)
         return config
     }
 
     func toProvider(apiKey: String) -> CustomOpenAIProvider {
         // Note: The factory currently doesn't use this method directly for instantiation.
-        // If it did, we would need to pass self.maxTokens and includeContentTypeHeader here.
+        // If it did, we would need to pass includeContentTypeHeader here.
         CustomOpenAIProvider(
             host: CustomOpenAIAppHost(), baseURL: url,
             apiKey: apiKey,
             defaultModel: defaultModel,
             defaultTemperature: Self.defaultTemperature,
             customHeaders: headers,
-            configuredMaxTokens: maxTokens,
             includeContentTypeHeader: includeContentTypeHeader,
             apiVersion: apiVersion,
             httpCredentialConsentEndpoint: httpCredentialConsentEndpoint

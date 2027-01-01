@@ -87,7 +87,7 @@ extension ServerNetworkManager {
         let now = Date()
         let windowSnapshot = routingWindowSnapshot()
         let keys = Array(routingState.records.keys)
-        var routingStateChanged = false
+        var changedKeys: [String] = []
 
         for clientID in keys {
             guard let records = routingState.records[clientID] else { continue }
@@ -115,13 +115,13 @@ extension ServerNetworkManager {
             if filtered.isEmpty {
                 routingState.records.removeValue(forKey: clientID)
                 lastWindowByClientSession.removeValue(forKey: clientID)
-                routingStateChanged = true
+                changedKeys.append(clientID)
                 continue
             }
 
             if changed {
                 routingState.records[clientID] = filtered
-                routingStateChanged = true
+                changedKeys.append(clientID)
             }
 
             // A numeric cache entry is usable only while its persisted record still
@@ -142,9 +142,7 @@ extension ServerNetworkManager {
             }
         }
 
-        if routingStateChanged {
-            saveRoutingState()
-        }
+        saveRoutingState(changedClientKeys: changedKeys)
     }
 
     #if DEBUG
@@ -209,6 +207,25 @@ extension ServerNetworkManager {
         MCPRoutingStateStore.save(routingState)
     }
 
+    /// Writes only when a changed client is one the file keeps.
+    func saveRoutingState(changedClientKeys: [String]) {
+        guard changedClientKeys.contains(where: MCPRoutingStateStore.isPersisted) else { return }
+        saveRoutingState()
+    }
+
+    /// Drops what is remembered for a one-off command once the last connection with its token has closed.
+    /// A command that retries its first connection reuses the token, so two connections can share one record.
+    func discardUnpersistedRouting(sessionToken: String?) {
+        guard let sessionToken, !connections.contains(where: {
+            ($0.value.capabilityToken ?? capabilityTokenByConnection[$0.key]) == sessionToken
+        }) else { return }
+        let key = Self.clientStorageKey(MCPFilesystemConstants.identity.cliExecClientName)
+        routingState.records[key]?.removeAll { $0.sessionKey == sessionToken }
+        if routingState.records[key]?.isEmpty == true { routingState.records[key] = nil }
+        lastWindowByClientSession[key]?[sessionToken] = nil
+        if lastWindowByClientSession[key]?.isEmpty == true { lastWindowByClientSession[key] = nil }
+    }
+
     /// Updates the routing record for a connection after window assignment.
     /// Only persists routing/window affinity for token-backed clients; token-less clients are skipped
     /// to avoid incorrectly merging distinct client instances.
@@ -228,6 +245,9 @@ extension ServerNetworkManager {
         } else {
             await runIDForConnection(connectionID)
         }
+        // The connection may have closed during the lookup. Its window was read before that, so it must not
+        // write over a newer connection with the same token, which records its own window.
+        guard connections[connectionID] != nil || MCPRoutingStateStore.isPersisted(clientKey: clientID) else { return }
         let runPurpose = runID.flatMap { runPolicyStateByRunID[$0]?.purpose } ?? runPurposeByConnection[connectionID]
         updateLiveRunAffinity(
             clientName: clientID,
@@ -276,7 +296,7 @@ extension ServerNetworkManager {
         if let windowID {
             lastWindowByClientSession[storageKey, default: [:]][sessionKey] = windowID
         }
-        saveRoutingState()
+        saveRoutingState(changedClientKeys: [storageKey])
     }
 
     func persistedRoutingResolution(

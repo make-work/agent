@@ -552,6 +552,8 @@ enum AgentsMapDirectSendRouting {
             return .failure(.init(.persistenceFailed))
         }
         let session = created.command.writer.session
+        // A chat the user starts from Map follows their setting. Outside clients keep Auto-edit on.
+        if input == nil { session.autoEditEnabled = ApplyEditsApprovalStore.globalDefaultAutoEditEnabled() }
         if let selection {
             selection.configure(session)
         } else if let preferredAgent = createOverlay?.preferredAgent {

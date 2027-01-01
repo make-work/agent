@@ -362,7 +362,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         let eligible = AgentOraclePillLogic.eligibleSessions(
             sessions: [history, current],
             streamingSessionIDs: [],
-            liveMessageCount: { $0 == current.id ? 1 : nil },
+            liveMessageCount: { $0.id == current.id ? 1 : nil },
             activeAgentSessionID: agentID,
             activeRunID: runID
         )

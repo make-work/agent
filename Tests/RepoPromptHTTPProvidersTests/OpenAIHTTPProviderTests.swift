@@ -335,6 +335,33 @@ final class OpenAIHTTPExecutionTests: XCTestCase {
         XCTAssertEqual(host.calls, Array(repeating: "validateEndpoint", count: 5))
     }
 
+    func testCustomModelsSendNoOutputLimitOnAnyRoute() async throws {
+        let message = AIMessage(systemPrompt: "", userMessage: "question")
+        for model in [AIModel.customProviderUser(name: "mine"), .customProvider(name: "mine", provider: "Custom", model: "mine")] {
+            let (completion, streaming) = (HTTPFixture(mode: .completion), HTTPFixture(mode: .stream))
+            defer {
+                completion.dispose()
+                streaming.dispose()
+            }
+            let provider = FixtureOpenAIProvider(host: HTTPTestHost(), fixture: completion)
+            _ = try await provider.completeMessage(message, model: model, maxTokens: nil)
+            let streamProvider = FixtureOpenAIProvider(host: HTTPTestHost(), fixture: streaming)
+            for try await _ in try await streamProvider.streamMessage(message, model: model, maxTokens: nil) {}
+            for fixture in [completion, streaming] {
+                let body = try requestJSON(XCTUnwrap(fixture.requests.first))
+                XCTAssertNil(body["max_tokens"])
+                XCTAssertNil(body["max_completion_tokens"])
+            }
+            let limit = provider.resolvedResponseMaxTokens(for: model, override: nil)
+            for stream in [false, true] {
+                let body = try json(provider.buildForegroundResponseParameters(message, model: model, maxTokens: limit, stream: stream))
+                XCTAssertNil(body["max_output_tokens"])
+            }
+            let background = try json(provider.buildBackgroundResponseParameters(message, model: model, maxTokens: limit))
+            XCTAssertNil(background["max_output_tokens"])
+        }
+    }
+
     private func json(_ value: some Encodable) throws -> [String: Any] {
         try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) as? [String: Any])
     }

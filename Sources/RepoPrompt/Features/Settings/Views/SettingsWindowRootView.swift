@@ -7,6 +7,7 @@ struct SettingsWindowRootView: View {
     let windowState: WindowState
     var firstLaunch: AgentSetupView.FirstLaunch?
     @ObservedObject private var fontScale = FontScaleManager.shared
+    @ObservedObject private var presentation = AgentOnboardingPresentationCoordinator.shared
 
     var body: some View {
         SettingsView(
@@ -19,6 +20,8 @@ struct SettingsWindowRootView: View {
                 }
             },
             selectedTab: Binding(get: { model.selectedTab }, set: model.select),
+            // A finished wizard stays listed while it is on screen.
+            showsWizard: model.offersWizard || model.selectedTab.destination == .setupWizard,
             firstLaunch: firstLaunch
         )
         // Retargeting must also discard editors bound to the previous window.

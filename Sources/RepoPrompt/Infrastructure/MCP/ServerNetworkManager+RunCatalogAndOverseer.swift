@@ -1250,7 +1250,7 @@ extension ServerNetworkManager {
         }
 
         // Update routingState.records to null out invalid lastWindowID
-        var stateChanged = false
+        var changedKeys: [String] = []
         let recordKeys = Array(routingState.records.keys)
         for clientID in recordKeys {
             guard let records = routingState.records[clientID] else { continue }
@@ -1265,12 +1265,10 @@ extension ServerNetworkManager {
             }
             if changed {
                 routingState.records[clientID] = updated
-                stateChanged = true
+                changedKeys.append(clientID)
             }
         }
-        if stateChanged {
-            saveRoutingState()
-        }
+        saveRoutingState(changedClientKeys: changedKeys)
     }
 
     /// Ensures a connection has a window binding when the choice is unambiguous.

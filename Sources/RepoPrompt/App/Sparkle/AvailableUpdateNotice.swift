@@ -1,6 +1,7 @@
 import Foundation
 
-/// The feed version remains available for diagnostics. Only the build identifies a release in the UI.
+/// The feed version remains available for diagnostics. The UI names the release, or its build when the
+/// download address carries no release name.
 struct AvailableUpdateNotice: Equatable {
     let channel: UpdateChannel
     let version: String
@@ -16,8 +17,18 @@ struct AvailableUpdateNotice: Equatable {
         return buildNumber
     }
 
+    /// The name on the release page, such as "89-alpha.2" or "89". The feed title carries only the release and
+    /// the build, but the release tag in the signed download address ends in `-b<release>.<alpha>-<commit>`.
+    private var releaseName: String? {
+        guard channel != .tip, let tag = downloadURL?.deletingLastPathComponent().lastPathComponent,
+              let match = tag.firstMatch(of: #/-b([0-9]+)\.([0-9]+)-[0-9a-f]{8}$/#)
+        else { return nil }
+        return channel == .alpha ? "\(match.1)-alpha.\(match.2)" : String(match.1)
+    }
+
     private var updateLabel: String {
-        switch channel {
+        if let releaseName { return "Version \(releaseName)" }
+        return switch channel {
         case .stable: normalizedBuildNumber.map { "Build \($0)" } ?? "An update"
         case .alpha: normalizedBuildNumber.map { "Alpha build \($0)" } ?? "An alpha update"
         case .tip: normalizedBuildNumber.map { "Tip build \($0)" } ?? "A Tip update"
@@ -25,7 +36,8 @@ struct AvailableUpdateNotice: Equatable {
     }
 
     var toolbarLabel: String {
-        switch channel {
+        if let releaseName { return "Update to \(releaseName)" }
+        return switch channel {
         case .stable: normalizedBuildNumber.map { "Update to build \($0)" } ?? "Update"
         case .alpha: normalizedBuildNumber.map { "Update to alpha build \($0)" } ?? "Alpha update"
         case .tip: normalizedBuildNumber.map { "Tip build \($0)" } ?? "Tip update"
@@ -57,7 +69,8 @@ struct AvailableUpdateNotice: Equatable {
     }
 
     var installButtonTitle: String {
-        switch channel {
+        if let releaseName { return "Update & Relaunch to \(releaseName)…" }
+        return switch channel {
         case .stable: normalizedBuildNumber.map { "Update & Relaunch to build \($0)…" } ?? "Update & Relaunch…"
         case .alpha: normalizedBuildNumber.map { "Update & Relaunch to alpha build \($0)…" } ?? "Update & Relaunch to alpha…"
         case .tip: normalizedBuildNumber.map { "Install Tip Build \($0)" } ?? "Install Tip Update"

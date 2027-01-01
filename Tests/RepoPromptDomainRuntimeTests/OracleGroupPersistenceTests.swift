@@ -766,6 +766,79 @@ final class OracleGroupPersistenceTests: XCTestCase {
         }
     }
 
+    #if DEBUG
+        /// The index lists every member of every group, so reading it once per group makes one check
+        /// cost the square of the number of groups.
+        func testCheckingManyGroupsReadsTheMemberIndexOnce() async throws {
+            let fixture = makeStore(profile: "single-index-read")
+            defer { try? FileManager.default.removeItem(at: fixture.root) }
+            let owner = try OracleConversationOwner(kind: "workspace", identifier: "single-index-read")
+            for index in 0 ..< 12 {
+                try await fixture.store.create(makeGroup(
+                    count: 2,
+                    seed: "group-\(index)",
+                    owner: owner,
+                    timestamp: Date(timeIntervalSince1970: TimeInterval(1000 + index))
+                ))
+            }
+            let reads = IndexReadCounter()
+            await fixture.store.observeIndexReads { reads.increment() }
+
+            let latest = try await fixture.store.loadMostRecentConversation(owner: owner)
+
+            XCTAssertEqual(reads.count, 1, "One check over 12 groups must read the index once")
+            guard case let .group(group) = latest else { return XCTFail("Expected the newest group") }
+            XCTAssertEqual(group.name, "Group group-11")
+        }
+    #endif
+
+    /// Reading the index once applies to a single check: the next check must see what changed on disk.
+    func testNextCheckSeesGroupsAddedAndChangedSinceThePreviousOne() async throws {
+        let fixture = makeStore(profile: "fresh-index")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let owner = try OracleConversationOwner(kind: "workspace", identifier: "fresh-index")
+        func latestGroup(in store: DomainOracleConversationStore) async throws -> OracleGroupDocument? {
+            guard case let .group(group) = try await store.loadMostRecentConversation(owner: owner) else { return nil }
+            return group
+        }
+        let first = try makeGroup(count: 2, seed: "first", owner: owner)
+        try await fixture.store.create(first)
+        let beforeAdding = try await latestGroup(in: fixture.store)
+        XCTAssertEqual(beforeAdding?.group.id, first.group.id)
+
+        // A second store on the same files stands in for another process.
+        let otherWriter = DomainOracleConversationStore(persistence: fixture.persistence, identity: makeIdentity())
+        let second = try makeGroup(
+            count: 3,
+            seed: "second",
+            owner: owner,
+            timestamp: Date(timeIntervalSince1970: 2000)
+        )
+        try await otherWriter.create(second)
+        let afterAdding = try await latestGroup(in: fixture.store)
+        XCTAssertEqual(afterAdding?.group.id, second.group.id)
+
+        let secondURL = fixture.persistence.oracleStorageRoot
+            .appendingPathComponent("groups/\(second.group.id.rawValue.uuidString).json")
+        try String(contentsOf: secondURL, encoding: .utf8)
+            .replacingOccurrences(of: "Group second", with: "Renamed second")
+            .write(to: secondURL, atomically: true, encoding: .utf8)
+        let afterChanging = try await latestGroup(in: fixture.store)
+        XCTAssertEqual(afterChanging?.name, "Renamed second")
+
+        // Damage only the index entry of a group that the previous check accepted.
+        let indexURL = fixture.persistence.oracleStorageRoot.appendingPathComponent("index.json")
+        let text = try String(contentsOf: indexURL, encoding: .utf8)
+        XCTAssertTrue(text.contains("first-chat-0"))
+        try text.replacingOccurrences(of: "first-chat-0", with: "other-chat-0")
+            .write(to: indexURL, atomically: true, encoding: .utf8)
+        await XCTAssertOraclePersistenceThrowsErrorAsync {
+            _ = try await latestGroup(in: fixture.store)
+        } verify: {
+            XCTAssertEqual($0 as? OraclePersistenceError, .invalidDocument("member_index_mismatch"))
+        }
+    }
+
     func testOrphanIndexFailsClosedWhenGroupsDirectoryIsMissing() async throws {
         let fixture = makeStore(profile: "orphan-index")
         defer { try? FileManager.default.removeItem(at: fixture.root) }
@@ -1462,5 +1535,18 @@ private final class OneShotPersistenceInterrupter: @unchecked Sendable {
         guard !didInterrupt else { return }
         didInterrupt = true
         throw CocoaError(.fileWriteUnknown)
+    }
+}
+
+private final class IndexReadCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    var count: Int {
+        lock.withLock { value }
+    }
+
+    func increment() {
+        lock.withLock { value += 1 }
     }
 }

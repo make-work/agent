@@ -100,6 +100,7 @@ package actor DomainOracleConversationStore: OracleGroupStore, OracleArtifactSto
     #if DEBUG
         private var remainingForcedSaveFailures = 0
         private var remainingForcedTerminalStageFailures = 0
+        private var indexReadObserver: (@Sendable () -> Void)?
     #endif
 
     package init(
@@ -115,6 +116,10 @@ package actor DomainOracleConversationStore: OracleGroupStore, OracleArtifactSto
     #if DEBUG
         package func failNextSaves(_ count: Int) {
             remainingForcedSaveFailures = count
+        }
+
+        package func observeIndexReads(_ observer: @escaping @Sendable () -> Void) {
+            indexReadObserver = observer
         }
 
         package func failNextTerminalStages(_ count: Int) {
@@ -627,13 +632,20 @@ package actor DomainOracleConversationStore: OracleGroupStore, OracleArtifactSto
     ) async throws -> T {
         let root = root
         let observer = mutationObserver
+        #if DEBUG
+            let indexReadObserver = indexReadObserver
+        #endif
         return try await DomainBlockingIO.run { cancellation in
             try cancellation.check()
-            return try body(OracleStorageFiles(
+            var files = OracleStorageFiles(
                 root: root,
                 cancellation: cancellation,
                 mutationObserver: observer
-            ))
+            )
+            #if DEBUG
+                files.indexReadObserver = indexReadObserver
+            #endif
+            return try body(files)
         }
     }
 }
@@ -884,6 +896,9 @@ private struct OracleStorageFiles: @unchecked Sendable {
     let mutationObserver: DomainOracleConversationStore.MutationObserver
     var bootstrapCancellation: (() throws -> Void)? = nil
     var overlay: [String: Data?]? = nil
+    #if DEBUG
+        var indexReadObserver: (@Sendable () -> Void)?
+    #endif
 
     private func checkCancellation() throws {
         try cancellation.check()
@@ -1096,6 +1111,9 @@ private struct OracleStorageFiles: @unchecked Sendable {
             }
             return OracleMemberIndexDocument()
         }
+        #if DEBUG
+            indexReadObserver?()
+        #endif
         let index = try decode(OracleMemberIndexDocument.self, from: readData(indexURL))
         guard index.version == OracleMemberIndexDocument.currentVersion else {
             throw OraclePersistenceError.futureSchema(index.version)
@@ -1132,6 +1150,9 @@ private struct OracleStorageFiles: @unchecked Sendable {
         let urls = groupRelativePaths.sorted().map { root.appendingPathComponent($0) }
         var seen = Set<UUID>()
         var groups: [OracleGroupDocument] = []
+        // One index serves the whole pass, because callers hold the store lock or own a private copy.
+        // It is read after the first group validates, so a damaged group is still reported first.
+        var sharedIndex: OracleMemberIndexDocument?
         for url in urls {
             try checkCancellation()
             let group = try decodeGroup(from: url)
@@ -1139,10 +1160,15 @@ private struct OracleStorageFiles: @unchecked Sendable {
                 throw OraclePersistenceError.invalidDocument("duplicate_group_id")
             }
             try validate(group)
-            try validateIndex(for: group)
+            let index = try sharedIndex ?? loadIndex(checkMissingIndexAgainstGroupFiles: overlay == nil)
+            sharedIndex = index
+            try validateIndex(index, for: group)
             groups.append(group)
         }
-        try validateIndexHasNoExtraEntries(for: groups)
+        try validateIndexHasNoExtraEntries(
+            sharedIndex ?? loadIndex(checkMissingIndexAgainstGroupFiles: false),
+            for: groups
+        )
         return groups
     }
 
@@ -1330,7 +1356,11 @@ private struct OracleStorageFiles: @unchecked Sendable {
     }
 
     func validateIndex(for group: OracleGroupDocument) throws {
-        let entries = try loadIndex(checkMissingIndexAgainstGroupFiles: overlay == nil).entries.filter { $0.groupID == group.group.id }
+        try validateIndex(loadIndex(checkMissingIndexAgainstGroupFiles: overlay == nil), for: group)
+    }
+
+    private func validateIndex(_ index: OracleMemberIndexDocument, for group: OracleGroupDocument) throws {
+        let entries = index.entries.filter { $0.groupID == group.group.id }
         guard entries.count == group.group.size,
               entries.map(\.laneIndex).sorted() == Array(group.members.indices)
         else {
@@ -1345,10 +1375,12 @@ private struct OracleStorageFiles: @unchecked Sendable {
         }
     }
 
-    func validateIndexHasNoExtraEntries(for groups: [OracleGroupDocument]) throws {
+    private func validateIndexHasNoExtraEntries(
+        _ index: OracleMemberIndexDocument,
+        for groups: [OracleGroupDocument]
+    ) throws {
         let known = Set(groups.map(\.group.id))
-        let extras = try loadIndex(checkMissingIndexAgainstGroupFiles: !groups.isEmpty).entries.contains { !known.contains($0.groupID) }
-        guard !extras else {
+        guard index.entries.allSatisfy({ known.contains($0.groupID) }) else {
             throw OraclePersistenceError.invalidDocument("member_index_mismatch")
         }
     }

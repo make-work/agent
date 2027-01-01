@@ -770,7 +770,12 @@ class WindowState: ObservableObject {
         workspaceRuntimeRegistry = composition.workspaceRuntimeRegistry
         domainWorkspacePresentationBridge = composition.domainWorkspacePresentationBridge
 
-        workspaceManager.onRoutingFactsChange = { [weak manager] in manager?.publishRoutingInventory() }
+        workspaceManager.onRoutingFactsChange = { [weak self, weak manager] in
+            manager?.publishRoutingInventory()
+            self?.publishSetupProgress()
+            self?.agentModeViewModel.refreshMissingFolder()
+        }
+        apiSettingsViewModel.onConnectionsChange = { [weak self] in self?.publishSetupProgress() }
         mcpServer.onToolsSwitchChange = { [weak manager] in manager?.publishRoutingInventory() }
 
         contextBuilderAgentViewModel.onRevealPendingQuestion = { [weak self] tabID in
@@ -1167,6 +1172,14 @@ class WindowState: ObservableObject {
         !isClosing && !hasUnfinishedRestoreExecution && workspaceManager.isInitialized
             && !workspaceManager.isSwitchingWorkspace && workspaceManager.activeWorkspaceSwitch == nil
             && workspaceManager.activeWorkspace?.id == id
+    }
+
+    private func publishSetupProgress() {
+        guard !isClosing else { return }
+        let hasProject = workspaceManager.workspaces.contains { !$0.isSystemWorkspace && !$0.isTemporaryWorkspace && !$0.repoPaths.isEmpty }
+        AgentOnboardingPresentationCoordinator.shared.updateProgress(
+            provider: apiSettingsViewModel.hasConnectedProvider, project: workspaceManager.isInitialized ? hasProject : nil
+        )
     }
 
     /// Attempts to bring this window to the front if possible

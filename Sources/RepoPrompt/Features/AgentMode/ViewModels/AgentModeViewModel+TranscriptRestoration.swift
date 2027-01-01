@@ -59,6 +59,8 @@ extension AgentModeViewModel {
         let owner: SessionIndexOwner
         let canJoin: Bool
         private(set) var result: Result?
+        /// Why this activation was refused, if a folder of the workspace is gone.
+        var missingFolder: String?
         private var waiters: [UUID: CheckedContinuation<Result, Never>] = [:]
 
         fileprivate init(owner: SessionIndexOwner, canJoin: Bool) {
@@ -556,10 +558,37 @@ extension AgentModeViewModel {
         await handleWorkspaceSwitch(workspace)
     }
 
+    /// The missing folder, while the workspace still has it. Manage Workspaces can relocate it too.
+    var relocatableFolder: String? {
+        guard let adoption = workspaceAdoption, let folder = adoption.missingFolder,
+              workspaceManager?.workspace(withID: adoption.owner.workspaceID)?.repoPaths.contains(folder) == true else { return nil }
+        return folder
+    }
+
+    /// The failed chat area doesn't observe workspaces, so it is redrawn when their folders may have changed.
+    func refreshMissingFolder() {
+        guard workspaceAdoption?.missingFolder != nil, !isActiveUISyncSuppressed else { return }
+        ui.transcript.objectWillChange.send()
+        syncComposerUIState()
+    }
+
+    var workspaceActivationFailureReason: String {
+        relocatableFolder.map { "Missing folder: \($0)" } ?? Self.workspaceActivationFailureMessage
+    }
+
+    func relocateMissingFolder(_ path: String, to url: URL) async throws {
+        guard let workspaceManager, let workspaceID = refusedWorkspaceActivationOwner?.workspaceID else { return }
+        try await workspaceManager.relocateFolder(path, to: url, workspaceID: workspaceID)
+        if let owner = refusedWorkspaceActivationOwner { await retryWorkspaceActivation(owner) }
+    }
+
     func workspaceAdoptionMCPError(expectedWorkspaceID: UUID?) -> MCPError {
         if let owner = refusedWorkspaceActivationOwner,
            expectedWorkspaceID == nil || expectedWorkspaceID == owner.workspaceID
         {
+            if let folder = relocatableFolder {
+                return .invalidParams("Missing folder: \(folder). Restore or relocate it in the app. If Retry is still shown there, click it. Then run this command again.")
+            }
             return .invalidParams("Agent Mode could not start for this workspace. Use Retry in Agent Mode, then run this command again.")
         }
         return .invalidParams(TabSession.loadingAdmissionFailureMessage)

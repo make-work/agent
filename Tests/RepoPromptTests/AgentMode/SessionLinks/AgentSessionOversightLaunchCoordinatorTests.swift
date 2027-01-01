@@ -2959,6 +2959,44 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         )
     }
 
+    /// A link made in this run returns after its window closes. The one saved by an earlier launch stays inactive.
+    func testAutoRestoreDisabledReturnsOnlyLinksParkedInThisRun() async throws {
+        let earlier = AgentSessionOversightIntent(observerSessionID: observerSessionID, targetSessionID: UUID())
+        try seedLinkRows([earlier])
+        let fixture = makeFixture(mode: .dormant)
+        fixture.host.topology = .dormantAutoRestoreDisabled
+        let observer = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
+        let target = makeReadyCandidate(windowID: 2, sessionID: targetSessionID)
+        let earlierTarget = makeReadyCandidate(windowID: 3, sessionID: earlier.targetSessionID)
+        replaceTopology(fixture, with: [observer, target, earlierTarget])
+        await fixture.bridge.bootstrapIntentStore(fixture.store)
+        await fixture.bridge.test_settleLaunchReconciliation()
+        let reads = fixture.host.candidateCallCount
+        try XCTUnwrap(fixture.bridge.launchCoordinator).markDirty()
+        await fixture.bridge.test_settleLaunchReconciliation()
+        XCTAssertEqual(fixture.host.candidateCallCount, reads, "Nothing is parked")
+        let added = await fixture.bridge.addMonitorLink(observerEndpoint: observer.domainEndpoint, targetEndpoint: target.domainEndpoint)
+        guard case .added = added else { return XCTFail("Expected a live link, got \(added)") }
+        let original = await liveReference(fixture)
+
+        fixture.bridge.noteOversightWindowClosing(windowID: 2)
+        replaceTopology(fixture, with: [observer, earlierTarget])
+        await fixture.bridge.invalidateWindow(2, reason: .windowClosed)
+        await fixture.bridge.test_settleLaunchReconciliation()
+        let parked = await liveReference(fixture)
+        XCTAssertNil(parked)
+
+        replaceTopology(fixture, with: [observer, makeReadyCandidate(windowID: 4, sessionID: targetSessionID), earlierTarget])
+        fixture.bridge.noteTopologyMayHaveChanged()
+        await fixture.bridge.test_settleLaunchReconciliation()
+        let liveReturned = await liveReference(fixture)
+        let returned = try XCTUnwrap(liveReturned)
+        XCTAssertNotEqual(returned, original)
+        XCTAssertTrue(fixture.bridge.restorationAllowsDelivery(returned))
+        let live = await fixture.authority.links(forObserver: observerSessionID).items.map(\.targetSessionID)
+        XCTAssertEqual(live, [targetSessionID])
+    }
+
     // MARK: - Dormant rows (no data loss)
 
     // Failed launch cleanup and Retry saving remain covered for committed deletions by

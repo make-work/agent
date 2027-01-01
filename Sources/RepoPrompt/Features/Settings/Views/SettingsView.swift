@@ -26,6 +26,7 @@ struct SettingsView: View {
     var onAPIKeyUpdated: (() -> Void)?
 
     @Binding var selectedTab: SettingsTab
+    private let showsWizard: Bool
     private let firstLaunch: AgentSetupView.FirstLaunch?
     @State private var searchText: String = ""
     @State private var providerReveal: ProviderReveal?
@@ -44,12 +45,17 @@ struct SettingsView: View {
         SettingsTab.searchResults(for: searchText)
     }
 
+    static func listed(_ tabs: [SettingsTab], showsWizard: Bool) -> [SettingsTab] {
+        showsWizard ? tabs : tabs.filter { $0 != .setupWizard }
+    }
+
     init(
         promptViewModel: PromptViewModel,
         apiSettingsViewModel: APISettingsViewModel,
         windowState: WindowState,
         onAPIKeyUpdated: (() -> Void)?,
         selectedTab: Binding<SettingsTab>,
+        showsWizard: Bool = true,
         firstLaunch: AgentSetupView.FirstLaunch? = nil,
         closeAction: (() -> Void)? = nil
     ) {
@@ -58,6 +64,7 @@ struct SettingsView: View {
         self.windowState = windowState
         self.onAPIKeyUpdated = onAPIKeyUpdated
         _selectedTab = selectedTab
+        self.showsWizard = showsWizard
         self.firstLaunch = firstLaunch
         self.closeAction = closeAction
     }
@@ -103,7 +110,7 @@ struct SettingsView: View {
             if providerReveal?.tab != page {
                 providerReveal = nil
             }
-            if !searchText.isEmpty, !Self.searchResults(for: searchText).contains(page) {
+            if !searchText.isEmpty, !Self.listed(Self.searchResults(for: searchText), showsWizard: showsWizard).contains(page) {
                 searchText = ""
             }
         }
@@ -133,12 +140,12 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var sidebarList: some View {
-        let searchResults = Self.searchResults(for: searchText)
+        let searchResults = Self.listed(Self.searchResults(for: searchText), showsWizard: showsWizard)
         if searchText.isEmpty {
             List(selection: sidebarSelection) {
                 ForEach(Self.sidebarSectionOrder, id: \.self) { section in
                     Section {
-                        ForEach(Self.tabs(in: section), id: \.self) { tab in
+                        ForEach(Self.listed(Self.tabs(in: section), showsWizard: showsWizard), id: \.self) { tab in
                             sidebarRow(for: tab)
                                 .tag(Optional(tab))
                         }
@@ -189,7 +196,7 @@ struct SettingsView: View {
                 .foregroundColor(Color(NSColor.labelColor))
                 .accessibilityLabel("Search settings")
                 .onSubmit {
-                    if let first = Self.searchResults(for: searchText).first {
+                    if let first = Self.listed(Self.searchResults(for: searchText), showsWizard: showsWizard).first {
                         sidebarSelection.wrappedValue = first
                     }
                 }

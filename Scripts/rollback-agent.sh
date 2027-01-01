@@ -10,7 +10,7 @@ usage() {
         'Preview by default. Omit the path to use .rollback-<previous build>.noindex/Minibrain Agent.app beside this script.' \
         'Quit the app and helpers first. Run without sudo. Nothing will be launched.' \
         'Requires completed setup and compatible settings. Build 86 cannot use fresh 87 profiles or schema 16.' \
-        '--apply asks before replacing /Applications/Minibrain Agent.app (release 90 to release 89, release 89 to build 88, 88 to 87 or 87 to 86).' \
+        '--apply asks before replacing /Applications/Minibrain Agent.app (release 91 to release 90, release 90 to release 89, release 89 to build 88, 88 to 87 or 87 to 86).' \
         'Both originals are kept. Existing grants and changes persist.'
 }
 die() { printf 'Rollback stopped: %s\n' "$1" >&2; exit 1; }
@@ -56,7 +56,7 @@ resolve() {
             absent "$dir/$name" && continue
             case $base in
                 ".rollback-$to.noindex") candidate=$dir/$name ;;
-                .rollback-8[678].noindex|.rollback-90.noindex)
+                .rollback-8[678].noindex|.rollback-9[01].noindex)
                     local sibling=${base#.rollback-}
                     verify "$dir/$name" "${sibling%.noindex}" >/dev/null || return 1 ;;
                 *) return 1 ;;
@@ -99,7 +99,7 @@ settled_keys() {
         /usr/bin/plutil -extract receipt raw -expect dictionary -o - - | /usr/bin/sort) || return 1
     [[ $keys == "$expected" ]] ||
         [[ $1 == imported && $keys == $'chooserPending\n'"$expected" && $(field "$receipt" chooserPending bool) == false ]] ||
-        [[ ( $to == 87 || $to == 88 || $to == 90 ) && $1 == fresh && $keys == $'createdAt\ndomain\nkind\nphase\nrequiresOverseerOptIn\ntransactionID\nversion' &&
+        [[ $to != 86 && $1 == fresh && $keys == $'createdAt\ndomain\nkind\nphase\nrequiresOverseerOptIn\ntransactionID\nversion' &&
            $(field "$receipt" requiresOverseerOptIn bool) == true ]]
 }
 
@@ -125,7 +125,7 @@ compatible() {
     uuid=$(field "$receipt" transactionID) && [[ $uuid =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]] || return 1
     stamp=$(field "$receipt" createdAt) && [[ $stamp =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] &&
         [[ $(/bin/date -ju -f '%Y-%m-%dT%H:%M:%SZ' "$stamp" '+%Y-%m-%dT%H:%M:%SZ') == "$stamp" ]] || return 1
-    v=$(field "$settings" schemaVersion integer) && [[ $v =~ ^([1-5]|[7-9]|1[0-5])$ || ( ( $to == 87 || $to == 88 || $to == 90 ) && $v == 16 ) ]] &&
+    v=$(field "$settings" schemaVersion integer) && [[ $v =~ ^([1-5]|[7-9]|1[0-5])$ || ( $to != 86 && $v == 16 ) ]] &&
         [[ $(field "$settings" schemaLineage) == repoprompt-ce.global-settings ]] || return 1
     [[ $(header_ids) == "$before" ]] && printf '%s' "$before"
 }
@@ -152,10 +152,11 @@ verify() {
     for p in "$bin/MinibrainAgent" "$helper"; do
         [[ -f $p && -x $p && ! -L $p ]] || return 1
     done
-    # Build 90 is always release 89. Only the installed app can have a later build.
+    # Build 90 is always release 89, and build 91 release 90. Only the installed app can have a later build.
     case $2 in
         8[678]) ;;
         90) [[ $(field "$info" MakeWorkRelease) == 89 ]] || return 1 ;;
+        91) [[ $(field "$info" MakeWorkRelease) == 90 ]] || return 1 ;;
         *) [[ $(field "$info" MakeWorkRelease) == "$release" ]] || return 1 ;;
     esac
     [[ $(field "$info" CFBundleIdentifier) == "$bundle" && $(field "$info" CFBundleVersion) == "$2" &&
@@ -176,16 +177,20 @@ expected="build $from" release=
 case $from in
     88) to=87 ;;
     87) to=86 ;;
-    *) [[ $from =~ ^[1-9][0-9]{1,3}$ ]] && (( from >= 89 )) || die 'Expected signed Make Work release 90 or 89, or build 88 or 87 installed.'
+    *) [[ $from =~ ^[1-9][0-9]{1,3}$ ]] && (( from >= 89 )) || die 'Expected signed Make Work release 91, 90 or 89, or build 88 or 87 installed.'
        release=89 to=88
-       [[ $(field "$info" MakeWorkRelease) == 90 ]] && (( from > 90 )) && release=90 to=90
+       case $(field "$info" MakeWorkRelease) in
+           90) (( from > 90 )) && release=90 to=90 ;;
+           91) (( from > 91 )) && release=91 to=91 ;;
+       esac
        expected="release $release (build $from)" ;;
 esac
-# "90" is both a release and a build, so the 90 to 89 messages always say which one they mean.
+# "90" and "91" are both releases and builds, so messages from release 90 on always say which one they mean.
 unit=build Unit=Build old=$from new=$to old_label=$from new_label=$to confirmation="ROLLBACK $from TO $to"
-if [[ $release == 90 ]]; then
-    unit=release Unit=Release old=90 new=89 old_label="release 90, build $from" new_label="release 89, build $to"
-    confirmation='ROLLBACK RELEASE 90 TO RELEASE 89'
+if [[ $release == 9[01] ]]; then
+    unit=release Unit=Release old=$release new=$((release - 1))
+    old_label="release $old, build $from" new_label="release $new, build $to"
+    confirmation="ROLLBACK RELEASE $old TO RELEASE $new"
 fi
 old_sig=$(verify "$target" "$from") || die "Expected signed Make Work $expected installed."
 source_app=$(resolve) || die "Supply exactly one distinct, non-symlinked staged app for $unit $new."
@@ -200,6 +205,9 @@ if [[ $to == 87 ]]; then
 fi
 if [[ $release == 90 ]]; then
     printf '%s\n' 'If you switched provider in release 90 and have not sent a message in that chat since, release 89 can leave its most recent turns out of the handover.'
+fi
+if [[ $release == 91 ]]; then
+    printf '%s\n' 'If you saved or changed a Custom API in release 91, release 90 limits its replies to 8192 tokens until you set another limit there.'
 fi
 printf '%s\n' 'Both originals are kept. Existing grants (including Full Access) and changes persist.' \
     'Keep the app and helpers closed. Nothing will be launched.'

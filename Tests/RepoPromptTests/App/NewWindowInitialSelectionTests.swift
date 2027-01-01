@@ -3654,20 +3654,17 @@ import XCTest
                             && !discovery.isEmpty && discovery.allSatisfy(\.isComplete)
                     }
 
-                    // Shutting a host down always parks links on the shared bridge.
-                    let (bridge, previousStore) = await AgentSessionActor.run {
-                        let bridge = AgentSessionLinkRuntimeBridge.shared
-                        let previousStore = bridge.intentStore
-                        bridge.attach(host: linksHost)
-                        return (bridge, previousStore)
-                    }
-                    addTeardownBlock {
-                        await AgentSessionActor.run {
-                            bridge.installIntentStore(previousStore)
-                        }
-                        await MainActor.run {
-                            WindowStatesManager.shared.attachAgentSessionLinkBridge()
-                        }
+                    // The shared bridge keeps the launch state an earlier test gave it, so this test uses its own.
+                    let bridge = await AgentSessionActor.run {
+                        let authority = DomainAgentSessionLinkAuthority(
+                            identity: DomainRuntimeIdentity(
+                                runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()
+                            ),
+                            now: { Date() }
+                        )
+                        let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: linksHost)
+                        linksHost.linkBridge = bridge
+                        return bridge
                     }
                     await bridge.bootstrapIntentStore(AgentSessionOversightIntentStore(
                         fileURL: directory.appendingPathComponent(AgentSessionOversightIntentStore.filename),
@@ -3705,6 +3702,8 @@ import XCTest
                         await AgentSessionActor.run { vm.test_sessions[targetTab.id]?.hasLoadedPersistedState == true }
                     }
                     let windowRouteID = await AgentSessionActor.run { vm.test_runtimeHost.routeID }
+                    // The window reports its changes to the shared bridge, so wake this one directly.
+                    await bridge.noteTopologyMayHaveChanged()
                     try await AsyncTestWait.waitUntil("saved link follows the session into the window", timeout: 15) {
                         await liveLink()?.targetRoute == windowRouteID
                     }
@@ -12526,6 +12525,8 @@ import XCTest
             projectionObserversByWindowID.removeAll()
             for manager in managers {
                 await manager.debugDrainScheduledSaves()
+                // As when a window closes. Otherwise a surviving model still writes the shared GLM flag.
+                manager.promptViewModel.apiSettingsViewModel?.prepareForWindowClose()
                 manager.prepareForWindowClose()
                 await manager.awaitRootReconciliationShutdown()
             }

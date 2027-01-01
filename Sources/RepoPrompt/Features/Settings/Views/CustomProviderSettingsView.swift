@@ -94,30 +94,6 @@ struct CustomProviderSettingsView: View {
                 .textFieldStyle(RoundedBorderTextFieldStyle())
             Text("Leave blank to fetch models. If the provider can’t list models, enter an ID to test it directly.").font(.caption).foregroundColor(.secondary)
 
-            HStack {
-                Text("Default Output Max Tokens:")
-                TextField("e.g., 8192", text: $viewModel.customProviderMaxTokensString)
-                    .textFieldStyle(RoundedBorderTextFieldStyle())
-                    .frame(maxWidth: 100)
-                Button(action: {
-                    Task {
-                        do {
-                            try await viewModel.saveCustomProviderMaxTokens()
-                            alertMessage = "Maximum token limit updated."
-                        } catch {
-                            alertMessage = "Failed to save max tokens: \(error.localizedDescription)"
-                        }
-                        showAlert = true
-                    }
-                }) {
-                    Image(systemName: "tray.and.arrow.down")
-                        .frame(width: 16, height: 16)
-                }
-                .disabled(!viewModel.isCustomProviderValid || isValidating)
-                .buttonStyle(CustomButtonStyle())
-            }
-            Text("Set to 0 for model default. Increase if outputs are cut off.").font(.caption).foregroundColor(.secondary)
-
             Toggle("Content-Type header", isOn: $viewModel.customProviderIncludeContentType)
             HStack {
                 Group {

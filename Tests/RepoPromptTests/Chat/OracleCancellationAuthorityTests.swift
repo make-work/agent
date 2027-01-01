@@ -1489,6 +1489,46 @@ final class OracleCancellationAuthorityTests: XCTestCase {
         }
     }
 
+    /// The Oracle button asks for a count for every chat it lists. The chat list of a long-lived
+    /// workspace holds hundreds of chats, so the count must come from the chat the caller holds.
+    func testLiveMessageCountUsesTheCallersChatWithoutSearchingTheChatList() async throws {
+        try await withEditableChat { oracle, _, _ in
+            let unlisted = ChatSession(messages: [
+                StoredMessage(isUser: true, rawText: "Question", sequenceIndex: 0),
+                StoredMessage(isUser: false, rawText: "Answer", sequenceIndex: 1)
+            ])
+            XCTAssertFalse(oracle.sessions.contains { $0.id == unlisted.id })
+            XCTAssertEqual(oracle.liveMessageCount(for: unlisted), 2)
+        }
+    }
+
+    func testLiveMessageCountFollowsLoadingNewMessagesAndUnloading() async throws {
+        try await withEditableChat { oracle, chat, url in
+            @MainActor func count() throws -> Int? {
+                try oracle.liveMessageCount(for: XCTUnwrap(oracle.sessions.first { $0.id == chat.id }))
+            }
+            XCTAssertNotNil(oracle.messageStore[chat.id])
+            XCTAssertEqual(try count(), 4)
+
+            oracle.withSessionMessages(chat.id) {
+                $0.append(AIChatMessage(content: "Unsaved question", isUser: true, sequenceIndex: 4))
+            }
+            XCTAssertEqual(try count(), 5, "A new message counts before it is saved")
+
+            let workspace = try XCTUnwrap(oracle.workspaceManager.activeWorkspace)
+            oracle.autosaveChatHistory(for: chat.id, force: true)
+            await oracle.drainTrackedAutosaves(for: workspace.id)
+            await oracle.startNewChatSession(reuseBlankSession: false)
+            await oracle.startNewChatSession(reuseBlankSession: false)
+            await oracle.drainTrackedAutosaves(for: workspace.id)
+            XCTAssertNil(oracle.messageStore[chat.id])
+            XCTAssertEqual(try count(), 5, "An unloaded chat keeps its count")
+
+            await oracle.loadChatSession(from: url)
+            XCTAssertEqual(try count(), 5)
+        }
+    }
+
     func testStaleSaveRecoversInputAfterTwoChatSwitchesWithoutOverwritingNewDraft() async throws {
         try await withEditableChat { oracle, chat, url in
             let workspace = try XCTUnwrap(oracle.workspaceManager.activeWorkspace)

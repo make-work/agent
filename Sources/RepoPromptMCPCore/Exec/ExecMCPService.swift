@@ -25,7 +25,7 @@ package actor ExecMCPService: Service {
     package init(options: ExecOptions, logger: Logger? = nil) {
         self.options = options
         sessionToken = UUID().uuidString
-        clientName = "\(MCPFilesystemIdentity.current.cliClientNamePrefix) (Exec)"
+        clientName = MCPFilesystemIdentity.current.cliExecClientName
         var configuredLogger = logger ?? Logger(label: "mcp.exec") { _ in
             SwiftLogNoOpLogHandler()
         }

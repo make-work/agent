@@ -590,6 +590,101 @@ final class VCSServiceSharedWorktreeListingTests: XCTestCase {
         XCTAssertTrue(result.contains { $0.path == linkedRoot.path })
     }
 
+    // MARK: - Work grows with the worktrees asked for, not with those that exist
+
+    #if DEBUG
+        func testRefreshesResolveOnlyTheMainAndRequestedWorktreesAmongHundreds() async throws {
+            let others = try addUnusedWorktrees(count: 300)
+            let service = makeProductionService()
+            let expected = try await service.listGitWorktrees(at: mainRoot)
+            XCTAssertEqual(expected.count, 302)
+            let git = await service.gitBackend().gitService
+            let before = await git.listedWorktreeResolutionCount
+            XCTAssertEqual(before, 302, "Control: an explicit listing resolves every worktree")
+
+            for root in [mainRoot, linkedRoot, others[0], others[299]].compactMap(\.self) {
+                let context = await service.gitWorktreeContext(for: root)
+                let row = try XCTUnwrap(expected.first { $0.path == root.path })
+                XCTAssertEqual(context, GitWorktreeContextSummary(descriptor: row), root.lastPathComponent)
+            }
+
+            let after = await git.listedWorktreeResolutionCount
+            XCTAssertEqual(after - before, 1, "The shared enumeration may resolve only the main worktree")
+        }
+    #endif
+
+    /// Each case compares with the answer taken from a complete listing, which is what a refresh used before.
+    func testContextMatchesACompleteListingForEveryKindOfPath() async throws {
+        let others = try addUnusedWorktrees(count: 300)
+        let clock = ManualClock()
+        let service = makeProductionService(clock: clock)
+        let subdirectory = linkedRoot.appendingPathComponent("Sources", isDirectory: true)
+        try FileManager.default.createDirectory(at: subdirectory, withIntermediateDirectories: true)
+        func contextFromCompleteListing(_ url: URL, root: URL) async -> GitWorktreeContextSummary? {
+            let resolved = resolvedGit(root)
+            let listing = try? await service.listGitWorktrees(for: resolved)
+            return await service.gitWorktreeContext(for: url, resolved: resolved, worktrees: listing)
+        }
+
+        let cases: [(url: URL, root: URL)] = [(linkedRoot, linkedRoot), (subdirectory, linkedRoot), (mainRoot, mainRoot)]
+        for (url, root) in cases {
+            let context = await service.gitWorktreeContext(for: url)
+            let expected = await contextFromCompleteListing(url, root: root)
+            XCTAssertNotNil(context)
+            XCTAssertEqual(context, expected, url.lastPathComponent)
+        }
+
+        let outside = fixture.sandbox.appendingPathComponent("not-a-repository", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        let outsideContext = await service.gitWorktreeContext(for: outside)
+        XCTAssertNil(outsideContext)
+
+        // The window still holds this root when its checkout disappears without `git worktree remove`.
+        try FileManager.default.removeItem(at: linkedRoot)
+        clock.advance(by: 3)
+        let removed = await service.gitWorktreeContext(for: linkedRoot, resolved: resolvedGit(linkedRoot))
+        let expectedRemoved = await contextFromCompleteListing(linkedRoot, root: linkedRoot)
+        XCTAssertEqual(removed, expectedRemoved)
+
+        // A new repository at a worktree's path must not be reported as the old repository's worktree. The
+        // check above made the service forget its root, so this one uses a root the service still remembers.
+        let reusedRoot = others[0]
+        let beforeReuse = await service.gitWorktreeContext(for: reusedRoot)
+        XCTAssertEqual(beforeReuse?.isMain, false)
+        try FileManager.default.removeItem(at: reusedRoot)
+        try fixture.initializeRepository(at: reusedRoot)
+        clock.advance(by: 3)
+        let reused = await service.gitWorktreeContext(for: reusedRoot, resolved: resolvedGit(reusedRoot))
+        let expectedReused = await contextFromCompleteListing(reusedRoot, root: reusedRoot)
+        XCTAssertEqual(reused, expectedReused)
+        XCTAssertEqual(reused?.isMain, true)
+    }
+
+    func testRepeatedPathsStillCollapseOrConflictWhenOnlyTheCurrentWorktreeIsResolved() async throws {
+        let git = GitService()
+        let main = GitWorktreePorcelainRecord(
+            path: mainRoot.path, branch: "main", isDetached: false, isBare: false, isLocked: false, isPrunable: false
+        )
+        var linked = main
+        linked.path = linkedRoot.path
+        linked.branch = "feature"
+        var alias = linked
+        alias.path = linkedRoot.deletingLastPathComponent().path + "/./" + linkedRoot.lastPathComponent
+
+        let collapsed = try await git.makeWorktreeDescriptors(
+            from: [main, linked, alias], currentRepoURL: mainRoot, resolvingOnlyCurrent: true
+        )
+        XCTAssertEqual(collapsed.map(\.path), [mainRoot.path, linkedRoot.path])
+
+        alias.branch = "other"
+        do {
+            _ = try await git.makeWorktreeDescriptors(
+                from: [main, linked, alias], currentRepoURL: mainRoot, resolvingOnlyCurrent: true
+            )
+            XCTFail("Different records for one path must still be refused")
+        } catch is GitError {}
+    }
+
     func testProjectionChangesOnlyIsCurrent() {
         let original = GitWorktreeDescriptor(
             worktreeID: "wt",
@@ -632,6 +727,38 @@ final class VCSServiceSharedWorktreeListingTests: XCTestCase {
     }
 
     // MARK: - Helpers
+
+    /// The service as the app builds it, apart from its clock and an environment that names no repository.
+    private func makeProductionService(clock: ManualClock = ManualClock()) -> VCSService {
+        VCSService(
+            jjRunner: JJCommandRunner(),
+            sharedWorktreeListingConfiguration: SharedWorktreeListingConfiguration(
+                now: { clock.now },
+                gitProcessEnvironment: { [:] }
+            )
+        )
+    }
+
+    /// Writes the files `git worktree add` would, because running it hundreds of times is slow.
+    private func addUnusedWorktrees(count: Int) throws -> [URL] {
+        let head = try fixture.runGit(["rev-parse", "HEAD"], at: mainRoot).trimmingCharacters(in: .whitespacesAndNewlines)
+        return try (0 ..< count).map { index in
+            let root = fixture.sandbox.appendingPathComponent("unused-\(index)", isDirectory: true)
+            let gitDir = mainRoot.appendingPathComponent(".git/worktrees/unused-\(index)", isDirectory: true)
+            for directory in [root, gitDir] {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            }
+            for (file, text) in [
+                (root.appendingPathComponent(".git"), "gitdir: \(gitDir.path)"),
+                (gitDir.appendingPathComponent("gitdir"), root.appendingPathComponent(".git").path),
+                (gitDir.appendingPathComponent("commondir"), "../.."),
+                (gitDir.appendingPathComponent("HEAD"), head)
+            ] {
+                try Data((text + "\n").utf8).write(to: file)
+            }
+            return root
+        }
+    }
 
     private func makeService(spy: ListingSpy, clock: ManualClock, timeToLive: TimeInterval) -> VCSService {
         let backend = GitBackend()

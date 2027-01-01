@@ -3653,6 +3653,30 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertEqual(shutdowns, 1)
     }
 
+    /// The provider may have the first message. The one still waiting is certainly unsent.
+    func testProviderFailureReportsOnlyTheMessageItWasNeverGiven() async throws {
+        let (h, session, controller, _) = try await spyFixture()
+        let service = await h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
+        await controller.setTurnInFlight(true)
+        await controller.emit(.providerTurnStarted(turnID: UUID()))
+        await until("provider starts") { session.runState == .running }
+        try queueSteer("attempted", in: session, service: service)
+        let gate = Gate()
+        await controller.setFailSendAfterRecord(true)
+        await controller.setSendSuspension { await gate.wait() }
+        let accepted = await service.submitQueuedClaudeSteeringIfSupported(session: session)
+        XCTAssertTrue(accepted)
+        await until("the first write is held") { gate.isWaiting }
+        try queueSteer("waiting", in: session, service: service)
+        let waiting = try XCTUnwrap(session.items.last?.id)
+        let taken = TakenBackMessages()
+        defer { taken.stop() }
+        gate.open()
+        await until("the run fails") { session.runState == .failed && session.agentTask == nil }
+        XCTAssertEqual(taken.itemIDs, [waiting])
+        XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["attempted"])
+    }
+
     private func seedHydratedHistory(_ history: AgentTranscript, harness: AgentSessionLinkRunnerHarness, session: AgentTabSession, pendingUser: AgentChatItem? = nil) {
         // Mirror preparePersistedHydration's structured branch and hydrateSession: normalize
         // frozen caps, derive canonical working rows, install cold presentation and cursor.

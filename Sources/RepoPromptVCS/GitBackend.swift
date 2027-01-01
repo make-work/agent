@@ -100,8 +100,11 @@ package actor GitBackend: VCSBackend {
 
     // MARK: - Worktree Operations
 
-    package func listWorktrees(at repoURL: URL) async throws -> [GitWorktreeDescriptor] {
-        try await gitService.listWorktrees(at: repoURL)
+    package func listWorktrees(
+        at repoURL: URL,
+        resolvingOnlyCurrent: Bool = false
+    ) async throws -> [GitWorktreeDescriptor] {
+        try await gitService.listWorktrees(at: repoURL, resolvingOnlyCurrent: resolvingOnlyCurrent)
     }
 
     package func createWorktree(

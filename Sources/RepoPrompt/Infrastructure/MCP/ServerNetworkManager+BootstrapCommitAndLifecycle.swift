@@ -884,9 +884,10 @@ extension ServerNetworkManager {
         // Detach only captured old-generation connection registries before yielding. Their
         // managers are stopped below, but a slow cross-actor stop must not leave stale sessions
         // visible to a replacement lifecycle or clear replacement registries when it resumes.
-        for (id, _) in connectionsToStop {
+        for (id, connectionManager) in connectionsToStop {
             connectionTasks[id]?.cancel()
             connections.removeValue(forKey: id)
+            discardUnpersistedRouting(sessionToken: connectionManager.capabilityToken)
             connectionLifecycleGenerationByID.removeValue(forKey: id)
             bootstrapClaimedPIDByConnectionID.removeValue(forKey: id)
             bootstrapObservedPeerPIDByConnectionID.removeValue(forKey: id)

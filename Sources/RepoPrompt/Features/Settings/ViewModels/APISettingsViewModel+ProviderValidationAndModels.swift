@@ -461,7 +461,6 @@ extension APISettingsViewModel {
                 customProviderApiKey,
                 customProviderHTTPConsentEndpoint,
                 customProviderUserModel,
-                customProviderMaxTokensString,
                 String(customProviderIncludeContentType)
             ]
         }
@@ -495,7 +494,6 @@ extension APISettingsViewModel {
         let consentEndpoint = customProviderHTTPConsentEndpoint
         try ProviderEndpointConsent.validate(baseURL, credentialBearing: !apiKey.isEmpty, consentEndpoint: consentEndpoint)
         let userModel = customProviderUserModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        let maxTokensValue = Int(customProviderMaxTokensString)
 
         // 1️⃣ Validate endpoint: either test custom model OR fetch model list
         var fetchedModels: [String] = []
@@ -506,7 +504,6 @@ extension APISettingsViewModel {
                 host: OpenAIProviderAppHost(),
                 apiKey: apiKey,
                 baseURL: URL(string: baseURL),
-                configuredMaxTokens: 16,
                 overrideVersion: detectedVersion,
                 includeUsageInStream: false,
                 httpCredentialConsentEndpoint: consentEndpoint
@@ -520,8 +517,7 @@ extension APISettingsViewModel {
             do {
                 let result = try await testProvider.completeMessage(
                     testMessage,
-                    model: .customProviderUser(name: userModel),
-                    maxTokens: 10
+                    model: .customProviderUser(name: userModel)
                 )
                 guard result.text.lowercased().contains("hello") else {
                     throw CustomProviderValidationError.modelTestFailed(model: userModel)
@@ -586,7 +582,6 @@ extension APISettingsViewModel {
             headers: [:],
             name: "Custom",
             enabledModels: retainedEnabled, // ← preserve!
-            maxTokens: maxTokensValue,
             userPreferredModel: userModel.isEmpty ? nil : userModel,
             includeContentTypeHeader: customProviderIncludeContentType,
             apiVersion: detectedVersion,
@@ -789,7 +784,6 @@ extension APISettingsViewModel {
         isCustomProviderValid = false
         availableCustomModels = []
         setCustomEnabledModelSet([])
-        customProviderMaxTokensString = "8192" // Reset to default
 
         await updateAvailableModels()
 
@@ -815,25 +809,12 @@ extension APISettingsViewModel {
 
     // MARK: - Stand-alone Custom-Provider settings
 
-    func saveCustomProviderMaxTokens() async throws {
-        let input = customProviderMaxTokensString
-        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        let limit = Int(trimmed).flatMap { $0 > 0 ? $0 : nil }
-        _ = try await editCustomProvider(.maxTokens(limit))
-        if customProviderMaxTokensString == input { customProviderMaxTokensString = trimmed }
-    }
-
-    private func editCustomProvider(_ edit: CustomProviderConfiguration.MetadataEdit) async throws -> CustomProviderConfiguration {
-        let current = endpointCheck(for: .customProvider, revision: SecureKeysService.changes(in: .customProviderAPI))
-        guard current() else { throw AIProviderError.providerNotConfigured }
-        let config = try await CustomProviderConfiguration.update(edit, address: customProviderURL, keyManager: keyManager)
-        guard current() else { throw AIProviderError.providerNotConfigured }
-        return config
-    }
-
     func toggleCustomModel(_ modelName: String) async {
         do {
-            let config = try await editCustomProvider(.toggleModel(modelName))
+            let current = endpointCheck(for: .customProvider, revision: SecureKeysService.changes(in: .customProviderAPI))
+            guard current() else { throw AIProviderError.providerNotConfigured }
+            let config = try await CustomProviderConfiguration.toggleModel(modelName, address: customProviderURL, keyManager: keyManager)
+            guard current() else { throw AIProviderError.providerNotConfigured }
             setCustomEnabledModelSet(config.enabledModels)
             await updateAvailableModels()
         } catch {

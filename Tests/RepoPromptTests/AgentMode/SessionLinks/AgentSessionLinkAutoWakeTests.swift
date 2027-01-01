@@ -3509,6 +3509,167 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
     }
 
+    /// The folder is gone before the window opens, as after a move in Finder.
+    @MainActor
+    func testRelocatingAMovedFolderLoadsItsChatsInTheSameWindow() async throws {
+        let (window, workspace, sessionID, root, provider) = try await openWorkspaceWithoutItsFolder { root in
+            try FileManager.default.moveItem(atPath: root, toPath: root + "-moved")
+        }
+        let agent = window.agentModeViewModel
+        let tabID = try XCTUnwrap(workspace.activeComposeTabID)
+        XCTAssertEqual(agent.workspaceAdoption?.missingFolder, root)
+        XCTAssertEqual(agent.makeComposerProps(tabID: tabID).submitDisabledReason, "Missing folder: \(root)")
+        guard case let .invalidParams(refusal)? = agent.workspaceActivationRefusalMCPError(expectedWorkspaceID: workspace.id) else {
+            return XCTFail("Tools must be refused")
+        }
+        XCTAssertEqual(refusal, "Missing folder: \(root). Restore or relocate it in the app. If Retry is still shown there, click it. Then run this command again.")
+        agent.storeDraftText(for: tabID, "Keep this draft")
+
+        do {
+            try await agent.relocateMissingFolder(root, to: URL(fileURLWithPath: root + "-nowhere"))
+            XCTFail("Accepted a folder that isn't there")
+        } catch WorkspaceManagerViewModel.RelocationError.invalidFolder {}
+        XCTAssertEqual(agent.workspaceAdoption?.missingFolder, root, "A failed choice leaves the action in place")
+
+        try await agent.relocateMissingFolder(root, to: URL(fileURLWithPath: root + "-moved"))
+        XCTAssertNil(agent.refusedWorkspaceActivationOwner)
+        XCTAssertEqual(window.workspaceManager.workspace(withID: workspace.id)?.repoPaths, [root + "-moved"])
+        await addVisibleLifetimeHostCleanup(agent.runtimeHost)
+        try await AsyncTestWait.waitUntil("load the saved chat") {
+            let loaded = await AgentSessionActor.run {
+                agent.test_sessions[tabID].map { $0.hasLoadedPersistedState && $0.activeAgentSessionID == sessionID } == true
+            }
+            return loaded && AgentComposerProjection.props(vm: agent, subject: .currentTab).submitTarget?.tabID == tabID
+        }
+        let resolved = await AgentSessionActor.run { (agent.test_sessions[tabID], agent.test_drafts.text(for: tabID)) }
+        let session = try XCTUnwrap(resolved.0)
+        XCTAssertEqual(resolved.1, "Keep this draft")
+        XCTAssertNil(agent.makeComposerProps(tabID: tabID).submitDisabledReason)
+
+        await AgentSessionActor.run {
+            session.selectedAgent = .openCode
+            session.selectedModelRaw = "model-a"
+            session.oversight.autoWakeOnUpdates = false
+        }
+        let target = try XCTUnwrap(AgentComposerProjection.props(vm: agent, subject: .currentTab).submitTarget)
+        let sent = await agent.submitUserTurnCreatingSessionIfNeeded(text: "After the move", target: target)
+        XCTAssertEqual(sent, .submitted)
+        try await AsyncTestWait.waitUntil("start the turn") {
+            await AgentSessionActor.run { session.agentTask != nil && session.runID != nil && session.acpController != nil }
+        }
+        _ = try await routeScriptedHostProvider(session)
+        let task = await AgentSessionActor.run { session.agentTask }
+        await task?.value
+        XCTAssertEqual(provider.promptedMessages.count, 1)
+    }
+
+    /// The relocate action is withdrawn without a restart, and Retry then loads the chats.
+    @MainActor
+    func testAFolderRelocatedInManageWorkspacesLeavesOnlyRetry() async throws {
+        let (window, workspace, _, root, _) = try await openWorkspaceWithoutItsFolder { root in
+            try FileManager.default.moveItem(atPath: root, toPath: root + "-moved")
+        }
+        let agent = window.agentModeViewModel
+        XCTAssertEqual(agent.relocatableFolder, root)
+        agent.syncComposerUIState()
+        XCTAssertEqual(agent.ui.composer.props.submitDisabledReason, "Missing folder: \(root)")
+        var redraws = 0
+        let drawing = agent.ui.transcript.objectWillChange.sink { redraws += 1 }
+
+        try await window.workspaceManager.relocateFolder(root, to: URL(fileURLWithPath: root + "-moved"), workspaceID: workspace.id)
+        withExtendedLifetime(drawing) { XCTAssertGreaterThan(redraws, 0) }
+        XCTAssertNil(agent.relocatableFolder)
+        XCTAssertEqual(agent.ui.composer.props.submitDisabledReason, AgentModeViewModel.workspaceActivationFailureMessage)
+        guard case let .invalidParams(refusal)? = agent.workspaceActivationRefusalMCPError(expectedWorkspaceID: workspace.id) else {
+            return XCTFail("Tools must be refused")
+        }
+        XCTAssertEqual(refusal, "Agent Mode could not start for this workspace. Use Retry in Agent Mode, then run this command again.")
+
+        try await agent.retryWorkspaceActivation(XCTUnwrap(agent.refusedWorkspaceActivationOwner))
+        XCTAssertNil(agent.refusedWorkspaceActivationOwner)
+        await addVisibleLifetimeHostCleanup(agent.runtimeHost)
+    }
+
+    @MainActor
+    func testAnUnreadableFolderIsNotCalledMissing() async throws {
+        let (window, workspace, _, root, _) = try await openWorkspaceWithoutItsFolder { root in
+            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: root)
+        }
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root) }
+        let agent = window.agentModeViewModel
+        XCTAssertNil(agent.workspaceAdoption?.missingFolder)
+        XCTAssertEqual(
+            agent.makeComposerProps(tabID: workspace.activeComposeTabID).submitDisabledReason,
+            AgentModeViewModel.workspaceActivationFailureMessage
+        )
+        guard case let .invalidParams(refusal)? = agent.workspaceActivationRefusalMCPError(expectedWorkspaceID: workspace.id) else {
+            return XCTFail("Tools must be refused")
+        }
+        XCTAssertEqual(refusal, "Agent Mode could not start for this workspace. Use Retry in Agent Mode, then run this command again.")
+        let disconnected = await WorkspaceOpeningAvailability.firstMissingFolder(in: ["/Volumes/\(UUID())/project"])
+        XCTAssertNil(disconnected)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root)
+        try await agent.retryWorkspaceActivation(XCTUnwrap(agent.refusedWorkspaceActivationOwner))
+        XCTAssertNil(agent.refusedWorkspaceActivationOwner)
+        await addVisibleLifetimeHostCleanup(agent.runtimeHost)
+    }
+
+    /// Opens a saved chat whose one project folder `breakFolder` has just made unusable.
+    @MainActor
+    private func openWorkspaceWithoutItsFolder(
+        _ breakFolder: (String) throws -> Void
+    ) async throws -> (WindowState, WorkspaceModel, UUID, String, AgentSessionLinkCapturingACPProvider) {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("AgentMovedFolder-\(UUID())")
+        let root = directory.appendingPathComponent("surf-cli", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: "moved-folder-\(UUID())", storageDirectory: directory,
+            workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+            eventDirectory: directory.appendingPathComponent("events"),
+            temporaryDirectory: directory.appendingPathComponent("tmp"), externalReloadInterval: nil
+        ))
+        try await runtime.start()
+        addTeardownBlock {
+            _ = await runtime.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+        defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
+        let transport = MCPService(controller: ServerController(), hostBootstrapOperation: {}, controllerStartOperation: {}, controllerFullShutdownOperation: {})
+        addTeardownBlock { await transport.fullShutdown() }
+        let script = try AgentSessionLinkACPServerScript.write(to: directory)
+        let provider = AgentSessionLinkCapturingACPProvider(providerID: .openCode, commandPath: script.path, environment: [:])
+
+        let sessionID = UUID()
+        let tab = ComposeTabState(activeAgentSessionID: sessionID)
+        var workspace = WorkspaceModel(name: "Moved", repoPaths: [root.path], customStoragePath: directory.appendingPathComponent("sessions"))
+        workspace.composeTabs = [tab]
+        workspace.activeComposeTabID = tab.id
+        _ = try await DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0).create(
+            workspace, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
+        )
+        _ = try await AgentSessionDataService.shared.saveAgentSession(.init(
+            id: sessionID, workspaceID: workspace.id, composeTabID: tab.id, name: "Saved conversation",
+            itemCount: 0, agentKind: AgentProviderKind.openCode.rawValue, agentModel: "model-a"
+        ), for: workspace)
+        try breakFolder(root.path)
+
+        let window = makeVisibleLifetimeWindow(runtime: runtime, providerResources: AgentRunProviderComposition(
+            headless: { _, _ in preconditionFailure("Only the visible chat starts") },
+            acp: { _, _ in provider },
+            controller: { try ACPAgentSessionController(provider: $0, runRequest: $1, allowsProviderProcessLaunchForTesting: true) }
+        ), transport: transport)
+        try await activateVisibleLifetimeWorkspace(workspace, in: window, expectsHost: false)
+        let navigation = AgentModeNavigationController()
+        navigation.onAppear(isEmptyWorkspace: false, windowState: window, agentModeVM: window.agentModeViewModel)
+        guard case .workspaceActivationFailed = window.agentModeViewModel.ui.transcript.snapshot.panePresentation else {
+            throw AgentHostWorkspaceResources.Failure.contextUnavailable
+        }
+        return (window, workspace, sessionID, root.path, provider)
+    }
+
     @MainActor
     func testWorkspaceActivationRetryPreservesInactiveAndMidPreparationDraftsAndDispatchesOnceForFreshAndRestoredTabs() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("AgentActivationRetryDispatch-\(UUID())")

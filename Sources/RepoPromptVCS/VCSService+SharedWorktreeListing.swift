@@ -87,10 +87,10 @@ package struct SharedWorktreeListingKey: Hashable {
 package extension VCSService {
     /// Worktree listing for periodic, read-only Git context refreshes, shared across windows.
     ///
-    /// Every window refreshes its Git worktree context every ~2.5 s. Each refresh runs
-    /// `git worktree list` and resolves every linked worktree's `.git` and `commondir`, so windows
-    /// whose roots belong to one repository used to repeat the same enumeration. Here those
-    /// refreshes share one enumeration per repository:
+    /// Every window refreshes its Git worktree context every ~2.5 s, and each needs only its own
+    /// worktree. So the enumeration reads the Git files of the main worktree alone, and each request
+    /// then reads those of its own root. The other rows have no `gitDir`, and their `worktreeID` is
+    /// provisional; use `listGitWorktrees` for those. Refreshes of one repository share one enumeration:
     /// - entries expire `timeToLive` after their enumeration completes;
     /// - concurrent requests join one flight, regardless of completed-result freshness;
     /// - the separate flight deadline cancels a slow enumeration without starting another while
@@ -102,7 +102,7 @@ package extension VCSService {
     ///
     /// The key is the standardized common Git directory plus the known main-worktree root, and the
     /// enumeration always runs from that main root, so every sharer receives the same descriptors.
-    /// Only `isCurrent` depends on the caller, and it is re-projected per request. Roots whose main
+    /// Only the caller's own row differs per request. Roots whose main
     /// worktree cannot be derived from the common directory bypass the cache. A request whose
     /// enumeration was invalidated while it waited retries once, so it never returns a listing
     /// that predates a RepoPrompt mutation it overlapped. Explicit tool listings keep using the
@@ -129,7 +129,10 @@ package extension VCSService {
                 }
                 let generation = sharedWorktreeListing.generation
                 do {
-                    descriptors = try await sharedWorktreeListing(forKey: key, lister: lister)
+                    descriptors = try await sharedWorktreeListing(
+                        forKey: key,
+                        lister: gitWorktreeLister(resolvingOnlyCurrent: true)
+                    )
                 } catch SharedWorktreeListingError.invalidated {
                     continue
                 }
@@ -157,14 +160,15 @@ package extension VCSService {
             dropCachedResolution(forRepoRoot: rootURL)
             return try await lister(rootURL)
         }
-        guard let match = Self.descriptor(exactlyAt: rootURL, in: descriptors) else {
+        guard let matchIndex = Self.index(exactlyAt: rootURL, in: descriptors) else {
             // The caller's root is not in its repository's listing (removed, pruned, or spelled
             // differently from Git): bypass sharing for this root until the next invalidation and
             // enumerate from the caller's own root, as before sharing.
             sharedWorktreeListing.keyByRootPath[rootURL.standardizedFileURL.path] = .some(nil)
             return try await lister(rootURL)
         }
-        guard Self.isInternallyConsistent(match) else {
+        Self.resolveGitDirectoryIfNeeded(&descriptors[matchIndex])
+        guard Self.isInternallyConsistent(descriptors[matchIndex]) else {
             // The listed root now belongs to another repository (e.g. a removed worktree path reused
             // by a new clone). Re-resolve this root only and enumerate from it, as before sharing.
             dropCachedResolution(forRepoRoot: rootURL)
@@ -292,22 +296,36 @@ package extension VCSService {
         return allowed
     }
 
-    private func gitWorktreeLister() -> @Sendable (URL) async throws -> [GitWorktreeDescriptor] {
+    private func gitWorktreeLister(
+        resolvingOnlyCurrent: Bool = false
+    ) -> @Sendable (URL) async throws -> [GitWorktreeDescriptor] {
         if let lister = sharedWorktreeListingConfiguration.lister {
             return lister
         }
         let backend = gitBackend()
-        return { url in try await backend.listWorktrees(at: url) }
+        return { url in try await backend.listWorktrees(at: url, resolvingOnlyCurrent: resolvingOnlyCurrent) }
     }
 
     /// The listed worktree at exactly the caller's repository root. A caller's resolved root is a
     /// worktree top level, so an ancestor match would mean the root is not a worktree of this listing.
-    nonisolated static func descriptor(
-        exactlyAt rootURL: URL,
-        in descriptors: [GitWorktreeDescriptor]
-    ) -> GitWorktreeDescriptor? {
+    nonisolated static func index(exactlyAt rootURL: URL, in descriptors: [GitWorktreeDescriptor]) -> Int? {
         let rootPath = StandardizedPath.absolute(rootURL.path)
-        return descriptors.first { StandardizedPath.absolute($0.path) == rootPath }
+        return descriptors.firstIndex { StandardizedPath.absolute($0.path) == rootPath }
+    }
+
+    /// Completes a row that the shared enumeration listed without reading its Git files.
+    nonisolated static func resolveGitDirectoryIfNeeded(_ descriptor: inout GitWorktreeDescriptor) {
+        let root = URL(fileURLWithPath: descriptor.path)
+        guard descriptor.gitDir == nil, let layout = GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: root) else { return }
+        let gitDir = layout.gitDir.standardizedFileURL
+        descriptor.gitDir = gitDir.path
+        descriptor.isMain = !layout.isLinkedWorktree
+        descriptor.worktreeID = GitWorktreeIdentity.worktreeID(
+            repositoryID: descriptor.repository.repositoryID,
+            gitDir: gitDir,
+            isMain: descriptor.isMain,
+            path: root
+        )
     }
 
     /// A worktree's resolved Git directory must agree with its repository: the main worktree's Git
@@ -333,24 +351,9 @@ package extension VCSService {
     ) -> [GitWorktreeDescriptor] {
         let currentPath = currentRepoURL.standardizedFileURL.path
         return descriptors.map { descriptor in
-            let isCurrent = descriptor.path == currentPath
-            guard descriptor.isCurrent != isCurrent else { return descriptor }
-            return GitWorktreeDescriptor(
-                worktreeID: descriptor.worktreeID,
-                repository: descriptor.repository,
-                path: descriptor.path,
-                gitDir: descriptor.gitDir,
-                name: descriptor.name,
-                branch: descriptor.branch,
-                head: descriptor.head,
-                isMain: descriptor.isMain,
-                isCurrent: isCurrent,
-                isDetached: descriptor.isDetached,
-                isLocked: descriptor.isLocked,
-                lockReason: descriptor.lockReason,
-                isPrunable: descriptor.isPrunable,
-                prunableReason: descriptor.prunableReason
-            )
+            var projected = descriptor
+            projected.isCurrent = descriptor.path == currentPath
+            return projected
         }
     }
 }

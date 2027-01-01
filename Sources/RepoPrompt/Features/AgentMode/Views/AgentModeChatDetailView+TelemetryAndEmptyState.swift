@@ -824,12 +824,12 @@ extension AgentTranscriptPaneView {
 
     func workspaceActivationFailureView(owner: AgentWorkspaceSessionIndexStore.SessionIndexOwner) -> some View {
         VStack(spacing: 10) {
-            Text(AgentModeViewModel.workspaceActivationFailureMessage)
+            Text(agentModeVM.workspaceActivationFailureReason)
                 .font(fontPreset.swiftUIFont(sizeAtNormal: 14, weight: .medium))
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-            Button("Retry") {
+            WorkspaceActivationFailureActions(missingFolder: agentModeVM.relocatableFolder, relocate: agentModeVM.relocateMissingFolder) {
                 Task { await agentModeVM.retryWorkspaceActivation(owner) }
             }
         }
@@ -912,5 +912,25 @@ private struct AgentEmptyStateWorkflowsObserverView: View {
             },
             editAction: editAction
         )
+    }
+}
+
+private struct WorkspaceActivationFailureActions: View {
+    let missingFolder: String?
+    let relocate: @MainActor (String, URL) async throws -> Void
+    let retry: () -> Void
+    @State private var isRelocating = false
+    @State private var failure: String?
+
+    var body: some View {
+        VStack(spacing: 10) {
+            if let missingFolder {
+                RelocateFolderButton(path: missingFolder, isRelocating: $isRelocating, failure: $failure, relocate: relocate)
+                    .buttonStyle(.borderedProminent)
+            }
+            Button("Retry", action: retry)
+        }
+        // Outlives the relocate button, so a relocation that fails can still say so.
+        .relocationFailureAlert($failure)
     }
 }

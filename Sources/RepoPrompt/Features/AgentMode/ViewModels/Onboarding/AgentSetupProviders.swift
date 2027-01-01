@@ -28,6 +28,13 @@ extension APISettingsViewModel {
         }
     }
 
+    /// Nil until the launch check ends. A saved connection counts before it is checked, and an
+    /// installed Devin counts only once its models are known.
+    var hasConnectedProvider: Bool? {
+        if directConnectedCLIProviders.contains(where: { $0 != .devin }) || hasActiveClaudeCompatibleBackend || !setupProviders.isEmpty { return true }
+        return isContextBuilderProviderValidationComplete || AgentOnboardingGate.isSetupPending ? false : nil
+    }
+
     func setupTarget(for model: AgentModelCatalog.NormalizedAgentSelection, defaults: UserDefaults = .standard) -> AgentSetupTarget? {
         let agent = model.agent
         guard !hasPreparedForWindowClose, setupProviders.contains(agent),
