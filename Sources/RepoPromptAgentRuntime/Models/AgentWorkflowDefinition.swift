@@ -34,7 +34,7 @@ extension AgentWorkflow {
         case .review:
             "Describe what to review — the agent will surface issues across branches."
         case .refactor:
-            "Describe code to clean up — the agent will analyze, plan, then dispatch agents to refactor."
+            "Name the code to simplify and any behavior to protect."
         case .investigate:
             "Describe the question or symptoms and any evidence you have."
         case .oracleExport:

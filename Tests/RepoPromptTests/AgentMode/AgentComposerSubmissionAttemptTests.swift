@@ -1470,7 +1470,7 @@ final class WorkflowAvailabilityTests: XCTestCase {
         let expected: [AgentWorkflow: [AgentWorkflow.Requirement]] = [
             .deepPlan: [.contextBuilder([.clarify]), .askOracle, .fileActions(["create"]), .agentRun(["start", "wait"]), .readFile],
             .investigate: [.contextBuilder([.question]), .askOracle, .agentRun(["start", "wait"]), .manageSelection(["add", "remove"])],
-            .refactor: [.contextBuilder([.review, .plan], export: true), .agentRun(["start", "wait", "steer"]), .readFile],
+            .refactor: [.contextBuilder([.plan], export: true), .agentRun(["start", "wait", "steer"]), .readFile],
             .review: [.contextBuilder([.review]), .git(["status", "log", "diff"])],
             .build: [.contextBuilder([.plan]), .fileTree, .applyEdits],
             .orchestrate: [.contextBuilder([.plan], export: true), .agentRun(["start", "wait", "steer"]), .agentManage(["list_agents"])],
@@ -1556,7 +1556,7 @@ final class WorkflowAvailabilityTests: XCTestCase {
         for enabled in [false, true] {
             for sessions in [false, true] {
                 for files in [false, true] {
-                    for id: RepoPromptWorkflowID in [.orchestrate, .optimize, .deepPlan, .investigate] {
+                    for id: RepoPromptWorkflowID in [.orchestrate, .optimize, .deepPlan, .refactor, .investigate] {
                         let text = RepoPromptWorkflowPrompts.render(
                             id: id,
                             variant: .agent,

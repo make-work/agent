@@ -73,7 +73,8 @@ public enum RepoPromptWorkflowPrompts {
     /// Version 67: Orchestrate keeps related work together and verifies delivery and authority.
     /// Version 68: Optimize bases continuation on comparable measurements and risk.
     /// Version 69: Investigate directs effort to evidence that distinguishes explanations.
-    public static let skillsVersion = 69
+    /// Version 70: Refactor scopes changes around observable behavior and verification.
+    public static let skillsVersion = 70
 
     public struct Housekeeping: Sendable {
         public let enabled: Bool

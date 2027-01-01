@@ -82,7 +82,7 @@ public enum WorkflowPromptCatalog {
         ),
         WorkflowPromptDescriptor(
             id: .refactor,
-            description: "Refactoring assistant that analyzes code structure to identify duplication, complexity, and consolidation opportunities. Proposes safe, incremental improvements without changing core logic.",
+            description: "Simplify code through focused, delegated changes and verify that behavior stays the same.",
             arguments: [
                 WorkflowPromptArgument(
                     name: "target",
