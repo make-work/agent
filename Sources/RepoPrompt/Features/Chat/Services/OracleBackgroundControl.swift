@@ -19,6 +19,11 @@ struct OracleBackgroundCaller {
     }
 }
 
+/// The finished turns that the reply being built shows.
+private enum OracleCollectReply {
+    @TaskLocal static var delivered: OSAllocatedUnfairLock<Set<UUID>>?
+}
+
 @MainActor
 struct OracleBackgroundControl {
     struct ScopedQueryContext {
@@ -206,6 +211,7 @@ struct OracleBackgroundControl {
     ) -> @AgentSessionActor @Sendable (OracleBackgroundInvocationRegistry.Job) async throws -> Void {
         let execute = prepared.execute
         return { job in
+            if exporting != nil { job.expectExport() }
             var fields = try await execute(job)
             if let exporting {
                 fields = await exporting(fields)
@@ -282,20 +288,15 @@ struct OracleBackgroundControl {
         requireCurrent: () async throws -> Void
     ) async throws -> Value {
         let registry = backgroundRegistry
-        let owed: Set<UUID> = if let caller { await registry.owedTurnIDs(for: caller.owner) } else { [] }
-        let result = try await executeBackgroundOracleControl(args: args, caller: caller, cancel: false)
+        let delivered = OSAllocatedUnfairLock(initialState: Set<UUID>())
+        let result = try await OracleCollectReply.$delivered.withValue(delivered) {
+            try await executeBackgroundOracleControl(args: args, caller: caller, cancel: false)
+        }
         try await requireCurrent()
         guard let caller, case let .object(object) = result, object["code"] == nil else { return result }
-        var told: Set<UUID> = []
-        if let raw = object["oracle_turn_id"]?.stringValue, let turnID = UUID(uuidString: raw) {
-            if owed.contains(turnID) { told.insert(turnID) }
-        } else if args["oracle_group_id"] == nil, args["chat_id"] == nil, args["oracle_turn_id"] == nil,
-                  (try? OracleBackgroundContract.boolean(args, "include_finished", default: true)) != false
-        {
-            told = owed
-        }
-        if !told.isEmpty {
-            await registry.markTold(told, owner: caller.owner)
+        let shown = delivered.withLock { $0 }
+        if !shown.isEmpty {
+            await registry.markTold(shown, owner: caller.owner)
         }
         var output = object
         if let raw = object["oracle_turn_id"]?.stringValue, let turnID = UUID(uuidString: raw),
@@ -441,7 +442,8 @@ struct OracleBackgroundControl {
                 rawArgs: args
             )
         }
-        if turn.state == .terminal {
+        // The saved turn is terminal before its export is written. Until then the group is still running.
+        if turn.state == .terminal, current?.isExportPending != true {
             return try await backgroundTerminalValue(document: document, turn: turn, reference: reference, caller: caller)
         }
         if current?.groupStatus != nil {
@@ -545,6 +547,10 @@ struct OracleBackgroundControl {
         caller: OracleBackgroundCaller,
         memberIndices: [Int]
     ) async -> [ExtractedLaneSource] {
+        // Already saved, while the export is still being written.
+        if let turn = document.turns.first(where: { $0.id == reference.turnID }), turn.state == .terminal {
+            return Self.extractTerminalGroupLanes(document: document, turn: turn, memberIndices: memberIndices)
+        }
         var results: [ExtractedLaneSource] = []
         results.reserveCapacity(memberIndices.count)
         for index in memberIndices {
@@ -889,7 +895,7 @@ struct OracleBackgroundControl {
             members: document.members, selectedChatID: selectedChatID, pageRequest: pageRequest
         )
 
-        if turn.state == .terminal {
+        if turn.state == .terminal, current?.isExportPending != true {
             return try await pagedTerminalGroupCollect(
                 document: document, turn: turn, reference: reference, caller: caller,
                 selectedChatID: selectedChatID, targetIndices: targetIndices, pageRequest: pageRequest
@@ -972,6 +978,7 @@ struct OracleBackgroundControl {
         guard let groupStatus = turn.status, turn.results.count == document.members.count else {
             return Self.pagedBackgroundFailure(.unavailable, reference: reference, caller: caller)
         }
+        OracleCollectReply.delivered?.withLock { [id = turn.id.rawValue] in _ = $0.insert(id) }
         let baselineEpoch = await backgroundRegistry.awarenessVersion(for: caller.owner).epoch
         let extracted = Self.extractTerminalGroupLanes(document: document, turn: turn, memberIndices: targetIndices)
         switch pageRequest {
@@ -1089,6 +1096,7 @@ struct OracleBackgroundControl {
             lanes: extracted
         )
         guard await caller.isCurrent else { return Self.backgroundEnvelope(.notFound, caller: caller) }
+        OracleCollectReply.delivered?.withLock { [id = turn.id.rawValue] in _ = $0.insert(id) }
         var object = OracleConversationExecution.oracleGroupValue(result, mode: turn.input.mode.rawValue, tabContext: nil, reconciliationGuidance: GlobalSettingsStore.shared.effectiveAgentModelsProfile(workspaceID: caller.owner.workspaceID).oracleReconciliationGuidance)
         object.merge(Self.backgroundIdentity(reference, caller: caller)) { _, new in new }
         if !actions.isEmpty { object["actions"] = .array(actions) }
@@ -1102,6 +1110,7 @@ struct OracleBackgroundControl {
         pageRequest: OracleLogPage.CollectRequest?,
         retryArgs: [String: Value]?
     ) async throws -> Value {
+        if !item.phase.isLive { OracleCollectReply.delivered?.withLock { _ = $0.insert(handle.turnID) } }
         if let pageRequest {
             return try await pagedStandaloneLiveSnapshot(
                 item, handle: handle, caller: caller, pageRequest: pageRequest, retryArgs: retryArgs
@@ -1398,6 +1407,8 @@ struct OracleBackgroundControl {
         let snapshot = await backgroundRegistry.snapshot(for: caller.owner, includeFinished: includeFinished)
         let invocations = snapshot.invocations.filter { !$0.isAwaitedByCall }
         let open = invocations.filter(\.phase.isLive)
+        let finished = invocations.filter { !$0.phase.isLive }.map(\.reference.turnID.rawValue)
+        OracleCollectReply.delivered?.withLock { $0.formUnion(finished) }
         let ready = open.reduce(0) { $0 + $1.laneOutcomes.values.count(where: { $0 == .completed }) }
         var object: [String: Value] = [
             "status": .string(invocations.isEmpty ? "empty" : "listed"), "scope": .string("current_process"),

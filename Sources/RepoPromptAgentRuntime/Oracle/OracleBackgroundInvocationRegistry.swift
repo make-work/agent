@@ -309,6 +309,8 @@ package final class OracleBackgroundInvocationRegistry {
         package let groupStatus: OracleGroupStatus?
         package let singleOutcome: SingleOutcome?
         package let export: Export?
+        /// Its answer is there and the file it was asked for is not.
+        package let isExportPending: Bool
         /// A blocking call still waits for it, so its answer comes with that call.
         package let isAwaitedByCall: Bool
 
@@ -321,6 +323,7 @@ package final class OracleBackgroundInvocationRegistry {
             groupStatus: OracleGroupStatus?,
             singleOutcome: SingleOutcome?,
             export: Export? = nil,
+            isExportPending: Bool = false,
             isAwaitedByCall: Bool = false
         ) {
             self.reference = reference
@@ -331,6 +334,7 @@ package final class OracleBackgroundInvocationRegistry {
             self.groupStatus = groupStatus
             self.singleOutcome = singleOutcome
             self.export = export
+            self.isExportPending = isExportPending
             self.isAwaitedByCall = isAwaitedByCall
         }
     }
@@ -401,6 +405,10 @@ package final class OracleBackgroundInvocationRegistry {
                   let reference = entry.reference, case .single = reference.target else { return }
             if case .completed? = entry.singleOutcome { return }
             entry.singleOutcome = outcome
+        }
+
+        package func expectExport() {
+            registry?.entry(for: self)?.expectsExport = true
         }
 
         package func recordExport(_ export: Export) {
@@ -531,6 +539,7 @@ package final class OracleBackgroundInvocationRegistry {
         var singleOutcome: SingleOutcome?
         var notice = Notice.told
         var export: Export?
+        var expectsExport = false
         var drainSaves: (@AgentSessionActor () async -> Void)?
         init(job: Job, createdAt: Date, attached: AttachedCall?) {
             self.job = job
@@ -985,7 +994,7 @@ package final class OracleBackgroundInvocationRegistry {
                 Snapshot(reference: $0, phase: entry.phase, createdAt: entry.createdAt, laneOutcomes: entry.outcomes, queries: Dictionary(uniqueKeysWithValues: entry.queries.compactMap { slot, query in
                     guard case let .lane(index) = slot else { return nil }
                     return (index, query.identity)
-                }), groupStatus: entry.groupStatus, singleOutcome: entry.singleOutcome, export: entry.export, isAwaitedByCall: entry.attached?.isWaiting == true)
+                }), groupStatus: entry.expectsExport && entry.export == nil && entry.phase.isLive ? nil : entry.groupStatus, singleOutcome: entry.singleOutcome, export: entry.export, isExportPending: entry.expectsExport && entry.export == nil && entry.phase.isLive, isAwaitedByCall: entry.attached?.isWaiting == true)
             }
         }
     }

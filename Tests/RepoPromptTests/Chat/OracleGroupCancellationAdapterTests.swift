@@ -52,6 +52,26 @@ private final class OracleFoundationGate: @unchecked Sendable {
     }
 }
 
+/// Holds a job on the session actor, so resuming it queues it there ahead of any later read.
+@AgentSessionActor
+private final class OracleHeldJob {
+    private var finished = false
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    nonisolated init() {}
+
+    func wait() async {
+        if finished { return }
+        await withCheckedContinuation { waiter = $0 }
+    }
+
+    func finish() {
+        finished = true
+        waiter?.resume()
+        waiter = nil
+    }
+}
+
 private final class GatedDisposalProvider: BlankProvider {
     let started: XCTestExpectation
     let disposing: XCTestExpectation
@@ -2333,6 +2353,138 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         XCTAssertEqual(finishedAfterRead.finishedTurnIDs, [live.turnID.rawValue])
         awareness.accept(finishedAfterRead, registry: registry)
         XCTAssertNil(reserve())
+    }
+
+    /// A collect answers for what its own reply shows, whenever the Oracle finishes around it.
+    func testBackgroundCollectMarksToldWhatItsReplyShows() async throws {
+        let storageRoot = FileManager.default.temporaryDirectory.appendingPathComponent("OracleReply-\(UUID().uuidString)", isDirectory: true)
+        let store = Self.makeOracleNoticeStore(storageRoot)
+        addTeardownBlock { try? FileManager.default.removeItem(at: storageRoot) }
+        let registry = OracleBackgroundInvocationRegistry.shared
+        for kind in ["single", "group", "list"] {
+            for finishesBeforeReply in [true, false] {
+                let label = "\(kind), finishes before the reply: \(finishesBeforeReply)"
+                let owner = registryOwner()
+                let runID = UUID()
+                addTeardownBlock { @AgentSessionActor in
+                    await registry.close(owner).value
+                    try? registry.remove(owner)
+                }
+                let held = OracleHeldJob()
+                let handle = OracleBackgroundInvocationRegistry.SingleHandle(chatID: UUID(), turnID: OracleBackgroundContract.makeStandaloneTurnID())
+                let reference = try await registry.start(owner: owner, runID: runID, invocationID: UUID(), admissionIsCurrent: { true }) { job in
+                    if kind == "group" {
+                        let document = try self.registryPrepared(job)
+                        try await store.create(document)
+                        try await job.prepared(document)
+                        await held.wait()
+                        let settled = try self.registryTerminal(document)
+                        try await store.save(settled, expectedRevision: document.revision)
+                        try job.recordPublishedTurn(settled)
+                    } else {
+                        try job.reserveSingle(handle, mode: "chat")
+                        try await job.preparedSingle()
+                        await held.wait()
+                        job.recordSingleOutcome(.completed("answer", saved: true))
+                    }
+                }
+                let args: [String: Value] = switch kind {
+                case "single": ["op": .string("collect"), "chat_id": .string(handle.chatID.uuidString), "oracle_turn_id": .string(handle.turnID.uuidString)]
+                case "group": [
+                        "op": .string("collect"), "oracle_group_id": .string(reference.groupID?.rawValue.uuidString ?? ""),
+                        "oracle_turn_id": .string(reference.turnID.rawValue.uuidString)
+                    ]
+                default: ["op": .string("collect")]
+                }
+                let finish: @Sendable () async -> Void = {
+                    await held.finish()
+                    try? await registry.join(owner: owner, reference: reference)
+                }
+                // A group reply reads the projection before the registry. A single or a list only checks
+                // its caller, on the session actor, so the worker is resumed there ahead of the read.
+                let control = OracleBackgroundControl(
+                    store: store,
+                    projectionMatches: { _, _, _ in
+                        if finishesBeforeReply { await finish() }
+                        return true
+                    },
+                    querySnapshot: { _, _ in .init(outcome: nil, finalized: false, text: nil) }
+                )
+                let caller = OracleBackgroundCaller(
+                    owner: owner, runID: runID, validate: {
+                        if finishesBeforeReply, kind != "group" { held.finish() }
+                        return true
+                    }, bindingIsCurrent: { true }, admitsStart: { true }, installStopOwner: { true }, settled: {}
+                )
+
+                let reply = try await control.collectBackground(args: args, caller: caller, requireCurrent: {
+                    if !finishesBeforeReply { await finish() }
+                })
+
+                try await registry.join(owner: owner, reference: reference)
+                let status = kind == "list"
+                    ? reply.objectValue?["turns"]?.arrayValue?.first?.objectValue?["status"]?.stringValue
+                    : reply.objectValue?["status"]?.stringValue
+                XCTAssertEqual(status, finishesBeforeReply ? "completed" : "running", label)
+                let owed = await AgentSessionActor.run { registry.owedTurnIDs(for: owner) }
+                XCTAssertEqual(owed, finishesBeforeReply ? [] : [reference.turnID.rawValue], label)
+            }
+        }
+    }
+
+    func testBackgroundGroupStaysRunningUntilItsExportIsRecorded() async throws {
+        let storageRoot = FileManager.default.temporaryDirectory.appendingPathComponent("OracleExportPending-\(UUID().uuidString)", isDirectory: true)
+        let store = Self.makeOracleNoticeStore(storageRoot)
+        let registry = OracleBackgroundInvocationRegistry.shared
+        let owner = registryOwner()
+        let runID = UUID()
+        addTeardownBlock { @AgentSessionActor in
+            await registry.close(owner).value
+            try? registry.remove(owner)
+            try? FileManager.default.removeItem(at: storageRoot)
+        }
+        let exporting = expectation(description: "export entered")
+        let exportGate = OracleFoundationGate()
+        defer { exportGate.release() }
+        let control = OracleBackgroundControl(
+            store: store,
+            projectionMatches: { _, _, _ in true },
+            querySnapshot: { _, _ in .init(outcome: nil, finalized: false, text: nil) }
+        )
+        let caller = OracleBackgroundCaller(
+            owner: owner, runID: runID, validate: { true }, bindingIsCurrent: { true },
+            admitsStart: { true }, installStopOwner: { true }, settled: {}
+        )
+        let receipt = try await control.start(args: ["message": .string("fixture")], caller: caller, invocationID: UUID(), exporting: { fields in
+            exporting.fulfill()
+            await exportGate.wait()
+            return fields.merging(["oracle_export_path": .string("/export.md")]) { _, new in new }
+        }, prepare: {
+            .init(isGrouped: true, existingGroup: nil, singleChatID: nil, historyIsOpen: { true }, execute: { job in
+                let document = try await self.registryPrepared(job)
+                try await store.create(document)
+                try await job.prepared(document)
+                let settled = try self.registryTerminal(document)
+                try await store.save(settled, expectedRevision: document.revision)
+                try await job.recordPublishedTurn(settled)
+                return [:]
+            })
+        })
+        await fulfillment(of: [exporting], timeout: 5)
+        let args: [String: Value] = try [
+            "op": .string("collect"),
+            "oracle_group_id": XCTUnwrap(receipt.objectValue?["oracle_group_id"]),
+            "oracle_turn_id": XCTUnwrap(receipt.objectValue?["oracle_turn_id"])
+        ]
+        let during = try await control.collectBackground(args: args, caller: caller, requireCurrent: {})
+        XCTAssertEqual(during.objectValue?["status"]?.stringValue, "running", "The path is not there yet")
+
+        exportGate.release()
+        let reference = try await AgentSessionActor.run { try XCTUnwrap(registry.snapshot(for: owner).invocations.first?.reference) }
+        try await registry.join(owner: owner, reference: reference)
+        let after = try await control.collectBackground(args: args, caller: caller, requireCurrent: {})
+        XCTAssertEqual(after.objectValue?["status"]?.stringValue, "completed")
+        XCTAssertEqual(after.objectValue?["oracle_export_path"]?.stringValue, "/export.md")
     }
 
     @MainActor
