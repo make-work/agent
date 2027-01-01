@@ -36,7 +36,7 @@ extension AgentWorkflow {
         case .refactor:
             "Describe code to clean up — the agent will analyze, plan, then dispatch agents to refactor."
         case .investigate:
-            "Describe a bug or question — the agent will research and deliver a report."
+            "Describe the question or symptoms and any evidence you have."
         case .oracleExport:
             "Describe your task — the agent will build a rich prompt for ChatGPT."
         case .orchestrate:

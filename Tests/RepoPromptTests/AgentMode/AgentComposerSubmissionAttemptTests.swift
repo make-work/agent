@@ -1422,7 +1422,7 @@ final class WorkflowAvailabilityTests: XCTestCase {
                 XCTAssertEqual(workflow.definition.wrapUserText("Task").components(separatedBy: "cleanup_sessions").count, 2, workflow.rawValue)
             }
             if workflow == .investigate {
-                XCTAssertTrue(rendered.contains("if its route offers `agent_explore`. Otherwise it performs those checks itself."))
+                XCTAssertTrue(rendered.contains("`agent_explore` only if its route offers it. Otherwise it performs those checks itself."))
             }
         }
     }
@@ -1556,7 +1556,7 @@ final class WorkflowAvailabilityTests: XCTestCase {
         for enabled in [false, true] {
             for sessions in [false, true] {
                 for files in [false, true] {
-                    for id: RepoPromptWorkflowID in [.orchestrate, .optimize, .deepPlan] {
+                    for id: RepoPromptWorkflowID in [.orchestrate, .optimize, .deepPlan, .investigate] {
                         let text = RepoPromptWorkflowPrompts.render(
                             id: id,
                             variant: .agent,

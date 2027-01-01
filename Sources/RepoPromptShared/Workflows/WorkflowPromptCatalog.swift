@@ -33,7 +33,7 @@ public enum WorkflowPromptCatalog {
         ),
         WorkflowPromptDescriptor(
             id: .investigate,
-            description: "Deep investigation with RepoPrompt MCP tools. The agent gathers concrete evidence with tools, while chat/oracle synthesizes the selected context into hypotheses and architectural insight.",
+            description: "Investigate a question or failure, test competing explanations and report the evidence.",
             arguments: [
                 WorkflowPromptArgument(
                     name: "issue",
