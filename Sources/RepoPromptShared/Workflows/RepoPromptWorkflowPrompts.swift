@@ -71,7 +71,8 @@ public enum RepoPromptWorkflowPrompts {
     /// Version 65: Build creates files with apply_edits and Investigate conditions Pair fan-out on its tool catalog.
     /// Version 66: Deep Plan follows project conventions and separates discovery from the lead’s planning request.
     /// Version 67: Orchestrate keeps related work together and verifies delivery and authority.
-    public static let skillsVersion = 67
+    /// Version 68: Optimize bases continuation on comparable measurements and risk.
+    public static let skillsVersion = 68
 
     public struct Housekeeping: Sendable {
         public let enabled: Bool

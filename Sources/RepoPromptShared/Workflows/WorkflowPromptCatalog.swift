@@ -104,7 +104,7 @@ public enum WorkflowPromptCatalog {
         ),
         WorkflowPromptDescriptor(
             id: .optimize,
-            description: "Iterative performance optimization loop run as a delegation-first orchestration. Phase 1 fans out parallel explore agents to scout bottleneck candidates around the named target (callers, inputs, adjacent operations, shared infrastructure) plus surface mapping (target & call graph, prior perf work, conventions, scope). Phase 2 routes setup design (metric, instrumentation, first-pass candidates grounded in the bottleneck scouting) through context_builder in plan mode. Phase 3 dispatches a pair to land instrumentation and capture a multi-sample baseline. Phase 4 loops plan → dispatch pair for one optimize+harden cycle → re-measure → ask oracle for next plan until the oracle signals satisfaction, the target metric is met, or the iteration cap is reached.",
+            description: "Measure a bottleneck, delegate focused experiments and retain verified improvements within budget.",
             arguments: [
                 WorkflowPromptArgument(
                     name: "target",

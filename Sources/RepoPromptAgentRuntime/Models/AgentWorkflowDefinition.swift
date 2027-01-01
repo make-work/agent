@@ -42,7 +42,7 @@ extension AgentWorkflow {
         case .orchestrate:
             "Describe the work to delegate, any constraints and what counts as done."
         case .optimize:
-            "Describe what to optimize and how to measure it — the agent will instrument, baseline, and iterate."
+            "Describe what to speed up or reduce, how to measure it and when to stop."
         case .deepPlan:
             "Describe what to plan and how involved you want to be."
         }

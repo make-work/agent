@@ -1417,14 +1417,9 @@ final class WorkflowAvailabilityTests: XCTestCase {
             let rendered = workflow.definition.wrapUserText("Task", housekeeping: support.workflowHousekeeping(enabled: true))
             XCTAssertFalse(rendered.contains("cleanup_sessions"), workflow.rawValue)
             XCTAssertFalse(rendered.contains("list_sessions"), workflow.rawValue)
-            if [.deepPlan, .orchestrate].contains(workflow) {
+            if [.deepPlan, .orchestrate, .optimize].contains(workflow) {
                 XCTAssertEqual(rendered.components(separatedBy: "action: \"delete\"").count, 2, workflow.rawValue)
                 XCTAssertEqual(workflow.definition.wrapUserText("Task").components(separatedBy: "cleanup_sessions").count, 2, workflow.rawValue)
-            }
-            if workflow == .optimize {
-                XCTAssertTrue(rendered.contains("file_actions.delete"))
-                XCTAssertFalse(rendered.contains("Same session-cleanup hygiene as Phase 3."))
-                XCTAssertTrue(workflow.definition.wrapUserText("Task").contains("Same session-cleanup hygiene as Phase 3."))
             }
             if workflow == .investigate {
                 XCTAssertTrue(rendered.contains("if its route offers `agent_explore`. Otherwise it performs those checks itself."))
@@ -1567,15 +1562,6 @@ final class WorkflowAvailabilityTests: XCTestCase {
                             variant: .agent,
                             housekeeping: .init(enabled: enabled, sessionCleanupAvailable: sessions, fileDeletionAvailable: files)
                         )
-                        if id == .optimize {
-                            XCTAssertEqual(text.contains("Before a paid agent or Oracle call"), enabled)
-                            XCTAssertEqual(text.contains("do not replay the mutation"), enabled)
-                            XCTAssertEqual(text.contains("stop retrying"), enabled)
-                            XCTAssertEqual(text.contains("agent_manage list_sessions"), enabled && sessions)
-                            XCTAssertEqual(text.contains("cleanup_sessions"), enabled && sessions)
-                            XCTAssertEqual(text.contains("file_actions.delete"), enabled && files)
-                            continue
-                        }
                         XCTAssertTrue(text.contains("Before a paid call"), id.rawValue)
                         XCTAssertTrue(text.contains("Never replay a committed or uncertain mutation"), id.rawValue)
                         XCTAssertTrue(text.contains("Retry once only"), id.rawValue)

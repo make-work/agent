@@ -97,8 +97,8 @@ public enum RepoPromptBuiltInAgentWorkflow: String, Codable, CaseIterable, Hasha
                 id: canonicalID,
                 displayName: "Optimize",
                 iconName: "speedometer",
-                tooltipText: "Instrument, baseline, and iteratively optimize a target metric",
-                descriptionText: "Finds what to measure, adds metrics, tries improvements, and uses evidence to keep iterating."
+                tooltipText: "Measure and improve performance",
+                descriptionText: "Establishes a baseline, tests improvements and keeps changes that measurably help."
             )
         case .deepPlan:
             Metadata(
