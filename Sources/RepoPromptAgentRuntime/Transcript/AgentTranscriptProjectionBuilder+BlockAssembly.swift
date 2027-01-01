@@ -250,21 +250,23 @@ extension AgentTranscriptProjectionBuilder {
         archived: Bool,
         context: AgentTranscriptProjectionBuildContext
     ) -> [AgentTranscriptRenderBlock] {
-        var blocks = compactedBlocks(for: turn, archived: archived, context: context)
+        let blocks = compactedBlocks(for: turn, archived: archived, context: context)
         guard turn.responseSpans.contains(where: { !$0.activities.isEmpty }) else { return blocks }
         let info = replyPresentationInfo(in: turn, excludingQuiet: context.excludingQuiet)
         let messages = turn.responseSpans.flatMap { span in
             (info.orderedBySpan[span.id] ?? [])
                 .filter { info.ids[span.id]?.contains($0.id) == true && $0.id != turn.conclusionActivityID }
                 .map { (activity: $0, spanID: span.id) }
-        }.sorted { info.ordinals[$0.activity.id] ?? .max < info.ordinals[$1.activity.id] ?? .max }
-        blocks.insert(
-            contentsOf: messages.map {
-                standaloneBlock(for: $0.activity, renderClass: .standaloneAssistant, turn: turn, spanID: $0.spanID, archived: archived)
-            },
-            at: blocks.lastIndex { $0.kind == .conclusion } ?? blocks.endIndex
-        )
-        return blocks
+        }
+        let replies = messages.map {
+            standaloneBlock(for: $0.activity, renderClass: .standaloneAssistant, turn: turn, spanID: $0.spanID, archived: archived)
+        } + blocks.filter { $0.kind == .conclusion }
+        let sortedReplies = replies.sorted { lhs, rhs in
+            let left = lhs.activityIDs.compactMap { info.ordinals[$0] }.min() ?? .max
+            let right = rhs.activityIDs.compactMap { info.ordinals[$0] }.min() ?? .max
+            return left == right ? lhs.id < rhs.id : left < right
+        }
+        return blocks.filter { $0.kind != .conclusion } + sortedReplies
     }
 
     static func compactedBlocks(

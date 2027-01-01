@@ -1153,4 +1153,26 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
         XCTAssertEqual(card.hiddenAssistantCount, 1)
         XCTAssertEqual(card.hiddenToolCardCount, 9)
     }
+
+    func testAnswerAndShortClosingKeepTheirOrderAcrossTiersAndReload() throws {
+        let answer = "The work is finished."
+        let closing = "Checking the last file"
+        for tier in AgentTranscriptRetentionTier.allCases {
+            for texts in [[answer, closing], [closing, answer]] {
+                let label = "\(tier), \(texts)"
+                var items: [AgentChatItem] = [.user("Question", sequenceIndex: 0)]
+                for (index, text) in texts.enumerated() {
+                    items.append(.assistant(text, sequenceIndex: index + 1))
+                }
+                appendLaterTurns(to: &items)
+                var transcript = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed, compact: false)
+                let answerID = try XCTUnwrap(items.first { $0.kind == .assistant && $0.text == answer }?.id)
+                XCTAssertEqual(transcript.turns[0].conclusionActivityID, answerID, label)
+                transcript.turns[0].retentionTier = tier
+                let stored = AgentTranscriptPolicyPipeline.persistedTranscript(from: transcript).transcript
+                let loaded = try JSONDecoder().decode(AgentTranscript.self, from: JSONEncoder().encode(stored))
+                XCTAssertEqual(messages(in: blocks(ofFirstTurnIn: loaded)), texts, label)
+            }
+        }
+    }
 }
