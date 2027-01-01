@@ -152,6 +152,10 @@ package final class OracleBackgroundInvocationRegistry {
         }
     }
 
+    package enum Notice: Equatable {
+        case owed, told
+    }
+
     package struct SingleHandle: Hashable {
         package let chatID: UUID
         package let turnID: UUID
@@ -436,6 +440,7 @@ package final class OracleBackgroundInvocationRegistry {
         var published = false
         var groupStatus: OracleGroupStatus?
         var singleOutcome: SingleOutcome?
+        var notice = Notice.told
         var drainSaves: (@AgentSessionActor () async -> Void)?
         init(job: Job, createdAt: Date) {
             self.job = job
@@ -813,6 +818,26 @@ package final class OracleBackgroundInvocationRegistry {
         return invocationSnapshots(live)
     }
 
+    package func owedTurnIDs(for owner: Owner) -> Set<UUID> {
+        Set((discovery[owner.sessionKey]?.invocationIDs ?? []).compactMap { id in
+            guard let entry = entries[id], !entry.phase.isLive, entry.notice == .owed,
+                  let reference = entry.reference else { return nil }
+            return reference.turnID.rawValue
+        })
+    }
+
+    package func markTold(_ turnIDs: Set<UUID>, owner: Owner) {
+        guard !turnIDs.isEmpty else { return }
+        var marked = false
+        for id in discovery[owner.sessionKey]?.invocationIDs ?? [] {
+            guard let entry = entries[id], !entry.phase.isLive, entry.notice == .owed,
+                  let reference = entry.reference, turnIDs.contains(reference.turnID.rawValue) else { continue }
+            entry.notice = .told
+            marked = true
+        }
+        if marked { changed(owner) }
+    }
+
     private func invocationSnapshots(_ entries: [Entry]) -> [Snapshot] {
         entries.sorted { lhs, rhs in
             lhs.createdAt == rhs.createdAt ? older(lhs, rhs) : lhs.createdAt > rhs.createdAt
@@ -960,6 +985,7 @@ package final class OracleBackgroundInvocationRegistry {
         }
         if job.handoff.isCommitted {
             entry.phase = entry.published || entry.singleOutcome != nil ? .settled : .orphaned
+            entry.notice = job.isCancellationRequested ? .told : .owed
             changed(job.owner)
         } else {
             discard(entry)
@@ -991,7 +1017,10 @@ package final class OracleBackgroundInvocationRegistry {
     private func prune() {
         var retained: [SessionKey: Int] = [:]
         var total = 0
-        for entry in entries.values.filter({ !$0.phase.isLive }).sorted(by: older).reversed() {
+        let ordered = entries.values.filter { !$0.phase.isLive }.sorted { lhs, rhs in
+            (lhs.notice == .told) == (rhs.notice == .told) ? older(lhs, rhs) : lhs.notice == .told
+        }
+        for entry in ordered.reversed() {
             let key = entry.job.owner.sessionKey
             if retained[key, default: 0] >= Self.inactiveSessionLimit || total >= Self.inactiveProcessLimit {
                 discovery[entry.job.owner.sessionKey, default: SessionDiscovery()].truncated = true

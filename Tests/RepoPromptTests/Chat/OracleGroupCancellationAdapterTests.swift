@@ -2158,6 +2158,176 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
     }
 
     @AgentSessionActor
+    func testFinishedOracleIsMentionedOnceInTheNextInput() async throws {
+        let fixture = try await AgentRunMCPControlledSessionContext.make(workspaceNamePrefix: "Oracle notice", workspaceSwitchReason: "oracle notice fixture", clientName: "oracle-notice", unusedStartRunMessage: "No provider")
+        addTeardownBlock { await fixture.cleanup() }
+        let session = fixture.session, registry = OracleBackgroundInvocationRegistry(), awareness = session.oracleBackgroundAwareness
+        session.installRunID(UUID())
+        let activeWorkspaceID = await MainActor.run { fixture.window.workspaceManager.activeWorkspaceID }
+        let owner = try OracleBackgroundInvocationRegistry.Owner(workspaceID: XCTUnwrap(activeWorkspaceID), binding: XCTUnwrap(session.persistentSessionBindingIdentity))
+        session.oracleBackgroundOwner = owner
+        let provider = NSObject()
+        let reference = try await registry.start(owner: owner, runID: XCTUnwrap(session.runID), invocationID: UUID(), admissionIsCurrent: { true }) { job in
+            let document = try self.registryPrepared(job)
+            try await job.prepared(document)
+            try job.recordPublishedTurn(self.registryTerminal(document))
+        }
+        try await registry.join(owner: owner, reference: reference)
+        let reservation = try XCTUnwrap(awareness.reserve(session: session, providerID: ObjectIdentifier(provider), registry: registry))
+        XCTAssertEqual(reservation.text, "Oracle: 1 finished, 0 running. Collect without IDs to list them.")
+        awareness.accept(reservation, registry: registry)
+        XCTAssertNil(awareness.reserve(session: session, providerID: ObjectIdentifier(provider), registry: registry))
+        session.oracleBackgroundOwner = nil
+    }
+
+    @AgentSessionActor
+    func testReleasedOrStoppedOracleNoticeStaysCorrect() async throws {
+        let registry = OracleBackgroundInvocationRegistry()
+        let owner = registryOwner()
+        let runID = UUID()
+        let provider = NSObject()
+        let awareness = OracleBackgroundAwareness()
+        func reserve() -> OracleBackgroundAwareness.Reservation? {
+            awareness.reserve(owner: owner, runID: runID, providerID: ObjectIdentifier(provider), registry: registry)
+        }
+        let first = try await startPublishedGroup(registry: registry, owner: owner, runID: runID)
+        let owed = try XCTUnwrap(reserve())
+        XCTAssertEqual(owed.text, "Oracle: 1 finished, 0 running. Collect without IDs to list them.")
+        XCTAssertEqual(owed.finishedTurnIDs, [first.turnID.rawValue])
+        awareness.release(owed)
+        let retry = try XCTUnwrap(reserve())
+        XCTAssertEqual(retry.text, owed.text, "A released reservation is still owed")
+        awareness.accept(retry, registry: registry)
+        XCTAssertNil(reserve())
+
+        let hold = OracleFoundationGate()
+        defer { hold.release() }
+        let stopped = try await registry.start(owner: owner, runID: runID, invocationID: UUID(), admissionIsCurrent: { true }) { job in
+            let document = try self.registryPrepared(job)
+            try await job.prepared(document)
+            await hold.wait()
+            try job.recordPublishedTurn(self.registryTerminal(document))
+        }
+        XCTAssertTrue(try registry.cancel(owner: owner, reference: stopped))
+        hold.release()
+        try await registry.join(owner: owner, reference: stopped)
+        XCTAssertNil(reserve(), "A stopped Oracle is never mentioned")
+    }
+
+    @AgentSessionActor
+    func testPruneKeepsOldestOwningOracleWhenSixtyFourNewerAreTold() async throws {
+        let clock = OSAllocatedUnfairLock(initialState: 0)
+        let registry = OracleBackgroundInvocationRegistry(now: {
+            let next = clock.withLock { state -> Int in
+                state += 1
+                return state
+            }
+            return Date(timeIntervalSince1970: Double(next))
+        })
+        let owner = registryOwner()
+        let runID = UUID()
+        let provider = NSObject()
+        let awareness = OracleBackgroundAwareness()
+        func reserve() -> OracleBackgroundAwareness.Reservation? {
+            awareness.reserve(owner: owner, runID: runID, providerID: ObjectIdentifier(provider), registry: registry)
+        }
+        let hold = OracleFoundationGate()
+        defer { hold.release() }
+        let oldest = try await registry.start(owner: owner, runID: runID, invocationID: UUID(), admissionIsCurrent: { true }) { job in
+            let document = try self.registryPrepared(job)
+            try await job.prepared(document)
+            await hold.wait()
+            try job.recordPublishedTurn(self.registryTerminal(document))
+        }
+        for _ in 0 ..< OracleBackgroundInvocationRegistry.inactiveSessionLimit {
+            let newer = try await startPublishedGroup(registry: registry, owner: owner, runID: runID)
+            let owed = try XCTUnwrap(reserve())
+            XCTAssertEqual(owed.finishedTurnIDs, [newer.turnID.rawValue])
+            XCTAssertEqual(owed.running, 1)
+            awareness.accept(owed, registry: registry)
+            XCTAssertNil(reserve())
+        }
+        XCTAssertEqual(registry.snapshot(for: owner).invocations.count(where: { !$0.phase.isLive }), OracleBackgroundInvocationRegistry.inactiveSessionLimit)
+        hold.release()
+        try await registry.join(owner: owner, reference: oldest)
+        XCTAssertTrue(registry.snapshot(for: owner).invocations.contains { $0.reference == oldest }, "The oldest Oracle must not be pruned as it finishes")
+        let after = try XCTUnwrap(reserve())
+        XCTAssertEqual(after.finishedTurnIDs, [oldest.turnID.rawValue])
+        XCTAssertEqual(after.running, 0)
+        XCTAssertEqual(after.text, "Oracle: 1 finished, 0 running. Collect without IDs to list them.")
+        awareness.accept(after, registry: registry)
+        XCTAssertNil(reserve())
+    }
+
+    @AgentSessionActor
+    func testBackgroundCollectMarksFinishedOracleToldOnlyWhenDelivered() async throws {
+        let storageRoot = FileManager.default.temporaryDirectory.appendingPathComponent("OracleNotice-\(UUID().uuidString)", isDirectory: true)
+        let store = Self.makeOracleNoticeStore(storageRoot)
+        let registry = OracleBackgroundInvocationRegistry.shared
+        let owner = registryOwner()
+        let runID = UUID()
+        let provider = NSObject()
+        let awareness = OracleBackgroundAwareness()
+        addTeardownBlock { @AgentSessionActor in
+            await registry.close(owner).value
+            try? registry.remove(owner)
+            try? FileManager.default.removeItem(at: storageRoot)
+        }
+        func reserve() -> OracleBackgroundAwareness.Reservation? {
+            awareness.reserve(owner: owner, runID: runID, providerID: ObjectIdentifier(provider), registry: registry)
+        }
+        func handle(_ reference: OracleBackgroundInvocationRegistry.Reference) -> [String: Value] {
+            [
+                "op": .string("collect"),
+                "oracle_group_id": .string(reference.groupID!.rawValue.uuidString),
+                "oracle_turn_id": .string(reference.turnID.rawValue.uuidString)
+            ]
+        }
+
+        let first = try await startPublishedGroup(registry: registry, owner: owner, runID: runID, store: store)
+        let owed = try XCTUnwrap(reserve())
+        XCTAssertEqual(owed.finishedTurnIDs, [first.turnID.rawValue])
+        awareness.release(owed)
+        do {
+            _ = try await Self.collectBackgroundNotice(store: store, owner: owner, runID: runID, args: handle(first), requireCurrentThrows: true)
+            XCTFail("Expected requireCurrent to throw")
+        } catch is CancellationError {}
+        let stillOwed = try XCTUnwrap(reserve(), "A collect whose authority ended delivers nothing")
+        XCTAssertEqual(stillOwed.finishedTurnIDs, [first.turnID.rawValue])
+        awareness.release(stillOwed)
+        let collected = try await Self.collectBackgroundNotice(store: store, owner: owner, runID: runID, args: handle(first))
+        XCTAssertNil(collected.objectValue?["code"])
+        XCTAssertEqual(collected.objectValue?["oracle_turn_id"]?.stringValue, first.turnID.rawValue.uuidString)
+        XCTAssertNil(reserve(), "A delivered collect marks the result told")
+
+        let listedJob = try await startPublishedGroup(registry: registry, owner: owner, runID: runID)
+        let listed = try await Self.collectBackgroundNotice(store: store, owner: owner, runID: runID, args: ["op": .string("collect")])
+        XCTAssertNil(listed.objectValue?["code"])
+        XCTAssertEqual(listed.objectValue?["status"]?.stringValue, "listed")
+        XCTAssertFalse(registry.snapshot(for: owner).invocations.contains { $0.reference == listedJob && $0.phase.isLive })
+        XCTAssertNil(reserve(), "Listing marks finished results told")
+
+        let gate = OracleFoundationGate()
+        defer { gate.release() }
+        let live = try await registry.start(owner: owner, runID: runID, invocationID: UUID(), admissionIsCurrent: { true }) { job in
+            let document = try self.registryPrepared(job)
+            try await store.create(document)
+            try await job.prepared(document)
+            await gate.wait()
+            try job.recordPublishedTurn(self.registryTerminal(document))
+        }
+        let reading = try await Self.collectBackgroundNotice(store: store, owner: owner, runID: runID, args: handle(live))
+        XCTAssertNil(reading.objectValue?["code"])
+        XCTAssertEqual(reading.objectValue?["status"]?.stringValue, "running")
+        gate.release()
+        try await registry.join(owner: owner, reference: live)
+        let finishedAfterRead = try XCTUnwrap(reserve(), "An Oracle that finishes after the read is still owed")
+        XCTAssertEqual(finishedAfterRead.finishedTurnIDs, [live.turnID.rawValue])
+        awareness.accept(finishedAfterRead, registry: registry)
+        XCTAssertNil(reserve())
+    }
+
+    @AgentSessionActor
     func testAwarenessReservationsHeadlessRetryAndReceiptFormatting() async throws {
         let fixture = try await AgentRunMCPControlledSessionContext.make(workspaceNamePrefix: "Oracle awareness", workspaceSwitchReason: "oracle awareness fixture", clientName: "oracle-awareness", unusedStartRunMessage: "No provider")
         addTeardownBlock { await fixture.cleanup() }
@@ -2185,15 +2355,20 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             awareness.reserve(session: session, providerID: ObjectIdentifier(provider), registry: registry)
         }
         let first = try XCTUnwrap(reserve())
-        XCTAssertEqual(first.text, try "Oracle: 1 open, 0 answers ready [g:\(XCTUnwrap(reference.groupID).rawValue.uuidString)/t:\(reference.turnID.rawValue.uuidString)]")
+        XCTAssertEqual(first.text, "Oracle: 0 finished, 1 running. Collect without IDs to list them.")
         XCTAssertNil(reserve(), "Concurrent dispatch must not duplicate a generation")
         awareness.release(first)
         let retry = try XCTUnwrap(reserve())
         XCTAssertEqual(retry.text, first.text, "Failed dispatch leaves the supplement owed")
-        job?.recordLaneOutcome(.completed, laneIndex: 0, sequence: 1)
+        let second = try await registry.start(owner: owner, runID: XCTUnwrap(session.runID), invocationID: UUID(), admissionIsCurrent: { true }) { active in
+            let document = try self.registryPrepared(active)
+            try await active.prepared(document)
+            try active.recordPublishedTurn(self.registryTerminal(document))
+        }
+        try await registry.join(owner: owner, reference: second)
         awareness.accept(retry, registry: registry)
         let changed = try XCTUnwrap(reserve())
-        XCTAssertTrue(changed.text.contains("1 answers ready"), "A change during dispatch remains owed")
+        XCTAssertEqual(changed.text, "Oracle: 1 finished, 1 running. Collect without IDs to list them.", "A change during dispatch remains owed")
         awareness.accept(changed, registry: registry)
         XCTAssertNil(reserve())
         awareness.resetContext()
@@ -2266,8 +2441,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         XCTAssertEqual(sent.count, 2)
         for message in sent {
             XCTAssertEqual(message.userMessage.components(separatedBy: "Oracle: ").count, 2)
-            XCTAssertTrue(try message.userMessage.contains(XCTUnwrap(physicalReference.groupID).rawValue.uuidString))
-            XCTAssertTrue(message.userMessage.contains(physicalReference.turnID.rawValue.uuidString))
+            XCTAssertTrue(message.userMessage.contains("Oracle: 0 finished, 1 running. Collect without IDs to list them."))
         }
         physicalHold.release()
         try await processRegistry.join(owner: recipientOwner, reference: physicalReference)
@@ -2451,8 +2625,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             XCTAssertNil(empty)
             XCTAssertEqual((empty?.text ?? "").utf8.count, 0)
             XCTAssertNil(registry.awarenessVersion(for: emptyOwner).epoch, "An empty lookup must not create an owner")
-            let reference = try XCTUnwrap(registry.snapshot(for: target, includeFinished: false).invocations.last?.reference)
-            let text = try "Oracle: 4 open, 0 answers ready [g:\(XCTUnwrap(reference.groupID).rawValue.uuidString)/t:\(reference.turnID.rawValue.uuidString); +3]"
+            let text = "Oracle: 64 finished, 4 running. Collect without IDs to list them."
             let targetSession = session(for: target)
             let awareness = OracleBackgroundAwareness()
             let reservation = try XCTUnwrap(awareness.reserve(session: targetSession, providerID: providerID, registry: registry))
@@ -2536,6 +2709,58 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
 
     private nonisolated func registryOwner() -> OracleBackgroundInvocationRegistry.Owner {
         .init(workspaceID: UUID(), binding: .init(tabID: UUID(), sessionID: UUID()))
+    }
+
+    @AgentSessionActor
+    private func startPublishedGroup(
+        registry: OracleBackgroundInvocationRegistry,
+        owner: OracleBackgroundInvocationRegistry.Owner,
+        runID: UUID,
+        store: DomainOracleConversationStore? = nil
+    ) async throws -> OracleBackgroundInvocationRegistry.Reference {
+        let reference = try await registry.start(owner: owner, runID: runID, invocationID: UUID(), admissionIsCurrent: { true }) { job in
+            let document = try self.registryPrepared(job)
+            if let store { try await store.create(document) }
+            try await job.prepared(document)
+            let settled = try self.registryTerminal(document)
+            if let store { try await store.save(settled, expectedRevision: document.revision) }
+            try job.recordPublishedTurn(settled)
+        }
+        try await registry.join(owner: owner, reference: reference)
+        return reference
+    }
+
+    private nonisolated static func makeOracleNoticeStore(_ root: URL) -> DomainOracleConversationStore {
+        let oracleDir = root.appendingPathComponent("OracleDomain", isDirectory: true)
+        let identity = DomainRuntimeIdentity(runtimeID: UUID(), lifecycleGeneration: 1, processID: 42, mode: .standalone, createdAt: Date())
+        let persistence = DomainPersistenceCoordinator(
+            configuration: DomainRuntimeConfiguration(
+                mode: .standalone, profileIdentifier: "oracle-notice-tests", storageDirectory: oracleDir,
+                eventDirectory: oracleDir.appendingPathComponent("Events"), temporaryDirectory: oracleDir.appendingPathComponent("Temporary"), externalReloadInterval: nil
+            ), identity: identity
+        )
+        return DomainOracleConversationStore(persistence: persistence, identity: identity)
+    }
+
+    @MainActor
+    private static func collectBackgroundNotice(
+        store: DomainOracleConversationStore,
+        owner: OracleBackgroundInvocationRegistry.Owner,
+        runID: UUID,
+        args: [String: Value],
+        requireCurrentThrows: Bool = false
+    ) async throws -> Value {
+        let control = OracleBackgroundControl(
+            store: store,
+            projectionMatches: { _, _, _ in true },
+            querySnapshot: { _, _ in .init(outcome: nil, finalized: false, text: nil) }
+        )
+        let caller = OracleBackgroundCaller(
+            owner: owner, runID: runID, validate: { true }, bindingIsCurrent: { true },
+            admitsStart: { true }, installStopOwner: { true }, settled: {}
+        )
+        let requireCurrent: () async throws -> Void = requireCurrentThrows ? { throw CancellationError() } : {}
+        return try await control.collectBackground(args: args, caller: caller, requireCurrent: requireCurrent)
     }
 
     @AgentSessionActor

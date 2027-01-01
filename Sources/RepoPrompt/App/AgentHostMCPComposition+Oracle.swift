@@ -58,7 +58,7 @@ extension AgentSessionRuntimeHost {
         if name == MCPWindowToolName.oracleChatLog {
             let result: Value
             if try OracleBackgroundContract.operation(args, read: true) == "collect" {
-                result = try await control.executeBackgroundOracleControl(args: args, caller: caller, cancel: false)
+                result = try await control.collectBackground(args: args, caller: caller, requireCurrent: origin.requireCurrent)
             } else {
                 var logArgs = args
                 logArgs.removeValue(forKey: "op")

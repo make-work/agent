@@ -198,6 +198,30 @@ struct OracleBackgroundControl {
         return Self.backgroundEnvelope(.busy, reference: live.reference, caller: caller)
     }
 
+    func collectBackground(
+        args: [String: Value],
+        caller: OracleBackgroundCaller?,
+        requireCurrent: () async throws -> Void
+    ) async throws -> Value {
+        let registry = backgroundRegistry
+        let owed: Set<UUID> = if let caller { await registry.owedTurnIDs(for: caller.owner) } else { [] }
+        let result = try await executeBackgroundOracleControl(args: args, caller: caller, cancel: false)
+        try await requireCurrent()
+        guard let caller, case let .object(object) = result, object["code"] == nil else { return result }
+        var told: Set<UUID> = []
+        if let raw = object["oracle_turn_id"]?.stringValue, let turnID = UUID(uuidString: raw) {
+            if owed.contains(turnID) { told.insert(turnID) }
+        } else if args["oracle_group_id"] == nil, args["chat_id"] == nil, args["oracle_turn_id"] == nil,
+                  (try? OracleBackgroundContract.boolean(args, "include_finished", default: true)) != false
+        {
+            told = owed
+        }
+        if !told.isEmpty {
+            await registry.markTold(told, owner: caller.owner)
+        }
+        return result
+    }
+
     func executeBackgroundOracleControl(args: [String: Value], caller: OracleBackgroundCaller?, cancel: Bool) async throws -> Value {
         let standaloneCancel = cancel && args["oracle_group_id"] == nil && args["chat_id"] != nil
         let allowed = if cancel {
