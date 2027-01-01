@@ -279,6 +279,18 @@ final class AgentSavedSessionTargetLoaderTests: XCTestCase {
     }
 }
 
+/// A single Oracle call saves its question before it runs. A call that fails adds that and no reply.
+private func assertOnlyQuestionAdded(_ question: String, before: [URL], after: [URL], line: UInt = #line) throws {
+    XCTAssertTrue(Set(before).isSubset(of: after), question, line: line)
+    let added = Set(after).subtracting(before)
+    XCTAssertEqual(added.count, 1, question, line: line)
+    for file in added {
+        let chat = try JSONDecoder().decode(ChatSession.self, from: Data(contentsOf: file))
+        XCTAssertEqual(chat.messages.map(\.rawText), [question], line: line)
+        XCTAssertEqual(chat.messages.map(\.isUser), [true], line: line)
+    }
+}
+
 @MainActor
 final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
     private func assertIndependentFileActionCatalog(_ endpoint: PersistentMCPTestEndpoint) async throws {
@@ -1026,7 +1038,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                                 XCTFail("Sub-test 1 (unbind watchdog) threw unexpected error: \(type(of: error)): \(error)")
                             }
                             let afterChats = try await chatData.chatSessionFiles(for: workspace)
-                            XCTAssertEqual(Set(beforeChats), Set(afterChats), "Revoked turn must not save unauthorized chat history")
+                            try assertOnlyQuestionAdded("LOSS_UNBIND_WATCHDOG", before: beforeChats, after: afterChats)
                             session.worktreeBindings = [binding1A, binding2A]
                         }
 
@@ -1039,8 +1051,16 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                                     invocation: makeInvocation()
                                 )
                             }
-                            try await AsyncTestWait.waitUntil("rebind immediate call reached provider", timeout: 10) {
-                                await oracleTransport.calls(matching: "LOSS_REBIND_IMMEDIATE").count == 1
+                            do {
+                                try await AsyncTestWait.waitUntil("rebind immediate call reached provider", timeout: 10) {
+                                    await oracleTransport.calls(matching: "LOSS_REBIND_IMMEDIATE").count == 1
+                                }
+                            } catch {
+                                // Without the call's own end, this timeout says nothing about why.
+                                task.cancel()
+                                let end = await task.result
+                                XCTFail("The call that never reached the provider ended with \(end)")
+                                throw error
                             }
                             let calls = await oracleTransport.calls(matching: "LOSS_REBIND_IMMEDIATE")
                             let call = try XCTUnwrap(calls.first)
@@ -1083,6 +1103,12 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                             } catch {
                                 XCTFail("Sub-test 3 (secondary root loss) threw unexpected error: \(type(of: error)): \(error)")
                             }
+                        }
+
+                        for file in try await chatData.chatSessionFiles(for: workspace) {
+                            let saved = try String(decoding: Data(contentsOf: file), as: UTF8.self)
+                            XCTAssertFalse(saved.contains("Should never be published"), "A rejected answer must not be saved")
+                            XCTAssertFalse(saved.contains("Secondary lost"), "A rejected answer must not be saved")
                         }
 
                         // 4. Retained background standalone: revoke scope during streaming -> collect returns unavailable + answer_ready=false,
@@ -2744,7 +2770,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     XCTAssertTrue(error.localizedDescription.contains(reason), error.localizedDescription)
                 }
                 let after = try await data.chatSessionFiles(for: workspace)
-                XCTAssertEqual(Set(before), Set(after))
+                try assertOnlyQuestionAdded(message, before: before, after: after)
                 args["additional_oracles"] = .array([.string(AIModel.gpt54.rawValue)])
                 let failed = try await invoke("ask_oracle", args)
                 let lanes = try XCTUnwrap(failed.objectValue?["oracle_results"]?.arrayValue)
