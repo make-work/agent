@@ -243,6 +243,8 @@ extension AgentSessionLinkExecutionRuntime {
         guard let attempt = session.oversight.pendingAutoWake, !attempt.isManual,
               !attempt.isPeriodic || attempt.isOracleFinished,
               agentSessionLinkAutoWakeAttemptCanScheduleReevaluation(attempt) else { return }
+        // Cancelling would replay an owed update now, and could book a new wake in front of the pick.
+        session.oversight.autoWakeReevaluationOwed = false
         cancelAgentSessionLinkAutoWake(for: attempt.observerEndpoint, reason: .localUserWon)
         session.oversight.autoWakeReevaluationOwed = true
     }
