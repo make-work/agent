@@ -346,6 +346,33 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
         }
     }
 
+    /// Nothing can wake a wait whose child publication is gone, so the message must not stay behind it.
+    func testSteerIsSentWhenNoChildWaitCanBeWoken() async throws {
+        let fixture = try await makeFixture()
+        await makeRunning(fixture)
+        let session = fixture.session
+        let host = await AgentSessionActor.run { fixture.viewModel.test_runtimeHost }
+        let registration = try await AgentSessionActor.run {
+            try host.route.toolExecutionRuntime.beginAgentRunWaitScope(
+                parentRunID: XCTUnwrap(session.runID),
+                metadata: .init(connectionID: nil, clientName: nil, windowID: host.routeID),
+                sessionIDs: [UUID()], timeoutSeconds: 600, exactPublication: { _ in nil }
+            )
+        }
+        addTeardownBlock { @AgentSessionActor in
+            host.route.toolExecutionRuntime.endAgentRunWaitScope(registration.token, completion: .init(
+                reason: .cancelled, result: "cancelled", winnerSessionID: nil, pendingSessionIDs: [], errorDescription: nil
+            ))
+        }
+        guard case .delivered = await steer(fixture) else { return XCTFail("Expected a delivered steer") }
+        let providerText = AgentSessionLinkMessageEnvelope.escaped(Self.message)
+
+        try await AsyncTestWait.waitUntil("queued steer reaches provider", timeout: 10) {
+            fixture.providerLog.messages.contains { $0.contains(providerText) }
+        }
+        XCTAssertEqual(fixture.providerLog.messages.count(where: { $0.contains(providerText) }), 1)
+    }
+
     func testWithdrawnClaudeInterruptsLeaveOneNoticePerSenderAfterQueueReceipts() async throws {
         let fixture = try await makeFixture()
         let workflow = await stageComposerState(fixture)

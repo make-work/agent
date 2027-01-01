@@ -487,6 +487,10 @@ final class AgentSessionRuntimeHost {
         }
     }
 
+    func canWakeChildAgentRunWaits(runID: UUID) -> Bool {
+        route.toolExecutionRuntime.canWakeAgentRunWaiters(runID: runID) { scope.mcp.waitPublication(sessionID: $0) }
+    }
+
     func makeClaudeCapabilities(
         links: AgentSessionLinkExecutionRuntime,
         inputEnvironmentForSession: @escaping @AgentSessionActor (AgentTabSession) -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment,
