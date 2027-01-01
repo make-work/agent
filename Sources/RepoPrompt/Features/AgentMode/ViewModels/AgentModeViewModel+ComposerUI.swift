@@ -88,9 +88,10 @@ extension AgentModeViewModel {
         _ target: AgentSessionRuntimeHost.W25OracleBackgroundTarget, host: AgentSessionRuntimeHost
     ) -> Bool {
         let owner = target.owner
-        guard runtimeHost === host, workspaceManager?.activeWorkspaceID == target.workspaceID,
-              oracleBackgroundLiveEpochs[owner] == target.epoch else { return false }
-        return isOracleBackgroundEpochCurrent(owner: owner, epoch: target.epoch)
+        guard runtimeHost === host, workspaceManager?.activeWorkspaceID == target.workspaceID else { return false }
+        // The last Oracle may have finished since the click. The Stop still holds for its epoch.
+        return !oracleBackgroundRegistry.admissionIsClosedSnapshot(for: owner)
+            && oracleBackgroundRegistry.awarenessVersionSnapshot(for: owner).epoch == target.epoch
     }
 
     /// The guarded target behind the composer Stop button; `nil` when there is nothing to stop.

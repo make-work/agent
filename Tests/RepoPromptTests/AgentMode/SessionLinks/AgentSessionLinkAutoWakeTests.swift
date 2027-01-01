@@ -20336,6 +20336,32 @@ extension AgentSessionLinkAutoWakeTests {
         }
     }
 
+    /// The click is checked after an await, and the last Oracle may finish in between.
+    func testOracleStopHoldsWhenTheLastOracleFinishesBeforeItIsChecked() async throws {
+        await keepPauseSetting()
+        await setAutomaticWakesPaused(true)
+        let (fixture, _) = try await makeUnlinkedClaudeChat()
+        let (viewModel, tabID, session) = (fixture.viewModel, fixture.tabID, fixture.session)
+        session.runState = .running
+        let oracle = try await startOracle(fixture)
+        session.runState = .completed
+        let owner = try XCTUnwrap(session.oracleBackgroundOwner)
+        viewModel.test_runtimeHost.w25_refreshSnapshotCache(for: session)
+        let target = try await { @MainActor () throws -> OracleBackgroundCancelTarget in
+            viewModel.refreshOracleBackgroundCancelTarget(owner: owner)
+            return try XCTUnwrap(viewModel.composerOracleBackgroundCancelTarget(tabID: tabID))
+        }()
+        try await oracle.finish()
+
+        let stopped = await viewModel.cancelOracleBackground(target: target)
+
+        XCTAssertTrue(stopped, "The click was made while the Oracle ran")
+        await setAutomaticWakesPaused(false)
+        viewModel.test_linkExecution.agentSessionLinkReconcileOracleWake(session)
+        try await expectTurns(0, fixture)
+        XCTAssertEqual(OracleBackgroundInvocationRegistry.shared.owedTurnIDs(for: owner), [oracle.turnID], "The answer stays listed")
+    }
+
     func testHisMessageTakesTheOracleResultWithIt() async throws {
         let preparing = AutoWakeCatalogAuthorityGate()
         addTeardownBlock { await preparing.open() }
