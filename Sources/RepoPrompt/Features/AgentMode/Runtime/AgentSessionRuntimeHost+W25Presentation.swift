@@ -1142,7 +1142,7 @@ extension AgentSessionRuntimeHost {
         session.restoreReadinessAfterRefusedTransition(readiness, expectedTransition: expectedTransition)
         scope.drafts.takeUnsentText(for: session)
         if scope.sessions[session.tabID] === session,
-           session.oversight.periodicIdleWakeEnabled, session.permitsBoundOperationAndSave,
+           session.oversight.periodicIdleWakeEnabled || session.wantsOracleWake(), session.permitsBoundOperationAndSave,
            let links = scope.linkExecution,
            let endpoint = links.agentSessionLinkObserverEndpoint(tabID: session.tabID)
         {

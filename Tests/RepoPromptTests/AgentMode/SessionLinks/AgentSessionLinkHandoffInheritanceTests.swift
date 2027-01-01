@@ -3748,6 +3748,55 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
+        func testAPickBeforeAParkedOracleWakeKeepsTheOracleResult() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel, session = fixture.sourceSession
+                let starts = try await pickDuringATurn(fixture, messages: [])
+                let endpoint = try await AgentSessionActor.run {
+                    try XCTUnwrap(vm.test_linkExecution.agentSessionLinkObserverEndpoint(tabID: session.tabID))
+                }
+                let binding = try await AgentSessionActor.run { try XCTUnwrap(session.persistentSessionBindingIdentity) }
+                let owner = OracleBackgroundInvocationRegistry.Owner(workspaceID: endpoint.workspaceID, binding: binding)
+                let registry = OracleBackgroundInvocationRegistry.shared
+                try await AgentSessionActor.run { XCTAssertTrue(session.installOracleBackgroundOwnerIfDrained(owner)) }
+                addTeardownBlock { @AgentSessionActor in
+                    await registry.close(owner).value
+                    try? registry.remove(owner)
+                }
+                let handle = OracleBackgroundInvocationRegistry.SingleHandle(
+                    chatID: UUID(), turnID: OracleBackgroundContract.makeStandaloneTurnID()
+                )
+                let reference = try await registry.start(
+                    owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }
+                ) { job in
+                    try job.reserveSingle(handle, mode: "chat")
+                    try await job.preparedSingle()
+                    job.recordSingleOutcome(.completed("answer", saved: true))
+                }
+                try await registry.join(owner: owner, reference: reference)
+                let wakeID = UUID()
+                await AgentSessionActor.run {
+                    XCTAssertTrue(session.wantsOracleWake())
+                    session.oversight.pendingAutoWake = AgentSessionLinkAutoWakeAttempt(
+                        wakeID: wakeID, observerEndpoint: endpoint, queueEpoch: nil, queueRevision: 0,
+                        wakeFingerprint: nil, admissionBasis: .oracleFinished, attemptedFingerprint: nil,
+                        physicalOutcome: .notAttempted, phase: .scheduled, task: nil,
+                        stopFence: .init(session: session)
+                    )
+                    OracleBackgroundInvocationRegistry.shared.markAttempted(owner, wakeID: wakeID)
+                }
+                await endTurn(fixture)
+                try await waitForSwitch(fixture, starts: starts, count: 1)
+                XCTAssertEqual(starts.providers.last?.agent, .openCode)
+                XCTAssertTrue(starts.first.user.contains(AgentSessionLinkExecutionRuntime.oracleFinishedWakeMessage))
+                XCTAssertTrue(starts.first.user.contains(AgentSessionLinkPromptBudgets.oracleAwarenessText(finished: 1, running: 0)))
+                await AgentSessionActor.run {
+                    XCTAssertEqual(session.selectedAgent, .openCode)
+                    XCTAssertFalse(session.oversight.autoWakeReevaluationOwed)
+                }
+            }
+        }
+
         func testAPickBeforeAParkedWakeStartsWithNoQueueOnTheNewProvider() async throws {
             try await withFixture { fixture in
                 let vm = fixture.viewModel, session = fixture.sourceSession

@@ -63,7 +63,8 @@ struct AutomaticWakePauseDelivery {
         guard !runtime.automaticWakeAdmissionPaused, runtime.commands.isAvailable(), runtime.scope?.isRetiring == false else { return }
         for session in runtime.sessions.values {
             guard let sessionID = session.activeAgentSessionID,
-                  session.oversight.periodicIdleWakeEnabled || !session.oversight.autoWakeSnoozes.isEmpty
+                  session.oversight.periodicIdleWakeEnabled || session.wantsOracleWake()
+                  || !session.oversight.autoWakeSnoozes.isEmpty
                   || runtime.agentSessionLinkPassiveNoticesBySessionID[sessionID] != nil,
                   let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: session.tabID)
             else { continue }
@@ -72,7 +73,7 @@ struct AutomaticWakePauseDelivery {
             } else if !session.oversight.autoWakeSnoozes.isEmpty {
                 runtime.agentSessionLinkReconcileAutoWakeSnoozes(endpoint: endpoint, session: session, currentReferences: nil)
             }
-            if session.oversight.periodicIdleWakeEnabled {
+            if session.oversight.periodicIdleWakeEnabled || session.wantsOracleWake() {
                 runtime.agentSessionLinkReconcilePeriodicWake(for: endpoint)
             }
         }

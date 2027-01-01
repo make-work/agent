@@ -5255,6 +5255,14 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
                 try await AsyncTestWait.waitUntil("the first message to wait for its route", timeout: 10) {
                     routeChecks >= 3
                 }
+                let sending = XCTestExpectation(description: "the message waits for running tools")
+                if outcome == .routeArrives {
+                    let oracle = try await session.startWaitingOracle(workspaceID: endpoint.workspaceID)
+                    viewModel.test_runtimeHost.w25Aux.testBeforeACPToolIdleWait = { @AgentSessionActor in
+                        guard case .released = oracle.end else { return XCTFail("The Oracle call must return before the message goes out") }
+                        sending.fulfill()
+                    }
+                }
                 let steers = ["steer one", "steer two"]
                 for steer in steers {
                     let steerSubmission = await viewModel.submitUserTurn(text: steer, tabID: tabID)
@@ -5268,6 +5276,9 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
                     try await AsyncTestWait.waitUntil("all three messages to go out", timeout: 10) {
                         await controller.sentCount >= 3
                     }
+                    await fulfillment(of: [sending], timeout: 1)
+                    viewModel.test_runtimeHost.w25Aux.testBeforeACPToolIdleWait = nil
+                    try await session.endWaitingOracles()
                 case .stopped:
                     await viewModel.cancelAgentRun(tabID: tabID)
                     fallthrough
@@ -7601,6 +7612,50 @@ extension AgentSessionLinkCodexPromptAdapterTests {
 }
 
 extension AgentSessionLinkCodexPromptAdapterTests {
+    /// The provider accepted the wake's input, then lost its sign-in. The same input goes out once more.
+    func testManagedAuthReplaySendsAFinishedOracleWakeAgainWithoutKeepAlive() async throws {
+        let fixture = try await makeFixture()
+        let session = fixture.session
+        let runtime = fixture.viewModel.test_linkExecution
+        runtime.agentSessionLinkPeriodicObserverIsLive = { _ in true }
+        await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+        seedCodexMarkerLifetimeBaseline(fixture)
+        XCTAssertFalse(session.oversight.periodicIdleWakeEnabled)
+        let endpoint = try XCTUnwrap(runtime.agentSessionLinkObserverEndpoint(tabID: fixture.tabID))
+        let registry = OracleBackgroundInvocationRegistry.shared
+        let owner = try OracleBackgroundInvocationRegistry.Owner(
+            workspaceID: endpoint.workspaceID, binding: XCTUnwrap(session.persistentSessionBindingIdentity)
+        )
+        XCTAssertTrue(session.installOracleBackgroundOwnerIfDrained(owner))
+        addTeardownBlock { @AgentSessionActor in
+            await registry.close(owner).value
+            try? registry.remove(owner)
+        }
+        let reference = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }) { job in
+            try job.reserveSingle(.init(chatID: UUID(), turnID: OracleBackgroundContract.makeStandaloneTurnID()), mode: "chat")
+            try await job.preparedSingle()
+            job.recordSingleOutcome(.completed("answer", saved: true))
+        }
+        try await registry.join(owner: owner, reference: reference)
+        runtime.agentSessionLinkReconcileOracleWake(session)
+        let wake = try XCTUnwrap(session.oversight.pendingAutoWake)
+        XCTAssertTrue(wake.isOracleFinished)
+        await wake.task?.value
+        let accepted = try XCTUnwrap(fixture.startedTurns.last)
+        XCTAssertTrue(accepted.hasPrefix(AgentSessionLinkExecutionRuntime.oracleFinishedWakeMessage))
+        XCTAssertFalse(registry.wantsWake(owner, wakeID: wake.wakeID), "The accepted input told the result")
+        XCTAssertFalse(runtime.agentSessionLinkPeriodicWakeIsEligible(session, endpoint: endpoint), "A start would be refused now, but not a replay")
+        XCTAssertEqual(session.codexPendingAuthRetryTurn?.monitoringDispatchContext?.isPeriodic, true)
+        await fixture.coordinator.test_handleCodexNativeEvent(
+            .errorNotification(.init(message: "external auth is active", willRetry: false, threadID: nil, turnID: nil, itemID: nil)),
+            session: session, sourceController: fixture.controller
+        )
+        let didRefresh = await fixture.authRecovery.didRefresh
+        XCTAssertTrue(didRefresh)
+        XCTAssertEqual(fixture.startedTurns.count, 2)
+        XCTAssertTrue(fixture.startedTurns.last?.hasPrefix(AgentSessionLinkExecutionRuntime.oracleFinishedWakeMessage) == true)
+    }
+
     func testOrdinaryManagedAuthReplayLeavesNewQuietWakeForItsOwnDispatch() async throws {
         let replayGate = CatalogAuthorityGate()
         let fixture = try await makeFixture(configureReplacement: { $0.setStartGate(replayGate, fail: false) })

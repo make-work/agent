@@ -1658,9 +1658,12 @@ extension CodexAgentModeCoordinator {
             let monitoring: AgentSessionLinkDecoratedProviderText?
             let replayText: String
             var acceptedReplayClaim: AgentSessionLinkOutboundPromptClaim?
-            if replayTurn.monitoringDispatchContext?.isPeriodic == true {
-                guard let endpoint = linkExecutionRuntime?.agentSessionLinkObserverEndpoint(tabID: session.tabID),
-                      linkExecutionRuntime?.agentSessionLinkPeriodicWakeIsEligible(session, endpoint: endpoint) == true else { return false }
+            if let original = replayTurn.monitoringDispatchContext, original.isPeriodic {
+                // An Oracle's results are told once its turn was accepted, so they can't qualify the replay.
+                guard let links = linkExecutionRuntime, let endpoint = links.agentSessionLinkObserverEndpoint(tabID: session.tabID),
+                      original.isOracleFinished
+                      ? links.agentSessionLinkPeriodicWakeIsPermitted(session, endpoint: endpoint)
+                      : links.agentSessionLinkPeriodicWakeIsEligible(session, endpoint: endpoint) else { return false }
                 if var attempt = session.oversight.pendingAutoWake {
                     guard attempt.isPeriodic,
                           attempt.wakeID == replayTurn.monitoringDispatchContext?.dispatchID.autoWakeID,

@@ -141,8 +141,13 @@ package struct AgentSessionLinkAutoWakeAttempt {
         admissionBasis == .manual
     }
 
+    /// Keep-alive and a finished Oracle start the same kind of turn, so they share one producer.
     package var isPeriodic: Bool {
-        admissionBasis == .periodic
+        admissionBasis == .periodic || isOracleFinished
+    }
+
+    package var isOracleFinished: Bool {
+        admissionBasis == .oracleFinished
     }
 
     package init(
@@ -246,6 +251,8 @@ package enum AgentSessionLinkWakeAdmissionDecision: Equatable {
         case manual
         /// A due idle timer, never inferred from queue content.
         case periodic
+        /// A background Oracle of this chat finished and its agent has not been told.
+        case oracleFinished
     }
 
     /// Raw values are the DEBUG gate-log vocabulary, single-sourced here.
@@ -274,14 +281,14 @@ package extension AgentSessionLinkWakeAdmissionDecision.Basis {
     /// nothing for a routine or manual one.
     var requiredAttentionOccurrence: AgentSessionLinkPassiveStatusNotices.AttentionOccurrenceIdentity? {
         switch self {
-        case .routineStatusOrOverflow, .purposefulOverseerMessage, .manual, .periodic: nil
+        case .routineStatusOrOverflow, .purposefulOverseerMessage, .manual, .periodic, .oracleFinished: nil
         case let .purposefulAttention(occurrence): occurrence
         }
     }
 
     var requiredOverseerMessageOccurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? {
         switch self {
-        case .routineStatusOrOverflow, .purposefulAttention, .manual, .periodic: nil
+        case .routineStatusOrOverflow, .purposefulAttention, .manual, .periodic, .oracleFinished: nil
         case let .purposefulOverseerMessage(occurrence): occurrence
         }
     }

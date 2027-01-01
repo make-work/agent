@@ -370,7 +370,7 @@ package extension AgentSessionLinkDispatchContext {
            attempt.phase.ownsTransportBoundary,
            !dispatchID.isAutoWakeFamily || dispatchID.autoWakeID == attempt.wakeID
         {
-            self.init(dispatchID: .autoWake(wakeID: attempt.wakeID), isPeriodic: attempt.isPeriodic)
+            self.init(dispatchID: .autoWake(wakeID: attempt.wakeID), isPeriodic: attempt.isPeriodic, isOracleFinished: attempt.isOracleFinished)
             if attempt.isPeriodic, attempt.phase == .preparingDispatch,
                attempt.periodicProducerDispatchID == nil, !dispatchID.isAutoWakeFamily
             {

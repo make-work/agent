@@ -6604,6 +6604,7 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             tools.registerToolExecution(executionID: toolID, runID: runID, connectionID: nil, toolName: "read_file", cancel: {})
             defer { tools.unregisterToolExecution(executionID: toolID, countAsEnded: false) }
 
+            let oracle = try await session.startWaitingOracle(workspaceID: endpoint.workspaceID)
             let before = await AgentSessionActor.run {
                 AgentSessionLinkRuntimeBridge.shared.captureWaitInput(for: endpoint)
             }
@@ -6618,14 +6619,20 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             }
             XCTAssertGreaterThan(after.generation, before.generation)
             XCTAssertEqual(release?.attemptID, expectedAttempt)
+            guard case .released = await oracle.end else { return XCTFail("A Map message must release the Oracle call") }
             try await AsyncTestWait.waitUntil("trusted interrupt queued") {
                 await AgentSessionActor.run { session.claudeSteeringFlushTask != nil }
             }
             let flush = try await AgentSessionActor.run { try XCTUnwrap(session.claudeSteeringFlushTask) }
 
+            let sentBefore = await controller.sentMessages
+            XCTAssertFalse(sentBefore.contains { $0.contains(text) }, "The message waits until the Oracle call has returned")
             tools.unregisterToolExecution(executionID: toolID, countAsEnded: false)
             await interruptGate.release()
             await flush.task.value
+            let sent = await controller.sentMessages
+            XCTAssertTrue(sent.contains { $0.contains(text) })
+            try await session.endWaitingOracles()
         }
 
         func testIdleSessionStartsProviderWithTrustedFrameWithoutWindow() async throws {

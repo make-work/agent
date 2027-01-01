@@ -1884,6 +1884,12 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     /// Acceptance installs this before provider branching. It only forwards an observational wake.
     package var observerWaitRelease: (runID: UUID?, attemptID: UUID?, task: Task<Void, Never>)?
 
+    /// True when the user wrote while this attempt ran. Input from an earlier attempt doesn't count.
+    package func inputArrived(runID: UUID, attemptID: UUID?) -> Bool {
+        guard let attemptID, let release = observerWaitRelease else { return false }
+        return release.runID == runID && release.attemptID == attemptID
+    }
+
     package func awaitObserverWaitRelease(runID: UUID, runAttemptID: UUID?) async throws {
         try Task.checkCancellation()
         guard self.runID == runID, activeRunAttemptID == runAttemptID else { throw CancellationError() }
@@ -2619,6 +2625,12 @@ package final class AgentTabSession: ClaudeCoordinatorSession {
     package var oracleBackgroundOwner: OracleBackgroundInvocationRegistry.Owner?
     package var oracleBackgroundDrain: Task<Void, Never>?
     package var oracleBackgroundAwareness = OracleBackgroundAwareness()
+
+    /// A finished Oracle of this chat may start a turn: none was started for it yet, or the wake `wakeID` was.
+    package func wantsOracleWake(_ wakeID: UUID? = nil) -> Bool {
+        guard let owner = oracleBackgroundOwner, owner.binding == persistentSessionBindingIdentity else { return false }
+        return OracleBackgroundInvocationRegistry.shared.wantsWake(owner, wakeID: wakeID)
+    }
 
     package func installOracleBackgroundOwnerIfDrained(_ owner: OracleBackgroundInvocationRegistry.Owner) -> Bool {
         if let previous = oracleBackgroundOwner, previous != owner,

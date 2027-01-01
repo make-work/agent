@@ -12,6 +12,7 @@ private struct PeriodicReconcileGate {
 
 extension AgentSessionLinkExecutionRuntime {
     static let periodicWakeMessage = "[Periodic wake-up. Perform only checks or follow-ups previously requested by the user. If none are due, take no action and return to idle.]"
+    static let oracleFinishedWakeMessage = "[Background Oracle finished. Collect it and continue the work it was for.]"
 
     static func agentSessionLinkPeriodicWakeSessionIsIdle(_ session: TabSession) -> Bool {
         AgentSessionLinkDeliveryReadiness.periodicWakeSessionIsIdle(session)
@@ -19,15 +20,19 @@ extension AgentSessionLinkExecutionRuntime {
 
     func agentSessionLinkPeriodicWakeIsEligible(
         _ session: TabSession, endpoint: DomainAgentSessionLinkEndpointIdentity,
-        ignoresAutomaticWakePause: Bool = false
+        ignoresAutomaticWakePause: Bool = false,
+        forOracle: Bool? = nil
     ) -> Bool {
-        guard ignoresAutomaticWakePause || !automaticWakeAdmissionPaused,
-              !session.claudeContextBlocksAutoWake,
-              session.oversight.periodicIdleWakeEnabled,
-              session.permitsBoundOperationAndSave,
-              admit(endpoint: endpoint)?.writer.session === session,
-              agentSessionLinkPeriodicObserverIsLive(endpoint)
+        let attempt = session.oversight.pendingAutoWake
+        let isForOracle = forOracle ?? (attempt?.isOracleFinished == true)
+        guard agentSessionLinkPeriodicWakeIsPermitted(session, endpoint: endpoint, ignoresAutomaticWakePause: ignoresAutomaticWakePause),
+              isForOracle || session.oversight.periodicIdleWakeEnabled
         else { return false }
+        if isForOracle {
+            // While its input goes out, the results it was started for are already told.
+            return attempt?.phase == .dispatching
+                || (!session.hasLinkedWakeDraft && session.wantsOracleWake(attempt?.wakeID))
+        }
         guard session.oversight.periodicIdleWakeRequiresOversight else { return true }
         guard let context = agentSessionLinkPromptContext(for: session),
               context.epoch.endpoint == endpoint, context.epoch.allowsSupplement
@@ -35,8 +40,27 @@ extension AgentSessionLinkExecutionRuntime {
         return !context.inventory.isEmpty
     }
 
+    /// What both wakes need, whether or not this chat has Keep-alive on or an Oracle result left.
+    func agentSessionLinkPeriodicWakeIsPermitted(
+        _ session: TabSession, endpoint: DomainAgentSessionLinkEndpointIdentity, ignoresAutomaticWakePause: Bool = false
+    ) -> Bool {
+        (ignoresAutomaticWakePause || !automaticWakeAdmissionPaused)
+            && !session.claudeContextBlocksAutoWake
+            && session.permitsBoundOperationAndSave
+            && admit(endpoint: endpoint)?.writer.session === session
+            && agentSessionLinkPeriodicObserverIsLive(endpoint)
+    }
+
     func agentSessionLinkPeriodicInventoryDidChange(for endpoint: DomainAgentSessionLinkEndpointIdentity) {
         guard sessions[endpoint.tabID]?.oversight.periodicIdleWakeRequiresOversight == true else { return }
+        agentSessionLinkReconcilePeriodicWake(for: endpoint)
+    }
+
+    /// Starts the turn for a finished Oracle, or waits until this chat can take one. The endpoint is
+    /// read here, because a provider switch changes it while the Oracle runs.
+    func agentSessionLinkReconcileOracleWake(_ session: TabSession) {
+        guard session.wantsOracleWake(), sessions[session.tabID] === session,
+              let endpoint = agentSessionLinkObserverEndpoint(tabID: session.tabID) else { return }
         agentSessionLinkReconcilePeriodicWake(for: endpoint)
     }
 
@@ -59,7 +83,10 @@ extension AgentSessionLinkExecutionRuntime {
         if session.oversight.periodicEndpoint == nil, session.oversight.pendingAutoWake?.isPeriodic != true,
            automaticWakeAdmissionPaused { return }
         guard agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint else {
-            if session.oversight.periodicEndpoint == endpoint { session.oversight.retirePeriodicScheduling() }
+            if session.oversight.periodicEndpoint == endpoint {
+                session.oversight.retirePeriodicScheduling()
+                agentSessionLinkReconcileOracleWake(session)
+            }
             return
         }
         agentSelfCompactSettleStaleParkedNote(session)
@@ -76,9 +103,12 @@ extension AgentSessionLinkExecutionRuntime {
         }
         if session.oversight.periodicObservation == nil,
            session.oversight.periodicIdleWakeEnabled || session.oversight.pendingAutoWake?.isPeriodic == true
+           || session.wantsOracleWake()
         {
             let gate = OSAllocatedUnfairLock(initialState: PeriodicReconcileGate())
+            // A cleared draft is the one change that can let an Oracle's wake start without a readiness change.
             let subscription = session.monitorReadinessChangePublisher
+                .merge(with: session.operatorPresenceOccupancySignal)
                 .sink { [weak self, weak session] _ in
                     let token = gate.withLock { state -> UUID? in
                         guard !state.cancelled, state.scheduledToken == nil else { return nil }
@@ -118,13 +148,21 @@ extension AgentSessionLinkExecutionRuntime {
                 subscription.cancel()
             }
         }
+        if session.oversight.pendingAutoWake == nil, let owner = session.oracleBackgroundOwner, session.wantsOracleWake(),
+           Self.agentSessionLinkPeriodicWakeSessionIsIdle(session),
+           agentSessionLinkPeriodicWakeIsEligible(session, endpoint: endpoint, forOracle: true)
+        {
+            let wakeID = reservePeriodicWake(session, endpoint: endpoint, basis: .oracleFinished)
+            OracleBackgroundInvocationRegistry.shared.markAttempted(owner, wakeID: wakeID)
+            return
+        }
         // A busy observer cannot start an idle span, but an owned periodic producer still needs
         // eligibility-loss settlement and the continuation handling above.
         if session.oversight.pendingAutoWake?.isPeriodic != true,
            !Self.agentSessionLinkPeriodicWakeSessionIsIdle(session)
         {
             session.oversight.invalidatePeriodicIdleSpan()
-            if !session.oversight.periodicIdleWakeEnabled {
+            if !session.oversight.periodicIdleWakeEnabled, !session.wantsOracleWake() {
                 session.oversight.periodicObservation = nil
             }
             return
@@ -134,7 +172,9 @@ extension AgentSessionLinkExecutionRuntime {
             if let attempt = session.oversight.pendingAutoWake,
                attempt.isPeriodic, attempt.phase != .cancelledBeforeDispatch
             { cancelAgentSessionLinkAutoWake(for: endpoint, reason: .eligibilityLost) }
-            if !session.oversight.periodicIdleWakeEnabled, session.oversight.pendingAutoWake?.isPeriodic != true {
+            if !session.oversight.periodicIdleWakeEnabled, session.oversight.pendingAutoWake?.isPeriodic != true,
+               !session.wantsOracleWake()
+            {
                 session.oversight.periodicObservation = nil
             }
             return
@@ -177,15 +217,24 @@ extension AgentSessionLinkExecutionRuntime {
         guard agentSessionLinkPeriodicWakeIsEligible(session, endpoint: endpoint),
               Self.agentSessionLinkPeriodicWakeSessionIsIdle(session),
               session.oversight.pendingAutoWake == nil else { return }
+        _ = reservePeriodicWake(session, endpoint: endpoint, basis: .periodic)
+    }
+
+    private func reservePeriodicWake(
+        _ session: TabSession, endpoint: DomainAgentSessionLinkEndpointIdentity,
+        basis: AgentSessionLinkWakeAdmissionDecision.Basis
+    ) -> UUID {
+        session.oversight.invalidatePeriodicIdleSpan()
         let attempt = AgentSessionLinkAutoWakeAttempt(
             wakeID: UUID(), observerEndpoint: endpoint,
             queueEpoch: nil, queueRevision: 0, wakeFingerprint: nil,
-            admissionBasis: .periodic, attemptedFingerprint: nil,
+            admissionBasis: basis, attemptedFingerprint: nil,
             physicalOutcome: .notAttempted, phase: .scheduled, task: nil,
             stopFence: AgentRunStartStopFence(session: session)
         )
         session.oversight.pendingAutoWake = attempt
         agentSessionLinkScheduleAutoWakeReevaluation(wakeID: attempt.wakeID, endpoint: endpoint)
+        return attempt.wakeID
     }
 
     func agentSessionLinkPeriodicProducerHasSettled(_ session: TabSession) -> Bool {
@@ -206,6 +255,7 @@ extension AgentSessionLinkExecutionRuntime {
     /// Uses the shared reservation, physical hooks and finalizer, but never a waiting continuation.
     func agentSessionLinkRunPeriodicAttempt(_ attempt: AgentSessionLinkAutoWakeAttempt, session: TabSession) async {
         let endpoint = attempt.observerEndpoint
+        let message = attempt.isOracleFinished ? Self.oracleFinishedWakeMessage : Self.periodicWakeMessage
         guard session.oversight.pendingAutoWake?.wakeID == attempt.wakeID else { return }
         guard !automaticWakeAdmissionPaused, let command = admit(endpoint: endpoint), command.writer.session === session,
               !session.runState.isActive, session.runState != .waitingForUser,
@@ -228,7 +278,7 @@ extension AgentSessionLinkExecutionRuntime {
         }
         let switchPreparation: ProviderSwitchSendPreparation?
         switch await providerSwitchSendAdmission(
-            session: session, input: Self.periodicWakeMessage, skipsAugmentation: true,
+            session: session, input: message, skipsAugmentation: true,
             isCurrent: { !self.automaticWakeAdmissionPaused && command.isCurrent && self.composerSubmitClaimIsCurrent(claim)
                 && session.oversight.pendingAutoWake?.wakeID == attempt.wakeID
                 && (attempt.stopFence?.permitsStart(of: session) ?? true)
@@ -258,7 +308,7 @@ extension AgentSessionLinkExecutionRuntime {
         session.oversight.pendingAutoWake = current
         _ = await startAgentRun(
             command: command,
-            initialMessage: Self.periodicWakeMessage,
+            initialMessage: message,
             directStartOptions: .periodicWake(wakeID: attempt.wakeID, stopFence: attempt.stopFence),
             providerSwitchPreparation: switchPreparation
         )

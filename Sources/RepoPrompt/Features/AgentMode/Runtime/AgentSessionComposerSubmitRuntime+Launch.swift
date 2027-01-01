@@ -37,6 +37,9 @@ extension AgentSessionComposerSubmitRuntime {
         session.observerWaitRelease = (
             session.runID, session.activeRunAttemptID, AgentSessionLinkRuntimeBridge.shared.acceptLocalInput(for: endpoint)
         )
+        if let owner = session.oracleBackgroundOwner, let runID = session.runID {
+            OracleBackgroundInvocationRegistry.shared.releaseAttached(owner, runID: runID)
+        }
     }
 
     static func recordPreparedInputAudit(_ row: AgentChatItem, for session: AgentTabSession) {

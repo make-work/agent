@@ -368,7 +368,7 @@ struct OracleConversationHistory {
         var suppressedRowIDs = Set<UUID>()
         var canonicalEntries: [MergedGroupSource] = []
 
-        for turn in group.turns where turn.state == .terminal && turn.backgroundExecution == nil {
+        for turn in group.turns where turn.state == .terminal {
             guard turn.results.indices.contains(laneIndex) else { continue }
             let laneResult = turn.results[laneIndex]
             let sortDate = turn.finishedAt ?? turn.startedAt
@@ -526,7 +526,7 @@ struct OracleConversationHistory {
                       await (try? projection(member, in: group)) != nil
             {
                 let suppressedPartialRowIDs = Set(group.turns.compactMap { turn -> UUID? in
-                    guard turn.state == .terminal, turn.backgroundExecution == nil,
+                    guard turn.state == .terminal,
                           turn.results.indices.contains(member.laneID.index) else { return nil }
                     let laneResult = turn.results[member.laneID.index]
                     guard laneResult.status != .completed,
@@ -875,7 +875,7 @@ struct OracleConversationHistory {
                 }
                 // Never expose a failed/cancelled canonical partial disguised as a completed row.
                 let isSuppressedPartial = group.turns.contains { turn in
-                    guard turn.state == .terminal, turn.backgroundExecution == nil,
+                    guard turn.state == .terminal,
                           turn.results.indices.contains(laneIndex) else { return false }
                     let laneResult = turn.results[laneIndex]
                     return laneResult.status != .completed
@@ -925,7 +925,6 @@ struct OracleConversationHistory {
                 )
                 guard let turn = group.turns.first(where: { $0.id.rawValue == locator.itemUUID }),
                       turn.state == .terminal,
-                      turn.backgroundExecution == nil,
                       turn.results.indices.contains(laneIndex)
                 else {
                     throw MCPError.invalidParams("Paged Oracle turn result is unavailable for this read route.")
@@ -1059,7 +1058,6 @@ struct OracleConversationHistory {
     static func buildForegroundGroupActions(document: OracleGroupDocument) async -> [Value] {
         guard let turn = document.turns.last,
               turn.state == .terminal,
-              turn.backgroundExecution == nil,
               turn.results.count == document.members.count
         else { return [] }
         let groupID = document.group.id.rawValue

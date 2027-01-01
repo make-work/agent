@@ -25,6 +25,7 @@ extension AgentSessionRuntimeHost {
         }
         let workspace = try WorkspaceModel.sessionWorkspace(from: origin.lease.snapshot.document)
         let session = origin.command.writer.session
+        let attemptID = session.activeRunAttemptID
         let history = OracleConversationHistory(
             workspace: workspace,
             data: ChatDataService(workspaceStorageDirectory: route.workspaceStorageDirectory),
@@ -40,6 +41,7 @@ extension AgentSessionRuntimeHost {
                 runID: runID,
                 bindingTransitionGeneration: session.bindingTransitionGeneration,
                 stopFence: .init(session: session), settled: { [weak scope] in
+                    scope?.linkExecution?.agentSessionLinkReconcileOracleWake(session)
                     scope?.noteSettlementChanged()
                     Task { await W25AppHostMainActorBridge.schedulePreparedOversightCleanup() }
                 }
@@ -58,7 +60,7 @@ extension AgentSessionRuntimeHost {
         if name == MCPWindowToolName.oracleChatLog {
             let result: Value
             if try OracleBackgroundContract.operation(args, read: true) == "collect" {
-                result = try await control.executeBackgroundOracleControl(args: args, caller: caller, cancel: false)
+                result = try await control.collectBackground(args: args, caller: caller, requireCurrent: origin.requireCurrent)
             } else {
                 var logArgs = args
                 logArgs.removeValue(forKey: "op")
@@ -78,6 +80,10 @@ extension AgentSessionRuntimeHost {
         } else {
             nil
         }
+        let call = OracleBackgroundInvocationRegistry.AttachedCall { session.inputArrived(runID: runID, attemptID: attemptID) }
+        let requireWorker: @Sendable () async throws -> Void = {
+            try await call.authorize(asCall: origin.requireCurrent, asBackground: { _ = try await origin.requireRetainedWorkspace() })
+        }
         let executionAdapter = await HostOracleExecutionAdapter.make(
             workspace: workspace,
             chatSelection: chatSelection,
@@ -85,9 +91,10 @@ extension AgentSessionRuntimeHost {
             history: history,
             files: origin.lease.resources.files,
             requireCurrent: origin.requireCurrent,
-            requireRetained: { _ = try await origin.requireRetainedWorkspace() }
+            requireRetained: requireWorker
         )
         let routeID = routeID
+        let export = GeneratedOracleExportFileWriter.exporter(store: origin.lease.resources.files, check: origin.requireCurrent)
         let tool = await MainActor.run {
             MCPAgentOracleTool(
                 capture: { [self] request in
@@ -106,10 +113,11 @@ extension AgentSessionRuntimeHost {
                 backgroundControl: { args, _, cancel in
                     try await control.executeBackgroundOracleControl(args: args, caller: caller, cancel: cancel)
                 },
-                startBackground: { args, context, caller, id, publicationHandoff in
-                    try await control.start(args: args, caller: caller, invocationID: id, publicationHandoff: publicationHandoff, prepare: {
-                        try await executionAdapter.prepareBackground(args, context: context)
-                    })
+                startBackground: { args, context, caller, id, publicationHandoff, exporting in
+                    try await control.start(args: args, caller: caller, invocationID: id, publicationHandoff: publicationHandoff, exporting: exporting, prepare: { try await executionAdapter.prepareBackground(args, context: context) })
+                },
+                sendAttached: { args, context, caller, id, exporting, direct in
+                    try await control.sendAttached(args: args, caller: caller, invocationID: id, call: call, exporting: exporting, prepare: { try await executionAdapter.prepareBackground(args, context: context) }, direct: direct)
                 },
                 busyContinuation: control.backgroundBusyContinuation,
                 busyAfterClaim: control.backgroundBusyAfterClaim,
@@ -122,10 +130,8 @@ extension AgentSessionRuntimeHost {
                         try await MCPToolHeartbeat.runProgress(connectionID: connection, tool: tool, stage: stage, message: message, invocation: invocation, operation: operation)
                     }
                 },
-                export: { request in
-                    try await origin.requireCurrent()
-                    return try await GeneratedOracleExportFileWriter(store: origin.lease.resources.files, requireCreateAuthority: origin.requireCurrent).exportOracleResponse(request)
-                }
+                export: export,
+                exportRetained: GeneratedOracleExportFileWriter.exporter(store: origin.lease.resources.files, check: requireWorker)
             )
         }
         let result = try await tool.executeAskOracle(args: args, invocationContext: invocation)
@@ -253,28 +259,5 @@ extension AgentSessionRuntimeHost.HostFileInvocation {
             sourceAgentRunID: connection.runID,
             sourceWorktreeBindings: bindings
         )
-    }
-}
-
-@AgentSessionActor
-extension OracleBackgroundCaller {
-    init(
-        session: AgentTabSession,
-        owner: OracleBackgroundInvocationRegistry.Owner,
-        runID: UUID,
-        bindingTransitionGeneration: UInt64,
-        stopFence: AgentRunStartStopFence,
-        settled: @escaping @AgentSessionActor @Sendable () -> Void = {},
-        validate: @escaping @AgentSessionActor @Sendable () -> Bool
-    ) {
-        let attempt = session.activeRunAttemptID
-        let current: @AgentSessionActor @Sendable () -> Bool = {
-            validate() && session.runID == runID && session.activeRunAttemptID == attempt && stopFence.permitsStart(of: session)
-        }
-        self.init(owner: owner, runID: runID, validate: current, bindingIsCurrent: validate, admitsStart: {
-            current() && session.bindingTransitionGeneration == bindingTransitionGeneration && session.runState.isActive
-        }, installStopOwner: {
-            session.installOracleBackgroundOwnerIfDrained(owner)
-        }, settled: settled)
     }
 }

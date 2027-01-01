@@ -1194,7 +1194,8 @@ extension AgentSessionLinkExecutionRuntime {
             )
         #endif
         // Qualify after the last await, so nothing that happened while proving can be missed.
-        if let attempt, attempt.isPeriodic, attempt.phase == .preparingDispatch,
+        // A turn about an Oracle's answer stays visible, so it gets no quiet offer.
+        if let attempt, attempt.isPeriodic, !attempt.isOracleFinished, attempt.phase == .preparingDispatch,
            claim == nil || claim?.dispatchID.autoWakeID == attempt.wakeID
         {
             guard let owner else { return proof }
