@@ -1329,8 +1329,10 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             XCTAssertEqual(unchanged, cold, "Cold collection must not recover or rewrite prepared history")
             try await store.delete(groupID: cold.group.id, owner: canonicalOwner, expectedRevision: cold.revision)
         }
-        let baseline = try await service.executeAskOracle(args: ["message": .string("parity"), "new_chat": .bool(true)], invocationContext: invocation())
-        let explicit = try await service.executeAskOracle(args: ["message": .string("parity"), "new_chat": .bool(true), "background": .bool(false), "op": .string("send")], invocationContext: invocation())
+        var direct = service
+        direct.runsBlockingCallsDirectly = true
+        let baseline = try await direct.executeAskOracle(args: ["message": .string("parity"), "new_chat": .bool(true)], invocationContext: invocation())
+        let explicit = try await direct.executeAskOracle(args: ["message": .string("parity"), "new_chat": .bool(true), "background": .bool(false), "op": .string("send")], invocationContext: invocation())
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         XCTAssertEqual(try encoder.encode(baseline), try encoder.encode(explicit), "False/omitted must preserve bytes, null and whitespace")
@@ -1344,7 +1346,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             for ask in [true, false] {
                 do {
                     let args: [String: Value] = ["message": .string("conflict"), "new_chat": .bool(true)]
-                    if ask { _ = try await service.executeAskOracle(args: args, invocationContext: invocation(agentConnection: isAgent)) }
+                    if ask { _ = try await direct.executeAskOracle(args: args, invocationContext: invocation(agentConnection: isAgent)) }
                     else { _ = try await service.executeOracleSend(args: args, invocationContext: invocation(agentConnection: isAgent)) }
                     XCTFail("Unrelated foreground claim conflict must retain its thrown error")
                 } catch OracleGroupClaimError.conflict {}
@@ -2540,6 +2542,313 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         try await registry.join(owner: owner, reference: reference)
         let owed = await AgentSessionActor.run { registry.owedTurnIDs(for: owner) }
         XCTAssertTrue(owed.isEmpty, "A stopped Oracle is not owed even if its export had begun")
+    }
+
+    /// A blocking call must return the same fields however it runs inside, and the page links in its
+    /// answer must still work.
+    @MainActor
+    func testBlockingCallReturnsTheSameFieldsAsBefore() async throws {
+        let exportRoot = FileManager.default.temporaryDirectory.appendingPathComponent("OracleBlockingFields-\(UUID().uuidString)", isDirectory: true)
+        let (window, _, service, invocation) = try await makeBackgroundExportHarness(exportRoot: exportRoot, export: { _ in throw CancellationError() })
+        window.oracleViewModel.setOraclePostPackagingTransportOverrideForTesting { _, model in
+            let (stream, continuation) = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+            continuation.yield(.init(text: "answer from \(model.rawValue)", reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
+            continuation.finish()
+            return (UUID(), stream)
+        }
+        for (additional, expected) in [([], Self.singleBlockingFields), ([AIModel.gpt54.rawValue], Self.groupedBlockingFields)] {
+            try GlobalSettingsStore.shared.setAdditionalOracleModelRaws(additional, commit: false)
+            let result = try await service.executeAskOracle(args: [
+                "message": .string("fields fixture"), "new_chat": .bool(true), "model": .string(AIModel.gpt54Mini.rawValue)
+            ], invocationContext: invocation())
+            XCTAssertEqual(try Self.maskingIDsAndTimes(result), expected)
+            let actions = try XCTUnwrap(result.objectValue?["actions"]?.arrayValue)
+            XCTAssertEqual(actions.count, additional.count + 1)
+            for action in actions {
+                let args = try XCTUnwrap(action.objectValue?["next_action"]?.objectValue?["arguments"]?.objectValue)
+                let page = try await service.executeOracleChatLog(args: args, invocationContext: invocation())
+                XCTAssertEqual(page.objectValue?["text"]?.stringValue?.hasPrefix("answer from "), true, "\(page)")
+            }
+        }
+    }
+
+    private static let blockingArgs: [String: Value] = [
+        "message": .string("blocking fixture"), "new_chat": .bool(true), "model": .string(AIModel.gpt54Mini.rawValue)
+    ]
+
+    @MainActor
+    private func makeBlockingHarness() async throws -> (
+        window: WindowState, session: AgentModeViewModel.TabSession, service: HostOracleAdapterTestDriver, invocation: () -> ToolInvocationContext
+    ) {
+        try await makeBackgroundExportHarness(
+            exportRoot: FileManager.default.temporaryDirectory.appendingPathComponent("OracleBlocking-\(UUID().uuidString)", isDirectory: true),
+            export: { _ in throw CancellationError() }
+        )
+    }
+
+    @MainActor
+    private func assertNothingIsListedOrOwed(
+        _ service: HostOracleAdapterTestDriver, _ session: AgentModeViewModel.TabSession, _ invocation: ToolInvocationContext, line: UInt = #line
+    ) async throws {
+        let list = try await service.executeOracleChatLog(args: ["op": .string("collect")], invocationContext: invocation)
+        XCTAssertEqual(list.objectValue?["count"], .int(0), line: line)
+        await AgentSessionActor.run {
+            guard let owner = session.oracleBackgroundOwner else { return }
+            XCTAssertTrue(OracleBackgroundInvocationRegistry.shared.owedTurnIDs(for: owner).isEmpty, line: line)
+            XCTAssertTrue(OracleBackgroundInvocationRegistry.shared.liveInvocations(for: owner).isEmpty, line: line)
+        }
+    }
+
+    @MainActor
+    func testBlockingCallRunsAsOneRegisteredJob() async throws {
+        let (window, session, service, invocation) = try await makeBlockingHarness()
+        let provider = HeldOracleProvider(window)
+        let call = Task { try await service.executeAskOracle(args: Self.blockingArgs, invocationContext: invocation()) }
+        defer { call.cancel() }
+        try await AsyncTestWait.waitUntil("the Oracle reached its provider") { provider.streams.count == 1 }
+        let owner = try await AgentSessionActor.run { try XCTUnwrap(session.oracleBackgroundOwner, "A blocking call registers its Oracle") }
+        let isRegistered = await AgentSessionActor.run { OracleBackgroundInvocationRegistry.shared.hasLiveOwner(owner) }
+        XCTAssertTrue(isRegistered)
+        try await assertNothingIsListedOrOwed(service, session, invocation())
+        provider.answer()
+        let result = try await call.value(within: 10)
+        XCTAssertEqual(result.objectValue?["response"]?.stringValue, "blocking answer")
+        XCTAssertNil(result.objectValue?["status"])
+        XCTAssertEqual(provider.streams.count, 1)
+        try await assertNothingIsListedOrOwed(service, session, invocation())
+        let isStillRegistered = await AgentSessionActor.run { OracleBackgroundInvocationRegistry.shared.hasLiveOwner(owner) }
+        XCTAssertFalse(isStillRegistered)
+    }
+
+    /// Its job can refuse with the same error as the start. Running the call again would then be paid twice.
+    @MainActor
+    func testBlockingCallThatIsRefusedAfterItsStartDoesNotRunAgain() async throws {
+        var (window, session, service, invocation) = try await makeBlockingHarness()
+        service.sendChat = { _, _ in
+            XCTFail("The call must not run a second time")
+            throw CancellationError()
+        }
+        let provider = HeldOracleProvider(window)
+        let first = Task { [service] in try await service.executeAskOracle(args: Self.blockingArgs, invocationContext: invocation()) }
+        try await AsyncTestWait.waitUntil("the Oracle reached its provider") { provider.streams.count == 1 }
+        provider.answer()
+        let answer = try await first.value(within: 10)
+        let chatID = try XCTUnwrap(
+            answer.objectValue?["actions"]?.arrayValue?.first?.objectValue?["next_action"]?
+                .objectValue?["arguments"]?.objectValue?["chat_id"]?.stringValue.flatMap(UUID.init(uuidString:))
+        )
+        let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+        let turn = try OracleHistoryAdmission.shared.beginTurn(sessionID: chatID, workspaceID: workspace.id, workspace: workspace, origin: .shared)
+        defer { OracleHistoryAdmission.shared.finishTurn(turn) }
+        do {
+            _ = try await Task { [service] in
+                try await service.executeAskOracle(args: ["message": .string("again"), "chat_id": .string(chatID.uuidString)], invocationContext: invocation())
+            }.value(within: 10)
+            XCTFail("The chat already has a running turn")
+        } catch let error as ChatToolError {
+            XCTAssertEqual(error.code, .invalidParams)
+            XCTAssertEqual(error.message, "An Oracle turn is already running for this chat")
+        }
+        XCTAssertEqual(provider.streams.count, 1)
+        try await assertNothingIsListedOrOwed(service, session, invocation())
+    }
+
+    @MainActor
+    func testBlockingCallWritesItsExportOnce() async throws {
+        var (window, session, service, invocation) = try await makeBlockingHarness()
+        var exports = 0
+        service.export = { request in
+            exports += 1
+            return try await GeneratedOracleExportFileWriter(store: window.promptManager.workspaceFileContextStore).exportOracleResponse(request)
+        }
+        let provider = HeldOracleProvider(window)
+        let args = Self.blockingArgs.merging(["export_response": .bool(true)]) { _, new in new }
+        let call = Task { [service] in try await service.executeAskOracle(args: args, invocationContext: invocation()) }
+        try await AsyncTestWait.waitUntil("the Oracle reached its provider") { provider.streams.count == 1 }
+        provider.answer()
+        let result = try await call.value(within: 10)
+        let path = try XCTUnwrap(result.objectValue?["oracle_export_path"]?.stringValue)
+        XCTAssertTrue(try String(contentsOfFile: path, encoding: .utf8).contains("blocking answer"))
+        XCTAssertNotNil(result.objectValue?["oracle_export_instruction"])
+        XCTAssertEqual(result.objectValue?["response"]?.stringValue, "blocking answer")
+        XCTAssertEqual(exports, 1)
+        try await assertNothingIsListedOrOwed(service, session, invocation())
+    }
+
+    /// A second call into the same chat learns the IDs of the running Oracle. They must not lead to
+    /// "interrupted", or the agent pays for the same question again.
+    @MainActor
+    func testSecondCallIntoARunningGroupGetsItsIDsAndCollectSaysRunning() async throws {
+        let (window, session, service, invocation) = try await makeBlockingHarness()
+        try GlobalSettingsStore.shared.setAdditionalOracleModelRaws([AIModel.gpt54.rawValue], commit: false)
+        let provider = HeldOracleProvider(window)
+        let call = Task { try await service.executeAskOracle(args: Self.blockingArgs, invocationContext: invocation()) }
+        defer { call.cancel() }
+        try await AsyncTestWait.waitUntil("both Oracles reached the provider") { provider.streams.count == 2 }
+        let reference = try await AgentSessionActor.run {
+            try XCTUnwrap(OracleBackgroundInvocationRegistry.shared.snapshot(for: XCTUnwrap(session.oracleBackgroundOwner)).invocations.first?.reference)
+        }
+        let second = try await Task {
+            try await service.executeAskOracle(
+                args: ["message": .string("again"), "chat_id": .string(reference.members[0].publicChatID)], invocationContext: invocation()
+            )
+        }.value(within: 10)
+        XCTAssertEqual(second.objectValue?["status"], .string("busy"))
+        XCTAssertEqual(second.objectValue?["oracle_turn_id"]?.stringValue, reference.turnID.rawValue.uuidString)
+        let collected = try await service.executeOracleChatLog(args: [
+            "op": .string("collect"), "oracle_group_id": .string(XCTUnwrap(reference.groupID).rawValue.uuidString),
+            "oracle_turn_id": .string(reference.turnID.rawValue.uuidString)
+        ], invocationContext: invocation())
+        XCTAssertEqual(collected.objectValue?["status"], .string("running"))
+        provider.answer(0)
+        provider.answer(1)
+        let result = try await call.value(within: 10)
+        XCTAssertEqual(result.objectValue?["oracle_results"]?.arrayValue?.count, 2)
+        XCTAssertEqual(provider.streams.count, 2)
+        try await assertNothingIsListedOrOwed(service, session, invocation())
+    }
+
+    @AgentSessionActor
+    func testBlockingCallGetsAnEndThatCameBeforeItWaited() async throws {
+        let registry = OracleBackgroundInvocationRegistry(), owner = registryOwner()
+        let call = OracleBackgroundInvocationRegistry.AttachedCall()
+        _ = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }, attached: call) { job in
+            XCTAssertTrue(job.isAttached)
+            try job.reserveSingle(.init(chatID: UUID(), turnID: UUID()), mode: "chat")
+            try await job.preparedSingle()
+            job.recordSingleOutcome(.completed("answer", saved: true))
+        }
+        try await AsyncTestWait.waitUntil("the Oracle ended") { call.end != nil }
+        guard case .settled(nil) = await call.wait() else { return XCTFail("The end must be kept for the call") }
+        XCTAssertTrue(registry.snapshot(for: owner).invocations.isEmpty)
+        XCTAssertTrue(registry.owedTurnIDs(for: owner).isEmpty)
+    }
+
+    /// Four background Oracles are the limit. Waiting calls were never limited and don't use it up.
+    @AgentSessionActor
+    func testWaitingCallsNeitherHitNorUseUpTheBackgroundLimit() async throws {
+        let registry = OracleBackgroundInvocationRegistry(), owner = registryOwner()
+        let gate = OracleFoundationGate()
+        defer { gate.release() }
+        func start(_ call: OracleBackgroundInvocationRegistry.AttachedCall?) async throws {
+            _ = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }, attached: call) { job in
+                try job.reserveSingle(.init(chatID: UUID(), turnID: UUID()), mode: "chat")
+                try await job.preparedSingle()
+                await gate.wait()
+            }
+        }
+        for _ in 0 ..< OracleBackgroundInvocationRegistry.activeLimit + 1 {
+            try await start(.init())
+        }
+        for _ in 0 ..< OracleBackgroundInvocationRegistry.activeLimit {
+            try await start(nil)
+        }
+        try await start(.init())
+        do {
+            try await start(nil)
+            XCTFail("The background limit still holds")
+        } catch { XCTAssertEqual(error as? OracleBackgroundInvocationRegistry.RegistryError, .limit) }
+        XCTAssertEqual(registry.liveInvocations(for: owner).count, OracleBackgroundInvocationRegistry.activeLimit)
+        gate.release()
+        await registry.close(owner).value
+    }
+
+    @MainActor
+    func testFiveBlockingCallsAtOnceAreAllAccepted() async throws {
+        let (window, session, service, invocation) = try await makeBlockingHarness()
+        let provider = HeldOracleProvider(window)
+        let calls = (0 ..< 5).map { _ in
+            Task { try await service.executeAskOracle(args: Self.blockingArgs, invocationContext: invocation()) }
+        }
+        defer { calls.forEach { $0.cancel() } }
+        try await AsyncTestWait.waitUntil("all five reached the provider") { provider.streams.count == 5 }
+        for index in 0 ..< 5 {
+            provider.answer(index)
+        }
+        for call in calls {
+            let result = try await call.value(within: 10)
+            XCTAssertEqual(result.objectValue?["response"]?.stringValue, "blocking answer")
+        }
+        XCTAssertEqual(provider.streams.count, 5)
+        try await assertNothingIsListedOrOwed(service, session, invocation())
+    }
+
+    @MainActor
+    func testEndingTheRequestOrTheRunStopsABlockingOracle() async throws {
+        let (window, session, service, invocation) = try await makeBlockingHarness()
+        let provider = HeldOracleProvider(window)
+        for (index, isStop) in [false, true].enumerated() {
+            let call = Task { try await service.executeAskOracle(args: Self.blockingArgs, invocationContext: invocation()) }
+            try await AsyncTestWait.waitUntil("the Oracle reached its provider") { provider.streams.count == index + 1 }
+            if isStop {
+                await AgentSessionActor.run { _ = session.oracleBackgroundOwner.map { OracleBackgroundInvocationRegistry.shared.close($0) } }
+            } else {
+                call.cancel()
+            }
+            do {
+                _ = try await call.value(within: 10)
+                XCTFail("A stopped Oracle has no answer, isStop=\(isStop)")
+            } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+            try await AsyncTestWait.waitUntil("the provider was stopped") { provider.cancelled == index + 1 }
+            try await assertNothingIsListedOrOwed(service, session, invocation())
+        }
+        let next = Task { try await service.executeAskOracle(args: Self.blockingArgs, invocationContext: invocation()) }
+        try await AsyncTestWait.waitUntil("a later call works again") { provider.streams.count == 3 }
+        provider.answer(2)
+        let result = try await next.value(within: 10)
+        XCTAssertEqual(result.objectValue?["response"]?.stringValue, "blocking answer")
+    }
+
+    @MainActor
+    func testProviderErrorReachesABlockingCallUnchanged() async throws {
+        let (window, session, service, invocation) = try await makeBlockingHarness()
+        let provider = HeldOracleProvider(window)
+        let call = Task { try await service.executeAskOracle(args: Self.blockingArgs, invocationContext: invocation()) }
+        try await AsyncTestWait.waitUntil("the Oracle reached its provider") { provider.streams.count == 1 }
+        provider.streams[0].finish(throwing: ChatToolError.internalError("provider fixture failure"))
+        do {
+            _ = try await call.value(within: 10)
+            XCTFail("A failed Oracle has no answer")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("provider fixture failure"), "\(error)") }
+        XCTAssertEqual(provider.streams.count, 1)
+        try await assertNothingIsListedOrOwed(service, session, invocation())
+    }
+
+    private static let singleBlockingFields = #"""
+    {"actions":[{"next_action":{"arguments":{"chat_id":"ID1","op":"read","page":{"id":"v1.ar.ID2.DIGEST","offset":0}},\#
+    "tool":"oracle_chat_log"},"role":"assistant","row":0,"source":"text","total_bytes":24}],"agent_run_id":"ID3",\#
+    "agent_session_id":"ID4","chat_id":"new-chat-SHORT","context_id":"ID5","mode":"chat","response":"answer from gpt-5.4-mini"}
+    """#
+    private static let groupedBlockingFields = #"""
+    {"actions":[{"lane_index":0,"next_action":{"arguments":{"chat_id":"new-chat-SHORT","op":"read",\#
+    "page":{"id":"v1.gt.ID1.0.ID2.DIGEST","offset":0}},"tool":"oracle_chat_log"},"role":"assistant","source":"response",\#
+    "total_bytes":24},{"lane_index":1,"next_action":{"arguments":{"chat_id":"new-chat-oracle-2-SHORT","op":"read",\#
+    "page":{"id":"v1.gt.ID1.1.ID2.DIGEST","offset":0}},"tool":"oracle_chat_log"},"role":"assistant","source":"response",\#
+    "total_bytes":19}],"agent_run_id":"ID3","agent_session_id":"ID4","backend":"app","chat_id":"new-chat-SHORT","context_id":"ID5",\#
+    "mode":"chat","oracle_count":2,"oracle_group_id":"ID1","oracle_results":[{"chat_id":"new-chat-SHORT",\#
+    "execution_profile":{"model_id":"gpt-5.4-mini","provider_id":"openAI"},"lane_index":0,"model_id":"gpt-5.4-mini",\#
+    "provider_id":"openAI","response":"answer from gpt-5.4-mini","role":"primary",\#
+    "status":"completed"},{"chat_id":"new-chat-oracle-2-SHORT","execution_profile":{"effective_reasoning_effort":"medium",\#
+    "model_id":"gpt-5.4","provider_id":"openAI"},"lane_index":1,"model_id":"gpt-5.4","provider_id":"openAI",\#
+    "response":"answer from gpt-5.4","role":"additional","status":"completed"}],"response":"answer from gpt-5.4-mini",\#
+    "status":"completed"}
+    """#
+
+    /// Equal IDs keep an equal number, so a field that names the wrong ID still differs.
+    private static func maskingIDsAndTimes(_ value: Value) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        var text = try String(decoding: encoder.encode(value), as: UTF8.self)
+        text.replace(#/\d{4}-\d\d-\d\dT[0-9:.]+Z/#, with: "TIME")
+        text.replace(#/[0-9a-f]{64}/#, with: "DIGEST")
+        var numbers: [String: Int] = [:]
+        text.replace(#/[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}/#) { match in
+            let number = numbers[match.0.uppercased(), default: numbers.count + 1]
+            numbers[match.0.uppercased()] = number
+            return "ID\(number)"
+        }
+        text.replace(#/-[0-9A-F]{6}"/#, with: "-SHORT\"")
+        return text
     }
 
     @AgentSessionActor
@@ -4552,6 +4861,29 @@ final class StandaloneOracleBackgroundTests: XCTestCase {
     }
 }
 
+/// Answers only when the test lets it.
+@MainActor
+private final class HeldOracleProvider {
+    private(set) var streams: [AsyncThrowingStream<ChatStreamOutput, Error>.Continuation] = []
+    private(set) var cancelled = 0
+
+    init(_ window: WindowState) {
+        window.oracleViewModel.setOraclePostPackagingTransportOverrideForTesting { _, _ in
+            let (stream, continuation) = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+            continuation.onTermination = { termination in
+                if case .cancelled = termination { Task { @MainActor in self.cancelled += 1 } }
+            }
+            self.streams.append(continuation)
+            return (UUID(), stream)
+        }
+    }
+
+    func answer(_ index: Int = 0, _ text: String = "blocking answer") {
+        streams[index].yield(.init(text: text, reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
+        streams[index].finish()
+    }
+}
+
 @MainActor
 private struct HostOracleAdapterTestDriver {
     let window: WindowState
@@ -4560,8 +4892,10 @@ private struct HostOracleAdapterTestDriver {
     let liveRunPurpose: (UUID) -> MCPRunPurpose
     let requireCurrentTabContext: (String) async throws -> MCPTabContextSnapshot
     let withHeartbeat: (UUID?, String, String, String, @escaping MCPOracleToolService.ChatSendOperation) async throws -> [String: Value]
-    let sendChat: @MainActor @Sendable ([String: Value], OracleSendTabContext) async throws -> [String: Value]
+    var sendChat: @MainActor @Sendable ([String: Value], OracleSendTabContext) async throws -> [String: Value]
     var export: MCPOracleToolService.ExportOracleResponse = { _ in throw CancellationError() }
+    /// For a test whose `sendChat` stands in for the Oracle.
+    var runsBlockingCallsDirectly = false
 
     private func backgroundHistory(for caller: OracleBackgroundCaller) -> OracleConversationHistory? {
         guard let workspace = oracleVM.workspaceManager.workspace(withID: caller.owner.workspaceID) else { return nil }
@@ -4762,6 +5096,26 @@ private struct HostOracleAdapterTestDriver {
         }
     }
 
+    private func jobExecution(_ tabContext: OracleSendTabContext, caller: OracleBackgroundCaller) throws -> (OracleConversationExecution, OracleSendTabContext) {
+        let context = OracleViewModel.backgroundOracleContext(tabContext)
+        return try (oracleVM.agentOracleExecution(context: context) {
+            try Task.checkCancellation()
+            guard await caller.bindingIsCurrent() else { throw MCPFileToolAuthorityFailure.superseded }
+        }, context)
+    }
+
+    private func sendAttached(
+        _ args: [String: Value], _ tabContext: OracleSendTabContext, caller: OracleBackgroundCaller, invocationID: UUID,
+        exporting: (@Sendable ([String: Value]) async -> [String: Value])?, direct: @escaping MCPOracleToolService.ChatSendOperation
+    ) async throws -> [String: Value] {
+        if runsBlockingCallsDirectly { return try await direct() }
+        let (execution, context) = try jobExecution(tabContext, caller: caller)
+        return try await backgroundControl.sendAttached(
+            caller: caller, invocationID: invocationID, call: OracleBackgroundInvocationRegistry.AttachedCall(), exporting: exporting,
+            prepare: { try await execution.prepareBackground(args, context: context, worker: execution) }, direct: direct
+        )
+    }
+
     func executeAskOracle(args: [String: Value], invocationContext: ToolInvocationContext) async throws -> Value {
         let admission: OracleHistoryAdmission.Ticket? = if try OracleBackgroundContract.operation(args, read: false) == "send",
                                                            let id = oracleVM.workspaceManager.activeWorkspaceID
@@ -4815,11 +5169,7 @@ private struct HostOracleAdapterTestDriver {
                 return try await backgroundControl.executeBackgroundOracleControl(args: controlArgs, caller: caller, cancel: cancel)
             },
             startBackground: { chatArgs, tabContext, caller, invocationID, handoff, exporting in
-                let context = OracleViewModel.backgroundOracleContext(tabContext)
-                let execution = try oracleVM.agentOracleExecution(context: context) {
-                    try Task.checkCancellation()
-                    guard await caller.bindingIsCurrent() else { throw MCPFileToolAuthorityFailure.superseded }
-                }
+                let (execution, context) = try jobExecution(tabContext, caller: caller)
                 return try await backgroundControl.start(
                     args: chatArgs,
                     caller: caller,
@@ -4829,6 +5179,7 @@ private struct HostOracleAdapterTestDriver {
                     prepare: { try await execution.prepareBackground(chatArgs, context: context, worker: execution) }
                 )
             },
+            sendAttached: { try await sendAttached($0, $1, caller: $2, invocationID: $3, exporting: $4, direct: $5) },
             busyContinuation: backgroundBusyContinuation,
             busyAfterClaim: backgroundBusyAfterClaim,
             sendStageProgress: { _, _, _, _ in },

@@ -26,6 +26,8 @@ struct MCPAgentOracleTool<Caller> {
     let admitsStart: (Caller) async -> Bool
     let backgroundControl: ([String: Value], ToolInvocationContext, Bool) async throws -> Value
     let startBackground: ([String: Value], OracleSendTabContext, Caller, UUID, MCPToolPublicationHandoff?, (@Sendable ([String: Value]) async -> [String: Value])?) async throws -> Value
+    /// Runs a blocking call as a job it waits for. The last argument runs the Oracle inside the call.
+    let sendAttached: @Sendable ([String: Value], OracleSendTabContext, Caller, UUID, (@Sendable ([String: Value]) async -> [String: Value])?, @escaping MCPOracleToolService.ChatSendOperation) async throws -> [String: Value]
     let busyContinuation: (String, Caller) async -> Value?
     let busyAfterClaim: ([String: Value], Caller?) async -> Value?
     let sendStageProgress: (UUID?, String, String, String) async -> Void
@@ -81,11 +83,9 @@ struct MCPAgentOracleTool<Caller> {
         case .implicitContinuation:
             throw MCPError.internalError("ask_oracle resolved an invalid implicit continuation route")
         }
-        if let continuationChatID {
-            let controlCaller: Caller? = if let backgroundCaller { backgroundCaller }
-            else { try? await self.backgroundCaller(args, invocationContext, askOracleToolName) }
-            if let caller = controlCaller, let busy = await busyContinuation(continuationChatID, caller) { return busy }
-        }
+        let caller: Caller? = if let backgroundCaller { backgroundCaller }
+        else { try? await self.backgroundCaller(args, invocationContext, askOracleToolName) }
+        if let continuationChatID, let caller, let busy = await busyContinuation(continuationChatID, caller) { return busy }
         let (tabContext, exportDestination) = try await capture(.init(arguments: args, connectionID: connectionID, mode: modeRaw, attachments: attachmentRequests, exportResponse: exportResponse, invocation: invocationContext))
 
         var chatArgs: [String: Value] = [
@@ -103,11 +103,11 @@ struct MCPAgentOracleTool<Caller> {
             chatArgs[OracleAdditionalOraclesContract.argumentName] = .array(additionalOracles.map(Value.string))
         }
 
-        let backgroundExporting: (@Sendable ([String: Value]) async -> [String: Value])?
+        let jobExporting: (@Sendable ([String: Value]) async -> [String: Value])?
         if exportResponse {
             let sourceTool = askOracleToolName
             let retained = exportRetained
-            backgroundExporting = { fields in
+            jobExporting = { fields in
                 do {
                     return try await Self.exporting(
                         fields, sourceTool: sourceTool, mode: modeRaw, message: message,
@@ -120,35 +120,37 @@ struct MCPAgentOracleTool<Caller> {
                 }
             }
         } else {
-            backgroundExporting = nil
+            jobExporting = nil
         }
         if let backgroundCaller, let invocationID = invocationContext.metadata.invocationID {
-            let started = try await startBackground(chatArgs, tabContext, backgroundCaller, invocationID, invocationContext.publicationHandoff, backgroundExporting)
+            let started = try await startBackground(chatArgs, tabContext, backgroundCaller, invocationID, invocationContext.publicationHandoff, jobExporting)
             return started.objectValue.map { .object(Self.addingCodeMapNotice(to: $0, selection: tabContext.packaging.selection)) } ?? started
         }
 
         await sendStageProgress(connectionID, askOracleToolName, "starting", "Starting Oracle...")
 
         let capturedChatArgs = chatArgs
-        let capturedTabContext = tabContext
+        let direct: MCPOracleToolService.ChatSendOperation = {
+            let fields = try await sendChat(capturedChatArgs, tabContext)
+            guard exportResponse else { return fields }
+            return try await Self.exporting(
+                fields, sourceTool: MCPWindowToolName.askOracle, mode: modeRaw, message: message,
+                chatID: continuationChatID, destination: exportDestination, export: export
+            )
+        }
+        let send: MCPOracleToolService.ChatSendOperation = if let caller, let invocationID = invocationContext.metadata.invocationID {
+            { try await sendAttached(capturedChatArgs, tabContext, caller, invocationID, jobExporting, direct) }
+        } else { direct }
         var result: [String: Value]
         do {
             result = try await withHeartbeat(
-                connectionID, askOracleToolName, "waiting", "Waiting for Oracle response..."
-            ) { try await sendChat(capturedChatArgs, capturedTabContext) }
+                connectionID, askOracleToolName, "waiting", "Waiting for Oracle response...", send
+            )
         } catch OracleGroupClaimError.conflict {
-            let caller = try? await self.backgroundCaller(args, invocationContext, askOracleToolName)
             guard let busy = await busyAfterClaim(chatArgs, caller) else { throw OracleGroupClaimError.conflict }
             return busy
         }
         result = Self.addingCodeMapNotice(to: result, selection: tabContext.packaging.selection)
-
-        if exportResponse {
-            result = try await Self.exporting(
-                result, sourceTool: askOracleToolName, mode: modeRaw, message: message,
-                chatID: continuationChatID, destination: exportDestination, export: export
-            )
-        }
 
         await sendStageProgress(connectionID, askOracleToolName, "complete", "Oracle complete")
         return .object(result)

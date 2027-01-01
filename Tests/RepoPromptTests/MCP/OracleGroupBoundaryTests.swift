@@ -1080,6 +1080,7 @@ import XCTest
                 admitsStart: { _ in false },
                 backgroundControl: { _, _, _ in OracleBackgroundControl.backgroundEnvelope(.unsupported, reason: "session") },
                 startBackground: { _, _, _, _, _, _ in OracleBackgroundControl.backgroundEnvelope(.unsupported, reason: "session") },
+                sendAttached: { _, _, _, _, _, direct in try await direct() },
                 busyContinuation: { _, _ in nil },
                 busyAfterClaim: { _, _ in nil },
                 sendStageProgress: { _, _, _, _ in },

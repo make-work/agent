@@ -79,6 +79,10 @@ extension AgentSessionRuntimeHost {
         } else {
             nil
         }
+        let call = OracleBackgroundInvocationRegistry.AttachedCall()
+        let requireWorker: @Sendable () async throws -> Void = {
+            try await call.authorize(asCall: origin.requireCurrent, asBackground: { _ = try await origin.requireRetainedWorkspace() })
+        }
         let executionAdapter = await HostOracleExecutionAdapter.make(
             workspace: workspace,
             chatSelection: chatSelection,
@@ -86,16 +90,10 @@ extension AgentSessionRuntimeHost {
             history: history,
             files: origin.lease.resources.files,
             requireCurrent: origin.requireCurrent,
-            requireRetained: { _ = try await origin.requireRetainedWorkspace() }
+            requireRetained: requireWorker
         )
         let routeID = routeID
-        let exportRetained: MCPOracleToolService.ExportOracleResponse = { request in
-            _ = try await origin.requireRetainedWorkspace()
-            return try await GeneratedOracleExportFileWriter(
-                store: origin.lease.resources.files,
-                requireCreateAuthority: { _ = try await origin.requireRetainedWorkspace() }
-            ).exportOracleResponse(request)
-        }
+        let export = GeneratedOracleExportFileWriter.exporter(store: origin.lease.resources.files, check: origin.requireCurrent)
         let tool = await MainActor.run {
             MCPAgentOracleTool(
                 capture: { [self] request in
@@ -115,9 +113,10 @@ extension AgentSessionRuntimeHost {
                     try await control.executeBackgroundOracleControl(args: args, caller: caller, cancel: cancel)
                 },
                 startBackground: { args, context, caller, id, publicationHandoff, exporting in
-                    try await control.start(args: args, caller: caller, invocationID: id, publicationHandoff: publicationHandoff, exporting: exporting, prepare: {
-                        try await executionAdapter.prepareBackground(args, context: context)
-                    })
+                    try await control.start(args: args, caller: caller, invocationID: id, publicationHandoff: publicationHandoff, exporting: exporting, prepare: { try await executionAdapter.prepareBackground(args, context: context) })
+                },
+                sendAttached: { args, context, caller, id, exporting, direct in
+                    try await control.sendAttached(caller: caller, invocationID: id, call: call, exporting: exporting, prepare: { try await executionAdapter.prepareBackground(args, context: context) }, direct: direct)
                 },
                 busyContinuation: control.backgroundBusyContinuation,
                 busyAfterClaim: control.backgroundBusyAfterClaim,
@@ -128,11 +127,8 @@ extension AgentSessionRuntimeHost {
                 withHeartbeat: { connection, tool, stage, message, operation in
                     try await MCPToolHeartbeat.runProgress(connectionID: connection, tool: tool, stage: stage, message: message, invocation: invocation, operation: operation)
                 },
-                export: { request in
-                    try await origin.requireCurrent()
-                    return try await GeneratedOracleExportFileWriter(store: origin.lease.resources.files, requireCreateAuthority: origin.requireCurrent).exportOracleResponse(request)
-                },
-                exportRetained: exportRetained
+                export: export,
+                exportRetained: GeneratedOracleExportFileWriter.exporter(store: origin.lease.resources.files, check: requireWorker)
             )
         }
         let result = try await tool.executeAskOracle(args: args, invocationContext: invocation)

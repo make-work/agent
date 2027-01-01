@@ -471,6 +471,18 @@ import XCTest
                     }
                 }
 
+                private func jobExecution(_ tabContext: OracleSendTabContext, caller: OracleBackgroundCaller) throws -> (OracleConversationExecution, OracleSendTabContext) {
+                    let context = OracleViewModel.backgroundOracleContext(tabContext)
+                    let scopeCheck = context.worktreeScopeIsCurrent
+                    return try (window.oracleViewModel.agentOracleExecution(context: context) {
+                        try Task.checkCancellation()
+                        if let scopeCheck, await !scopeCheck() {
+                            throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
+                        }
+                        guard await caller.bindingIsCurrent() else { throw MCPFileToolAuthorityFailure.superseded }
+                    }, context)
+                }
+
                 func executeAskOracle(args: [String: Value], invocationContext: ToolInvocationContext) async throws -> Value {
                     let admission = try OracleHistoryAdmission.shared.capture(workspaceID: workspaceID)
                     var capturedScopeCheck: (@MainActor @Sendable () async -> Bool)?
@@ -543,18 +555,17 @@ import XCTest
                             )
                         },
                         startBackground: { chatArgs, tabContext, caller, invocationID, handoff, exporting in
-                            let context = OracleViewModel.backgroundOracleContext(tabContext)
-                            let scopeCheck = context.worktreeScopeIsCurrent
-                            let execution = try window.oracleViewModel.agentOracleExecution(context: context) {
-                                try Task.checkCancellation()
-                                if let scopeCheck, await !scopeCheck() {
-                                    throw MCPFileToolAuthorityFailure.worktreeScopeUnavailable
-                                }
-                                guard await caller.bindingIsCurrent() else { throw MCPFileToolAuthorityFailure.superseded }
-                            }
+                            let (execution, context) = try jobExecution(tabContext, caller: caller)
                             return try await backgroundControl.start(
                                 args: chatArgs, caller: caller, invocationID: invocationID, publicationHandoff: handoff, exporting: exporting,
                                 prepare: { try await execution.prepareBackground(chatArgs, context: context, worker: execution) }
+                            )
+                        },
+                        sendAttached: { chatArgs, tabContext, caller, invocationID, exporting, direct in
+                            let (execution, context) = try await jobExecution(tabContext, caller: caller)
+                            return try await backgroundControl.sendAttached(
+                                caller: caller, invocationID: invocationID, call: .init(), exporting: exporting,
+                                prepare: { try await execution.prepareBackground(chatArgs, context: context, worker: execution) }, direct: direct
                             )
                         },
                         busyContinuation: backgroundControl.backgroundBusyContinuation,
