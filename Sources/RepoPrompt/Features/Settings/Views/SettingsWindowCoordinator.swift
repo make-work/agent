@@ -24,7 +24,7 @@ final class SettingsWindowModel: ObservableObject {
         self.preferences = preferences
         let saved = preferences?.string(forKey: Self.lastPageKey).flatMap(SettingsTab.init(rawValue:))
         let page = selectedTab ?? saved ?? .setupWizard
-        openedWizard = page.destination == .setupWizard && (presentation?.progress ?? .notStarted) == .notStarted
+        openedWizard = page.destination == .setupWizard && presentation?.offersWizard ?? true
         self.selectedTab = page.destination == .setupWizard && !openedWizard ? .cliProviders : page
         if selectedTab != nil {
             rememberPage()
@@ -39,8 +39,8 @@ final class SettingsWindowModel: ObservableObject {
 
     /// First launch has no presentation here, so its own wizard is always offered.
     var offersWizard: Bool {
-        guard let progress = presentation?.progress else { return true }
-        return progress == .notStarted || (openedWizard && progress != .finished)
+        guard let presentation else { return true }
+        return presentation.offersWizard || (openedWizard && presentation.progress != .finished)
     }
 
     private func rememberPage() {

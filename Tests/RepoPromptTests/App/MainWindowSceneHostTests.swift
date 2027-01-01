@@ -3,6 +3,7 @@ import Combine
 import Darwin
 import Foundation
 import ObjectiveC
+import os
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -1196,6 +1197,50 @@ final class MainWindowSceneHostTests: XCTestCase {
         model.select(.setupWizard)
         XCTAssertEqual(model.selectedTab, .cliProviders)
     }
+
+    #if DEBUG
+        /// A link opened a project at first launch, so the wizard never came up by itself.
+        func testAPendingFirstLaunchKeepsTheWizardUntilItIsFinished() async throws {
+            let (state, _, _) = try await setupWizardWindow()
+            let presentation = AgentOnboardingPresentationCoordinator()
+            presentation.updateProgress(provider: false, project: true)
+            let pending = OSAllocatedUnfairLock(initialState: true)
+            let (finished, finish) = AsyncStream<Void>.makeStream()
+            try await AgentOnboardingGate.$testSetupPending.withValue({ pending.withLock { $0 } }) {
+                try await AgentOnboardingGate.$testSetupWait.withValue({ for await _ in finished {} }) {
+                    var discovered = false
+                    let discovery = AgentOnboardingGate.discoveryTask { discovered = true }
+                    @MainActor func claim(manual: Bool) -> Bool {
+                        presentation.claimSetup(
+                            windowID: 7, pending: true, visible: true, empty: true, intent: .empty, busy: false, chooserDue: false, manual: manual
+                        )
+                    }
+                    presentation.noteExplicitDestination()
+                    XCTAssertFalse(claim(manual: false))
+                    XCTAssertTrue(presentation.offersWizard, "Help and the workspace chooser")
+                    let settings = SettingsWindowCoordinator(presentation: presentation)
+                    let model = try XCTUnwrap(settings.route(windowState: state, selectedTab: .chats)).model
+                    XCTAssertTrue(model.offersWizard)
+                    model.select(.setupWizard)
+                    XCTAssertEqual(model.selectedTab, .setupWizard)
+                    model.select(.chats)
+
+                    XCTAssertTrue(claim(manual: true), "An empty window can finish it")
+                    XCTAssertFalse(discovered)
+                    let saved = try await presentation.finish(windowID: 7) {
+                        pending.withLock { $0 = false }
+                        finish.finish()
+                        return true
+                    }
+                    XCTAssertTrue(saved)
+                    presentation.releaseSetup(windowID: 7)
+                    await discovery.value
+                    XCTAssertTrue(discovered)
+                    XCTAssertFalse(presentation.offersWizard)
+                }
+            }
+        }
+    #endif
 
     func testCheckingProvidersNeitherShowsNorHidesTheSetupWizard() async throws {
         let (state, presentation, _) = try await setupWizardWindow()

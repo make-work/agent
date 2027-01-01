@@ -773,6 +773,7 @@ class WindowState: ObservableObject {
         workspaceManager.onRoutingFactsChange = { [weak self, weak manager] in
             manager?.publishRoutingInventory()
             self?.publishSetupProgress()
+            self?.agentModeViewModel.refreshMissingFolder()
         }
         apiSettingsViewModel.onConnectionsChange = { [weak self] in self?.publishSetupProgress() }
         mcpServer.onToolsSwitchChange = { [weak manager] in manager?.publishRoutingInventory() }

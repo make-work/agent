@@ -558,8 +558,22 @@ extension AgentModeViewModel {
         await handleWorkspaceSwitch(workspace)
     }
 
+    /// The missing folder, while the workspace still has it. Manage Workspaces can relocate it too.
+    var relocatableFolder: String? {
+        guard let adoption = workspaceAdoption, let folder = adoption.missingFolder,
+              workspaceManager?.workspace(withID: adoption.owner.workspaceID)?.repoPaths.contains(folder) == true else { return nil }
+        return folder
+    }
+
+    /// The failed chat area doesn't observe workspaces, so it is redrawn when their folders may have changed.
+    func refreshMissingFolder() {
+        guard workspaceAdoption?.missingFolder != nil, !isActiveUISyncSuppressed else { return }
+        ui.transcript.objectWillChange.send()
+        syncComposerUIState()
+    }
+
     var workspaceActivationFailureReason: String {
-        workspaceAdoption?.missingFolder.map { "Missing folder: \($0)" } ?? Self.workspaceActivationFailureMessage
+        relocatableFolder.map { "Missing folder: \($0)" } ?? Self.workspaceActivationFailureMessage
     }
 
     func relocateMissingFolder(_ path: String, to url: URL) async throws {
@@ -572,7 +586,7 @@ extension AgentModeViewModel {
         if let owner = refusedWorkspaceActivationOwner,
            expectedWorkspaceID == nil || expectedWorkspaceID == owner.workspaceID
         {
-            if workspaceAdoption?.missingFolder != nil {
+            if relocatableFolder != nil {
                 return .invalidParams("\(workspaceActivationFailureReason). Agent Mode can’t start for this workspace until the folder is relocated in the app. Then run this command again.")
             }
             return .invalidParams("Agent Mode could not start for this workspace. Use Retry in Agent Mode, then run this command again.")

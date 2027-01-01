@@ -30,6 +30,39 @@ final class WorkspaceSwitchPresentationTests: XCTestCase {
         XCTAssertEqual(documentRemoved, .documentUnavailable)
     }
 
+    func testAFolderIsCalledMissingOnlyWhileItsDiskIsThere() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("Missing-folder-\(UUID())")
+        let volumes = root.appendingPathComponent("Volumes")
+        let files = FileManager.default
+        // What an unmounted drive can leave behind.
+        try files.createDirectory(at: volumes.appendingPathComponent("Drive"), withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+        func link(_ name: String, to target: URL) throws -> String {
+            let link = root.appendingPathComponent(name)
+            try files.createSymbolicLink(at: link, withDestinationURL: target)
+            return link.path
+        }
+        let unmounted = volumes.appendingPathComponent("Drive/project")
+        let unreachable = try [
+            unmounted.path, volumes.appendingPathComponent("Absent/project").path,
+            link("LinkToFolder", to: unmounted), link("LinkToDrive", to: volumes.appendingPathComponent("Drive")) + "/project",
+            link("LinkToNowhere", to: root.appendingPathComponent("gone")), root.appendingPathComponent("LinkToNowhere/project").path
+        ]
+        for path in unreachable {
+            XCTAssertTrue(WorkspaceOpeningAvailability.isMissingFolder(path), path)
+            let missing = await WorkspaceOpeningAvailability.firstMissingFolder(in: [path], volumes: volumes.path)
+            XCTAssertNil(missing, path)
+        }
+        let absent = await WorkspaceOpeningAvailability.firstMissingFolder(in: ["/Volumes/\(UUID())/project"])
+        XCTAssertNil(absent)
+
+        let moved = try [root.appendingPathComponent("a/moved").path, link("LinkToRoot", to: root) + "/moved"]
+        for path in moved {
+            let missing = await WorkspaceOpeningAvailability.firstMissingFolder(in: unreachable + [path], volumes: volumes.path)
+            XCTAssertEqual(missing, path)
+        }
+    }
+
     func testConfirmationDistinguishesRetainedAgentExecutionFromCancelledChat() {
         let confirmation = WorkspaceSwitchConfirmation(
             targetWorkspaceName: "Other",

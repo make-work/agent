@@ -103,6 +103,11 @@ final class AgentOnboardingPresentationCoordinator: ObservableObject {
         if next != progress { progress = next }
     }
 
+    /// Only the wizard can finish a pending first launch, and provider discovery waits for that.
+    var offersWizard: Bool {
+        progress == .notStarted || AgentOnboardingGate.isSetupPending
+    }
+
     private var hasExplicitDestination = false
 
     func noteExplicitDestination() {

@@ -52,13 +52,28 @@ enum WorkspaceOpeningAvailability: LocalizedError, Equatable {
     }
 
     /// The first folder that is gone while its disk is there. A folder on a disconnected drive hasn't moved.
-    static func firstMissingFolder(in paths: [String]) async -> String? {
+    static func firstMissingFolder(in paths: [String], volumes: String = "/Volumes") async -> String? {
         await Task.detached(priority: .userInitiated) {
-            paths.first { path in
-                let parts = path.split(separator: "/")
-                return isMissingFolder(path) && !(parts.count > 1 && parts[0] == "Volumes" && isMissingFolder("/Volumes/\(parts[1])"))
-            }
+            paths.first { isMissingFolder($0) && isOnReachableDisk($0, volumes: volumes) }
         }.value
+    }
+
+    /// Judges the nearest part of the path that still exists. False when unsure, as for a link that leads nowhere.
+    private static func isOnReachableDisk(_ rawPath: String, volumes: String) -> Bool {
+        guard var path = StandardizedPath.canonicalWorkspaceRootPath(rawPath) else { return false }
+        var entry = stat(), mounts = stat()
+        while path.count > 1, lstat(path, &entry) != 0 {
+            path = (path as NSString).deletingLastPathComponent
+        }
+        guard let existing = realpath(path, nil), let volumesFolder = realpath(volumes, nil) else { return false }
+        defer {
+            free(existing)
+            free(volumesFolder)
+        }
+        guard stat(existing, &entry) == 0, stat(volumesFolder, &mounts) == 0 else { return false }
+        // A mounted drive is a device of its own. An unmounted one can leave an ordinary folder behind.
+        let isUnderVolumes = (String(cString: existing) + "/").hasPrefix(String(cString: volumesFolder) + "/")
+        return !isUnderVolumes || entry.st_dev != mounts.st_dev
     }
 
     static func requireAvailable(_ snapshot: DomainWorkspaceSnapshot) async throws {

@@ -504,7 +504,6 @@ extension APISettingsViewModel {
                 host: OpenAIProviderAppHost(),
                 apiKey: apiKey,
                 baseURL: URL(string: baseURL),
-                configuredMaxTokens: 16,
                 overrideVersion: detectedVersion,
                 includeUsageInStream: false,
                 httpCredentialConsentEndpoint: consentEndpoint
@@ -518,8 +517,7 @@ extension APISettingsViewModel {
             do {
                 let result = try await testProvider.completeMessage(
                     testMessage,
-                    model: .customProviderUser(name: userModel),
-                    maxTokens: 10
+                    model: .customProviderUser(name: userModel)
                 )
                 guard result.text.lowercased().contains("hello") else {
                     throw CustomProviderValidationError.modelTestFailed(model: userModel)

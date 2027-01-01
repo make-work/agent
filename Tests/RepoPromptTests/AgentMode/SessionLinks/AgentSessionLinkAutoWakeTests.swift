@@ -3563,6 +3563,33 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertEqual(provider.promptedMessages.count, 1)
     }
 
+    /// The relocate action is withdrawn without a restart, and Retry then loads the chats.
+    @MainActor
+    func testAFolderRelocatedInManageWorkspacesLeavesOnlyRetry() async throws {
+        let (window, workspace, _, root, _) = try await openWorkspaceWithoutItsFolder { root in
+            try FileManager.default.moveItem(atPath: root, toPath: root + "-moved")
+        }
+        let agent = window.agentModeViewModel
+        XCTAssertEqual(agent.relocatableFolder, root)
+        agent.syncComposerUIState()
+        XCTAssertEqual(agent.ui.composer.props.submitDisabledReason, "Missing folder: \(root)")
+        var redraws = 0
+        let drawing = agent.ui.transcript.objectWillChange.sink { redraws += 1 }
+
+        try await window.workspaceManager.relocateFolder(root, to: URL(fileURLWithPath: root + "-moved"), workspaceID: workspace.id)
+        withExtendedLifetime(drawing) { XCTAssertGreaterThan(redraws, 0) }
+        XCTAssertNil(agent.relocatableFolder)
+        XCTAssertEqual(agent.ui.composer.props.submitDisabledReason, AgentModeViewModel.workspaceActivationFailureMessage)
+        guard case let .invalidParams(refusal)? = agent.workspaceActivationRefusalMCPError(expectedWorkspaceID: workspace.id) else {
+            return XCTFail("Tools must be refused")
+        }
+        XCTAssertEqual(refusal, "Agent Mode could not start for this workspace. Use Retry in Agent Mode, then run this command again.")
+
+        try await agent.retryWorkspaceActivation(XCTUnwrap(agent.refusedWorkspaceActivationOwner))
+        XCTAssertNil(agent.refusedWorkspaceActivationOwner)
+        await addVisibleLifetimeHostCleanup(agent.runtimeHost)
+    }
+
     @MainActor
     func testAnUnreadableFolderIsNotCalledMissing() async throws {
         let (window, workspace, _, root, _) = try await openWorkspaceWithoutItsFolder { root in

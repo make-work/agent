@@ -10,7 +10,7 @@ struct HelpMenu: View {
                 destination: URL(string: "https://repoprompt.com/docs#s=changelog")!
             )
 
-            if !AgentOnboardingGate.usesAgentSetup || presentation.progress == .notStarted {
+            if !AgentOnboardingGate.usesAgentSetup || presentation.offersWizard {
                 Button(AgentOnboardingGate.usesAgentSetup ? "Setup Wizard…" : "Setup Guide…") {
                     MCPBackgroundModeCoordinator.shared.showSetupGuide()
                 }

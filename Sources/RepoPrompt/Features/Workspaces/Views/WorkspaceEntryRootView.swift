@@ -82,7 +82,7 @@ struct WorkspaceEntryRootView: View {
             horizontalPadding: 32,
             layoutStyle: .expanded,
             greetingText: "Welcome to \(MCPFilesystemIdentity.current.menuDisplayName)",
-            onSetupGuide: AgentOnboardingGate.usesAgentSetup && presentation.progress != .notStarted ? nil : {
+            onSetupGuide: AgentOnboardingGate.usesAgentSetup && !presentation.offersWizard ? nil : {
                 if AgentOnboardingGate.usesAgentSetup {
                     host.presentAgentSetup(manual: true)
                     return
