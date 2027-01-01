@@ -402,6 +402,10 @@ struct AgentSessionResidentInput {
                 guard queued else { return busy }
                 if when != .afterTurn, externalInputMetadata?.origin == .connectedAgentsMap {
                     AgentSessionComposerSubmitRuntime.releaseObserverWaits(for: session, endpoint: endpoint)
+                    // The queue delivers it. The wake only ends the child wait, and shows this run no text.
+                    if let environment = await context.environment(), session.activeRunAttemptID == attemptID {
+                        runtime.wakeInputWaiters(session: session, message: frame, environment: environment, isManaged: true)
+                    }
                 }
                 if let draft = message.agentsMapDraft {
                     let origin = originatingCommand.writer

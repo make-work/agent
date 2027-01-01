@@ -1537,6 +1537,59 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertEqual(session.items.count { $0.kind == .user && $0.text == "first message" }, 1)
     }
 
+    /// OpenCode takes no message into a live prompt, so a connected Map message waits for the turn to end.
+    /// It must still end the turn's wait on a child, and an explicit Queue must not.
+    func testAConnectedMapMessageEndsAnACPAgentsChildWait() async throws {
+        let (host, fixture, _, scheduler, _) = try await turnCarryingASwitch()
+        let session = fixture.session
+        let runtime = fixture.runtime
+        let endpoint = try XCTUnwrap(runtime.agentSessionLinkObserverEndpoint(tabID: session.tabID))
+        let wakes = OSAllocatedUnfairLock(initialState: 0)
+        let tools = host.route.toolExecutionRuntime
+        let wait = try tools.beginAgentRunWaitScope(
+            parentRunID: XCTUnwrap(session.runID), metadata: .init(connectionID: nil, clientName: nil, windowID: host.routeID),
+            sessionIDs: [UUID()], timeoutSeconds: 600, exactPublication: { _ in
+                wakes.withLock { $0 += 1 }
+                return nil
+            }
+        )
+        defer {
+            tools.endAgentRunWaitScope(wait.token, completion: .init(
+                reason: .cancelled, result: nil, winnerSessionID: nil, pendingSessionIDs: [], errorDescription: nil
+            ))
+        }
+        func send(_ text: String, when: AgentsMapDirectSend.SubmitWhen?) async throws {
+            let result = try await AgentSessionResidentInput(runtime: runtime).submit(
+                session: session, endpoint: endpoint, displayText: text, frame: text, workflow: nil, attachments: [],
+                externalInputMetadata: .init(origin: .connectedAgentsMap), originatingCommand: host.scope.admit(session: session),
+                context: .init(environment: { runtime.commands.managedInputEnvironment(session) }, claimIdleTurn: {
+                    runtime.claimEmptyComposer(sessionID: endpoint.sessionID, tabID: session.tabID, session: session)
+                }), when: when, targetIsCurrent: { true }
+            )
+            guard case .active(_, .delivered(.queuedFollowUp), _) = result else { return XCTFail("Expected a queued message, got \(result)") }
+        }
+
+        try await send("queued message", when: .afterTurn)
+        for _ in 0 ..< 20 {
+            await Task { @AgentSessionActor in }.value
+        }
+        XCTAssertEqual(wakes.withLock { $0 }, 0, "Queue waits for the turn, child wait included")
+
+        try await send("map message", when: nil)
+        try await AsyncTestWait.waitUntil("the child wait is woken", timeout: 5) { wakes.withLock { $0 } > 0 }
+
+        scheduler.complete(1)
+        let queued = try await scheduler.waitForPrompt(2)
+        XCTAssertTrue(queued.text.contains("queued message"))
+        XCTAssertFalse(queued.text.contains("map message"))
+        scheduler.complete(2)
+        let sent = try await scheduler.waitForPrompt(3)
+        XCTAssertTrue(sent.text.contains("map message"))
+        scheduler.complete(3)
+        try await AsyncTestWait.waitUntil("all turns end") { !session.runState.isActive && !session.terminalCommitInProgress }
+        XCTAssertFalse(scheduler.hasPrompt(4))
+    }
+
     /// The strict check before the write compares the chat's model with the one the handover was prepared for.
     func testASwitchToTheDefaultModelSendsTheMessageOnceAndKeepsDefault() async throws {
         let (host, fixture, _, scheduler, _) = try await turnCarryingASwitch(model: AgentModel.defaultModel.rawValue)
