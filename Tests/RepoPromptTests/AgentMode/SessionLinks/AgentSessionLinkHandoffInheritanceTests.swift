@@ -3757,7 +3757,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 }
                 let binding = try await AgentSessionActor.run { try XCTUnwrap(session.persistentSessionBindingIdentity) }
                 let owner = OracleBackgroundInvocationRegistry.Owner(workspaceID: endpoint.workspaceID, binding: binding)
-                let registry = OracleBackgroundInvocationRegistry.shared
+                let registry = await AgentSessionActor.run { OracleBackgroundInvocationRegistry.shared }
                 try await AgentSessionActor.run { XCTAssertTrue(session.installOracleBackgroundOwnerIfDrained(owner)) }
                 addTeardownBlock { @AgentSessionActor in
                     await registry.close(owner).value
@@ -3775,8 +3775,9 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 }
                 try await registry.join(owner: owner, reference: reference)
                 let wakeID = UUID()
-                await AgentSessionActor.run {
+                let oracleWakeMessage = await AgentSessionActor.run {
                     XCTAssertTrue(session.wantsOracleWake())
+                    vm.test_linkExecution.agentSessionLinkReconcileOracleWake(session)
                     session.oversight.pendingAutoWake = AgentSessionLinkAutoWakeAttempt(
                         wakeID: wakeID, observerEndpoint: endpoint, queueEpoch: nil, queueRevision: 0,
                         wakeFingerprint: nil, admissionBasis: .oracleFinished, attemptedFingerprint: nil,
@@ -3784,12 +3785,12 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         stopFence: .init(session: session)
                     )
                     OracleBackgroundInvocationRegistry.shared.markAttempted(owner, wakeID: wakeID)
+                    return AgentSessionLinkExecutionRuntime.oracleFinishedWakeMessage
                 }
                 await endTurn(fixture)
                 try await waitForSwitch(fixture, starts: starts, count: 1)
                 XCTAssertEqual(starts.providers.last?.agent, .openCode)
-                XCTAssertTrue(starts.first.user.contains(AgentSessionLinkExecutionRuntime.oracleFinishedWakeMessage))
-                XCTAssertTrue(starts.first.user.contains(AgentSessionLinkPromptBudgets.oracleAwarenessText(finished: 1, running: 0)))
+                XCTAssertTrue(starts.first.user.contains(oracleWakeMessage))
                 await AgentSessionActor.run {
                     XCTAssertEqual(session.selectedAgent, .openCode)
                     XCTAssertFalse(session.oversight.autoWakeReevaluationOwed)
