@@ -49,8 +49,8 @@ public enum RepoPromptBuiltInAgentWorkflow: String, Codable, CaseIterable, Hasha
                 id: canonicalID,
                 displayName: "Plan & Build",
                 iconName: "hammer.fill",
-                tooltipText: "Deep-research, plan, and implement complex tasks",
-                descriptionText: "Researches the code, makes a plan, and implements the change step by step."
+                tooltipText: "Plan, implement and verify a change",
+                descriptionText: "Checks the code, reuses or develops a plan, implements the change and verifies it."
             )
         case .review:
             Metadata(
@@ -89,24 +89,24 @@ public enum RepoPromptBuiltInAgentWorkflow: String, Codable, CaseIterable, Hasha
                 id: canonicalID,
                 displayName: "Orchestrate",
                 iconName: "arrow.triangle.branch",
-                tooltipText: "Plan, decompose, and delegate tasks across multiple agents",
-                descriptionText: "Breaks a complex request into smaller tasks, sends agents to do the work, and checks each result."
+                tooltipText: "Coordinate delegated work",
+                descriptionText: "Assigns work to one or more agents, coordinates dependencies and checks the combined result."
             )
         case .optimize:
             Metadata(
                 id: canonicalID,
                 displayName: "Optimize",
                 iconName: "speedometer",
-                tooltipText: "Instrument, baseline, and iteratively optimize a target metric",
-                descriptionText: "Finds what to measure, adds metrics, tries improvements, and uses evidence to keep iterating."
+                tooltipText: "Measure and improve performance",
+                descriptionText: "Establishes a baseline, tests improvements and keeps changes that measurably help."
             )
         case .deepPlan:
             Metadata(
                 id: canonicalID,
                 displayName: "Deep Plan",
                 iconName: "text.book.closed.fill",
-                tooltipText: "Deeply research and shape a polished plan document",
-                descriptionText: "Researches the code, asks how hands-on you want to be, and writes a clear implementation plan."
+                tooltipText: "Research and write an implementation plan",
+                descriptionText: "Checks the evidence, involves you in key decisions and delivers a reviewed plan before implementation."
             )
         }
     }

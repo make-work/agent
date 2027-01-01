@@ -1169,6 +1169,31 @@ final class MCPStateSubscriptionTests: XCTestCase {
         }
     }
 
+    func testWorkflowRegistrySubstitutesEachPublishedArgumentOnceAndStripsSkillMetadata() throws {
+        let request = "Check the selected change\nKeep `rpce-cli` literal."
+        let agent = MCPPromptRegistry.AgentContext(support: .unrestricted, sessionPolicy: .init(), disabledTools: [], mcpEnabled: true)
+        for descriptor in WorkflowPromptCatalog.mcpPromptDescriptors {
+            for caller: MCPPromptRegistry.AgentContext? in [nil, agent] {
+                let result = try MCPPromptRegistry.getPrompt(
+                    named: descriptor.name,
+                    arguments: [descriptor.arguments.first?.name ?? "input": .string(request)],
+                    agent: caller
+                )
+                guard case let .text(text) = result.messages.first?.content else {
+                    return XCTFail("Missing prompt for \(descriptor.name)")
+                }
+                XCTAssertTrue(text.hasPrefix("# "), descriptor.name)
+                XCTAssertEqual(text.components(separatedBy: request).count, descriptor.id == .reminder ? 1 : 2, descriptor.name)
+                XCTAssertFalse(text.contains("$ARGUMENTS"), descriptor.name)
+                XCTAssertEqual(text.contains("bind_context"), caller == nil, descriptor.name)
+                XCTAssertFalse(text.contains(caller == nil ? "ask_oracle" : "oracle_send"), descriptor.name)
+                if descriptor.id == .reminder || descriptor.id == .deepPlan {
+                    XCTAssertTrue(text.contains(caller == nil ? "oracle_send" : "ask_oracle"), descriptor.name)
+                }
+            }
+        }
+    }
+
     func testAgentWorkflowPromptOnlyRendersAvailableHousekeeping() throws {
         let support = MCPIndependentHostCapabilities.independentRouteToolSupport
         let policy = AgentWorkflowAvailability.SessionPolicy(role: .engineer, allowsAgentExternalControlTools: true)
@@ -1183,12 +1208,13 @@ final class MCPStateSubscriptionTests: XCTestCase {
               case let .text(restrictedText) = restrictedPrompt.messages.first?.content,
               case let .text(externalText) = externalPrompt.messages.first?.content else { return XCTFail("Missing Orchestrate prompt") }
         XCTAssertFalse(agentText.contains("cleanup_sessions"))
-        XCTAssertFalse(agentText.contains("agent_manage list_sessions"))
-        XCTAssertTrue(agentText.contains("agent_run poll"))
-        XCTAssertEqual(agentText.contains("file_actions.delete"), support.supports(.fileActions(["delete"])))
-        XCTAssertFalse(restrictedText.contains("file_actions.delete"))
+        XCTAssertFalse(agentText.contains("list_sessions"))
+        XCTAssertTrue(agentText.contains("agent_run op=poll"))
+        XCTAssertEqual(agentText.contains("action: \"delete\""), support.supports(.fileActions(["delete"])))
+        XCTAssertFalse(restrictedText.contains("action: \"delete\""))
+        XCTAssertTrue(restrictedText.contains("Never replay a committed or uncertain mutation"))
         XCTAssertTrue(externalText.contains("cleanup_sessions"))
-        XCTAssertTrue(externalText.contains("file_actions.delete"))
+        XCTAssertTrue(externalText.contains("action: \"delete\""))
     }
 
     @MainActor

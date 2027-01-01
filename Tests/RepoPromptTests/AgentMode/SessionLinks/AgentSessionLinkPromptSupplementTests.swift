@@ -1424,19 +1424,20 @@ final class AgentOrchestrationGuidanceTests: XCTestCase {
             for required in [
                 "`agent_session_link op=steer` for initial assignments and resumes, even while idle",
                 "optional `message` assigns the lane job", "without inherited grants",
-                "external rebinding of such a managed target requires it to be idle",
+                "External rebinding of a managed target requires an idle provider",
                 "self-targeted request may schedule relocation after successful turn completion",
                 "Stop cancels that pending relocation", "bootstrap `create_lane` without an existing link",
-                "without it they remain bounded coordination", "idle provider, no queued work or pending interaction",
+                "Without it they only coordinate", "idle provider, no queued work or pending interaction",
                 "Verify the durable binding, physical path, HEAD, full porcelain, and source routing",
-                "`agent_run op=start` plus `worktree`/`worktree_id`", "inspect exact session/worktree/operation state before retrying",
-                "provider-not-started", "allocated-child cleanup/no orphan", "rather than create duplicates",
-                "bounded attempt", "separately authorized explicit-path immutable source or GitHub reads",
-                "do not bypass a denied mutation", "actual current `pending_interaction`",
-                "exact current `interaction_id`", "manual-only", "never replay an approval",
-                "Stop to bypass a prompt", "no-matching-tests is not a pass", "HEAD must be unchanged",
+                "`agent_run op=start`", "`worktree`/`worktree_id`", "Binding arguments apply only at start",
+                "inspect exact session/worktree/operation state before retrying", "whether the provider started",
+                "allocated child needs cleanup", "Account for every child and reuse the intended worktree",
+                "Retry once only after fixing a confirmed failure", "separately authorized reads of immutable source or GitHub data",
+                "verified paths and revisions", "Never bypass a denied mutation", "actual current `pending_interaction`",
+                "exact current `interaction_id`", "manual-only", "Never replay an approval", "Stop to bypass a prompt",
+                "completed, successful run on the intended revision with matching tests executed", "HEAD must be unchanged",
                 "capture the producer's exit", "do not post approval while conflict remains",
-                "do not invent pin tools", "infer transitive grants", "implicit primary checkout"
+                "only advertised controls, including for pinning", "infer transitive grants", "implicit primary checkout"
             ] {
                 XCTAssertTrue(rendered.contains(required), "\(variant): \(required)")
             }

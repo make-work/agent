@@ -1512,7 +1512,8 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                             let (childReceipt, childConnectionID) = try await connectChild(launchedHost, writer: launchedWriter)
                             try await assertCurrentHostCatalogRoute(host: launchedHost, session: launchedWriter.session, connectionID: childConnectionID, registration: childReceipt)
                             try await childGate.waitUntilEntered()
-                            XCTAssertTrue(provider.promptedMessages.contains { $0.userMessage.contains(assignment) && $0.userMessage.contains("Builder Mode") })
+                            let title = "# \(AgentWorkflow.build.displayName)"
+                            XCTAssertTrue(provider.promptedMessages.contains { $0.userMessage.contains(assignment) && $0.userMessage.contains(title) })
                             let childMetadata = MCPRequestMetadata(connectionID: childConnectionID, clientName: nil, windowID: launchedHost.routeID)
                             let result = try await invoke("file_actions", [
                                 "action": .string("create"), "path": .string(artifact.path), "content": .string("Verification complete")
@@ -1753,7 +1754,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         let originalDisabled = await MainActor.run { ToolAvailabilityStore.shared.disabledTools }
                         let availableIDs = Set(listed.compactMap { $0.objectValue?["id"]?.stringValue })
                         for (tool, removed): (String, [AgentWorkflow]) in [
-                            ("file_actions", [.deepPlan]), ("apply_edits", [.build, .orchestrate])
+                            ("file_actions", [.deepPlan]), ("apply_edits", [.build])
                         ] {
                             await ToolAvailabilityStore.shared.toggle(tool, enabled: false)
                             let filtered: Value

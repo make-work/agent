@@ -30,21 +30,21 @@ extension AgentWorkflow {
     package var composerGuidanceText: String {
         switch self {
         case .build:
-            "Describe your task — the agent will research, plan with oracle, and implement."
+            "Describe the change, any existing plan and how to verify it."
         case .review:
-            "Describe what to review — the agent will surface issues across branches."
+            "Name the change or focus. Review defaults to all uncommitted changes."
         case .refactor:
-            "Describe code to clean up — the agent will analyze, plan, then dispatch agents to refactor."
+            "Name the code to simplify and any behavior to protect."
         case .investigate:
-            "Describe a bug or question — the agent will research and deliver a report."
+            "Describe the question or symptoms and any evidence you have."
         case .oracleExport:
-            "Describe your task — the agent will build a rich prompt for ChatGPT."
+            "Describe what you want ChatGPT to answer, plan or review."
         case .orchestrate:
-            "Describe a complex task — the agent will plan, decompose, and delegate to sub-agents."
+            "Describe the work to delegate, any constraints and what counts as done."
         case .optimize:
-            "Describe what to optimize and how to measure it — the agent will instrument, baseline, and iterate."
+            "Describe what to speed up or reduce, how to measure it and when to stop."
         case .deepPlan:
-            "Describe what you want planned — the agent will ask how involved you want to be, then research and write a polished plan."
+            "Describe what to plan and how involved you want to be."
         }
     }
 

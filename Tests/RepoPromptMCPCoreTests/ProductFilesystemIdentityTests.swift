@@ -15,6 +15,34 @@ final class ProductFilesystemIdentityTests: XCTestCase {
     private let minibrainDebug = MCPFilesystemIdentity.minibrainAgent(.debug)
     private let home = URL(fileURLWithPath: "/Users/golden", isDirectory: true)
 
+    func testEveryInstalledWorkflowRoutesCommandsAndPreservesItsInvocationPolicy() {
+        let identity = MCPFilesystemIdentity.current
+        for descriptor in WorkflowPromptCatalog.installDescriptors {
+            for variant in [WorkflowPromptVariant.mcp, .cli] {
+                let skill = RepoPromptWorkflowPrompts.render(id: descriptor.id, variant: variant)
+                let body = RepoPromptWorkflowPrompts.stripYAMLFrontmatter(skill)
+                XCTAssertTrue(skill.hasPrefix("---\nname: \"\(descriptor.name)\"\n"), descriptor.name)
+                XCTAssertTrue(skill.contains("\(identity.managedSkillKeyPrefix)skills_version: \(RepoPromptWorkflowPrompts.skillsVersion)\n"))
+                XCTAssertEqual(body.components(separatedBy: "$ARGUMENTS").count, descriptor.arguments.isEmpty ? 1 : 2, descriptor.name)
+                XCTAssertEqual(body.contains("\(identity.documentedCLICommandName) -e 'windows'"), variant == .cli, descriptor.name)
+                XCTAssertEqual(body.contains("bind_context"), variant == .mcp, descriptor.name)
+                XCTAssertEqual(body.contains("--context-id"), variant == .cli, descriptor.name)
+                XCTAssertFalse(body.contains("ask_oracle"), descriptor.name)
+                let policy = RepoPromptWorkflowPrompts.codexSkillAgentPolicy(forSkillNamed: descriptor.name, variant: variant)
+                XCTAssertEqual(policy.contains("allow_implicit_invocation: true"), descriptor.id == .reminder && variant == .mcp)
+            }
+        }
+    }
+
+    func testBuilderCopyCoreUsesTheSameBoundMCPInstructionsWithoutSkillMetadata() {
+        let core = RepoPromptWorkflowPrompts.rpBuildCore
+        let skill = RepoPromptWorkflowPrompts.render(id: .build, variant: .mcp)
+        XCTAssertEqual(core.components(separatedBy: "bind_context").count, 2)
+        XCTAssertTrue(core.contains("oracle_send"))
+        XCTAssertFalse(core.contains("$ARGUMENTS"))
+        XCTAssertTrue(skill.hasSuffix(core))
+    }
+
     /// The compiled selection. Everything below it takes an explicit identity and proves nothing
     /// about which product a build contains.
     func testCurrentIsTheProductThisBuildWasCompiledFor() {
@@ -346,12 +374,14 @@ final class ProductFilesystemIdentityTests: XCTestCase {
             "build", "deep-plan", "investigate", "optimize", "oracle-export", "orchestrate", "refactor", "reminder", "review"
         ].map { identity.workflowCommandPrefix + $0 })
         let skill = RepoPromptWorkflowPrompts.render(id: .reminder, variant: .cli)
+        let summary = WorkflowPromptCatalog.installDescriptors.first { $0.id == .reminder }?.description ?? ""
         XCTAssertEqual(skill.split(separator: "\n").prefix(7).map(String.init), [
             "---", "name: \"\(identity.workflowCommandPrefix)reminder\"",
-            "description: \"Reminder to use \(identity.documentedCLICommandName)\"", "\(identity.managedSkillKeyPrefix)managed: true",
+            "description: \"\(summary) Uses \(identity.documentedCLICommandName).\"", "\(identity.managedSkillKeyPrefix)managed: true",
             "\(identity.managedSkillKeyPrefix)skills_version: \(RepoPromptWorkflowPrompts.skillsVersion)",
             "\(identity.managedSkillKeyPrefix)variant: cli", "---"
         ])
+        XCTAssertTrue(skill.contains("`\(identity.documentedCLICommandName) -e 'windows'`"))
         XCTAssertEqual(
             GitWorktreeDefaultPathPlanner.defaultContainer(forMainWorktreeRoot: URL(fileURLWithPath: "/src/app", isDirectory: true)).path,
             "/src/\(identity.worktreeContainerDirectoryName)/app"
