@@ -1232,9 +1232,8 @@ extension AgentTranscriptPaneView {
             }
             .accessibilityIdentifier("agentTranscript.collapsedHistoryRange")
         case .groupedHistory:
-            let showInline = block.showsInlineAssistantRows(locked: isDynamicSummaryLockTarget(block))
-            expandableTranscriptBlock(block) { isExpanded in
-                groupedHistorySummaryLabel(for: block, showingMessages: showInline || isExpanded)
+            expandableTranscriptBlock(block) { _ in
+                groupedHistorySummaryLabel(for: block)
             } expandedContent: {
                 if block.groupedHistory != nil {
                     expandedTranscriptSurface(scrollHeight: entry.groupedRowCount > 5 ? 260 : nil) {
@@ -1243,9 +1242,6 @@ extension AgentTranscriptPaneView {
                 }
             }
             .accessibilityIdentifier("agentTranscript.groupedHistory")
-            if showInline {
-                transcriptBlockContent(block: block, renderContext: renderContext)
-            }
         default:
             VStack(alignment: .leading, spacing: 8) {
                 let transcript = transcriptSnapshot
@@ -1422,18 +1418,8 @@ extension AgentTranscriptPaneView {
         )
     }
 
-    func groupedHistorySummaryLabel(for block: AgentTranscriptRenderBlock, showingMessages: Bool) -> some View {
-        let summary = block.groupedHistory?.summary
-        var display = collapsedSummaryDisplay(for: summary)
-        if showingMessages, !block.rows.isEmpty {
-            // detailText can also contain the narration. Keep only tool metadata.
-            display = .init(
-                title: display.title, count: display.count,
-                detailText: display.toolGroupText ?? collapsedSummaryToolGroupText(toolSummary: summary?.toolSummary),
-                status: display.status
-            )
-        }
-        return collapsedSummaryLabelContent(display: display)
+    func groupedHistorySummaryLabel(for block: AgentTranscriptRenderBlock) -> some View {
+        collapsedSummaryLabelContent(display: collapsedSummaryDisplay(for: block.groupedHistory?.summary))
     }
 
     func collapsedSummaryDisplay(

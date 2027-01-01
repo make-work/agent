@@ -621,22 +621,7 @@ extension AgentTranscriptProjectionBuilder {
         archived: Bool,
         context: AgentTranscriptProjectionBuildContext
     ) -> AgentTranscriptRenderBlock {
-        // Group sections may be locked during a run or discarded on cold load. Keep only
-        // already-authorized assistant text for that local fallback, never summary sources
-        // (which may include an independently rendered reply) or tool/attachment payloads.
-        let localGroup = context.isLocalReplyPresentation && turn.retentionTier == .full
-        var allActivityIDs: [UUID] = []
-        var assistantRows: [AgentChatItem] = []
-        for child in childBlocks {
-            allActivityIDs.append(contentsOf: child.activityIDs)
-            guard localGroup, child.kind == .standaloneAssistant else { continue }
-            for row in child.rows where row.quietCheckInWakeID == nil && row.hasDisplayableAssistantBody {
-                assistantRows.append(AgentChatItem(
-                    id: row.id, timestamp: row.timestamp, kind: row.kind, text: row.text,
-                    sequenceIndex: row.sequenceIndex, isStreaming: row.isStreaming
-                ))
-            }
-        }
+        let allActivityIDs = childBlocks.flatMap(\.activityIDs)
         let summaryBlocks = summarySourceBlocks ?? childBlocks
         let presentationSummary = frozenSummary.map(sanitizedGroupedHistorySummaryForPresentation)
         var block = AgentTranscriptRenderBlock(
@@ -645,7 +630,7 @@ extension AgentTranscriptProjectionBuilder {
             turnID: turn.id,
             spanID: spanID,
             retentionTier: turn.retentionTier,
-            rows: assistantRows,
+            rows: [],
             isArchived: archived,
             primaryAnchor: groupID == nil ? groupedHistoryAnchor(for: turn.id, spanID: spanID) : childBlocks.first?.primaryAnchor,
             anchorActivityID: allActivityIDs.first,

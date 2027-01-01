@@ -5181,7 +5181,7 @@ final class AgentReadableActivityPresentationTests: XCTestCase {
         XCTAssertEqual(history.summary.hiddenToolCardCount, 17)
         XCTAssertEqual(history.summary.toolSummary?.shortNarration, "**Review both results**…")
         XCTAssertTrue(history.sections.isEmpty)
-        XCTAssertFalse(blocks.contains { $0.supportsActivityExpansion || $0.showsInlineAssistantRows(locked: false) })
+        XCTAssertFalse(blocks.contains { $0.supportsActivityExpansion })
         XCTAssertFalse(blocks.contains { $0.kind == .conclusion || $0.kind == .standaloneAssistant })
     }
 
