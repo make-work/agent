@@ -392,6 +392,40 @@ final class CancelSpinnerVisibilityTests: XCTestCase {
         XCTAssertEqual(cancelSpinnerRotationCount(in: host), 0, "dismantled Stop button must stay stopped after reveal")
     }
 
+    func testInitialHiddenCancelSpinnerInstallsStaticLayerAndStartsOnReveal() throws {
+        _ = NSApplication.shared
+        let model = SpinnerHostModel()
+        model.isPresentationVisible = false
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 120, height: 120),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+
+        let host = NSHostingView(rootView: CancelButtonHarness(model: model))
+        host.frame = window.contentLayoutRect
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        pumpRunLoop()
+
+        let spinner = try XCTUnwrap(spinnerViews(in: host).first)
+        XCTAssertNotNil(spinner.arcLayer.superlayer, "initial-hidden spinner must install its static arc layer")
+        let path = try XCTUnwrap(spinner.arcLayer.path, "initial-hidden spinner must size its static arc path")
+        XCTAssertFalse(path.boundingBox.isEmpty)
+        XCTAssertEqual(cancelSpinnerRotationCount(in: host), 0, "initial-hidden spinner must not rotate while hidden")
+
+        model.isPresentationVisible = true
+        host.layoutSubtreeIfNeeded()
+        pumpRunLoop()
+        XCTAssertEqual(cancelSpinnerRotationCount(in: host), 1, "initial-hidden spinner must rotate once revealed")
+    }
+
     func testCancelSpinnerLayerViewGatesOnAttachmentAndPresentationVisibility() throws {
         let spinner = CancelSpinnerLayerView(frame: NSRect(x: 0, y: 0, width: 24, height: 24))
         spinner.updateAnimation(isAttachedToWindow: false)

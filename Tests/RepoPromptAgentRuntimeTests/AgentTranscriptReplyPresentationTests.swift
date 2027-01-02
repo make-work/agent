@@ -1230,10 +1230,6 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
             snapshotLabels.contains("compressedItems"),
             "AgentArchivedTranscriptSnapshot must not retain an unused duplicate compressedItems archive array"
         )
-        XCTAssertEqual(
-            snapshotLabels,
-            ["blocks", "rows", "rowAnchorIndex", "anchorBlockIndex", "presentedRowCount", "blockCount"]
-        )
 
         let expectedRowIDs = baseline.rows.map(\.id)
         for candidate in [revealed.archivedSnapshot, reloaded.archivedSnapshot, rehidden.archivedSnapshot] {

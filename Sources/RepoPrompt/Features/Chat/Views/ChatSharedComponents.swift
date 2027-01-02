@@ -84,7 +84,10 @@ final class CancelSpinnerLayerView: NSView {
     private let spinnerLineWidth: CGFloat = 2
 
     var isPresentationVisible: Bool = true {
-        didSet { startAnimatingIfNeeded() }
+        didSet {
+            guard isPresentationVisible != oldValue else { return }
+            startAnimatingIfNeeded()
+        }
     }
 
     var strokeColor: CGColor = NSColor.controlAccentColor.cgColor {
@@ -122,7 +125,9 @@ final class CancelSpinnerLayerView: NSView {
         if window == nil {
             stopAnimating()
         } else {
+            ensureArcLayerInstalled()
             updateContentsScale()
+            updateArcGeometry()
             startAnimatingIfNeeded()
         }
     }
@@ -170,7 +175,8 @@ final class CancelSpinnerLayerView: NSView {
             "bounds": NSNull(),
             "position": NSNull(),
             "path": NSNull(),
-            "strokeColor": NSNull()
+            "strokeColor": NSNull(),
+            "contentsScale": NSNull()
         ]
         ensureArcLayerInstalled()
         updateContentsScale()

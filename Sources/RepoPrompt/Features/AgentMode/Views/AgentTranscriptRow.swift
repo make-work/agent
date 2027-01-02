@@ -12,14 +12,15 @@ extension EnvironmentValues {
 
 // MARK: - Running Timers
 
-/// Redraws its content every second while the window is key. Reading the window's state here means a
-/// focus change redraws the running timers and nothing around them.
+/// Redraws its content every second while the window is key and presentation-visible.
+/// Reading these environment values here means focus or visibility changes redraw only the running timers.
 struct AgentLiveSecondsView<Content: View>: View {
     @Environment(\.controlActiveState) private var controlActiveState
+    @Environment(\.windowIsPresentationVisible) private var windowIsPresentationVisible
     @ViewBuilder let content: (Date) -> Content
 
     var body: some View {
-        if controlActiveState == .key {
+        if controlActiveState == .key, windowIsPresentationVisible {
             TimelineView(.periodic(from: .now, by: 1)) { content($0.date) }
         } else {
             content(Date())

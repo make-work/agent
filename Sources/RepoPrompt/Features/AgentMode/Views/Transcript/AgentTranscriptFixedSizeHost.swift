@@ -36,6 +36,7 @@ enum AgentTranscriptFixedSizeHostSizing {
 final class AgentTranscriptHostingView<Content: View>: NSHostingView<Content> {
     private(set) var isPresentationVisible = true
     private(set) var hasPendingHiddenLayout = false
+    private var awaitsHideTransitionLayout = false
 
     #if DEBUG
         private(set) var forwardedNeedsLayoutCount = 0
@@ -67,7 +68,7 @@ final class AgentTranscriptHostingView<Content: View>: NSHostingView<Content> {
                 super.needsLayout = false
                 return
             }
-            guard !isPresentationVisible, window != nil else {
+            guard !isPresentationVisible, !awaitsHideTransitionLayout, window != nil else {
                 #if DEBUG
                     forwardedNeedsLayoutCount += 1
                 #endif
@@ -81,7 +82,7 @@ final class AgentTranscriptHostingView<Content: View>: NSHostingView<Content> {
     override func setFrameSize(_ newSize: NSSize) {
         let sizeChanged = newSize != frame.size
         super.setFrameSize(newSize)
-        if sizeChanged, !isPresentationVisible, window != nil {
+        if sizeChanged, !isPresentationVisible, !awaitsHideTransitionLayout, window != nil {
             hasPendingHiddenLayout = true
         }
     }
@@ -89,7 +90,7 @@ final class AgentTranscriptHostingView<Content: View>: NSHostingView<Content> {
     override func setBoundsSize(_ newSize: NSSize) {
         let sizeChanged = newSize != bounds.size
         super.setBoundsSize(newSize)
-        if sizeChanged, !isPresentationVisible, window != nil {
+        if sizeChanged, !isPresentationVisible, !awaitsHideTransitionLayout, window != nil {
             hasPendingHiddenLayout = true
         }
     }
@@ -98,20 +99,39 @@ final class AgentTranscriptHostingView<Content: View>: NSHostingView<Content> {
         super.viewDidMoveToWindow()
         if window == nil {
             hasPendingHiddenLayout = false
+            awaitsHideTransitionLayout = false
         }
     }
 
-    #if DEBUG
-        override func layout() {
+    override func layout() {
+        awaitsHideTransitionLayout = false
+        hasPendingHiddenLayout = false
+        #if DEBUG
             layoutPassCount += 1
-            super.layout()
-        }
-    #endif
+        #endif
+        super.layout()
+    }
 
     func setPresentationVisible(_ visible: Bool) {
         guard isPresentationVisible != visible else { return }
         isPresentationVisible = visible
-        guard visible, hasPendingHiddenLayout else { return }
+        if !visible {
+            hasPendingHiddenLayout = false
+            guard window != nil else {
+                awaitsHideTransitionLayout = false
+                return
+            }
+            awaitsHideTransitionLayout = true
+            if !super.needsLayout {
+                #if DEBUG
+                    forwardedNeedsLayoutCount += 1
+                #endif
+                super.needsLayout = true
+            }
+            return
+        }
+        awaitsHideTransitionLayout = false
+        guard hasPendingHiddenLayout else { return }
         hasPendingHiddenLayout = false
         guard window != nil else { return }
         #if DEBUG
@@ -122,6 +142,7 @@ final class AgentTranscriptHostingView<Content: View>: NSHostingView<Content> {
 
     func resetPendingHiddenLayout() {
         hasPendingHiddenLayout = false
+        awaitsHideTransitionLayout = false
     }
 }
 
@@ -250,11 +271,6 @@ private struct AgentTranscriptFixedSizeRepresentable<Inputs: Equatable, Content:
            lastEnvironment.matches(environment)
         {
             nsView.setPresentationVisible(environment.windowIsPresentationVisible)
-            return
-        }
-        if !nsView.isPresentationVisible, !environment.windowIsPresentationVisible {
-            // Already hidden: coalesce without churning the hosted ViewGraph until reveal.
-            nsView.needsLayout = true
             return
         }
         context.coordinator.lastInputs = inputs

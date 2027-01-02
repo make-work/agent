@@ -453,18 +453,21 @@ final class AgentTranscriptFixedSizeHostTests: XCTestCase {
                         recorder.preservedTokens.append(preservedToken)
                     }
                 }()
-                ScrollView {
-                    TranscriptRowStack(rows: store.rows, spacing: 8) { row in
-                        if row.id == 2 {
-                            SelectableTextWitness(textView: selectionWitness)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: row.height)
-                                .accessibilityIdentifier("mixed-row-\(row.id)")
-                        } else {
-                            Color.clear
-                                .frame(maxWidth: .infinity)
-                                .frame(height: row.height)
-                                .accessibilityIdentifier("mixed-row-\(row.id)")
+                VStack(spacing: 0) {
+                    AgentRowActivityArc()
+                    ScrollView {
+                        TranscriptRowStack(rows: store.rows, spacing: 8) { row in
+                            if row.id == 2 {
+                                SelectableTextWitness(textView: selectionWitness)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: row.height)
+                                    .accessibilityIdentifier("mixed-row-\(row.id)")
+                            } else {
+                                Color.clear
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: row.height)
+                                    .accessibilityIdentifier("mixed-row-\(row.id)")
+                            }
                         }
                     }
                 }
@@ -513,6 +516,13 @@ final class AgentTranscriptFixedSizeHostTests: XCTestCase {
             return nil
         }
 
+        func activeArcRotationCount(in root: NSView) -> Int {
+            let own = (root as? AgentRowActivityArcLayerView).map {
+                $0.arcLayer.animation(forKey: AgentRowActivityArcLayerView.animationKey) != nil ? 1 : 0
+            } ?? 0
+            return own + root.subviews.reduce(0) { $0 + activeArcRotationCount(in: $1) }
+        }
+
         _ = NSApplication.shared
         for initialCount in [120, 121] {
             let outer = OuterShellModel()
@@ -550,7 +560,9 @@ final class AgentTranscriptFixedSizeHostTests: XCTestCase {
             pumpRunLoop()
 
             let innerHost = try XCTUnwrap(findInnerTranscriptHostingView(in: outerHost))
-            let inspectable = try XCTUnwrap(innerHost as? any AgentTranscriptHostingViewDebugInspecting)
+            #if DEBUG
+                let inspectable = try XCTUnwrap(innerHost as? any AgentTranscriptHostingViewDebugInspecting)
+            #endif
             let scrollView = try XCTUnwrap(findScrollView(in: innerHost))
             let anchorOffset = NSPoint(x: 0, y: 180)
             scrollView.contentView.scroll(to: anchorOffset)
@@ -559,21 +571,45 @@ final class AgentTranscriptFixedSizeHostTests: XCTestCase {
             selectionWitness.setSelectedRange(expectedSelection)
             pumpRunLoop()
             let settledOrigin = scrollView.contentView.bounds.origin
+            XCTAssertEqual(activeArcRotationCount(in: innerHost), 1, "count=\(initialCount) visible hosted arc must spin")
 
-            // Hide while attached and settle the visibility transition.
+            // Hide while attached via normal outer host + run-loop cycle (no manual innerHost.layoutSubtreeIfNeeded).
             outer.presentationVisible = false
             outerHost.layoutSubtreeIfNeeded()
-            innerHost.layoutSubtreeIfNeeded()
             pumpRunLoop()
-            XCTAssertFalse(recorder.lastPresentationVisible, "count=\(initialCount) should receive hide transition")
-            XCTAssertFalse(inspectable.isPresentationVisible)
+            XCTAssertFalse(recorder.lastPresentationVisible, "count=\(initialCount) must deliver hide transition to inner consumers")
+            XCTAssertEqual(activeArcRotationCount(in: innerHost), 0, "count=\(initialCount) hosted arc must stop spinning when hidden")
             XCTAssertFalse(innerHost.needsLayout, "count=\(initialCount) should settle clean before hidden burst")
+            #if DEBUG
+                XCTAssertFalse(inspectable.isPresentationVisible)
+                XCTAssertFalse(inspectable.hasPendingHiddenLayout, "count=\(initialCount) hide transition must settle without leaving pending layout")
+                let forwardedBeforeHiddenBurst = inspectable.forwardedNeedsLayoutCount
+                let layoutPassesBeforeHiddenBurst = inspectable.layoutPassCount
+            #endif
 
-            let innerBodyBeforeHiddenBurst = recorder.innerBodyCount
-            let forwardedBeforeHiddenBurst = inspectable.forwardedNeedsLayoutCount
-            let layoutPassesBeforeHiddenBurst = inspectable.layoutPassCount
+            // 1. Store-only hidden mutation from a clean hasPendingHiddenLayout == false state.
+            store.appendRow()
+            pumpRunLoop()
 
-            // Inject 100 hidden layout requests, an outer input update, and a resize while hidden.
+            XCTAssertFalse(innerHost.needsLayout, "count=\(initialCount) store-only hidden update must not dirty AppKit needsLayout")
+            #if DEBUG
+                XCTAssertEqual(
+                    inspectable.forwardedNeedsLayoutCount,
+                    forwardedBeforeHiddenBurst,
+                    "count=\(initialCount) must forward 0 needsLayout=true calls after store-only hidden mutation"
+                )
+                XCTAssertEqual(
+                    inspectable.layoutPassCount,
+                    layoutPassesBeforeHiddenBurst,
+                    "count=\(initialCount) must run 0 AppKit layout passes after store-only hidden mutation"
+                )
+                XCTAssertTrue(
+                    inspectable.hasPendingHiddenLayout,
+                    "count=\(initialCount) store-only hidden mutation must flip hasPendingHiddenLayout false -> true"
+                )
+            #endif
+
+            // 2. Burst of 100 hidden needsLayout=true requests + hidden outer input update + hidden resize.
             var forwardedHiddenNeedsLayoutCount = 0
             for _ in 0 ..< 100 {
                 innerHost.needsLayout = true
@@ -593,64 +629,51 @@ final class AgentTranscriptFixedSizeHostTests: XCTestCase {
                 0,
                 "count=\(initialCount) must coalesce hidden needsLayout=true requests without forwarding to AppKit"
             )
-            XCTAssertEqual(
-                inspectable.forwardedNeedsLayoutCount,
-                forwardedBeforeHiddenBurst,
-                "count=\(initialCount) must forward 0 needsLayout=true calls while hidden"
-            )
-            XCTAssertEqual(
-                inspectable.layoutPassCount,
-                layoutPassesBeforeHiddenBurst,
-                "count=\(initialCount) must run 0 AppKit layout passes while hidden"
-            )
-            XCTAssertEqual(
-                recorder.innerBodyCount,
-                innerBodyBeforeHiddenBurst,
-                "count=\(initialCount) must not churn hosted rootView while already hidden"
-            )
+            XCTAssertFalse(innerHost.needsLayout, "count=\(initialCount) must not leave AppKit needsLayout dirty while hidden")
+            XCTAssertEqual(activeArcRotationCount(in: innerHost), 0, "count=\(initialCount) hosted arc must remain stopped while hidden")
+            #if DEBUG
+                XCTAssertEqual(
+                    inspectable.forwardedNeedsLayoutCount,
+                    forwardedBeforeHiddenBurst,
+                    "count=\(initialCount) must forward 0 needsLayout=true calls across hidden burst, input update, and resize"
+                )
+                XCTAssertEqual(
+                    inspectable.layoutPassCount,
+                    layoutPassesBeforeHiddenBurst,
+                    "count=\(initialCount) must run 0 AppKit layout passes across hidden burst, input update, and resize"
+                )
+                XCTAssertTrue(inspectable.hasPendingHiddenLayout)
+            #endif
 
-            // Also mutate the hosted transcript store while hidden: AppKit layout must still stay coalesced.
-            store.appendRow()
-            pumpRunLoop()
-
-            XCTAssertEqual(
-                inspectable.forwardedNeedsLayoutCount,
-                forwardedBeforeHiddenBurst,
-                "count=\(initialCount) must forward 0 needsLayout=true calls after hidden store mutation"
-            )
-            XCTAssertEqual(
-                inspectable.layoutPassCount,
-                layoutPassesBeforeHiddenBurst,
-                "count=\(initialCount) must run 0 AppKit layout passes after hidden store mutation"
-            )
-            XCTAssertTrue(
-                inspectable.hasPendingHiddenLayout,
-                "count=\(initialCount) must record pending hidden layout for reveal catch-up"
-            )
-            XCTAssertFalse(
-                innerHost.needsLayout,
-                "count=\(initialCount) must not leave AppKit needsLayout dirty while hidden"
-            )
-
-            // Reveal: must replay one coalesced catch-up layout with latest state, frame size, anchor, and @State.
+            // 3. Reveal via normal outer host + run-loop cycle (no manual innerHost.layoutSubtreeIfNeeded).
             outer.presentationVisible = true
             outerHost.layoutSubtreeIfNeeded()
-            XCTAssertTrue(inspectable.isPresentationVisible)
-            XCTAssertFalse(inspectable.hasPendingHiddenLayout)
-            XCTAssertEqual(
-                inspectable.forwardedNeedsLayoutCount,
-                forwardedBeforeHiddenBurst + 1,
-                "count=\(initialCount) reveal must replay super.needsLayout = true exactly once"
-            )
-            innerHost.layoutSubtreeIfNeeded()
+            #if DEBUG
+                XCTAssertTrue(inspectable.isPresentationVisible)
+                XCTAssertFalse(inspectable.hasPendingHiddenLayout)
+                XCTAssertEqual(
+                    inspectable.forwardedNeedsLayoutCount,
+                    forwardedBeforeHiddenBurst + 1,
+                    "count=\(initialCount) reveal must replay super.needsLayout = true exactly once"
+                )
+            #endif
             pumpRunLoop()
+            #if DEBUG
+                let forwardedAfterReveal = inspectable.forwardedNeedsLayoutCount
+                let layoutPassesAfterReveal = inspectable.layoutPassCount
+                XCTAssertEqual(
+                    layoutPassesAfterReveal,
+                    layoutPassesBeforeHiddenBurst + 1,
+                    "count=\(initialCount) reveal must perform one coalesced catch-up layout pass"
+                )
+                // Pump again to confirm reveal settled without scheduling extra layouts.
+                pumpRunLoop()
+                XCTAssertEqual(inspectable.forwardedNeedsLayoutCount, forwardedAfterReveal)
+                XCTAssertEqual(inspectable.layoutPassCount, layoutPassesAfterReveal)
+            #endif
 
-            XCTAssertEqual(
-                inspectable.layoutPassCount,
-                layoutPassesBeforeHiddenBurst + 1,
-                "count=\(initialCount) reveal must perform one coalesced catch-up layout pass"
-            )
             XCTAssertTrue(recorder.lastPresentationVisible)
+            XCTAssertEqual(activeArcRotationCount(in: innerHost), 1, "count=\(initialCount) hosted arc must resume spinning on reveal")
             XCTAssertEqual(recorder.lastRowCount, initialCount + 1)
             XCTAssertEqual(recorder.lastInset, 36)
             XCTAssertEqual(innerHost.frame.width, 820, accuracy: 0.5)
@@ -668,27 +691,30 @@ final class AgentTranscriptFixedSizeHostTests: XCTestCase {
                 "count=\(initialCount) must preserve scroll anchor across hide/reveal"
             )
 
-            // Detach while hidden with a pending layout via dismantle + window removal:
+            // 4. Detach while hidden with a pending layout via dismantle + window removal:
             // must clear pending state with zero late replays after detach.
             outer.presentationVisible = false
             outerHost.layoutSubtreeIfNeeded()
-            innerHost.layoutSubtreeIfNeeded()
             pumpRunLoop()
             innerHost.needsLayout = true
-            XCTAssertTrue(inspectable.hasPendingHiddenLayout)
             XCTAssertFalse(innerHost.needsLayout)
+            #if DEBUG
+                XCTAssertTrue(inspectable.hasPendingHiddenLayout)
+            #endif
 
             outer.isTranscriptMounted = false
             outerHost.layoutSubtreeIfNeeded()
             pumpRunLoop()
             XCTAssertNil(innerHost.window)
-            XCTAssertFalse(inspectable.hasPendingHiddenLayout, "count=\(initialCount) detach must clear pending hidden layout")
 
             let needsLayoutAfterDetach = innerHost.needsLayout
             let innerBodyAfterDetach = recorder.innerBodyCount
-            let forwardedAfterDetach = inspectable.forwardedNeedsLayoutCount
-            let layoutPassesAfterDetach = inspectable.layoutPassCount
-            inspectable.setPresentationVisible(true)
+            #if DEBUG
+                XCTAssertFalse(inspectable.hasPendingHiddenLayout, "count=\(initialCount) detach must clear pending hidden layout")
+                let forwardedAfterDetach = inspectable.forwardedNeedsLayoutCount
+                let layoutPassesAfterDetach = inspectable.layoutPassCount
+                inspectable.setPresentationVisible(true)
+            #endif
             outer.presentationVisible = true
             outerHost.layoutSubtreeIfNeeded()
             pumpRunLoop()
@@ -697,10 +723,373 @@ final class AgentTranscriptFixedSizeHostTests: XCTestCase {
                 needsLayoutAfterDetach,
                 "count=\(initialCount) must not replay pending hidden layout after detach"
             )
-            XCTAssertFalse(inspectable.hasPendingHiddenLayout)
-            XCTAssertEqual(inspectable.forwardedNeedsLayoutCount, forwardedAfterDetach)
-            XCTAssertEqual(inspectable.layoutPassCount, layoutPassesAfterDetach)
+            #if DEBUG
+                XCTAssertFalse(inspectable.hasPendingHiddenLayout)
+                XCTAssertEqual(inspectable.forwardedNeedsLayoutCount, forwardedAfterDetach)
+                XCTAssertEqual(inspectable.layoutPassCount, layoutPassesAfterDetach)
+            #endif
             XCTAssertEqual(recorder.innerBodyCount, innerBodyAfterDetach)
         }
+    }
+
+    func testHiddenResizeOnlyInitialHiddenMountCleanHideRevealAndInputsCycle() throws {
+        _ = NSApplication.shared
+
+        // A. Hidden resize-only from a clean hasPendingHiddenLayout == false state -> reveal catches up once.
+        do {
+            let outer = OuterShellModel()
+            let store = GrowingTranscriptStore()
+            let recorder = ProbeRecorder()
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 600, height: 480),
+                styleMask: [.titled, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            defer {
+                window.contentView = nil
+                window.close()
+            }
+            let outerHost = CountingOuterHostingView(
+                rootView: OuterDetailHarness(outer: outer, transcriptStore: store, recorder: recorder, composerHeight: 60)
+            )
+            outerHost.frame = window.contentLayoutRect
+            window.contentView = outerHost
+            outerHost.layoutSubtreeIfNeeded()
+            pumpRunLoop()
+
+            let innerHost = try XCTUnwrap(findInnerTranscriptHostingView(in: outerHost))
+            #if DEBUG
+                let inspectable = try XCTUnwrap(innerHost as? any AgentTranscriptHostingViewDebugInspecting)
+            #endif
+
+            outer.presentationVisible = false
+            outerHost.layoutSubtreeIfNeeded()
+            pumpRunLoop()
+            XCTAssertFalse(recorder.lastPresentationVisible)
+            #if DEBUG
+                XCTAssertFalse(inspectable.hasPendingHiddenLayout)
+                let forwardedBeforeResize = inspectable.forwardedNeedsLayoutCount
+                let layoutsBeforeResize = inspectable.layoutPassCount
+            #endif
+
+            window.setContentSize(NSSize(width: 780, height: 620))
+            outerHost.frame = window.contentLayoutRect
+            outerHost.layoutSubtreeIfNeeded()
+            pumpRunLoop()
+
+            XCTAssertFalse(innerHost.needsLayout)
+            #if DEBUG
+                XCTAssertTrue(inspectable.hasPendingHiddenLayout, "hidden resize-only must set hasPendingHiddenLayout")
+                XCTAssertEqual(inspectable.forwardedNeedsLayoutCount, forwardedBeforeResize)
+                XCTAssertEqual(inspectable.layoutPassCount, layoutsBeforeResize)
+            #endif
+
+            outer.presentationVisible = true
+            outerHost.layoutSubtreeIfNeeded()
+            pumpRunLoop()
+            XCTAssertTrue(recorder.lastPresentationVisible)
+            XCTAssertEqual(innerHost.frame.width, 780, accuracy: 0.5)
+            XCTAssertEqual(innerHost.frame.height, 560, accuracy: 0.5)
+            #if DEBUG
+                XCTAssertFalse(inspectable.hasPendingHiddenLayout)
+                XCTAssertEqual(inspectable.forwardedNeedsLayoutCount, forwardedBeforeResize + 1)
+                XCTAssertEqual(inspectable.layoutPassCount, layoutsBeforeResize + 1)
+            #endif
+        }
+
+        // B. Initial-hidden mount (presentationVisible == false at makeNSView) -> attach -> reveal.
+        do {
+            let outer = OuterShellModel()
+            outer.presentationVisible = false
+            let store = GrowingTranscriptStore()
+            let recorder = ProbeRecorder()
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 620, height: 460),
+                styleMask: [.titled, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            defer {
+                window.contentView = nil
+                window.close()
+            }
+            let outerHost = CountingOuterHostingView(
+                rootView: OuterDetailHarness(outer: outer, transcriptStore: store, recorder: recorder, composerHeight: 60)
+            )
+            outerHost.frame = window.contentLayoutRect
+            window.contentView = outerHost
+            outerHost.layoutSubtreeIfNeeded()
+            pumpRunLoop()
+
+            let innerHost = try XCTUnwrap(findInnerTranscriptHostingView(in: outerHost))
+            #if DEBUG
+                let inspectable = try XCTUnwrap(innerHost as? any AgentTranscriptHostingViewDebugInspecting)
+                XCTAssertFalse(inspectable.isPresentationVisible)
+                let forwardedWhileInitiallyHidden = inspectable.forwardedNeedsLayoutCount
+                let layoutsWhileInitiallyHidden = inspectable.layoutPassCount
+            #endif
+
+            // Extra hidden layout requests while initially hidden must coalesce with 0 forwarded layouts.
+            for _ in 0 ..< 20 {
+                innerHost.needsLayout = true
+            }
+            pumpRunLoop()
+            XCTAssertFalse(innerHost.needsLayout)
+            #if DEBUG
+                XCTAssertEqual(inspectable.forwardedNeedsLayoutCount, forwardedWhileInitiallyHidden)
+                XCTAssertEqual(inspectable.layoutPassCount, layoutsWhileInitiallyHidden)
+                XCTAssertTrue(inspectable.hasPendingHiddenLayout)
+            #endif
+
+            outer.presentationVisible = true
+            outerHost.layoutSubtreeIfNeeded()
+            pumpRunLoop()
+            XCTAssertTrue(recorder.lastPresentationVisible)
+            XCTAssertEqual(innerHost.frame.width, 620, accuracy: 0.5)
+            XCTAssertEqual(innerHost.frame.height, 400, accuracy: 0.5)
+            #if DEBUG
+                XCTAssertTrue(inspectable.isPresentationVisible)
+                XCTAssertFalse(inspectable.hasPendingHiddenLayout)
+                XCTAssertEqual(inspectable.forwardedNeedsLayoutCount, forwardedWhileInitiallyHidden + 1)
+                XCTAssertEqual(inspectable.layoutPassCount, layoutsWhileInitiallyHidden + 1)
+            #endif
+        }
+
+        // C. No-op clean hide -> clean reveal (hasPendingHiddenLayout == false throughout direct visibility toggle).
+        do {
+            let hostingView = AgentTranscriptHostingView(rootView: Text("Clean"))
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 320, height: 240),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            defer {
+                window.contentView = nil
+                window.close()
+            }
+            hostingView.frame = window.contentLayoutRect
+            window.contentView = hostingView
+            hostingView.layoutSubtreeIfNeeded()
+            pumpRunLoop()
+
+            hostingView.setPresentationVisible(false)
+            pumpRunLoop()
+            XCTAssertFalse(hostingView.hasPendingHiddenLayout)
+            XCTAssertFalse(hostingView.needsLayout)
+            #if DEBUG
+                let forwardedAfterCleanHide = hostingView.forwardedNeedsLayoutCount
+                let layoutsAfterCleanHide = hostingView.layoutPassCount
+            #endif
+
+            hostingView.setPresentationVisible(true)
+            pumpRunLoop()
+            XCTAssertFalse(hostingView.hasPendingHiddenLayout)
+            XCTAssertFalse(hostingView.needsLayout)
+            #if DEBUG
+                XCTAssertEqual(hostingView.forwardedNeedsLayoutCount, forwardedAfterCleanHide)
+                XCTAssertEqual(hostingView.layoutPassCount, layoutsAfterCleanHide)
+            #endif
+        }
+
+        // D. Hidden inputs A -> B -> A cycle -> reveal lands on A with 0 hidden layouts.
+        do {
+            let outer = OuterShellModel()
+            outer.composerInset = 12
+            let store = GrowingTranscriptStore()
+            let recorder = ProbeRecorder()
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 600, height: 480),
+                styleMask: [.titled, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            defer {
+                window.contentView = nil
+                window.close()
+            }
+            let outerHost = CountingOuterHostingView(
+                rootView: OuterDetailHarness(outer: outer, transcriptStore: store, recorder: recorder, composerHeight: 60)
+            )
+            outerHost.frame = window.contentLayoutRect
+            window.contentView = outerHost
+            outerHost.layoutSubtreeIfNeeded()
+            pumpRunLoop()
+            XCTAssertEqual(recorder.lastInset, 12)
+
+            let innerHost = try XCTUnwrap(findInnerTranscriptHostingView(in: outerHost))
+            #if DEBUG
+                let inspectable = try XCTUnwrap(innerHost as? any AgentTranscriptHostingViewDebugInspecting)
+            #endif
+
+            outer.presentationVisible = false
+            outerHost.layoutSubtreeIfNeeded()
+            pumpRunLoop()
+            #if DEBUG
+                XCTAssertFalse(inspectable.hasPendingHiddenLayout)
+                let forwardedBeforeCycle = inspectable.forwardedNeedsLayoutCount
+                let layoutsBeforeCycle = inspectable.layoutPassCount
+            #endif
+
+            outer.composerInset = 64
+            outerHost.layoutSubtreeIfNeeded()
+            pumpRunLoop()
+            outer.composerInset = 12
+            outerHost.layoutSubtreeIfNeeded()
+            pumpRunLoop()
+
+            XCTAssertFalse(innerHost.needsLayout)
+            #if DEBUG
+                XCTAssertEqual(inspectable.forwardedNeedsLayoutCount, forwardedBeforeCycle)
+                XCTAssertEqual(inspectable.layoutPassCount, layoutsBeforeCycle)
+                XCTAssertTrue(inspectable.hasPendingHiddenLayout)
+            #endif
+
+            outer.presentationVisible = true
+            outerHost.layoutSubtreeIfNeeded()
+            pumpRunLoop()
+            XCTAssertTrue(recorder.lastPresentationVisible)
+            XCTAssertEqual(recorder.lastInset, 12)
+            #if DEBUG
+                XCTAssertFalse(inspectable.hasPendingHiddenLayout)
+                XCTAssertEqual(inspectable.forwardedNeedsLayoutCount, forwardedBeforeCycle + 1)
+                XCTAssertEqual(inspectable.layoutPassCount, layoutsBeforeCycle + 1)
+            #endif
+        }
+    }
+
+    func testAgentLiveSecondsViewStopsTickingWhenHiddenEvenWhileKey() {
+        struct Row: View, Equatable {
+            let onBody: () -> Void
+            let onTimer: () -> Void
+
+            nonisolated static func == (_: Row, _: Row) -> Bool {
+                true
+            }
+
+            var body: some View {
+                let _ = onBody()
+                AgentLiveSecondsView { date in
+                    let _ = onTimer()
+                    Text(verbatim: "\(date)")
+                }
+            }
+        }
+
+        _ = NSApplication.shared
+        var rows = 0
+        var timers = 0
+        func root(visible: Bool) -> some View {
+            Row(onBody: { rows += 1 }, onTimer: { timers += 1 })
+                .equatable()
+                .environment(\.controlActiveState, .key)
+                .environment(\.windowIsPresentationVisible, visible)
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 40),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+        let host = NSHostingView(rootView: root(visible: true))
+        host.frame = window.contentLayoutRect
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        pumpRunLoop()
+
+        let mountedRows = rows
+        XCTAssertGreaterThan(mountedRows, 0)
+
+        // Transition to hidden while controlActiveState remains .key: TimelineView must stop ticking.
+        host.rootView = root(visible: false)
+        host.layoutSubtreeIfNeeded()
+        pumpRunLoop()
+        let timersWhileHidden = timers
+        RunLoop.main.run(until: Date().addingTimeInterval(1.25))
+        XCTAssertEqual(timers, timersWhileHidden, "AgentLiveSecondsView must not tick while windowIsPresentationVisible is false")
+        XCTAssertEqual(rows, mountedRows, "visibility change must not redraw the surrounding equatable row")
+
+        // Reveal while .key: TimelineView resumes ticking.
+        host.rootView = root(visible: true)
+        host.layoutSubtreeIfNeeded()
+        pumpRunLoop()
+        let timersAtReveal = timers
+        RunLoop.main.run(until: Date().addingTimeInterval(1.25))
+        XCTAssertGreaterThan(timers, timersAtReveal, "AgentLiveSecondsView must resume ticking when revealed while key")
+        XCTAssertEqual(rows, mountedRows)
+    }
+
+    func testAsyncHideTransitionAllowsSingleLayoutPassThenCoalescesFollowUp() {
+        _ = NSApplication.shared
+        let hostingView = AgentTranscriptHostingView(rootView: Text("Hide race"))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 240),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+        hostingView.frame = window.contentLayoutRect
+        window.contentView = hostingView
+        hostingView.layoutSubtreeIfNeeded()
+        pumpRunLoop()
+        XCTAssertFalse(hostingView.needsLayout)
+
+        #if DEBUG
+            let forwardedBeforeHide = hostingView.forwardedNeedsLayoutCount
+            let layoutsBeforeHide = hostingView.layoutPassCount
+        #endif
+
+        // Simulate true -> false when rootView has not synchronously set needsLayout=true yet
+        // (e.g., NSHostingView schedules requestUpdate(after:) -> onNextMainRunLoop -> needsLayout=true).
+        hostingView.setPresentationVisible(false)
+        XCTAssertTrue(
+            hostingView.needsLayout,
+            "true -> false hide transition must schedule a hide layout pass even if super.needsLayout was false"
+        )
+        hostingView.needsLayout = true
+        XCTAssertFalse(
+            hostingView.hasPendingHiddenLayout,
+            "async needsLayout=true arriving before the hide pass runs must not be swallowed into hasPendingHiddenLayout"
+        )
+        pumpRunLoop()
+
+        XCTAssertFalse(hostingView.needsLayout)
+        XCTAssertFalse(hostingView.hasPendingHiddenLayout)
+        #if DEBUG
+            XCTAssertGreaterThan(hostingView.forwardedNeedsLayoutCount, forwardedBeforeHide)
+            XCTAssertEqual(
+                hostingView.layoutPassCount,
+                layoutsBeforeHide + 1,
+                "exactly one hide transition layout pass must run"
+            )
+            let forwardedAfterHide = hostingView.forwardedNeedsLayoutCount
+            let layoutsAfterHide = hostingView.layoutPassCount
+        #endif
+
+        // Any subsequent needsLayout=true after the hide layout pass must be coalesced.
+        hostingView.needsLayout = true
+        XCTAssertFalse(hostingView.needsLayout)
+        XCTAssertTrue(hostingView.hasPendingHiddenLayout)
+        pumpRunLoop()
+        #if DEBUG
+            XCTAssertEqual(hostingView.forwardedNeedsLayoutCount, forwardedAfterHide)
+            XCTAssertEqual(hostingView.layoutPassCount, layoutsAfterHide)
+        #endif
     }
 }
