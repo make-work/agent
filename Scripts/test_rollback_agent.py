@@ -321,6 +321,18 @@ if [[ $* == *--deep* ]]; then [[ ! -e bad-deep ]]; exit; fi
         self.assertEqual((self.target / 'Contents/MacOS/MinibrainAgent').read_text(), '91')
         self.assertEqual(files, {p: p.read_bytes() for p in files})
 
+    def test_release_91_warns_about_kept_messages_from_build_93(self):
+        staged = self.stage_release_90()
+        lost = ('Release 90 keeps only the final message of a shortened turn. Chats saved in release 90 lose '
+                'the other messages this version kept there, and they do not come back.')
+        for build in ('92', '93', '94'):
+            with self.subTest(build=build):
+                make_app(self.target, build, MakeWorkRelease='91')
+                flow = self.invoke()
+                self.assertIn(f'(release 91, build {build}) with a verified copy of {staged} (release 90, build 91).', flow)
+                self.assertIn('8192 tokens', flow)
+                self.assertEqual(lost in flow, build != '92')
+
     def test_release_91_failure_restores_release_91(self):
         self.stage_release_90()
         (self.root / 'fail-install').touch()

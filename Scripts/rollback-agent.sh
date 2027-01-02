@@ -210,6 +210,10 @@ if [[ $release == 90 ]]; then
 fi
 if [[ $release == 91 ]]; then
     printf '%s\n' 'If you saved or changed a Custom API in release 91, release 90 limits its replies to 8192 tokens until you set another limit there.'
+    # Build 92 is 91-alpha.1; later release 91 builds keep the other messages of a shortened turn.
+    if (( from >= 93 )); then
+        printf '%s\n' 'Release 90 keeps only the final message of a shortened turn. Chats saved in release 90 lose the other messages this version kept there, and they do not come back.'
+    fi
 fi
 if [[ $release == 92 ]]; then
     printf '%s\n' 'Release 91 keeps only the final message of a shortened turn. Chats saved in release 91 lose the other messages release 92 kept there, and they do not come back.'
