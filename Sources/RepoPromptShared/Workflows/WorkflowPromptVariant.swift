@@ -1,51 +1,26 @@
 import Foundation
 
-/// Variant for tool invocation examples in prompts.
+/// Tool names and routing for each workflow surface.
 public enum WorkflowPromptVariant: Sendable {
-    case mcp // JSON-style MCP tool calls
-    case cli // rpce-cli command line
-    case agent // Agent mode – MCP syntax, auto-mapped workspace, uses ask_oracle
+    case mcp
+    case cli
+    case agent
 
-    var preamble: String {
+    var oracleTool: String {
+        self == .agent ? "ask_oracle" : "oracle_send"
+    }
+
+    var routing: String {
         switch self {
-        case .mcp, .agent:
+        case .agent:
             ""
+        case .mcp:
+            """
+            Verify the target workspace and worktree. If `bind_context` is available, keep a correct binding (`op=status`) or bind with `op=bind` and `working_dirs` as an array of absolute project paths. If no window matches, use `manage_workspaces` where offered to find the project and, when authorized, open it in a new window and bind again. Confirm the target with `get_file_tree type=roots`. Keep selection, Oracle and export calls in the context returned by discovery.
+            """
         case .cli:
             """
-            ## Using rpce-cli
-
-            This workflow uses **rpce-cli** (RepoPrompt CLI) instead of MCP tool calls. Run commands via:
-
-            ```bash
-            rpce-cli -e '<command>'
-            ```
-
-            **Quick reference:**
-
-            | MCP Tool | CLI Command |
-            |----------|-------------|
-            | `get_file_tree` | `rpce-cli -e 'tree'` |
-            | `file_search` | `rpce-cli -e 'search "pattern"'` |
-            | `read_file` | `rpce-cli -e 'read path/file.swift'` |
-            | `manage_selection` | `rpce-cli -e 'select add path/'` |
-            | `context_builder` | `rpce-cli -e 'builder "instructions" --response-type plan'` |
-            | `oracle_send` | `rpce-cli -e 'chat "message" --mode plan'` |
-            | `apply_edits` | `rpce-cli -e 'call apply_edits {"path":"...","search":"...","replace":"..."}'` |
-            | `file_actions` | `rpce-cli -e 'call file_actions {"action":"create","path":"..."}'` |
-
-            Chain commands with `&&`:
-            ```bash
-            rpce-cli -e 'select set src/ && context'
-            ```
-
-            Use `rpce-cli -e 'describe <tool>'` for help on a specific tool, `rpce-cli --tools-schema` for machine-readable JSON schemas, or `rpce-cli --help` for CLI usage.
-
-            JSON args (`-j`) accept inline JSON, file paths (`.json` auto-detected), `@file`, or `@-` (stdin). Raw newlines in strings are auto-repaired.
-
-            **⚠️ TIMEOUT WARNING:** The `builder` and `chat` commands can take several minutes to complete. When invoking rpce-cli, **set your command timeout to at least 2700 seconds (45 minutes)** to avoid premature termination.
-
-            ---
-
+            Run `rpce-cli -e 'windows'`. Verify the target with `rpce-cli -w <window_id> -e 'tree --type roots'`. Each call is a new connection. `-w` selects the active tab. Pin the intended tab with `--context-id <uuid>` or `-t <tab_id>`. After discovery use its returned context for selection, Oracle and export calls. Use `-e 'describe <tool>'` for the schema and `-e 'call <tool> <json>'` to invoke it. Allow at least 2700 seconds for long planning calls.
             """
         }
     }

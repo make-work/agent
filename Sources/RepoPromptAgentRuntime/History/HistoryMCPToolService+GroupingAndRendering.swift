@@ -572,6 +572,7 @@ package extension HistoryMCPToolService {
         truncated: Bool,
         diagnostic: HistoryScanDiagnostic?
     ) {
+        let turn = turn.withoutKeptMessages
         var entries: [HistoryGetSessionReply.EntryDTO] = []
         var turnTruncated = false
         var entriesOmitted = 0

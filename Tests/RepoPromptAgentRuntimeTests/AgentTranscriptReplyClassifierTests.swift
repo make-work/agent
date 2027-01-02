@@ -13,7 +13,7 @@ final class AgentTranscriptReplyClassifierTests: XCTestCase {
     private func assertReplies(_ kinds: [AgentChatItemKind], _ expected: [Int], file: StaticString = #filePath, line: UInt = #line) {
         let activities = kinds.enumerated().map { activity($0.element, $0.offset) }
         XCTAssertEqual(
-            AgentTranscriptReplyClassifier.replyActivityIDs(in: activities),
+            Set(activities.filter(AgentTranscriptReplyClassifier.isReply).map(\.id)),
             Set(expected.map { activities[$0].id }), file: file, line: line
         )
     }
@@ -34,15 +34,15 @@ final class AgentTranscriptReplyClassifierTests: XCTestCase {
         assertReplies([.user, .assistant, .thinking, .assistantInline, .toolCall], [1, 3])
     }
 
-    func testNarrationAfterToolIsNotReply() {
-        assertReplies([.user, .assistant, .toolCall, .assistant, .toolResult], [1])
+    func testMessageAfterToolIsReply() {
+        assertReplies([.user, .assistant, .toolCall, .assistant, .toolResult], [1, 3])
     }
 
     func testEachUserStartsNewReply() {
         assertReplies([.user, .assistant, .toolCall, .user, .toolCall, .assistant], [1, 5])
     }
 
-    func testNoUserHasNoReply() {
-        assertReplies([.assistant, .toolCall, .assistant], [])
+    func testMessageNeedsNoRequest() {
+        assertReplies([.assistant, .toolCall, .assistant], [0, 2])
     }
 }

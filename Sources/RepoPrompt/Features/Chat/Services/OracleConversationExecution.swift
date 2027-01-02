@@ -146,7 +146,7 @@ struct OracleConversationExecution {
         let existingGroup: OracleGroupID? = if case let .continuation(target)? = prepared.group { target.group.id } else { nil }
         let singleChatID = prepared.group == nil ? prepared.lanes.first?.session.id : nil
         return .init(isGrouped: prepared.group != nil, existingGroup: existingGroup, singleChatID: singleChatID, historyIsOpen: { OracleHistoryAdmission.shared.isCurrent(prepared.ticket, groupID: prepared.lanes.first?.session.oracleGroupID) }) { job in
-            _ = try await worker.execute(prepared, args: args, context: context, job: job)
+            try await worker.execute(prepared, args: args, context: context, job: job).fields
         }
     }
 
@@ -277,7 +277,7 @@ struct OracleConversationExecution {
                 }
                 throw error
             }
-            let actions: [Value]? = if job == nil, saved {
+            let actions: [Value]? = if job?.isAttached ?? true, saved {
                 await [OracleConversationHistory.buildStandaloneRowAction(
                     chatID: lane.session.id, rowID: queryID, text: response
                 )]
@@ -349,7 +349,7 @@ struct OracleConversationExecution {
         try OracleHistoryAdmission.shared.require(prepared.ticket, groupID: completion.result.groupID.rawValue)
         history.publish(.group(completion.terminalDocument, invocationID: nil))
         if let turn = completion.terminalDocument.turns.last { await context.toolSettlement?.settled(completion.result, turn.id, prepared.guidance) }
-        let groupActions: [Value]? = if job == nil {
+        let groupActions: [Value]? = if job?.isAttached ?? true {
             await {
                 let built = await OracleConversationHistory.buildForegroundGroupActions(document: completion.terminalDocument)
                 return built.isEmpty ? nil : built

@@ -731,17 +731,30 @@ final class AgentModeRunService {
         timeoutSeconds: TimeInterval? = nil
     ) async -> Bool {
         let timeoutSeconds = timeoutSeconds ?? dependencies.childAgentRunWaitDrainTimeoutSeconds
-        let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int64(timeoutSeconds * 1000)))
+        let scope: AgentSessionRuntimeStore.Scope? = session.persistentSessionBindingIdentity.flatMap { binding in
+            guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+                sessionID: binding.sessionID, expectedWorkspaceID: binding.workspaceID
+            ) else { return nil }
+            return writer.scope
+        }
+        var deadline = ContinuousClock.now.advanced(by: .milliseconds(Int64(timeoutSeconds * 1000)))
+        let slowPollsAt = ContinuousClock.now.advanced(by: .seconds(2))
+        var unwakeableRounds = 0
         while dependencies.activeAgentRunWaitQuery(runID) {
             guard isCurrentClaudeSteeringAttempt(session: session, runID: runID, runAttemptID: runAttemptID) else {
                 return false
             }
-            guard ContinuousClock.now < deadline else {
-                steeringDebugLog("[AgentRunSteeringWake] Claude flush child agent_run wait drain timed out tab=\(session.tabID) runID=\(runID) attempt=\(runAttemptID)")
-                return false
+            if ContinuousClock.now >= deadline {
+                // A later call of the same batch can start a wait after the first wake.
+                _ = await scope?.executableHost?.makeChildAgentRunWaitDrain(timeoutSeconds: 0)(runID, runAttemptID, "claude-steer", nil)
+                // A wait whose child publication is gone can't be woken, so waiting for it only hides the
+                // message. Twice in a row, so a publication that is being replaced is not taken as gone.
+                unwakeableRounds = scope?.executableHost?.canWakeChildAgentRunWaits(runID: runID) == false ? unwakeableRounds + 1 : 0
+                if unwakeableRounds == 2 { break }
+                deadline = ContinuousClock.now.advanced(by: .milliseconds(Int64(timeoutSeconds * 1000)))
             }
             do {
-                try await Task.sleep(nanoseconds: 25_000_000)
+                try await Task.sleep(for: .milliseconds(ContinuousClock.now < slowPollsAt ? 25 : 250))
             } catch {
                 return false
             }

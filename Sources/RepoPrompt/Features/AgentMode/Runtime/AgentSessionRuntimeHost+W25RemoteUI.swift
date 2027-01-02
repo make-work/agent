@@ -291,7 +291,7 @@ extension AgentSessionRuntimeHost {
             selectedReasoningEffortRaw: session.selectedReasoningEffortRaw,
             selectedClaudeEffortRaw: session.selectedClaudeEffortRaw,
             runState: session.runState,
-            runningStatusText: session.runningStatusText,
+            runningStatusText: session.shownStatusText,
             waitingPrompt: session.waitingPrompt,
             lastActivityAt: session.lastActivityAt,
             activeAgentRunStartedAt: session.activeAgentRunStartedAt,

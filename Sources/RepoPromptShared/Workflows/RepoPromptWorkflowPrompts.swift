@@ -69,7 +69,16 @@ public enum RepoPromptWorkflowPrompts {
     /// Version 63: Adds shared cost-aware agent lifecycle guardrails: validate bindings and paid-call artifacts before dispatch, never replay indeterminate committed mutations, recover expired handles through persisted session state, and stop identical cleanup/admission retry loops.
     /// Version 64: rp-orchestrate — distinguish managed direction from coordination; reconcile binding/start failures, exact prompts, and validation receipts before continuing.
     /// Version 65: Build creates files with apply_edits and Investigate conditions Pair fan-out on its tool catalog.
-    public static let skillsVersion = 65
+    /// Version 66: Deep Plan follows project conventions and separates discovery from the lead’s planning request.
+    /// Version 67: Orchestrate keeps related work together and verifies delivery and authority.
+    /// Version 68: Optimize bases continuation on comparable measurements and risk.
+    /// Version 69: Investigate directs effort to evidence that distinguishes explanations.
+    /// Version 70: Refactor scopes changes around observable behavior and verification.
+    /// Version 71: ChatGPT Export packages the underlying task for the intended recipient.
+    /// Version 72: Review states the comparison and verifies concrete findings.
+    /// Version 73: Plan & Build reuses sound plans and verifies the requested change.
+    /// Version 74: Reminder matches the current workflow and routing guidance.
+    public static let skillsVersion = 74
 
     public struct Housekeeping: Sendable {
         public let enabled: Bool

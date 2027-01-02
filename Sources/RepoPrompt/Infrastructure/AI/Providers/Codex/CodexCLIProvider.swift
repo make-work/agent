@@ -674,6 +674,9 @@ final class CodexCLIProvider: AIProvider {
                             )
                         }
 
+                    case .contextCompactionStarted(turnID: _):
+                        continue
+
                     case .contextCompacted(turnID: _):
                         continue
 
@@ -859,6 +862,9 @@ final class CodexCLIProvider: AIProvider {
                                 detail: failure?.message ?? "Codex app-server turn failed."
                             )
                         }
+
+                    case .contextCompactionStarted(turnID: _):
+                        continue
 
                     case .contextCompacted(turnID: _):
                         continue

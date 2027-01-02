@@ -28,6 +28,8 @@ final class TaskLocalPayloadLayoutGuardTests: XCTestCase {
             "frozen stdlib Duration",
         "Sources/RepoPromptWorkspaceContext/Search/StoreBackedWorkspaceSearch.swift#freshnessWaitOperationOverrideForTesting":
             "closure",
+        "Sources/RepoPrompt/Features/Chat/Services/OracleBackgroundControl.swift#delivered":
+            "optional OSAllocatedUnfairLock: a frozen SDK struct holding one class reference",
         "Sources/RepoPrompt/Features/Diagnostics/App/WorktreeStartupInstrumentation.swift#currentRecorder": "final class",
         "Sources/RepoPrompt/Features/Diagnostics/App/WorkspaceProjectionDecodeDiagnostics.swift#attempt": "final class",
         "Sources/RepoPromptWorkspaceContext/WorkspaceFileContextStore+InternalTypes.swift#activePublicationInvalidationRecorder":

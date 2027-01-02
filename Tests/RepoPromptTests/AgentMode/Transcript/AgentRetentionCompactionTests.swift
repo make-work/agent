@@ -2770,6 +2770,57 @@ import RepoPromptAgentRuntime
             XCTAssertEqual(matches.first?.role, "system")
         }
 
+        /// A shortened turn that keeps messages produces the same `get_session` entries and
+        /// search results as the same turn that stores only its conclusion.
+        func testHistoryShowsShortenedTurnAsItsConclusion() async throws {
+            var items: [AgentChatItem] = [.user("Request", sequenceIndex: 0)]
+            for index in 0 ..< 25 {
+                items.append(.assistant("Message \(index)", sequenceIndex: items.count))
+            }
+            items.append(.assistant("Conclusion.", sequenceIndex: items.count))
+            var source = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed, compact: false)
+            source.turns[0].retentionTier = .summary
+            let conclusionID = try XCTUnwrap(source.turns[0].conclusionActivityID)
+            XCTAssertEqual(conclusionID, items.last?.id)
+
+            var withMessages = source
+            var conclusionOnly = source
+            for spanIndex in source.turns[0].responseSpans.indices {
+                let stored = source.turns[0].responseSpans[spanIndex].activities
+                withMessages.turns[0].responseSpans[spanIndex].activities = stored
+                conclusionOnly.turns[0].responseSpans[spanIndex].activities = stored.filter { $0.id == conclusionID }
+            }
+            XCTAssertEqual(withMessages.turns[0].allActivities.count, 26)
+            XCTAssertEqual(conclusionOnly.turns[0].allActivities.count, 1)
+
+            let sessionID = UUID()
+            let withScanner = try seededScanner(sessionID: sessionID, transcript: withMessages)
+            let onlyScanner = try seededScanner(sessionID: sessionID, transcript: conclusionOnly)
+            let getSessionArgs: [String: HistoryToolArgumentValue] = [
+                "op": .string("get_session"),
+                "session_id": .string(sessionID.uuidString),
+                "turn_start": .int(0),
+                "turn_end": .int(0)
+            ]
+            let withReply = try await HistoryMCPToolService.execute(args: getSessionArgs, scanner: withScanner)
+            let onlyReply = try await HistoryMCPToolService.execute(args: getSessionArgs, scanner: onlyScanner)
+            guard case let .getSession(withSession) = withReply,
+                  case let .getSession(onlySession) = onlyReply
+            else { return XCTFail("Expected get_session replies") }
+            XCTAssertEqual(withSession, onlySession)
+
+            let searchArgs: [String: HistoryToolArgumentValue] = [
+                "op": .string("search"),
+                "query": .string("Message 7")
+            ]
+            let withSearch = try await HistoryMCPToolService.execute(args: searchArgs, scanner: withScanner)
+            let onlySearch = try await HistoryMCPToolService.execute(args: searchArgs, scanner: onlyScanner)
+            guard case let .search(withResults) = withSearch,
+                  case let .search(onlyResults) = onlySearch
+            else { return XCTFail("Expected search replies") }
+            XCTAssertEqual(withResults, onlyResults)
+        }
+
         /// A full-tier turn keeps its live `.system` row *and* carries the summary record;
         /// search must match the live row once, not once per carrier.
         func testFullTierSearchMatchesLiveRowWithoutSummaryDuplicate() async throws {

@@ -224,6 +224,77 @@ if [[ $* == *--deep* ]]; then [[ ! -e bad-deep ]]; exit; fi
         self.assertIn('Build 88 installed, not launched. Build 90 retained at', flow)
         self.assertNotIn('release 90', flow.lower())
 
+    def stage_release_91_for_92(self):
+        staged = self.script.parent / '.rollback-92.noindex' / NAME
+        make_app(staged, '92', MakeWorkRelease='91')
+        make_app(self.script.parent / '.rollback-91.noindex' / NAME, '91', MakeWorkRelease='90')
+        make_app(self.target, '93', MakeWorkRelease='92')
+        self.receipt.write_text(json.dumps(dict(RECEIPT, kind='fresh', requiresOverseerOptIn=True)))
+        self.settings.write_text(json.dumps(dict(SETTINGS, schemaVersion=16)))
+        return staged
+
+    def test_release_92_returns_to_release_91(self):
+        staged = self.stage_release_91_for_92()
+        files = {p: p.read_bytes() for p in (self.receipt, self.settings)}
+        self.assertIn('Preview only', self.invoke())
+        for reply in ('ROLLBACK 93 TO 92', 'ROLLBACK 92 TO 91', 'ROLLBACK RELEASE 91 TO RELEASE 90'):
+            self.invoke('--apply', reply=reply, error='Not confirmed')
+        confirmation = 'ROLLBACK RELEASE 92 TO RELEASE 91'
+        flow = self.invoke('--apply', reply=confirmation)
+        self.assertIn(f'Replace {self.target} (release 92, build 93) with a verified copy of {staged} (release 91, build 92).', flow)
+        self.assertLess(flow.index('Chats saved in release 91 lose'), flow.index(f'Type {confirmation}'))
+        self.assertNotIn('8192 tokens', flow)
+        self.assertNotIn('most recent turns', flow)
+        self.assertIn('Release 91 installed, not launched. Release 92 retained at', flow)
+        backup, = self.target.parent.glob('.rollback-93-*.noindex')
+        self.assertEqual((backup / NAME).stat().st_ino, self.old)
+        self.assertEqual((self.target / 'Contents/MacOS/MinibrainAgent').read_text(), '92')
+        self.assertEqual(files, {p: p.read_bytes() for p in files})
+
+    def test_release_92_failure_restores_release_92(self):
+        self.stage_release_91_for_92()
+        (self.root / 'fail-install').touch()
+        flow = self.invoke('--apply', reply='ROLLBACK RELEASE 92 TO RELEASE 91', error='Move or final verification failed')
+        self.assertIn('Release 92 is in place', flow)
+
+    def test_release_92_refuses_wrong_release_or_build(self):
+        staged = self.stage_release_91_for_92()
+        self.invoke()
+        for build, release in [('92', '92'), ('91', '92'), ('94', '93'), ('93', '092'), ('93', 92), ('93', '92\n')]:
+            with self.subTest(installed=(build, release)):
+                make_app(self.target, build, MakeWorkRelease=release)
+                self.invoke(error='Expected signed')
+        make_app(self.target, '93', MakeWorkRelease='92')
+        for build, changes in [('92', dict(MakeWorkRelease='92')), ('92', {}), ('92', dict(MakeWorkRelease='90')),
+                               ('91', dict(MakeWorkRelease='90')), ('93', dict(MakeWorkRelease='91')), ('88', {})]:
+            with self.subTest(staged=(build, changes)):
+                make_app(staged, build, **changes)
+                self.invoke(error='Expected signed Make Work release 91 staged.')
+
+    def test_release_91_profile_and_settings_limits(self):
+        self.stage_release_91_for_92()
+        for version in (15, 16):
+            self.settings.write_text(json.dumps(dict(SETTINGS, schemaVersion=version)))
+            self.invoke()
+        for version in (6, 17):
+            with self.subTest(version=version):
+                self.settings.write_text(json.dumps(dict(SETTINGS, schemaVersion=version)))
+                self.invoke(error='production profile/settings for release 91.')
+
+    def test_kit_holding_release_91_still_takes_older_releases_back_one_step(self):
+        self.stage_release_91_for_92()
+        make_app(self.script.parent / '.rollback-90.noindex' / NAME, '90', MakeWorkRelease='89')
+        make_app(self.script.parent / '.rollback-88.noindex' / NAME, '88')
+        for installed, release, previous in [('92', '91', '91'), ('91', '90', '90'), ('90', '89', '88')]:
+            with self.subTest(installed=installed):
+                make_app(self.target, installed, MakeWorkRelease=release)
+                flow = self.invoke()
+                self.assertIn(str(self.script.parent / f'.rollback-{previous}.noindex' / NAME), flow)
+                self.assertNotIn('release 92', flow.lower())
+        # A wrong app in the release 91 slot stops the step instead of being ignored.
+        make_app(self.script.parent / '.rollback-92.noindex' / NAME, '92', MakeWorkRelease='90')
+        self.invoke(error='exactly one')
+
     def stage_release_90(self):
         staged = self.script.parent / '.rollback-91.noindex' / NAME
         make_app(staged, '91', MakeWorkRelease='90')
@@ -250,6 +321,18 @@ if [[ $* == *--deep* ]]; then [[ ! -e bad-deep ]]; exit; fi
         self.assertEqual((self.target / 'Contents/MacOS/MinibrainAgent').read_text(), '91')
         self.assertEqual(files, {p: p.read_bytes() for p in files})
 
+    def test_release_91_warns_about_kept_messages_from_build_93(self):
+        staged = self.stage_release_90()
+        lost = ('Release 90 keeps only the final message of a shortened turn. Chats saved in release 90 lose '
+                'the other messages this version kept there, and they do not come back.')
+        for build in ('92', '93', '94'):
+            with self.subTest(build=build):
+                make_app(self.target, build, MakeWorkRelease='91')
+                flow = self.invoke()
+                self.assertIn(f'(release 91, build {build}) with a verified copy of {staged} (release 90, build 91).', flow)
+                self.assertIn('8192 tokens', flow)
+                self.assertEqual(lost in flow, build != '92')
+
     def test_release_91_failure_restores_release_91(self):
         self.stage_release_90()
         (self.root / 'fail-install').touch()
@@ -259,7 +342,7 @@ if [[ $* == *--deep* ]]; then [[ ! -e bad-deep ]]; exit; fi
     def test_release_91_refuses_wrong_release_or_build(self):
         staged = self.stage_release_90()
         self.invoke()
-        for build, release in [('91', '91'), ('90', '91'), ('93', '92'), ('92', '091'), ('92', 91), ('92', '91\n')]:
+        for build, release in [('91', '91'), ('90', '91'), ('94', '93'), ('92', '091'), ('92', 91), ('92', '91\n')]:
             with self.subTest(installed=(build, release)):
                 make_app(self.target, build, MakeWorkRelease=release)
                 self.invoke(error='Expected signed')

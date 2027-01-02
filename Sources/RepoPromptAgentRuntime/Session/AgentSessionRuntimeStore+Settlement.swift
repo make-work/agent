@@ -89,7 +89,10 @@ package extension AgentSessionRuntimeStore.Scope {
         }
         // An accepted group outlives its initiating request. Natural handoff must
         // keep its writer and settings lease until the registry joins the worker.
-        if let owner = session.oracleBackgroundOwner, OracleBackgroundInvocationRegistry.shared.hasLiveOwner(owner) {
+        // Its answer then keeps the chat loaded until the wake for it has started.
+        if let owner = session.oracleBackgroundOwner,
+           OracleBackgroundInvocationRegistry.shared.hasLiveOwner(owner) || session.wantsOracleWake()
+        {
             blockers.insert(.provider)
         }
         let identity = ObjectIdentifier(session)

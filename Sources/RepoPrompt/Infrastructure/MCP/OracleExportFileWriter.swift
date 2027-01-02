@@ -172,6 +172,16 @@ struct GeneratedOracleExportFileWriter {
 }
 
 extension GeneratedOracleExportFileWriter {
+    /// Exports only while `check` passes: before the path is chosen, and again when the file is created.
+    static func exporter(
+        store: WorkspaceFileContextStore, check: @escaping @Sendable () async throws -> Void
+    ) -> MCPOracleToolService.ExportOracleResponse {
+        { request in
+            try await check()
+            return try await Self(store: store, requireCreateAuthority: check).exportOracleResponse(request)
+        }
+    }
+
     func exportOracleResponse(_ request: OracleExportRequest) async throws -> OracleExportFile {
         guard let destination = request.destination else {
             throw MCPError.internalError("Missing Oracle export destination metadata for generated export.")

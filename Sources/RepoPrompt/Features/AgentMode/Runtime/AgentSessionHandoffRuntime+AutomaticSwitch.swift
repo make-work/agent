@@ -121,8 +121,14 @@ extension AgentSessionHandoffRuntime {
         _ session: AgentTabSession, overrides: SwitchOverrides, admission: AgentSessionRuntimeHost.W25QueueAdmission?
     ) -> Task<Void, Never>? {
         guard let owner = scope, owner.sessions[session.tabID] === session, !owner.isRetiring,
-              let waiting = session.pendingProviderPick, !isBusy(session), pickReadiness(session) != .wait else { return nil }
+              let waiting = session.pendingProviderPick, !isBusy(session) else { return nil }
+        // A parked wake waits for an empty queue, and the queue waits for this pick.
+        if providerSwitchMutation == nil { owner.linkExecution?.agentSessionLinkYieldParkedWake(session) }
+        guard pickReadiness(session) != .wait else { return nil }
         session.pendingProviderPick = nil
+        var isSwitching = false
+        // A switch checks the update again when it ends. Without one, nothing else would.
+        defer { if !isSwitching { owner.linkExecution?.agentSessionLinkDrainAutoWakeReevaluationIfOwed(session: session) } }
         // Another chat has this tab now, and its queue is its own.
         guard waiting.binding == session.currentRestorationBindingToken else { return nil }
         guard let pick = waiting.pick, let command = try? owner.admit(session: session) else {
@@ -146,6 +152,7 @@ extension AgentSessionHandoffRuntime {
             owner.executableHost?.w25StartQueuedMessages(in: session, admission: admission)
             return nil
         case let .started(claim, mutation, source):
+            isSwitching = true
             return Task {
                 _ = await runSwitch(
                     to: pick, origin: .user, command: command, claim: claim, mutation: mutation, source: source,

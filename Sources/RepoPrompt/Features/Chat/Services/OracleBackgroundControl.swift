@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import os
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
@@ -16,6 +17,11 @@ struct OracleBackgroundCaller {
     var isCurrent: Bool {
         get async { await validate() }
     }
+}
+
+/// The finished turns that the reply being built shows.
+private enum OracleCollectReply {
+    @TaskLocal static var delivered: OSAllocatedUnfairLock<Set<UUID>>?
 }
 
 @MainActor
@@ -68,7 +74,7 @@ struct OracleBackgroundControl {
         let existingGroup: OracleGroupID?
         let singleChatID: UUID?
         let historyIsOpen: @MainActor () -> Bool
-        let execute: @MainActor @Sendable (OracleBackgroundInvocationRegistry.Job) async throws -> Void
+        let execute: @MainActor @Sendable (OracleBackgroundInvocationRegistry.Job) async throws -> [String: Value]
     }
 
     func start(
@@ -76,6 +82,7 @@ struct OracleBackgroundControl {
         caller: OracleBackgroundCaller,
         invocationID: UUID,
         publicationHandoff: OracleBackgroundPublicationHandoff? = nil,
+        exporting: (@Sendable ([String: Value]) async -> [String: Value])? = nil,
         prepare: () async throws -> Prepared
     ) async throws -> Value {
         guard await caller.admitsStart() else { return OracleBackgroundControl.backgroundEnvelope(.unsupported, reason: "session") }
@@ -105,7 +112,6 @@ struct OracleBackgroundControl {
             }
             let checkAdmission = caller.admitsStart
             let settled = caller.settled
-            let execute = prepared.execute
             if await registry.admissionIsClosed(for: caller.owner) {
                 try await registry.reopen(caller.owner, admissionIsCurrent: checkAdmission)
             }
@@ -118,27 +124,105 @@ struct OracleBackgroundControl {
                 admissionIsCurrent: checkAdmission,
                 settled: settled,
                 publicationHandoff: publicationHandoff,
-                operation: { job in
-                    try await execute(job)
-                }
+                operation: Self.operation(prepared, exporting: exporting)
             )
-            var receipt = OracleBackgroundControl.backgroundIdentity(reference, caller: caller)
-            if case .single = reference.target {
-                receipt["status"] = .string("running")
-                return .object(receipt)
-            }
-            receipt.merge([
-                "status": .string("running"), "chat_id": .string(reference.members[0].publicChatID),
-                "oracle_count": .int(reference.members.count), "mode": args["mode"] ?? .string("chat"),
-                "lanes": .array(reference.members.map { member in .object(OracleBackgroundControl.backgroundLane(member, status: "running")) })
-            ]) { _, new in new }
-            return .object(receipt)
+            return .object(Self.runningReceipt(reference, args: args, caller: caller))
         } catch let error as ChatToolError where error.code == .invalidParams { throw error }
         catch let error as OracleBackgroundInvocationRegistry.RegistryError {
             return OracleBackgroundControl.backgroundEnvelope(error == .limit ? .limit : error == .staleOwner ? .unsupported : error == .busy ? .busy : .unavailable, caller: caller, reason: error == .staleOwner ? "session" : nil)
         } catch is CancellationError { throw CancellationError() }
         catch OracleGroupClaimError.conflict { return await backgroundBusyAfterClaim(args: args, caller: caller) ?? OracleBackgroundControl.backgroundEnvelope(.busy, caller: caller) }
         catch { return OracleBackgroundControl.backgroundEnvelope(.unavailable, caller: caller) }
+    }
+
+    private static func runningReceipt(
+        _ reference: OracleBackgroundInvocationRegistry.Reference, args: [String: Value], caller: OracleBackgroundCaller
+    ) -> [String: Value] {
+        var receipt = backgroundIdentity(reference, caller: caller)
+        receipt["status"] = .string("running")
+        if case .single = reference.target { return receipt }
+        receipt.merge([
+            "chat_id": .string(reference.members[0].publicChatID),
+            "oracle_count": .int(reference.members.count), "mode": args["mode"] ?? .string("chat"),
+            "lanes": .array(reference.members.map { member in .object(backgroundLane(member, status: "running")) })
+        ]) { _, new in new }
+        return receipt
+    }
+
+    /// A blocking call: the same job as `start`, and the call waits for its end. `direct` runs only when
+    /// nothing was registered, because a second run after that would be paid for twice.
+    func sendAttached(
+        args: [String: Value],
+        caller: OracleBackgroundCaller,
+        invocationID: UUID,
+        call: OracleBackgroundInvocationRegistry.AttachedCall,
+        exporting: (@Sendable ([String: Value]) async -> [String: Value])?,
+        prepare: () async throws -> Prepared,
+        direct: MCPOracleToolService.ChatSendOperation
+    ) async throws -> [String: Value] {
+        let registry = backgroundRegistry
+        let prepared = try await prepare()
+        guard await caller.installStopOwner() else { return try await direct() }
+        let answer = OSAllocatedUnfairLock<[String: Value]?>(initialState: nil)
+        var reference: OracleBackgroundInvocationRegistry.Reference?
+        do {
+            if await registry.admissionIsClosed(for: caller.owner) {
+                try await registry.reopen(caller.owner, admissionIsCurrent: caller.admitsStart)
+            }
+            reference = try await registry.start(
+                owner: caller.owner,
+                runID: caller.runID,
+                invocationID: invocationID,
+                admissionIsCurrent: caller.admitsStart,
+                settled: caller.settled,
+                attached: call,
+                operation: Self.operation(prepared, exporting: exporting) { fields in answer.withLock { $0 = fields } }
+            )
+        } catch {
+            guard await call.isRegistered else { return try await direct() }
+        }
+        let end = await withTaskCancellationHandler { await call.wait() } onCancel: {
+            Task { @AgentSessionActor in registry.cancelAttached(call) }
+        }
+        switch end {
+        case let .settled(error?):
+            switch error as? OracleBackgroundInvocationRegistry.RegistryError {
+            case .busy?: throw ChatToolError.invalidParams("An Oracle turn is already running for this chat")
+            case .staleOwner?: throw CancellationError()
+            default: throw error
+            }
+        case .settled(nil):
+            guard let fields = answer.withLock({ $0 }) else { throw ChatToolError.internalError("Oracle ended without a result") }
+            return fields
+        case .released:
+            // Only a started Oracle is released, so its reference is there.
+            guard let reference else { throw CancellationError() }
+            return Self.runningReceipt(reference, args: args, caller: caller).merging([
+                "detail": .string("The user wrote. This Oracle keeps running and wakes you when it finishes."),
+                "_meta": .object(["wake_reason": .string("local_user_input")])
+            ]) { _, new in new }
+        }
+    }
+
+    private static func operation(
+        _ prepared: Prepared,
+        exporting: (@Sendable ([String: Value]) async -> [String: Value])?,
+        deliver: @escaping @Sendable ([String: Value]) -> Void = { _ in }
+    ) -> @AgentSessionActor @Sendable (OracleBackgroundInvocationRegistry.Job) async throws -> Void {
+        let execute = prepared.execute
+        return { job in
+            if exporting != nil { job.expectExport() }
+            var fields = try await execute(job)
+            if let exporting {
+                fields = await exporting(fields)
+                job.recordExport(OracleBackgroundInvocationRegistry.Export(
+                    path: fields["oracle_export_path"]?.stringValue,
+                    instruction: fields["oracle_export_instruction"]?.stringValue,
+                    error: fields["oracle_export_error"]?.stringValue
+                ))
+            }
+            deliver(fields)
+        }
     }
 
     func backgroundBusyAfterClaim(args: [String: Value], caller: OracleBackgroundCaller?) async -> Value? {
@@ -196,6 +280,33 @@ struct OracleBackgroundControl {
               live.reference.provenance.agentRunID == caller.runID, await projectionMatches(group, live.reference.provenance, caller)
         else { return nil }
         return Self.backgroundEnvelope(.busy, reference: live.reference, caller: caller)
+    }
+
+    func collectBackground(
+        args: [String: Value],
+        caller: OracleBackgroundCaller?,
+        requireCurrent: () async throws -> Void
+    ) async throws -> Value {
+        let registry = backgroundRegistry
+        let delivered = OSAllocatedUnfairLock(initialState: Set<UUID>())
+        let result = try await OracleCollectReply.$delivered.withValue(delivered) {
+            try await executeBackgroundOracleControl(args: args, caller: caller, cancel: false)
+        }
+        try await requireCurrent()
+        guard let caller, case let .object(object) = result, object["code"] == nil else { return result }
+        let shown = delivered.withLock { $0 }
+        if !shown.isEmpty {
+            await registry.markTold(shown, owner: caller.owner)
+        }
+        var output = object
+        if let raw = object["oracle_turn_id"]?.stringValue, let turnID = UUID(uuidString: raw),
+           let export = await registry.snapshot(for: caller.owner).invocations.first(where: { $0.reference.turnID.rawValue == turnID })?.export
+        {
+            if let path = export.path { output["oracle_export_path"] = .string(path) }
+            if let instruction = export.instruction { output["oracle_export_instruction"] = .string(instruction) }
+            if let error = export.error { output["oracle_export_error"] = .string(error) }
+        }
+        return .object(output)
     }
 
     func executeBackgroundOracleControl(args: [String: Value], caller: OracleBackgroundCaller?, cancel: Bool) async throws -> Value {
@@ -331,7 +442,8 @@ struct OracleBackgroundControl {
                 rawArgs: args
             )
         }
-        if turn.state == .terminal {
+        // The saved turn is terminal before its export is written. Until then the group is still running.
+        if turn.state == .terminal, current?.isExportPending != true {
             return try await backgroundTerminalValue(document: document, turn: turn, reference: reference, caller: caller)
         }
         if current?.groupStatus != nil {
@@ -435,6 +547,10 @@ struct OracleBackgroundControl {
         caller: OracleBackgroundCaller,
         memberIndices: [Int]
     ) async -> [ExtractedLaneSource] {
+        // Already saved, while the export is still being written.
+        if let turn = document.turns.first(where: { $0.id == reference.turnID }), turn.state == .terminal {
+            return Self.extractTerminalGroupLanes(document: document, turn: turn, memberIndices: memberIndices)
+        }
         var results: [ExtractedLaneSource] = []
         results.reserveCapacity(memberIndices.count)
         for index in memberIndices {
@@ -648,7 +764,8 @@ struct OracleBackgroundControl {
         locator: OracleLogPage.BodyLocator?,
         offset: Int,
         maxBytes: Int,
-        explicitMaxBytes: Bool
+        explicitMaxBytes: Bool,
+        groupStatus: String? = nil
     ) async throws -> [String: Value]? {
         guard let source = chosen.source, let text = chosen.text else { return nil }
         let groupID = document.group.id.rawValue
@@ -658,6 +775,8 @@ struct OracleBackgroundControl {
         baseFields["lane_index"] = .int(chosen.member.laneID.index)
         baseFields["mode"] = .string(turn.input.mode.rawValue)
         baseFields["status"] = .string(chosen.status)
+        // `status` is this lane's. A slice shows one lane, so a finished group has to be named.
+        if let groupStatus { baseFields["group_status"] = .string(groupStatus) }
         baseFields["answer_ready"] = .bool(chosen.answerReady)
         baseFields["partial"] = .bool(chosen.partial)
         let nextBaseArgs: [String: Value] = [
@@ -779,7 +898,7 @@ struct OracleBackgroundControl {
             members: document.members, selectedChatID: selectedChatID, pageRequest: pageRequest
         )
 
-        if turn.state == .terminal {
+        if turn.state == .terminal, current?.isExportPending != true {
             return try await pagedTerminalGroupCollect(
                 document: document, turn: turn, reference: reference, caller: caller,
                 selectedChatID: selectedChatID, targetIndices: targetIndices, pageRequest: pageRequest
@@ -862,6 +981,7 @@ struct OracleBackgroundControl {
         guard let groupStatus = turn.status, turn.results.count == document.members.count else {
             return Self.pagedBackgroundFailure(.unavailable, reference: reference, caller: caller)
         }
+        OracleCollectReply.delivered?.withLock { [id = turn.id.rawValue] in _ = $0.insert(id) }
         let baselineEpoch = await backgroundRegistry.awarenessVersion(for: caller.owner).epoch
         let extracted = Self.extractTerminalGroupLanes(document: document, turn: turn, memberIndices: targetIndices)
         switch pageRequest {
@@ -888,7 +1008,8 @@ struct OracleBackgroundControl {
             }
             guard let response = try await Self.buildPagedGroupSlice(
                 chosen: chosen, document: document, turn: turn, reference: reference, caller: caller,
-                locator: locator, offset: offset, maxBytes: maxBytes, explicitMaxBytes: explicitMaxBytes
+                locator: locator, offset: offset, maxBytes: maxBytes, explicitMaxBytes: explicitMaxBytes,
+                groupStatus: groupStatus.rawValue
             ) else {
                 return Self.pagedBackgroundFailure(.unavailable, reference: reference, caller: caller)
             }
@@ -979,6 +1100,7 @@ struct OracleBackgroundControl {
             lanes: extracted
         )
         guard await caller.isCurrent else { return Self.backgroundEnvelope(.notFound, caller: caller) }
+        OracleCollectReply.delivered?.withLock { [id = turn.id.rawValue] in _ = $0.insert(id) }
         var object = OracleConversationExecution.oracleGroupValue(result, mode: turn.input.mode.rawValue, tabContext: nil, reconciliationGuidance: GlobalSettingsStore.shared.effectiveAgentModelsProfile(workspaceID: caller.owner.workspaceID).oracleReconciliationGuidance)
         object.merge(Self.backgroundIdentity(reference, caller: caller)) { _, new in new }
         if !actions.isEmpty { object["actions"] = .array(actions) }
@@ -992,6 +1114,7 @@ struct OracleBackgroundControl {
         pageRequest: OracleLogPage.CollectRequest?,
         retryArgs: [String: Value]?
     ) async throws -> Value {
+        if !item.phase.isLive { OracleCollectReply.delivered?.withLock { _ = $0.insert(handle.turnID) } }
         if let pageRequest {
             return try await pagedStandaloneLiveSnapshot(
                 item, handle: handle, caller: caller, pageRequest: pageRequest, retryArgs: retryArgs
@@ -1286,14 +1409,17 @@ struct OracleBackgroundControl {
 
     func backgroundList(caller: OracleBackgroundCaller, includeFinished: Bool) async -> Value {
         let snapshot = await backgroundRegistry.snapshot(for: caller.owner, includeFinished: includeFinished)
-        let open = snapshot.invocations.filter(\.phase.isLive)
+        let invocations = snapshot.invocations.filter { !$0.isAwaitedByCall }
+        let open = invocations.filter(\.phase.isLive)
+        let finished = invocations.filter { !$0.phase.isLive }.map(\.reference.turnID.rawValue)
+        OracleCollectReply.delivered?.withLock { $0.formUnion(finished) }
         let ready = open.reduce(0) { $0 + $1.laneOutcomes.values.count(where: { $0 == .completed }) }
         var object: [String: Value] = [
-            "status": .string(snapshot.invocations.isEmpty ? "empty" : "listed"), "scope": .string("current_process"),
-            "count": .int(snapshot.invocations.count), "open_count": .int(open.count), "answer_ready_count": .int(ready),
+            "status": .string(invocations.isEmpty ? "empty" : "listed"), "scope": .string("current_process"),
+            "count": .int(invocations.count), "open_count": .int(open.count), "answer_ready_count": .int(ready),
             "retention_limit": .int(OracleBackgroundInvocationRegistry.inactiveSessionLimit), "history_truncated": .bool(snapshot.historyTruncated),
             "backend": .string("app"), "context_id": .string(caller.owner.binding.tabID.uuidString), "agent_session_id": .string(caller.owner.binding.sessionID.uuidString),
-            "turns": .array(snapshot.invocations.map { item in
+            "turns": .array(invocations.map { item in
                 if case .single = item.reference.target {
                     return .object(Self.standaloneBackgroundSnapshot(item, caller: caller, includeAnswer: false))
                 }
@@ -1307,7 +1433,7 @@ struct OracleBackgroundControl {
                 return .object(turn)
             })
         ]
-        if snapshot.invocations.isEmpty {
+        if invocations.isEmpty {
             object["code"] = .string("oracle_background_empty")
             object["message"] = .string(OracleBackgroundContract.ResultCode.empty.message)
             object["next_action"] = .null

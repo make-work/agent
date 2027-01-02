@@ -2,6 +2,7 @@ import Combine
 import Darwin
 import Foundation
 import MCP
+import os
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -3187,6 +3188,165 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         }
         let unproven = try await fixture.call(args)
         XCTAssertNil(unproven["status_wake"])
+    }
+
+    func testLongWaitEndsAfterOneSliceWhenEveryTargetWillWake() async throws {
+        let fixture = try await makeReadReleaseFixture(running: true)
+        defer { fixture.tearDown() }
+        let live = await fixture.linkReference()
+        let reference = try XCTUnwrap(live)
+        fixture.host.statusWakeLanes = [reference: fixture.target.domainEndpoint]
+        var sliced = fixture.service
+        sliced.waitSliceSeconds = 0.05
+        let finished = OSAllocatedUnfairLock(initialState: false)
+        let task = Task {
+            defer { finished.withLock { $0 = true } }
+            return try await Self.executeObject(sliced, args: [
+                "op": .string("wait"),
+                "session_id": .string(fixture.target.sessionID.uuidString),
+                "timeout_seconds": .int(600)
+            ])
+        }
+        do {
+            try await AsyncTestWait.waitUntil("long wait ends after one slice", timeout: 2) {
+                finished.withLock { $0 }
+            }
+        } catch {
+            task.cancel()
+            _ = try? await task.value
+            throw error
+        }
+        let result = try await task.value
+        XCTAssertEqual(result["result"]?.stringValue, "timeout")
+        XCTAssertEqual(result["detail"]?.stringValue, "These sessions will wake you. End the turn unless other work remains.")
+    }
+
+    func testLongWaitKeepsGoingWhenOneTargetMayNotWake() async throws {
+        let fixture = try await makeReadReleaseFixture(running: true)
+        defer { fixture.tearDown() }
+        var sliced = fixture.service
+        sliced.waitSliceSeconds = 0.05
+        let slices = OSAllocatedUnfairLock(initialState: 0)
+        let finished = OSAllocatedUnfairLock(initialState: false)
+        fixture.host.beforeStatusWakeProjection = {
+            slices.withLock { $0 += 1 }
+        }
+        let task = Task {
+            defer { finished.withLock { $0 = true } }
+            return try await Self.executeObject(sliced, args: [
+                "op": .string("wait"),
+                "session_id": .string(fixture.target.sessionID.uuidString),
+                "timeout_seconds": .int(600)
+            ])
+        }
+        do {
+            try await AsyncTestWait.waitUntil("three wait slices passed", timeout: 2) {
+                slices.withLock { $0 } >= 3
+            }
+            XCTAssertFalse(finished.withLock { $0 })
+            fixture.host.waitingOn = DomainAgentSessionWaitingOn(
+                summary: "status changed", declaredAt: Date(timeIntervalSince1970: 1001)
+            )
+            _ = await fixture.authority.publishTargetSnapshot(
+                endpoint: fixture.target.domainEndpoint,
+                snapshot: fixture.host.agentSessionLinkObservationSnapshot(for: fixture.target),
+                sourcePublicationSequence: 100
+            )
+            try await AsyncTestWait.waitUntil("wait observes the status change", timeout: 2) {
+                finished.withLock { $0 }
+            }
+        } catch {
+            task.cancel()
+            _ = try? await task.value
+            throw error
+        }
+        let result = try await task.value
+        XCTAssertEqual(result["result"]?.stringValue, "changed")
+    }
+
+    func testWaitUntilSendableIsNotShortened() async throws {
+        let fixture = try await makeReadReleaseFixture(running: true)
+        defer { fixture.tearDown() }
+        let live = await fixture.linkReference()
+        let reference = try XCTUnwrap(live)
+        fixture.host.statusWakeLanes = [reference: fixture.target.domainEndpoint]
+        var sliced = fixture.service
+        sliced.waitSliceSeconds = 0.01
+        let clock = ContinuousClock()
+        let start = clock.now
+        let result = try await Self.executeObject(sliced, args: [
+            "op": .string("wait"),
+            "session_id": .string(fixture.target.sessionID.uuidString),
+            "until": .string("sendable"),
+            "timeout_seconds": .double(0.25)
+        ])
+        let elapsed = start.duration(to: clock.now)
+        XCTAssertEqual(result["result"]?.stringValue, "timeout")
+        XCTAssertNil(result["detail"])
+        XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(150))
+    }
+
+    func testShortWaitThatTimesOutAlsoSaysTheWakeWillCome() async throws {
+        let fixture = try await makeReadReleaseFixture(running: true)
+        defer { fixture.tearDown() }
+        let live = await fixture.linkReference()
+        let reference = try XCTUnwrap(live)
+        fixture.host.statusWakeLanes = [reference: fixture.target.domainEndpoint]
+        var sliced = fixture.service
+        sliced.waitSliceSeconds = 5
+        let result = try await Self.executeObject(sliced, args: [
+            "op": .string("wait"),
+            "session_id": .string(fixture.target.sessionID.uuidString),
+            "timeout_seconds": .double(0.05)
+        ])
+        XCTAssertEqual(result["result"]?.stringValue, "timeout")
+        XCTAssertEqual(result["detail"]?.stringValue, "These sessions will wake you. End the turn unless other work remains.")
+    }
+
+    func testWaitHeartbeatNamesWaitedAgents() async throws {
+        let fixture = try await makeReadReleaseFixture(running: true)
+        defer { fixture.tearDown() }
+        let events = OSAllocatedUnfairLock<[(stage: String, message: String)]>(initialState: [])
+        let recording = AgentSessionLinkMCPToolService(
+            toolName: MCPWindowToolName.agentSessionLink,
+            captureRequestMetadata: {
+                MCPServerViewModel.RequestMetadata(
+                    connectionID: UUID(),
+                    clientName: "agent-session-link-tool-service-tests",
+                    windowID: fixture.windowID
+                )
+            },
+            requireTargetWindow: { fixture.window },
+            resolveObserverEndpoint: { _, _ in fixture.observer.domainEndpoint },
+            withHeartbeat: { _, _, stage, message, operation in
+                events.withLock { $0.append((stage: stage, message: message)) }
+                return try await operation()
+            },
+            captureWaitInput: { fixture.bridge.captureWaitInput(for: fixture.observer.domainEndpoint) },
+            resolveModelObserverEndpoint: { _ in fixture.observer.domainEndpoint },
+            bridge: fixture.bridge
+        )
+        _ = try await Self.executeObject(recording, args: [
+            "op": .string("wait"),
+            "session_id": .string(fixture.target.sessionID.uuidString),
+            "timeout_seconds": .int(0)
+        ])
+        XCTAssertEqual(events.withLock { $0.last?.stage }, "wait")
+        XCTAssertEqual(events.withLock { $0.last?.message }, "Waiting for another agent…")
+
+        let second = makeCandidate(windowID: 3, displayName: "Second")
+        fixture.host.candidates.append(second)
+        guard case .added = await fixture.bridge.addMonitorLink(
+            observerSessionID: fixture.observer.sessionID,
+            rawTargetSessionID: second.sessionID.uuidString
+        ) else { return XCTFail("Expected the second managed link") }
+        _ = try await Self.executeObject(recording, args: [
+            "op": .string("wait"),
+            "session_ids": .array([.string(fixture.target.sessionID.uuidString), .string(second.sessionID.uuidString)]),
+            "timeout_seconds": .int(0)
+        ])
+        XCTAssertEqual(events.withLock { $0.last?.stage }, "wait")
+        XCTAssertEqual(events.withLock { $0.last?.message }, "Waiting for 2 agents…")
     }
 
     func testPollCarriesTheObserverLocalSnoozeAndDeniesWhenItCannotBeResolved() async throws {

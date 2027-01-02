@@ -545,10 +545,14 @@ extension AgentSessionRuntimeHost {
             toolName: MCPWindowToolName.agentSessionLink, captureRequestMetadata: { invocation.metadata },
             requireTargetWindow: { throw MCPError.invalidRequest("This Agent route has no presenter") },
             resolveObserverEndpoint: { _, _ in nil }, withHeartbeat: { connectionID, tool, stage, message, operation in
-                try await MCPToolHeartbeat.runProgress(
-                    connectionID: connectionID, tool: tool, stage: stage, message: message,
-                    invocation: invocation, operation: operation
-                )
+                let progress = {
+                    try await MCPToolHeartbeat.runProgress(
+                        connectionID: connectionID, tool: tool, stage: stage, message: message,
+                        invocation: invocation, operation: operation
+                    )
+                }
+                guard stage == "wait" else { return try await progress() }
+                return try await self.showingWait(message, for: self.hostInteractionCommand(invocation.metadata), progress)
             }, resolveCanonicalObserverEndpoint: resolve, resolveModelObserverEndpoint: resolve,
             captureMessageOrigin: { [route] in route.captureOverseerMessageOrigin(invocation) }
         ).execute(args: args)

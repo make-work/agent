@@ -472,6 +472,19 @@ final class MCPToolExecutionRuntime: @unchecked Sendable {
         steeringDebugLog("[AgentRunSteeringWake] parent wake yielded source=\(source) parentRunID=\(runID)")
     }
 
+    /// False when this run waits for children and not one of them can still be woken.
+    func canWakeAgentRunWaiters(
+        runID: UUID, publicationForSessionID: (UUID) -> (snapshot: AgentRunMCPSnapshot, cursor: AgentRunSessionStore.WaitCursor)?
+    ) -> Bool {
+        let scopes = tables.withLockUnchecked { $0.agentRunWaitScopesByToken.values.filter { $0.parentRunID == runID } }
+        return scopes.isEmpty || scopes.contains { scope in
+            scope.childSessionIDs.contains { sessionID in
+                if let exact = scope.exactPublication { return exact(sessionID) != nil }
+                return publicationForSessionID(sessionID) != nil
+            }
+        }
+    }
+
     func wakeAndDrainAgentRunWaitersOwnedByActiveRun(
         runID: UUID,
         source: String,

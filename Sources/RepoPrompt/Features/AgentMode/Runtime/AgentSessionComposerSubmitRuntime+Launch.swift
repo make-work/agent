@@ -37,6 +37,9 @@ extension AgentSessionComposerSubmitRuntime {
         session.observerWaitRelease = (
             session.runID, session.activeRunAttemptID, AgentSessionLinkRuntimeBridge.shared.acceptLocalInput(for: endpoint)
         )
+        if let owner = session.oracleBackgroundOwner, let runID = session.runID {
+            OracleBackgroundInvocationRegistry.shared.releaseAttached(owner, runID: runID)
+        }
     }
 
     static func recordPreparedInputAudit(_ row: AgentChatItem, for session: AgentTabSession) {
@@ -340,7 +343,7 @@ extension AgentSessionComposerSubmitRuntime {
     func releaseInputWaits(for session: AgentTabSession, message: String?, host: AgentSessionRuntimeHost) {
         guard let links = host.scope.linkExecution else { return }
         if let endpoint = links.agentSessionLinkObserverEndpoint(tabID: session.tabID) {
-            session.observerWaitRelease = (session.runID, session.activeRunAttemptID, AgentSessionLinkRuntimeBridge.shared.acceptLocalInput(for: endpoint))
+            Self.releaseObserverWaits(for: session, endpoint: endpoint)
             links.cancelAgentSessionLinkAutoWake(for: endpoint, reason: .localUserWon)
         }
         links.wakeInputWaiters(

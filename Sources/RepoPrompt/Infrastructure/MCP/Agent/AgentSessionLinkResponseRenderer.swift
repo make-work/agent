@@ -699,7 +699,8 @@ enum AgentSessionLinkResponseRenderer {
         _ result: DomainAgentSessionLinkWaitResult,
         pendingSends: [UUID: AgentSessionLinkPendingSendProjection] = [:],
         isSingle: Bool,
-        managedTargets: Set<UUID>? = nil
+        managedTargets: Set<UUID>? = nil,
+        willWake: Bool = false
     ) -> Value {
         var payload: [String: Value] = [
             "notice": .string(AgentSessionLinkMCPToolService.untrustedContentNotice),
@@ -708,7 +709,9 @@ enum AgentSessionLinkResponseRenderer {
                 result.outcome.triggeredSessionID?.uuidString
             )
         ]
-        if let detail = waitDetail(result.outcome) {
+        if willWake {
+            payload["detail"] = .string("These sessions will wake you. End the turn unless other work remains.")
+        } else if let detail = waitDetail(result.outcome) {
             payload["detail"] = .string(detail)
         }
         if case let .cursorExpired(sessionID) = result.outcome,

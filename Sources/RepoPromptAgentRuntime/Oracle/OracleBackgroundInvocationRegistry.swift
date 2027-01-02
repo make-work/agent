@@ -152,6 +152,71 @@ package final class OracleBackgroundInvocationRegistry {
         }
     }
 
+    /// Whether the agent knows that this Oracle finished.
+    package enum Notice: Equatable {
+        case owed
+        /// The wake with this ID was started for it. The next input still mentions it.
+        case attempted(UUID)
+        case told
+    }
+
+    /// A blocking call that waits for its own Oracle. Its end is decided once and kept, so it does not
+    /// matter whether the Oracle finishes before or after the call starts to wait.
+    @AgentSessionActor
+    package final class AttachedCall {
+        package enum End {
+            case settled(Error?)
+            /// The user wrote, so the call returns and the Oracle goes on in the background.
+            case released
+        }
+
+        package fileprivate(set) var end: End?
+        package fileprivate(set) var isRegistered = false
+        private var waiter: CheckedContinuation<End, Never>?
+        private let origin = AgentSelfMCPCallOrigin.current
+        fileprivate let inputArrived: @AgentSessionActor () -> Bool
+
+        /// `inputArrived` tells whether the user wrote before the Oracle could be released.
+        package init(inputArrived: @escaping @AgentSessionActor () -> Bool = { false }) {
+            self.inputArrived = inputArrived
+        }
+
+        package var isWaiting: Bool {
+            isRegistered && end == nil
+        }
+
+        /// False when the end was already decided.
+        @discardableResult
+        fileprivate func decide(_ end: End) -> Bool {
+            guard self.end == nil else { return false }
+            self.end = end
+            waiter?.resume(returning: end)
+            waiter = nil
+            return true
+        }
+
+        /// While the call waits, its Oracle may do what the call may do, and no more. Its worker doesn't
+        /// inherit the call's origin, and without that `asCall` would skip part of its check.
+        package func authorize(
+            asCall: @Sendable () async throws -> Void, asBackground: @Sendable () async throws -> Void
+        ) async throws {
+            if isWaiting {
+                do {
+                    return try await AgentSelfMCPCallOrigin.currentTaskLocal.withValue(origin) { try await asCall() }
+                } catch {
+                    // He wrote during this check. Its failure says nothing about the Oracle then.
+                    guard !isWaiting else { throw error }
+                }
+            }
+            try await asBackground()
+        }
+
+        package func wait() async -> End {
+            if let end { return end }
+            return await withCheckedContinuation { waiter = $0 }
+        }
+    }
+
     package struct SingleHandle: Hashable {
         package let chatID: UUID
         package let turnID: UUID
@@ -159,6 +224,18 @@ package final class OracleBackgroundInvocationRegistry {
         package init(chatID: UUID, turnID: UUID) {
             self.chatID = chatID
             self.turnID = turnID
+        }
+    }
+
+    package struct Export: Equatable {
+        package let path: String?
+        package let instruction: String?
+        package let error: String?
+
+        package init(path: String? = nil, instruction: String? = nil, error: String? = nil) {
+            self.path = path
+            self.instruction = instruction
+            self.error = error
         }
     }
 
@@ -231,6 +308,11 @@ package final class OracleBackgroundInvocationRegistry {
         package let queries: [Int: QueryIdentity]
         package let groupStatus: OracleGroupStatus?
         package let singleOutcome: SingleOutcome?
+        package let export: Export?
+        /// Its answer is there and the file it was asked for is not.
+        package let isExportPending: Bool
+        /// A blocking call still waits for it, so its answer comes with that call.
+        package let isAwaitedByCall: Bool
 
         package init(
             reference: Reference,
@@ -239,7 +321,10 @@ package final class OracleBackgroundInvocationRegistry {
             laneOutcomes: [Int: OracleLaneResultStatus],
             queries: [Int: QueryIdentity],
             groupStatus: OracleGroupStatus?,
-            singleOutcome: SingleOutcome?
+            singleOutcome: SingleOutcome?,
+            export: Export? = nil,
+            isExportPending: Bool = false,
+            isAwaitedByCall: Bool = false
         ) {
             self.reference = reference
             self.phase = phase
@@ -248,6 +333,9 @@ package final class OracleBackgroundInvocationRegistry {
             self.queries = queries
             self.groupStatus = groupStatus
             self.singleOutcome = singleOutcome
+            self.export = export
+            self.isExportPending = isExportPending
+            self.isAwaitedByCall = isAwaitedByCall
         }
     }
 
@@ -274,13 +362,16 @@ package final class OracleBackgroundInvocationRegistry {
     package final class Job {
         package let owner: Owner
         package let provenance: OracleBackgroundExecution
+        /// A blocking call started it, and returns its answer as if it had run the Oracle itself.
+        package nonisolated let isAttached: Bool
         fileprivate let epoch: UUID
         fileprivate let handoff = OracleBackgroundHandoff()
         private weak var registry: OracleBackgroundInvocationRegistry?
 
-        fileprivate init(registry: OracleBackgroundInvocationRegistry, owner: Owner, epoch: UUID, runID: UUID, invocationID: UUID) {
+        fileprivate init(registry: OracleBackgroundInvocationRegistry, owner: Owner, epoch: UUID, runID: UUID, invocationID: UUID, isAttached: Bool) {
             self.registry = registry
             self.owner = owner
+            self.isAttached = isAttached
             self.epoch = epoch
             provenance = OracleBackgroundExecution(agentSessionID: owner.binding.sessionID, agentRunID: runID, invocationID: invocationID)
         }
@@ -314,6 +405,15 @@ package final class OracleBackgroundInvocationRegistry {
                   let reference = entry.reference, case .single = reference.target else { return }
             if case .completed? = entry.singleOutcome { return }
             entry.singleOutcome = outcome
+        }
+
+        package func expectExport() {
+            registry?.entry(for: self)?.expectsExport = true
+        }
+
+        package func recordExport(_ export: Export) {
+            guard let registry, let entry = registry.entry(for: self) else { return }
+            entry.export = export
         }
 
         /// Called from the existing onQueryCreated hook. The capability must target this exact
@@ -425,6 +525,7 @@ package final class OracleBackgroundInvocationRegistry {
     private final class Entry {
         let job: Job
         let createdAt: Date
+        var attached: AttachedCall?
         var phase = Phase.preparing
         var reference: Reference?
         var task: Task<Void, Never>?
@@ -436,10 +537,16 @@ package final class OracleBackgroundInvocationRegistry {
         var published = false
         var groupStatus: OracleGroupStatus?
         var singleOutcome: SingleOutcome?
+        var notice = Notice.told
+        /// A collect read the answer before this call settled.
+        var heard = false
+        var export: Export?
+        var expectsExport = false
         var drainSaves: (@AgentSessionActor () async -> Void)?
-        init(job: Job, createdAt: Date) {
+        init(job: Job, createdAt: Date, attached: AttachedCall?) {
             self.job = job
             self.createdAt = createdAt
+            self.attached = attached
         }
     }
 
@@ -596,6 +703,7 @@ package final class OracleBackgroundInvocationRegistry {
         admissionIsCurrent: @escaping @AgentSessionActor @Sendable () -> Bool,
         settled: @escaping @AgentSessionActor @Sendable () -> Void = {},
         publicationHandoff: OracleBackgroundPublicationHandoff? = nil,
+        attached: AttachedCall? = nil,
         operation: @escaping @AgentSessionActor @Sendable (Job) async throws -> Void
     ) async throws -> Reference {
         let mayStart: @AgentSessionActor @Sendable () -> Bool = { [self] in
@@ -610,11 +718,15 @@ package final class OracleBackgroundInvocationRegistry {
         guard !live.contains(where: {
             $0.job.owner != owner && $0.job.owner.workspaceID == owner.workspaceID && $0.job.owner.binding.tabID == owner.binding.tabID
         }) else { throw RegistryError.busy }
-        guard live.count(where: { $0.job.owner.sessionKey == owner.sessionKey }) < Self.activeLimit else { throw RegistryError.limit }
+        // A blocking call was never limited, and doesn't use up the limit for the others.
+        guard attached != nil || live.count(where: {
+            $0.job.owner.sessionKey == owner.sessionKey && $0.attached?.isWaiting != true
+        }) < Self.activeLimit else { throw RegistryError.limit }
         let state = ownerState(owner)
-        let job = Job(registry: self, owner: owner, epoch: state.epoch, runID: runID, invocationID: invocationID)
-        let entry = Entry(job: job, createdAt: now())
+        let job = Job(registry: self, owner: owner, epoch: state.epoch, runID: runID, invocationID: invocationID, isAttached: attached != nil)
+        let entry = Entry(job: job, createdAt: now(), attached: attached)
         entries[invocationID] = entry
+        attached?.isRegistered = true
         discovery[owner.sessionKey, default: SessionDiscovery()].invocationIDs.insert(invocationID)
         state.liveInvocationIDs.insert(invocationID)
         // No inherited MCP task-local authority or request cancellation lifetime.
@@ -638,6 +750,7 @@ package final class OracleBackgroundInvocationRegistry {
                     guard !Task.isCancelled, mayStart(), self.owners[owner] === state, !state.closed,
                           job.handoff.commit() else { throw CancellationError() }
                     entry.phase = .running
+                    if let attached, attached.inputArrived() { attached.decide(.released) }
                     self.changed(owner)
                 }
                 if case .single = reference.target, let publicationHandoff {
@@ -656,9 +769,16 @@ package final class OracleBackgroundInvocationRegistry {
         }
     }
 
+    /// Stop gives a finished Oracle this wake ID, so no wake starts for it and history may drop it.
+    private static let stoppedWake = UUID()
+
     /// Synchronous Stop fence, including idle sessions and starts still preparing. The returned
     /// coalesced ticket joins full worker exit, not merely a lane/group progress event.
     package func close(_ owner: Owner) -> Task<Void, Never> {
+        // An answer that is already there must not wake a stopped chat. No wake has this ID.
+        for entry in finished(owner) where entry.notice != .told {
+            entry.notice = .attempted(Self.stoppedWake)
+        }
         let state = ownerState(owner)
         if let drain = state.drain { return drain }
         state.closed = true
@@ -778,6 +898,23 @@ package final class OracleBackgroundInvocationRegistry {
         return true
     }
 
+    /// The request of this call ended. After the call has its end, the Oracle no longer depends on it.
+    package func cancelAttached(_ call: AttachedCall) {
+        guard call.isWaiting, let entry = entries.values.first(where: { $0.attached === call }) else { return }
+        cancel(entry)
+    }
+
+    /// The user wrote: this run's waiting calls return, and their Oracles go on. They count towards the
+    /// limit from now on, but are never refused for it.
+    package func releaseAttached(_ owner: Owner, runID: UUID) {
+        let released = (owners[owner]?.liveInvocationIDs ?? []).compactMap { entries[$0] }.filter {
+            $0.job.provenance.agentRunID == runID && $0.job.handoff.isCommitted && !$0.job.isCancellationRequested
+                && $0.attached?.isWaiting == true
+        }
+        released.forEach { $0.attached?.decide(.released) }
+        if !released.isEmpty { changed(owner) }
+    }
+
     package nonisolated func hasLiveOwnerSnapshot(_ owner: Owner) -> Bool {
         ownerReadStateLock.withLock { $0.liveOwners.contains(owner) }
     }
@@ -809,8 +946,53 @@ package final class OracleBackgroundInvocationRegistry {
     /// retained history or its truncation metadata. Preparing/uncommitted entries stay invisible.
     package func liveInvocations(for owner: Owner) -> [Snapshot] {
         let live = (owners[owner]?.liveInvocationIDs ?? []).compactMap { entries[$0] }
-            .filter { $0.phase.isLive && $0.job.owner == owner && $0.job.handoff.isCommitted }
+            .filter { $0.phase.isLive && $0.job.owner == owner && $0.job.handoff.isCommitted && $0.attached?.isWaiting != true }
         return invocationSnapshots(live)
+    }
+
+    package func owedTurnIDs(for owner: Owner) -> Set<UUID> {
+        Set((discovery[owner.sessionKey]?.invocationIDs ?? []).compactMap { id in
+            guard let entry = entries[id], !entry.phase.isLive, entry.notice != .told,
+                  let reference = entry.reference else { return nil }
+            return reference.turnID.rawValue
+        })
+    }
+
+    /// True when a finished Oracle may start a turn: no wake was started for it yet, or `wakeID` was.
+    package func wantsWake(_ owner: Owner, wakeID: UUID?) -> Bool {
+        finished(owner).contains { $0.notice == .owed || $0.notice == wakeID.map(Notice.attempted) }
+    }
+
+    package func markAttempted(_ owner: Owner, wakeID: UUID) {
+        for entry in finished(owner) where entry.notice == .owed {
+            entry.notice = .attempted(wakeID)
+        }
+    }
+
+    package func restoreOwed(_ owner: Owner, wakeID: UUID) {
+        for entry in finished(owner) where entry.notice == .attempted(wakeID) {
+            entry.notice = .owed
+        }
+    }
+
+    private func finished(_ owner: Owner) -> [Entry] {
+        (discovery[owner.sessionKey]?.invocationIDs ?? []).compactMap { entries[$0] }.filter { !$0.phase.isLive }
+    }
+
+    package func markTold(_ turnIDs: Set<UUID>, owner: Owner) {
+        guard !turnIDs.isEmpty else { return }
+        var marked = false
+        for id in discovery[owner.sessionKey]?.invocationIDs ?? [] {
+            guard let entry = entries[id], let reference = entry.reference, turnIDs.contains(reference.turnID.rawValue) else { continue }
+            if entry.phase.isLive {
+                entry.heard = true
+                continue
+            }
+            guard entry.notice != .told else { continue }
+            entry.notice = .told
+            marked = true
+        }
+        if marked { changed(owner) }
     }
 
     private func invocationSnapshots(_ entries: [Entry]) -> [Snapshot] {
@@ -821,7 +1003,7 @@ package final class OracleBackgroundInvocationRegistry {
                 Snapshot(reference: $0, phase: entry.phase, createdAt: entry.createdAt, laneOutcomes: entry.outcomes, queries: Dictionary(uniqueKeysWithValues: entry.queries.compactMap { slot, query in
                     guard case let .lane(index) = slot else { return nil }
                     return (index, query.identity)
-                }), groupStatus: entry.groupStatus, singleOutcome: entry.singleOutcome)
+                }), groupStatus: entry.expectsExport && entry.export == nil && entry.phase.isLive ? nil : entry.groupStatus, singleOutcome: entry.singleOutcome, export: entry.export, isExportPending: entry.expectsExport && entry.export == nil && entry.phase.isLive, isAwaitedByCall: entry.attached?.isWaiting == true)
             }
         }
     }
@@ -958,8 +1140,13 @@ package final class OracleBackgroundInvocationRegistry {
         if let reference = entry.reference, case let .single(handle, _) = reference.target {
             activeSingles.removeValue(forKey: handle.chatID)
         }
-        if job.handoff.isCommitted {
+        // A waiting call takes the answer with it, so nothing is listed or owed.
+        let answersCall = entry.attached?.decide(.settled(error)) == true
+        // The call holds its chat, and nothing asks it anything after this.
+        entry.attached = nil
+        if job.handoff.isCommitted, !answersCall {
             entry.phase = entry.published || entry.singleOutcome != nil ? .settled : .orphaned
+            entry.notice = job.isCancellationRequested || entry.heard ? .told : .owed
             changed(job.owner)
         } else {
             discard(entry)
@@ -991,7 +1178,12 @@ package final class OracleBackgroundInvocationRegistry {
     private func prune() {
         var retained: [SessionKey: Int] = [:]
         var total = 0
-        for entry in entries.values.filter({ !$0.phase.isLive }).sorted(by: older).reversed() {
+        // A result still owed, or reserved by a wake, may be the only copy and is the only reason to wake.
+        // It stays outside the history budget until the agent hears of it or a Stop ends it.
+        let ordered = entries.values.filter {
+            !$0.phase.isLive && ($0.notice == .told || $0.notice == .attempted(Self.stoppedWake))
+        }.sorted(by: older)
+        for entry in ordered.reversed() {
             let key = entry.job.owner.sessionKey
             if retained[key, default: 0] >= Self.inactiveSessionLimit || total >= Self.inactiveProcessLimit {
                 discovery[entry.job.owner.sessionKey, default: SessionDiscovery()].truncated = true

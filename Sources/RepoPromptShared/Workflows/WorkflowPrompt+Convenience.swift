@@ -28,19 +28,32 @@ extension RepoPromptWorkflowPrompts {
         rpOptimize(variant: .cli)
     }
 
+    static var rpReviewCLI: String {
+        rpReview(variant: .cli)
+    }
+
+    static var rpRefactorCLI: String {
+        rpRefactor(variant: .cli)
+    }
+
+    static var rpOracleExportCLI: String {
+        rpOracleExport(variant: .cli)
+    }
+
+    static var rpReminderCLI: String {
+        rpReminder(variant: .cli)
+    }
+
     // MARK: - Agent Variants (convenience accessors)
 
-    /// Agent variant of rp-build - no Phase 0, uses ask_oracle instead of oracle_send.
     static var rpBuildAgent: String {
         rpBuild(variant: .agent)
     }
 
-    /// Agent variant of rp-review - no Step 0, uses ask_oracle and ask_user.
     static var rpReviewAgent: String {
         rpReview(variant: .agent)
     }
 
-    /// Agent variant of rp-refactor - no Step 0, uses ask_oracle.
     static var rpRefactorAgent: String {
         rpRefactorAgent(includeSessionCleanupGuidance: true)
     }
@@ -49,7 +62,6 @@ extension RepoPromptWorkflowPrompts {
         rpRefactor(variant: .agent, housekeeping: .init(enabled: includeSessionCleanupGuidance))
     }
 
-    /// Agent variant of rp-investigate - no Phase 0, uses ask_oracle.
     static var rpInvestigateAgent: String {
         rpInvestigateAgent(includeSessionCleanupGuidance: true)
     }
@@ -58,7 +70,6 @@ extension RepoPromptWorkflowPrompts {
         rpInvestigate(variant: .agent, housekeeping: .init(enabled: includeSessionCleanupGuidance))
     }
 
-    /// Agent variant of rp-deep-plan - no Phase 0, uses ask_user / ask_oracle / agent_run.
     static var rpDeepPlanAgent: String {
         rpDeepPlanAgent(includeSessionCleanupGuidance: true)
     }
@@ -67,12 +78,10 @@ extension RepoPromptWorkflowPrompts {
         rpDeepPlan(variant: .agent, housekeeping: .init(enabled: includeSessionCleanupGuidance))
     }
 
-    /// Agent variant of rp-oracle-export - no Phase 0.
     static var rpOracleExportAgent: String {
         rpOracleExport(variant: .agent)
     }
 
-    /// Agent variant of rp-orchestrate - no Phase 0, uses agent_run for dispatch.
     static var rpOrchestrateAgent: String {
         rpOrchestrateAgent(includeSessionCleanupGuidance: true)
     }
@@ -81,7 +90,6 @@ extension RepoPromptWorkflowPrompts {
         rpOrchestrate(variant: .agent, housekeeping: .init(enabled: includeSessionCleanupGuidance))
     }
 
-    /// Agent variant of rp-optimize - no Phase 0, uses ask_oracle and agent_run for dispatch.
     static var rpOptimizeAgent: String {
         rpOptimizeAgent(includeSessionCleanupGuidance: true)
     }

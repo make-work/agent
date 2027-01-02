@@ -129,4 +129,21 @@ extension AgentSessionRuntimeHost {
             }
         )
     }
+
+    @AgentSessionActor
+    func showingWait<T: Sendable>(
+        _ text: String,
+        for command: AgentSessionRuntimeStore.Command?,
+        _ operation: @Sendable () async throws -> T
+    ) async throws -> T {
+        guard let command else { return try await operation() }
+        let session = command.writer.session, id = UUID()
+        let refresh = { command.writer.scope.presentation.requestUIRefresh(for: session, urgent: true) }
+        session.beginWaitStatus(text, id: id)
+        refresh()
+        defer { session.endWaitStatus(id)
+            refresh()
+        }
+        return try await operation()
+    }
 }

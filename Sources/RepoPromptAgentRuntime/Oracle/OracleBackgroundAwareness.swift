@@ -5,8 +5,8 @@ import RepoPromptDomainRuntime
 /// Provider-only, process-local reservation/acceptance. No transcript row, disk read or wake.
 @AgentSessionActor
 package final class OracleBackgroundAwareness {
-    private nonisolated static func text(open: Int, ready: Int, groupID: UUID, turnID: UUID) -> String {
-        AgentSessionLinkPromptBudgets.oracleAwarenessText(open: open, ready: ready, groupID: groupID, turnID: turnID)
+    private nonisolated static func text(finished: Int, running: Int) -> String {
+        AgentSessionLinkPromptBudgets.oracleAwarenessText(finished: finished, running: running)
     }
 
     package nonisolated static let maximumTextScalars = AgentSessionLinkPromptBudgets.oracleAwarenessMaximumTextScalars
@@ -35,6 +35,8 @@ package final class OracleBackgroundAwareness {
         package let context: Context
         package let epoch: UUID?
         package let revision: UInt64
+        package let finishedTurnIDs: Set<UUID>
+        package let running: Int
         package let text: String
         package func decorating(_ base: String) -> String {
             base.isEmpty ? text : base + "\n\n" + text
@@ -51,12 +53,16 @@ package final class OracleBackgroundAwareness {
             context: Context,
             epoch: UUID?,
             revision: UInt64,
+            finishedTurnIDs: Set<UUID>,
+            running: Int,
             text: String
         ) {
             self.id = id
             self.context = context
             self.epoch = epoch
             self.revision = revision
+            self.finishedTurnIDs = finishedTurnIDs
+            self.running = running
             self.text = text
         }
     }
@@ -66,13 +72,15 @@ package final class OracleBackgroundAwareness {
     private var cachedEpoch: UUID?
     private var cachedRevision: UInt64?
     private var cachedText: String?
-    private var accepted: (UUID?, UInt64)?
+    private var cachedFinishedTurnIDs: Set<UUID> = []
+    private var cachedRunning = 0
+    private var acceptedRunning: Int?
     private var inFlight: Reservation?
 
     package func resetContext() {
         contextGeneration = UUID()
         currentContext = nil
-        accepted = nil
+        acceptedRunning = nil
         inFlight = nil
     }
 
@@ -81,26 +89,25 @@ package final class OracleBackgroundAwareness {
         let context = Context(owner: owner, runID: runID, providerID: providerID, generation: contextGeneration)
         if currentContext != context {
             currentContext = context
-            accepted = nil
+            acceptedRunning = nil
             inFlight = nil
         }
         let version = registry.awarenessVersion(for: owner)
         if cachedRevision != version.generation || cachedEpoch != version.epoch {
             cachedEpoch = version.epoch
             cachedRevision = version.generation
-            let open = registry.liveInvocations(for: owner)
-            if let first = open.last {
-                let ready = open.reduce(0) { $0 + $1.laneOutcomes.values.count(where: { $0 == .completed }) }
-                if let groupID = first.reference.groupID {
-                    cachedText = Self.text(open: open.count, ready: ready, groupID: groupID.rawValue, turnID: first.reference.turnID.rawValue)
-                } else {
-                    cachedText = "Oracle: \(open.count) open, \(ready) answers ready. Collect without IDs."
-                }
-            } else { cachedText = nil }
+            let finished = registry.owedTurnIDs(for: owner)
+            let running = registry.liveInvocations(for: owner).count
+            cachedFinishedTurnIDs = finished
+            cachedRunning = running
+            cachedText = finished.isEmpty && running == 0 ? nil : Self.text(finished: finished.count, running: running)
         }
         guard let text = cachedText, inFlight == nil,
-              accepted?.0 != version.epoch || accepted?.1 != version.generation else { return nil }
-        let reservation = Reservation(id: UUID(), context: context, epoch: version.epoch, revision: version.generation, text: text)
+              !cachedFinishedTurnIDs.isEmpty || cachedRunning != acceptedRunning else { return nil }
+        let reservation = Reservation(
+            id: UUID(), context: context, epoch: version.epoch, revision: version.generation,
+            finishedTurnIDs: cachedFinishedTurnIDs, running: cachedRunning, text: text
+        )
         inFlight = reservation
         return reservation
     }
@@ -117,7 +124,8 @@ package final class OracleBackgroundAwareness {
             inFlight = nil
             return
         }
-        accepted = (reservation.epoch, reservation.revision)
+        acceptedRunning = reservation.running
+        registry.markTold(reservation.finishedTurnIDs, owner: reservation.context.owner)
         inFlight = nil
     }
 

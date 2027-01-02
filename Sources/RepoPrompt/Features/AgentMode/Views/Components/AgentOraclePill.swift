@@ -6,7 +6,50 @@ import SwiftUI
 
 // MARK: - Oracle Pill
 
+struct OracleSpan: Equatable {
+    let key: UUID
+    let start: Date
+    let end: Date?
+}
+
 enum AgentOraclePillLogic {
+    /// Keys of the Oracles that ran side by side with `key`, in start order.
+    static func sideBySide(_ spans: [OracleSpan], with key: UUID) -> [UUID] {
+        var merged: [UUID: OracleSpan] = [:]
+        for span in spans {
+            if let existing = merged[span.key] {
+                merged[span.key] = OracleSpan(
+                    key: span.key,
+                    start: min(existing.start, span.start),
+                    end: mergedEnd(existing.end, span.end)
+                )
+            } else {
+                merged[span.key] = span
+            }
+        }
+        let sorted = merged.values.sorted {
+            if $0.start != $1.start { return $0.start < $1.start }
+            return $0.key.uuidString < $1.key.uuidString
+        }
+        var chains: [[UUID]] = []
+        var latestEnd: Date?
+        for span in sorted {
+            if !chains.isEmpty, latestEnd.map({ span.start < $0 }) ?? true {
+                chains[chains.count - 1].append(span.key)
+                latestEnd = mergedEnd(latestEnd, span.end)
+            } else {
+                chains.append([span.key])
+                latestEnd = span.end
+            }
+        }
+        return chains.first(where: { $0.contains(key) }) ?? [key]
+    }
+
+    private static func mergedEnd(_ lhs: Date?, _ rhs: Date?) -> Date? {
+        guard let lhs, let rhs else { return nil }
+        return max(lhs, rhs)
+    }
+
     static func singleOracleModelName(messages: [AIChatMessage], activeQueryID: UUID?, isStreaming: Bool) -> String? {
         let message: AIChatMessage? = if let activeQueryID {
             messages.first { $0.id == activeQueryID && !$0.isUser }
@@ -227,7 +270,40 @@ struct AgentOraclePill: View {
         case failed = "Copy Failed"
     }
 
+    private struct RowRefreshInputs: Equatable {
+        let sessionsRevision: UInt64
+        let messageStoreRevision: UInt64
+        let streamingSessionIDs: Set<UUID>
+        let currentTabID: UUID?
+        let activeAgentSessionID: UUID?
+        let activeRunID: UUID?
+        let presentedSessionID: UUID?
+        let currentSessionID: UUID?
+        let currentMessageCount: Int
+    }
+
+    private struct TabSnapshotInputs: Equatable {
+        let sessionsRevision: UInt64
+        let tabID: UUID?
+        let activeAgentSessionID: UUID?
+    }
+
+    private struct TabSnapshot {
+        let sessions: [ChatSession]
+        let byID: [UUID: ChatSession]
+        let groupsByID: [UUID: [ChatSession]]
+        let source: [ChatSession]
+    }
+
+    private final class RowRefreshCache {
+        var rowInputs: RowRefreshInputs?
+        var snapshotInputs: TabSnapshotInputs?
+        var snapshot: TabSnapshot?
+    }
+
     @State private var presentedPopover: PopoverPresentation?
+    @State private var rowIDs: [UUID] = []
+    @State private var rowCache = RowRefreshCache()
     @State private var copyAllFeedback: CopyAllFeedback?
     @State private var autoScrollEnabled = false
     @State private var openRequestGeneration: UInt64 = 0
@@ -238,9 +314,8 @@ struct AgentOraclePill: View {
     }
 
     private var eligibleTabSessions: [ChatSession] {
-        guard let tabID = currentTabID else { return [] }
-        return AgentOraclePillLogic.eligibleSessions(
-            sessions: oracleViewModel.sessions(forTabID: tabID),
+        AgentOraclePillLogic.eligibleSessions(
+            sessions: tabSnapshot().sessions,
             streamingSessionIDs: oracleViewModel.streamingSessions,
             liveMessageCount: { oracleViewModel.liveMessageCount(for: $0) },
             activeAgentSessionID: activeAgentSessionID,
@@ -256,7 +331,49 @@ struct AgentOraclePill: View {
     }
 
     private var currentTabSessions: [ChatSession] {
-        currentTabID.map(oracleViewModel.sessions(forTabID:)) ?? []
+        tabSnapshot().sessions
+    }
+
+    private var rowSourceSessions: [ChatSession] {
+        tabSnapshot().source
+    }
+
+    private var rowChats: [ChatSession] {
+        let byID = tabSnapshot().byID
+        return rowIDs.compactMap { byID[$0] }
+    }
+
+    private func tabSnapshot() -> TabSnapshot {
+        let inputs = TabSnapshotInputs(
+            sessionsRevision: oracleViewModel.sessionsRevision,
+            tabID: currentTabID,
+            activeAgentSessionID: activeAgentSessionID
+        )
+        if rowCache.snapshotInputs == inputs, let snapshot = rowCache.snapshot {
+            return snapshot
+        }
+        let listed = currentTabID.map(oracleViewModel.sessions(forTabID:)) ?? []
+        // A list load and a headless run can both add one chat. Show it once, as last listed.
+        let byID = Dictionary(listed.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        var unseen = byID
+        let sessions = listed.compactMap { unseen.removeValue(forKey: $0.id) }
+        let snapshot = TabSnapshot(
+            sessions: sessions,
+            byID: byID,
+            groupsByID: Dictionary(
+                grouping: sessions.compactMap { session -> (UUID, ChatSession)? in
+                    guard let groupID = session.oracleGroupID else { return nil }
+                    return (groupID, session)
+                },
+                by: \.0
+            ).mapValues { entries in
+                entries.map(\.1).sorted { ($0.oracleLaneIndex ?? .max) < ($1.oracleLaneIndex ?? .max) }
+            },
+            source: sessions.filter { $0.agentModeSessionID == activeAgentSessionID }
+        )
+        rowCache.snapshotInputs = inputs
+        rowCache.snapshot = snapshot
+        return snapshot
     }
 
     private var oracleCount: Int {
@@ -264,9 +381,12 @@ struct AgentOraclePill: View {
         let configuredAdditional = settingsStore
             .effectiveAgentModelsProfile(workspaceID: workspaceID)
             .additionalOracleModelRaws.count
-        return AgentOraclePillLogic.aggregateOracleCount(
-            configuredAdditionalCount: configuredAdditional,
-            sessions: currentTabSessions
+        return max(
+            AgentOraclePillLogic.aggregateOracleCount(
+                configuredAdditionalCount: configuredAdditional,
+                sessions: currentTabSessions
+            ),
+            rowIDs.count
         )
     }
 
@@ -281,8 +401,7 @@ struct AgentOraclePill: View {
     }
 
     private func presentedSession(for presentation: PopoverPresentation) -> ChatSession? {
-        guard let tabID = currentTabID else { return nil }
-        return oracleViewModel.sessions(forTabID: tabID).first { $0.id == presentation.sessionID }
+        tabSnapshot().byID[presentation.sessionID]
     }
 
     private func isPresentedSessionStreaming(_ presentation: PopoverPresentation) -> Bool {
@@ -298,7 +417,7 @@ struct AgentOraclePill: View {
     }
 
     func memberDotState(for session: ChatSession) -> OracleMemberPresentation.Status {
-        oracleViewModel.oracleMemberPresentation(for: session).status
+        oracleViewModel.oracleRowPresentation(for: session).status
     }
 
     private func laneDotColor(for session: ChatSession) -> Color {
@@ -389,9 +508,13 @@ struct AgentOraclePill: View {
                     .id(presentation.id)
             }
         }
+        .onAppear {
+            refreshRow()
+        }
         .onChange(of: currentTabID) { _, _ in
             openRequestGeneration &+= 1
             reconcilePresentedSession()
+            refreshRow()
         }
         .onReceive(oracleViewModel.workspaceManager.$activeWorkspaceID) { _ in
             openRequestGeneration &+= 1
@@ -400,27 +523,40 @@ struct AgentOraclePill: View {
             } else {
                 reconcilePresentedSession()
             }
+            refreshRow()
         }
         .onChange(of: activeAgentSessionID) { _, _ in
             reconcilePresentedSession()
+            refreshRow()
         }
         .onChange(of: activeRunID) { _, _ in
             reconcilePresentedSession()
+            refreshRow()
+        }
+        .onChange(of: oracleViewModel.streamingSessions) { _, _ in
+            refreshRow()
+        }
+        // A chat can be saved after streaming has stopped changing.
+        .onChange(of: oracleViewModel.sessionsRevision) { _, _ in
+            refreshRow()
         }
     }
 
     private var isPopoverPresented: Binding<Bool> {
         Binding(
             get: { presentedPopover != nil },
-            set: { if !$0 { presentedPopover = nil } }
+            set: {
+                if !$0 {
+                    presentedPopover = nil
+                    refreshRow()
+                }
+            }
         )
     }
 
     private func groupMemberSessions(for session: ChatSession) -> [ChatSession] {
         guard let groupID = session.oracleGroupID else { return [] }
-        return currentTabSessions
-            .filter { $0.oracleGroupID == groupID }
-            .sorted { ($0.oracleLaneIndex ?? .max) < ($1.oracleLaneIndex ?? .max) }
+        return tabSnapshot().groupsByID[groupID] ?? []
     }
 
     func popoverModelName(for session: ChatSession) -> String? {
@@ -445,6 +581,7 @@ struct AgentOraclePill: View {
         let popoverWidth = fontPreset.scaledClamped(800, max: 1040)
         let popoverHeight = fontPreset.scaledClamped(580, max: 760)
         VStack(alignment: .leading, spacing: 8) {
+            let row = rowChats
             HStack(spacing: 6) {
                 Text("Oracle")
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 13, weight: .semibold))
@@ -458,11 +595,9 @@ struct AgentOraclePill: View {
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                if let session = presentedSession(for: presentation),
-                   AgentOraclePillLogic.canCopyAll(session)
-                {
+                if row.count > 1 || row.contains(where: AgentOraclePillLogic.canCopyAll) {
                     Button(copyAllFeedback?.rawValue ?? "Copy All") {
-                        copyAllLanes(containing: session)
+                        copyAllLanes(row: row)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -471,14 +606,14 @@ struct AgentOraclePill: View {
             }
 
             if let presented = presentedSession(for: presentation) {
-                let members = groupMemberSessions(for: presented)
+                let members = row
                 if members.count > 1 {
                     ScrollView(.horizontal) {
                         HStack(spacing: 6) {
-                            ForEach(members) { member in
-                                let laneIndex = member.oracleLaneIndex ?? 0
-                                let status = oracleViewModel.oracleMemberPresentation(for: member)
-                                let label = "Oracle \(laneIndex + 1)"
+                            ForEach(Array(members.enumerated()), id: \.element.id) { entry in
+                                let member = entry.element
+                                let status = oracleViewModel.oracleRowPresentation(for: member)
+                                let label = "Oracle \(entry.offset + 1)"
                                 let provider = status.providerID.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 } ?? "Provider unavailable"
                                 let isSelected = member.id == presented.id
                                 Button {
@@ -519,7 +654,7 @@ struct AgentOraclePill: View {
                         .padding(.vertical, 2)
                     }
                     .fixedSize(horizontal: false, vertical: true)
-                    let selected = oracleViewModel.oracleMemberPresentation(for: presented)
+                    let selected = oracleViewModel.oracleRowPresentation(for: presented)
                     if let errorMessage = selected.errorMessage {
                         Text(errorMessage)
                             .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
@@ -558,12 +693,12 @@ struct AgentOraclePill: View {
         .frame(width: popoverWidth, height: popoverHeight)
     }
 
-    private func copyAllLanes(containing session: ChatSession) {
+    private func copyAllLanes(row: [ChatSession]) {
         copyAllFeedback = .copying
         Task { @MainActor in
             let feedback: CopyAllFeedback
             do {
-                let payload = try await oracleViewModel.oracleGroupCopyPayload(containing: session)
+                let payload = try await oracleViewModel.oracleRowCopyPayload(row)
                 let markdown = OracleLaneMarkdownFormatter.format(payload)
                 let pasteboard = NSPasteboard.general
                 pasteboard.clearContents()
@@ -581,12 +716,12 @@ struct AgentOraclePill: View {
 
     private func reconcilePresentedSession() {
         guard let presentation = presentedPopover else { return }
-        let sameTabSessions = currentTabID.map { oracleViewModel.sessions(forTabID: $0) } ?? []
+        let snapshot = tabSnapshot()
         let resolvedID = AgentOraclePillLogic.reconciledPresentedSessionID(
             currentSessionID: presentation.sessionID,
             isExplicit: presentation.isExplicit,
             currentWorkspaceID: oracleViewModel.workspaceManager.activeWorkspaceID,
-            sameTabSessions: sameTabSessions,
+            sameTabSessions: snapshot.sessions,
             eligibleSessions: eligibleTabSessions,
             streamingSessionIDs: oracleViewModel.streamingSessions
         )
@@ -610,6 +745,7 @@ struct AgentOraclePill: View {
         actionPolicy: ChatTranscriptActionPolicy,
         generation: UInt64
     ) {
+        let wasClosed = presentedPopover == nil
         let session = currentTabSessions.first { $0.id == sessionID }
         let previousKey = presentedPopover.flatMap { presentedSession(for: $0) }
             .flatMap(OracleGroupPresentation.Key.init(session:))
@@ -621,9 +757,104 @@ struct AgentOraclePill: View {
             isExplicit: isExplicit,
             actionPolicy: actionPolicy
         )
+        refreshRow()
+        if wasClosed, let session {
+            let loadGeneration = openRequestGeneration
+            Task { @MainActor in
+                await loadRowInputsOnOpen(
+                    for: session,
+                    isCurrent: { openRequestGeneration == loadGeneration },
+                    onLoaded: { refreshRow() }
+                )
+            }
+        }
         if shouldLoad, nextKey != nil, let session {
             Task { await oracleViewModel.loadOracleGroupPresentation(containing: session) }
         }
+    }
+
+    func refreshRow() {
+        let streaming = oracleViewModel.streamingSessions
+        let inputs = RowRefreshInputs(
+            sessionsRevision: oracleViewModel.sessionsRevision,
+            messageStoreRevision: oracleViewModel.messageStoreRevision,
+            streamingSessionIDs: streaming,
+            currentTabID: currentTabID,
+            activeAgentSessionID: activeAgentSessionID,
+            activeRunID: activeRunID,
+            presentedSessionID: presentedPopover?.sessionID,
+            currentSessionID: oracleViewModel.currentSessionID,
+            currentMessageCount: oracleViewModel.messages.count
+        )
+        guard inputs != rowCache.rowInputs else { return }
+        rowCache.rowInputs = inputs
+        let snapshot = tabSnapshot()
+        let anchor: ChatSession? = if let presentation = presentedPopover {
+            snapshot.byID[presentation.sessionID]
+        } else {
+            latestTabSession
+        }
+        guard let anchor else {
+            if !rowIDs.isEmpty { rowIDs = [] }
+            return
+        }
+        let spans = snapshot.source.compactMap { oracleViewModel.oracleSpan(for: $0) }
+        let keys = AgentOraclePillLogic.sideBySide(spans, with: anchor.oracleGroupID ?? anchor.id)
+        var next: [UUID] = []
+        for key in keys {
+            if let members = snapshot.groupsByID[key] {
+                next.append(contentsOf: members.map(\.id))
+            } else if let single = snapshot.byID[key] {
+                next.append(single.id)
+            }
+        }
+        if next != rowIDs { rowIDs = next }
+    }
+
+    func loadRowInputsOnOpen(
+        for anchor: ChatSession,
+        isCurrent: () -> Bool,
+        onLoaded: () -> Void
+    ) async {
+        _ = await oracleViewModel.ensureSessionMessagesLoaded(anchor.id)
+        guard isCurrent() else { return }
+        let source = rowSourceSessions
+        let loadedAnchor = currentTabSessions.first { $0.id == anchor.id } ?? anchor
+        if let start = oracleViewModel.oracleSpan(for: loadedAnchor)?.start {
+            let later = source
+                .filter { $0.id != loadedAnchor.id && $0.savedAt > start }
+                .sorted {
+                    if $0.savedAt != $1.savedAt { return $0.savedAt < $1.savedAt }
+                    return $0.id.uuidString < $1.id.uuidString
+                }
+            let firstLaneByGroup: [UUID: ChatSession] = Dictionary(
+                grouping: source.compactMap { session -> (UUID, ChatSession)? in
+                    guard let groupID = session.oracleGroupID else { return nil }
+                    return (groupID, session)
+                },
+                by: { $0.0 }
+            ).compactMapValues { entries in
+                entries.map(\.1).min {
+                    ($0.oracleLaneIndex ?? Int.max) < ($1.oracleLaneIndex ?? Int.max)
+                }
+            }
+            var candidates: [ChatSession] = []
+            for session in later {
+                if let groupID = session.oracleGroupID,
+                   firstLaneByGroup[groupID]?.id != session.id
+                {
+                    continue
+                }
+                candidates.append(session)
+            }
+            // The chat on screen counts toward the cap of eight loaded chats.
+            for candidate in candidates.prefix(7) {
+                _ = await oracleViewModel.ensureSessionMessagesLoaded(candidate.id)
+                guard isCurrent() else { return }
+            }
+        }
+        guard isCurrent() else { return }
+        onLoaded()
     }
 
     private func openLatestStreamingPopover() {
@@ -692,5 +923,25 @@ struct AgentOraclePill: View {
                 generation: request.generation
             )
         }
+    }
+}
+
+extension OracleViewModel {
+    @MainActor
+    func oracleSpan(for session: ChatSession) -> OracleSpan? {
+        let snapshot = messagesSnapshot(for: session.id)
+        let start = snapshot.last(where: { $0.isUser })?.timestamp
+            ?? session.messages.last(where: { $0.isUser })?.timestamp
+        guard let start else { return nil }
+        let end: Date? = if isSessionStreaming(session.id) {
+            nil
+        } else if let answer = session.messages.last(where: { !$0.isUser && $0.timestamp > start }) {
+            answer.timestamp
+        } else if let finishedAt = runStateBySession[session.id]?.finishedAt, finishedAt >= start {
+            finishedAt
+        } else {
+            session.savedAt
+        }
+        return OracleSpan(key: session.oracleGroupID ?? session.id, start: start, end: end)
     }
 }

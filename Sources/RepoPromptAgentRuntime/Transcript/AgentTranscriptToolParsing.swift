@@ -1186,7 +1186,6 @@ final class AgentTranscriptProjectionBuildContext {
         replyPresentation && excludingQuiet
     }
 
-    var replyState: AgentTranscriptReplyClassifier.State = .inactive
     var spanReplyIDs = Set<UUID>()
     var spanReplyIndices: [Int] = []
     var spanConclusionCuts: [(index: Int, block: AgentTranscriptRenderBlock)] = []

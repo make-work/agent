@@ -295,6 +295,6 @@ final class AgentTranscriptNoopConclusionFoldingTests: XCTestCase {
             AgentTranscriptActivity(id: UUID(), timestamp: Date(timeIntervalSince1970: 2), sequenceIndex: 1, role: .assistant, itemKind: .assistant, text: "Build 79 is out."),
             AgentTranscriptActivity(id: UUID(), timestamp: Date(timeIntervalSince1970: 3), sequenceIndex: 2, role: .assistant, itemKind: .assistant, text: "[rp:noop]")
         ]
-        XCTAssertEqual(AgentTranscriptReplyClassifier.replyActivityIDs(in: activities), [activities[1].id])
+        XCTAssertEqual(activities.filter(AgentTranscriptReplyClassifier.isReply).map(\.id), [activities[1].id])
     }
 }

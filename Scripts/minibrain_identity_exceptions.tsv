@@ -49,7 +49,6 @@ display	Sources/RepoPrompt/Infrastructure/MCP/RepoPromptMCPServerConfigurationAp
 display	Sources/RepoPrompt/Infrastructure/MCP/RepoPromptMCPServerConfigurationAppAdapters.swift	1	case let .unresolvedCommand(serverName, command):	RepoPrompt CLI
 display	Sources/RepoPromptMCPCore/Exec/ExecMCPService.swift	2	fputs(	RepoPrompt.app
 display	Sources/RepoPromptShared/MCP/AgentsMapDirectSendMessages.swift	1	public static let displayName =	minibrain
-display	Sources/RepoPromptShared/Workflows/WorkflowPromptVariant.swift	1	case .cli:	RepoPrompt CLI
 distribution	.github/workflows/makework-qa.yml	2	${{	Minibrain-Agent-arm64
 distribution	.github/workflows/makework-qa.yml	1	MAKEWORK_PRODUCT=	minibrain-agent
 distribution	.github/workflows/makework-qa.yml	1	cat	minibrain-agent.rb
@@ -165,7 +164,8 @@ scratch	Sources/RepoPromptWorkspaceContext/Git/GitTargetEvidenceManifestStore.sw
 scratch	Sources/RepoPromptWorkspaceContext/Models/WorkspaceRootReusableInventoryManifest.swift	1	SpillBackedSortedArtifactStore(defaultDirectoryStem:	repoprompt-root-reusable-inventory
 scratch	Sources/RepoPromptWorkspaceContext/Models/WorkspaceRootTargetSeedPlanManifest.swift	1	SpillBackedSortedArtifactStore(defaultDirectoryStem:	repoprompt-target-seed-plans
 template	Sources/RepoPromptShared/Workflows/RepoPromptWorkflowPrompts.swift	1	.replacingOccurrences(of:	rpce-cli
-template	Sources/RepoPromptShared/Workflows/WorkflowPromptVariant.swift	16	case .cli:	rpce-cli
+template	Sources/RepoPromptShared/Workflows/WorkflowPromptSharedFragments.swift	1	let description = descriptor.description +	rpce-cli.
+template	Sources/RepoPromptShared/Workflows/WorkflowPromptVariant.swift	2	case .cli:	rpce-cli
 tooling	Scripts/adopt_tip_preparer.sh	1	APP=	RepoPrompt CE.app
 tooling	Scripts/adopt_tip_preparer.sh	1	ditto	RepoPrompt CE.app
 tooling	Scripts/audit_subscription_rollback.py	1	if	repoprompt-ce.global-settings
@@ -317,8 +317,6 @@ wire	Sources/RepoPromptShared/MCP/MCPControlMessages.swift	1	public static let t
 wire	Sources/RepoPromptShared/MCP/MCPTerminalRecord.swift	1	private static let salt =	RepoPrompt.CE.MCP.terminal.v1:
 wire	Sources/RepoPromptShared/MCP/MCPTimeoutPolicy.swift	1	public static let promptExportReservedEnvelopeArgumentKey =	_repoprompt_execution_envelope
 wire	Sources/RepoPromptShared/MCP/OperatorPresenceMessages.swift	1	package static let method =	repoprompt/operator-presence
-wire	Sources/RepoPromptShared/Workflows/WorkflowPrompt+Investigate.swift	1	example(mcp:	mcp__RepoPrompt__
-wire	Sources/RepoPromptShared/Workflows/WorkflowPrompt+Investigate.swift	3	example(mcp:	mcp__RepoPrompt__*:
 wire	Sources/RepoPromptVCS/VCSService.swift	1	return	RepoPrompt-Source-Head:
 wire	Sources/RepoPromptWorkspaceContext/Git/GitService+PrefixControlEvidence.swift	1	Data(	rpce-pruned-root-summary-v1
 wire	Sources/RepoPromptWorkspaceContext/Git/GitService+TargetEvidenceAndAuthority.swift	1	Data(	rpce-committed-control-summary-v1

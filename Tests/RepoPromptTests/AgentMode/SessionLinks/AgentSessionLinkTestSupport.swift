@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
@@ -66,6 +67,20 @@ enum AsyncTestWait {
             try await clock.sleep(until: sleepDeadline, tolerance: .zero)
             delay = min(delay > maximumDelay / 2 ? maximumDelay : delay * 2, maximumDelay)
         }
+    }
+}
+
+extension Task where Failure == Error {
+    /// The task's result. A task that never ends fails its test instead of holding the whole run.
+    func value(within timeout: TimeInterval) async throws -> Success {
+        let result = OSAllocatedUnfairLock<Result<Success, Error>?>(initialState: nil)
+        let waiter = Task<Void, Never> {
+            let ended = await self.result
+            result.withLock { $0 = ended }
+        }
+        defer { waiter.cancel() }
+        try await AsyncTestWait.waitUntil("the task ends", timeout: timeout) { result.withLock { $0 != nil } }
+        return try XCTUnwrap(result.withLock { $0 }).get()
     }
 }
 

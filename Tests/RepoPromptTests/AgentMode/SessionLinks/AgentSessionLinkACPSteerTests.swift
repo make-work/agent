@@ -1318,8 +1318,10 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         bridge.attach(host: host)
         addTeardownBlock { await MainActor.run { WindowStatesManager.shared.attachAgentSessionLinkBridge() } }
         let before = bridge.captureWaitInput(for: endpoint)
+        let releasedOracle = try await fixture.session.startWaitingOracle(workspaceID: endpoint.workspaceID)
         fixture.viewModel.acpTest_beforeACPToolIdleWait = {
             XCTAssertGreaterThan(bridge.captureWaitInput(for: endpoint).generation, before.generation)
+            XCTAssertFalse(releasedOracle.isWaiting, "His message waits for running tools, so the Oracle call returns first")
         }
         defer { fixture.viewModel.acpTest_beforeACPToolIdleWait = nil }
         // Another MCP dispatch can be awaiting its acknowledgement; this is still local input.
@@ -1329,9 +1331,13 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         guard case .submitted = submitted else { return XCTFail("Expected accepted composer input") }
         let after = bridge.captureWaitInput(for: endpoint)
         XCTAssertEqual(after.generation, before.generation + 1)
+        guard case .released = releasedOracle.end else { return XCTFail("His message must release the Oracle call") }
+        let waitingOracle = try await fixture.session.startWaitingOracle(workspaceID: endpoint.workspaceID)
         let outcome = await steer(fixture, request: request("managed input"))
         guard case .delivered = outcome else { return XCTFail("Expected delivered managed input") }
         XCTAssertEqual(bridge.captureWaitInput(for: endpoint), after)
+        XCTAssertTrue(waitingOracle.isWaiting, "An overseer's message leaves the Oracle call waiting")
+        try await fixture.session.endWaitingOracles()
     }
 
     func testDeferredMCPInputDoesNotBecomeLocalAfterItsDispatchScopeEnds() async throws {

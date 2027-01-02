@@ -1058,8 +1058,6 @@ class SystemPromptService {
         """
     }
 
-    /// MCP Builder prompt – context_builder-driven implementation workflow.
-    /// Uses RepoPromptWorkflowPrompts.rpBuildCore for shared content, adds copy preset-specific preamble.
     private static func shouldUseReviewModeGuidance(responseType: String?, instructions: String?) -> Bool {
         if responseType == "review" {
             return true
@@ -1107,14 +1105,10 @@ class SystemPromptService {
         return tokens.contains("git") && (tokens.contains("diff") || tokens.contains("diffs"))
     }
 
+    /// The shared Builder core supplies MCP routing and the implementation instructions.
     private static func mcpBuilderPrompt() -> String {
         """
-        Build deep context via `context_builder` to get a plan, then implement directly. Use chat only when navigating the selected code proves difficult or the plan leaves a concrete gap.
-
-        **Provenance & State**
-        This prompt comes directly from RepoPrompt. The MCP server's workspace state already matches what you see here. An **auto file tree** is embedded below, giving you a broad view of the codebase structure for your quick scan phase. Use `workspace_context` to check current state as needed.
-
-        Use `prompt` with `op:"export"` when users want to copy/paste context into ChatGPT for a second opinion.
+        RepoPrompt includes the workspace tree below. Use `workspace_context` to check for changes. For a requested ChatGPT export, use `prompt op=export`.
 
         \(RepoPromptWorkflowPrompts.rpBuildCore)
         """

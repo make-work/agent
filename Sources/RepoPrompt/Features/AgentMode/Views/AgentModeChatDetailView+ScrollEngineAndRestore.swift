@@ -37,7 +37,8 @@ extension AgentTranscriptPaneView {
     }
 
     var shouldShowRunningIndicator: Bool {
-        runInteractionSnapshot.isAgentBusy && runInteractionSnapshot.runState == .running
+        runInteractionSnapshot.oracleRunsWhileIdle
+            || (runInteractionSnapshot.isAgentBusy && runInteractionSnapshot.runState == .running)
     }
 
     var isRunWaitingForInput: Bool {

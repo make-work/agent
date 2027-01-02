@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 @testable import RepoPromptAgentRuntime
+import RepoPromptDomainRuntime
 import XCTest
 
 final class AgentTranscriptReplyPresentationTests: XCTestCase {
@@ -320,7 +321,7 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
         let (answeredFirst, firstAnswer, narration) = try make(true)
         let answeredProjection = AgentTranscriptProjectionBuilder.buildWithCaches(from: answeredFirst, turnCaches: [:], replyPresentation: true).projection
         XCTAssertTrue(answeredProjection.workingBlocks.contains { $0.kind == .standaloneAssistant && $0.activityIDs.contains(firstAnswer) })
-        XCTAssertTrue(answeredProjection.workingBlocks.contains { $0.kind == .groupedHistory && $0.activityIDs.contains(narration) })
+        XCTAssertTrue(answeredProjection.workingBlocks.contains { $0.kind == .standaloneAssistant && $0.activityIDs.contains(narration) })
     }
 
     func testPresentationCountWithoutRequestMatchesRenderedRows() {
@@ -831,8 +832,8 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
             transcript.turns[0].conclusionActivityID = nil
             let blocks = AgentTranscriptProjectionBuilder.buildWithCaches(from: transcript, turnCaches: [:], replyPresentation: true).projection.workingBlocks
             XCTAssertTrue(blocks.contains { $0.kind == .standaloneAssistant && $0.activityIDs.contains(answer.id) })
-            XCTAssertFalse(blocks.contains { $0.kind == .standaloneAssistant && $0.activityIDs.contains(narration.id) })
-            XCTAssertTrue(blocks.contains { $0.kind == .groupedHistory && $0.activityIDs.contains(narration.id) })
+            XCTAssertTrue(blocks.contains { $0.kind == .standaloneAssistant && $0.activityIDs.contains(narration.id) })
+            XCTAssertFalse(blocks.contains { $0.kind == .groupedHistory && $0.activityIDs.contains(narration.id) })
         }
     }
 
@@ -921,6 +922,256 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private let longAnswer = "Answer. " + String(repeating: "Every word of this stays. ", count: 20) + "End."
+
+    private func appendTools(_ count: Int, to items: inout [AgentChatItem]) {
+        for _ in 0 ..< count {
+            let id = UUID()
+            items.append(.toolCall(name: "read_file", invocationID: id, argsJSON: "{}", sequenceIndex: items.count))
+            items.append(.toolResult(name: "read_file", invocationID: id, resultJSON: "{}", isError: false, sequenceIndex: items.count))
+        }
+    }
+
+    /// A request, three messages with three tools after each, and a long answer unless the turn ends in a tool.
+    private func turnItems(endsInTool: Bool) -> [AgentChatItem] {
+        var items: [AgentChatItem] = [.user("Question", sequenceIndex: 0)]
+        for note in 0 ..< 3 {
+            items.append(.assistant("Note \(note)", sequenceIndex: items.count))
+            appendTools(3, to: &items)
+        }
+        if !endsInTool { items.append(.assistant(longAnswer, sequenceIndex: items.count)) }
+        return items
+    }
+
+    private func appendLaterTurns(to items: inout [AgentChatItem]) {
+        for turn in 0 ..< 2 {
+            items.append(.user("Later \(turn)", sequenceIndex: items.count))
+            appendTools(9, to: &items)
+            items.append(.assistant("Done", sequenceIndex: items.count))
+        }
+    }
+
+    private func present(
+        _ transcript: AgentTranscript, after previous: AgentBuiltTranscriptPresentation? = nil, isColdLoad: Bool = false
+    ) -> AgentBuiltTranscriptPresentation {
+        AgentSessionTranscriptBuilder.buildTranscriptPresentation(
+            from: transcript, sourceItems: [], selectedAgent: .claudeCode,
+            previousPerformanceSnapshot: previous?.performanceSnapshot ?? .empty,
+            previousSanitizedTranscript: previous?.transcript, previousBaseProjection: previous?.baseProjection,
+            previousWorkingProjection: previous?.workingProjection, previousArchivedSnapshot: previous?.archivedSnapshot,
+            previousTurnProjectionCaches: previous?.turnProjectionCaches ?? [:],
+            isCompressedHistoryRevealed: true, isColdLoad: isColdLoad
+        )
+    }
+
+    private func blocks(ofFirstTurnIn transcript: AgentTranscript) -> [AgentTranscriptRenderBlock] {
+        let projection = present(transcript, isColdLoad: true).projection
+        return (projection.archivedBlocks + projection.workingBlocks).filter { $0.turnID == transcript.turns[0].id }
+    }
+
+    private func messages(in blocks: [AgentTranscriptRenderBlock]) -> [String] {
+        blocks.filter { $0.kind == .standaloneAssistant || $0.kind == .conclusion }.flatMap(\.rows)
+            .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    }
+
+    private let shortened: [AgentTranscriptRetentionTier] = [.condensed, .summary, .archived]
+
+    func testMessagesBetweenToolsStayOutsideTheirCards() {
+        for state in [AgentSessionRunState.running, .completed] {
+            var items: [AgentChatItem] = [.user("Question", sequenceIndex: 0)]
+            var messages: [UUID] = []
+            for note in 0 ..< 5 {
+                items.append(.assistant("Note \(note)", sequenceIndex: items.count))
+                messages.append(items[items.count - 1].id)
+                appendTools(4, to: &items)
+            }
+            let blocks = AgentSessionTranscriptBuilder.buildTranscriptPresentation(
+                from: AgentTranscriptIO.buildTranscript(from: items, terminalState: state), sourceItems: items,
+                selectedAgent: .claudeCode, previousPerformanceSnapshot: .empty
+            ).projection.workingBlocks
+            XCTAssertEqual(blocks.filter { $0.kind == .standaloneAssistant }.flatMap(\.activityIDs), messages)
+            let folded = Set(blocks.filter { $0.kind == .groupedHistory }.flatMap(\.activityIDs))
+            XCTAssertFalse(folded.isEmpty, "Older tools still fold")
+            XCTAssertTrue(folded.isDisjoint(with: messages))
+        }
+    }
+
+    func testArchivedTurnsHoldNoToolRows() {
+        var items = turnItems(endsInTool: false)
+        appendLaterTurns(to: &items)
+        var transcript = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed, compact: false)
+        transcript.turns[0].retentionTier = .archived
+        let archived = present(AgentTranscriptCompactor.compact(transcript)).projection.archivedBlocks
+        XCTAssertEqual(messages(in: archived).last, longAnswer)
+        XCTAssertFalse(archived.flatMap(\.rows).contains { $0.kind == .toolCall || $0.kind == .toolResult })
+    }
+
+    func testOtherReadersSeeAShortenedTurnAsItsConclusion() throws {
+        for tier in shortened {
+            for endsInTool in [false, true] {
+                let label = "\(tier), ends in tool: \(endsInTool)"
+                var items = turnItems(endsInTool: endsInTool)
+                appendLaterTurns(to: &items)
+                var source = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed, compact: false)
+                source.turns[0].retentionTier = tier
+                var kept = AgentTranscriptCompactor.compact(source)
+                var conclusionOnly = kept
+                for span in kept.turns[0].responseSpans.indices {
+                    let stored = source.turns[0].responseSpans[span].activities.filter { $0.itemKind == .assistant }
+                    kept.turns[0].responseSpans[span].activities = stored
+                    conclusionOnly.turns[0].responseSpans[span].activities = stored.filter { $0.id == kept.turns[0].conclusionActivityID }
+                }
+                XCTAssertEqual(kept.turns[0].allActivities.count, endsInTool ? 3 : 4, label)
+                XCTAssertEqual(conclusionOnly.turns[0].allActivities.count, endsInTool ? 0 : 1, label)
+
+                XCTAssertEqual(AgentTranscriptProjectionBuilder.build(from: kept), AgentTranscriptProjectionBuilder.build(from: conclusionOnly), label)
+                XCTAssertEqual(AgentTranscriptIO.buildSpartanLogXML(from: kept), AgentTranscriptIO.buildSpartanLogXML(from: conclusionOnly), label)
+                XCTAssertEqual(try String(describing: AgentProviderHandover.project(kept)), try String(describing: AgentProviderHandover.project(conclusionOnly)), label)
+                XCTAssertEqual(AgentTranscriptProjectionBuilder.estimatedWorkingUnitCount(for: kept), AgentTranscriptProjectionBuilder.estimatedWorkingUnitCount(for: conclusionOnly), label)
+                XCTAssertEqual(AgentTranscriptProjectionBuilder.projectionCounts(for: kept), AgentTranscriptProjectionBuilder.projectionCounts(for: conclusionOnly), label)
+                XCTAssertFalse(AgentTranscriptQualityRepair.terminalMetadataRepairNeeded(in: kept), label)
+            }
+        }
+    }
+
+    func testEveryMessageSurvivesShorteningSaveAndLoad() throws {
+        for tier in shortened {
+            for endsInTool in [false, true] {
+                for quiet in [false, true] {
+                    let label = "\(tier), ends in tool: \(endsInTool), quiet check-in: \(quiet)"
+                    var items = turnItems(endsInTool: endsInTool)
+                    let expected = items.filter { $0.kind == .assistant }.map(\.text)
+                    let answered = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed, compact: false).turns[0]
+                    if quiet {
+                        let wakeID = UUID()
+                        for text in ["Quiet middle", nil, "Quiet closing"] {
+                            var row = text.map { AgentChatItem.assistant($0, sequenceIndex: items.count) }
+                                ?? .toolCall(name: "self_noop", invocationID: UUID(), argsJSON: "{}", sequenceIndex: items.count)
+                            row.quietCheckInWakeID = wakeID
+                            items.append(row)
+                        }
+                    }
+                    appendLaterTurns(to: &items)
+                    var transcript = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed, compact: false)
+                    if quiet {
+                        AgentTranscriptIO.test_installQuietLocalBaseline(answered, in: &transcript)
+                        transcript = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
+                            existingTranscript: transcript, workingItems: items, terminalState: .completed
+                        )
+                    }
+                    transcript.turns[0].retentionTier = tier
+                    let stored = AgentTranscriptPolicyPipeline.persistedTranscript(from: transcript).transcript
+                    let loaded = try JSONDecoder().decode(AgentTranscript.self, from: JSONEncoder().encode(stored))
+
+                    let shown = blocks(ofFirstTurnIn: loaded)
+                    XCTAssertEqual(messages(in: shown), expected, label)
+                    XCTAssertFalse(loaded.turns[0].allActivities.contains { $0.text == "Quiet middle" }, label)
+                    let cards = shown.compactMap { $0.kind == .groupedHistory ? $0.groupedHistory?.summary : nil }
+                    XCTAssertEqual(cards.reduce(0) { $0 + $1.hiddenToolCardCount }, tier == .archived ? 0 : 9, label)
+                    XCTAssertEqual(cards.reduce(0) { $0 + $1.hiddenAssistantCount }, 0, label)
+                    XCTAssertEqual(AgentTranscriptCompactor.compact(loaded).turns[0], loaded.turns[0], label)
+
+                    // A streamed piece in the last turn must leave the shortened turn as a fresh build shows it.
+                    let first = present(loaded)
+                    var next = first.transcript
+                    let turn = next.turns.count - 1, span = next.turns[turn].responseSpans.count - 1
+                    let activity = next.turns[turn].responseSpans[span].activities.count - 1
+                    next.turns[turn].responseSpans[span].activities[activity].text += " and more"
+                    let updated = present(next, after: first)
+                    XCTAssertEqual(updated.projection, present(next).projection, label)
+                    XCTAssertGreaterThan(updated.performanceSnapshot.projectionReuseSuccessCount, first.performanceSnapshot.projectionReuseSuccessCount, label)
+                }
+            }
+        }
+    }
+
+    /// A quiet row stays in the chat when nothing proves what came before it, so shortening must not delete it.
+    func testShorteningKeepsAQuietRowWithoutProof() {
+        for tier in shortened {
+            var items = turnItems(endsInTool: true)
+            var row = AgentChatItem.assistant("Not proven quiet", sequenceIndex: items.count)
+            row.quietCheckInWakeID = UUID()
+            items.append(row)
+            appendTools(1, to: &items)
+            appendLaterTurns(to: &items)
+            var transcript = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed, compact: false)
+            XCTAssertNil(transcript.turns[0].quietLocal)
+            XCTAssertTrue(messages(in: blocks(ofFirstTurnIn: transcript)).contains("Not proven quiet"))
+            transcript.turns[0].retentionTier = tier
+            XCTAssertEqual(messages(in: blocks(ofFirstTurnIn: AgentTranscriptCompactor.compact(transcript))), ["Note 0", "Note 1", "Note 2", "Not proven quiet"], "\(tier)")
+        }
+    }
+
+    /// A shortened turn shows its recovery notice right after the request, then its messages in order.
+    func testArchivedMessagesKeepTheirOrderAfterTheNotice() {
+        for tier in shortened {
+            var items = turnItems(endsInTool: false)
+            let notice = AgentChatItem.system(
+                "Chat resumed", sequenceIndex: items.count,
+                recoveryDiagnostic: AgentTranscriptRecoveryDiagnostic(reason: "resume", outcome: "freshThreadStarted", text: "Chat resumed")
+            )
+            items.insert(notice, at: items.count - 1)
+            items[items.count - 1] = .assistant(longAnswer, sequenceIndex: items.count)
+            appendLaterTurns(to: &items)
+            for index in items.indices {
+                items[index].sequenceIndex = index
+            }
+            var transcript = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed, compact: false)
+            transcript.turns[0].retentionTier = tier
+            let shown = blocks(ofFirstTurnIn: AgentTranscriptCompactor.compact(transcript))
+            XCTAssertEqual(messages(in: shown), ["Note 0", "Note 1", "Note 2", longAnswer], "\(tier)")
+            XCTAssertEqual(shown.firstIndex { $0.activityIDs.contains(notice.id) }, 1, "\(tier)")
+        }
+    }
+
+    /// The card keeps its counts when the only retained row besides the answer is a hidden quiet one.
+    func testACardWithoutVisibleMessagesIsUnchanged() throws {
+        var items: [AgentChatItem] = [.user("Question", sequenceIndex: 0)]
+        items.append(.assistant("Old note", sequenceIndex: 1))
+        appendTools(9, to: &items)
+        items.append(.assistant(longAnswer, sequenceIndex: items.count))
+        let answered = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed, compact: false).turns[0]
+        var quiet = AgentChatItem.assistant("Quiet closing", sequenceIndex: items.count)
+        quiet.quietCheckInWakeID = UUID()
+        items.append(quiet)
+        appendLaterTurns(to: &items)
+        var transcript = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed, compact: false)
+        AgentTranscriptIO.test_installQuietLocalBaseline(answered, in: &transcript)
+        transcript = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(existingTranscript: transcript, workingItems: items, terminalState: .completed)
+        transcript.turns[0].retentionTier = .condensed
+        var older = AgentTranscriptCompactor.compact(transcript)
+        // A turn that an earlier release shortened: only its conclusion is stored.
+        let conclusionID = older.turns[0].conclusionActivityID
+        for span in older.turns[0].responseSpans.indices {
+            older.turns[0].responseSpans[span].activities.removeAll { $0.id != conclusionID }
+        }
+        let card = try XCTUnwrap(blocks(ofFirstTurnIn: older).first { $0.kind == .groupedHistory }?.groupedHistory?.summary)
+        XCTAssertEqual(card.hiddenAssistantCount, 1)
+        XCTAssertEqual(card.hiddenToolCardCount, 9)
+    }
+
+    func testAnswerAndShortClosingKeepTheirOrderAcrossTiersAndReload() throws {
+        let answer = "The work is finished."
+        let closing = "Checking the last file"
+        for tier in AgentTranscriptRetentionTier.allCases {
+            for texts in [[answer, closing], [closing, answer]] {
+                let label = "\(tier), \(texts)"
+                var items: [AgentChatItem] = [.user("Question", sequenceIndex: 0)]
+                for (index, text) in texts.enumerated() {
+                    items.append(.assistant(text, sequenceIndex: index + 1))
+                }
+                appendLaterTurns(to: &items)
+                var transcript = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed, compact: false)
+                let answerID = try XCTUnwrap(items.first { $0.kind == .assistant && $0.text == answer }?.id)
+                XCTAssertEqual(transcript.turns[0].conclusionActivityID, answerID, label)
+                transcript.turns[0].retentionTier = tier
+                let stored = AgentTranscriptPolicyPipeline.persistedTranscript(from: transcript).transcript
+                let loaded = try JSONDecoder().decode(AgentTranscript.self, from: JSONEncoder().encode(stored))
+                XCTAssertEqual(messages(in: blocks(ofFirstTurnIn: loaded)), texts, label)
             }
         }
     }

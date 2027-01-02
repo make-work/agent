@@ -6579,6 +6579,62 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
             XCTAssertTrue(sent.contains(where: { $0.contains("<client_message source=\"agents_map\">") && $0.contains(text) }))
         }
 
+        func testConnectedMapMessageReleasesSessionWaits() async throws {
+            let controller = MonitorFakeNativeController()
+            let interruptGate = AgentComposerTestGate()
+            defer { Task { await interruptGate.release() } }
+            await controller.setTurnInFlight(true)
+            await controller.setInterruptSuspension { _ = await interruptGate.wait() }
+            let fixture = try await makeFixture()
+            let token = try await fixture.connectToken()
+            let window = try await openWindow(fixture, claudeController: controller)
+            try await installWaitingSession(fixture, in: window, agent: .claudeCode)
+            let session = try fixture.liveSession()
+            let host = try fixture.liveHost()
+            let (runID, tools) = try await AgentSessionActor.run {
+                try (XCTUnwrap(session.runID), host.route.toolExecutionRuntime)
+            }
+            let endpoint = try await AgentSessionActor.run {
+                try XCTUnwrap(host.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: fixture.tabID))
+            }
+            await close(window)
+            let target = try await resolveReady(fixture)
+
+            let toolID = UUID()
+            tools.registerToolExecution(executionID: toolID, runID: runID, connectionID: nil, toolName: "read_file", cancel: {})
+            defer { tools.unregisterToolExecution(executionID: toolID, countAsEnded: false) }
+
+            let oracle = try await session.startWaitingOracle(workspaceID: endpoint.workspaceID)
+            let before = await AgentSessionActor.run {
+                AgentSessionLinkRuntimeBridge.shared.captureWaitInput(for: endpoint)
+            }
+            let text = "map message releases waits"
+            let reply = await fixture.service.handle(.request(.submit(id: UUID(), target: target, text: text), bearerToken: token))
+            guard case .receipt(_, .queued, true, false, false, _?, target, nil) = reply else {
+                return XCTFail("Expected queued trusted send, got \(reply)")
+            }
+            let expectedAttempt = try await AgentSessionActor.run { try XCTUnwrap(session.activeRunAttemptID) }
+            let (after, release) = await AgentSessionActor.run {
+                (AgentSessionLinkRuntimeBridge.shared.captureWaitInput(for: endpoint), session.observerWaitRelease)
+            }
+            XCTAssertGreaterThan(after.generation, before.generation)
+            XCTAssertEqual(release?.attemptID, expectedAttempt)
+            guard case .released = await oracle.end else { return XCTFail("A Map message must release the Oracle call") }
+            try await AsyncTestWait.waitUntil("trusted interrupt queued") {
+                await AgentSessionActor.run { session.claudeSteeringFlushTask != nil }
+            }
+            let flush = try await AgentSessionActor.run { try XCTUnwrap(session.claudeSteeringFlushTask) }
+
+            let sentBefore = await controller.sentMessages
+            XCTAssertFalse(sentBefore.contains { $0.contains(text) }, "The message waits until the Oracle call has returned")
+            tools.unregisterToolExecution(executionID: toolID, countAsEnded: false)
+            await interruptGate.release()
+            await flush.task.value
+            let sent = await controller.sentMessages
+            XCTAssertTrue(sent.contains { $0.contains(text) })
+            try await session.endWaitingOracles()
+        }
+
         func testIdleSessionStartsProviderWithTrustedFrameWithoutWindow() async throws {
             let directory = try makeDirectory()
             let script = try AgentSessionLinkACPServerScript.write(to: directory)
@@ -7271,6 +7327,42 @@ final class OperatorPresenceAdmissionTests: XCTestCase {
                 XCTAssertEqual(row.externalInputMetadata?.origin, .connectedAgentsMap)
                 XCTAssertEqual(row.externalInputMetadata?.requestId, afterTurnID)
             }
+        }
+
+        func testQueuedForAfterTurnMapMessageKeepsSessionWaits() async throws {
+            let directory = try makeDirectory()
+            let script = try AgentSessionLinkACPServerScript.write(to: directory)
+            let provider = AgentSessionLinkCapturingACPProvider(providerID: .openCode, commandPath: script.path)
+            let fixture = try await makeFixture(directory: directory, provider: provider)
+            let token = try await fixture.connectToken()
+            let window = try await openWindow(fixture)
+            window.apiSettingsViewModel.isOpenCodeConnected = true
+            try await installWaitingSession(fixture, in: window, agent: .openCode)
+            let session = try fixture.liveSession()
+            let host = try fixture.liveHost()
+            await AgentSessionActor.run {
+                session.oversight.autoWakeOnUpdates = false
+            }
+            let endpoint = try await AgentSessionActor.run {
+                try XCTUnwrap(host.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: fixture.tabID))
+            }
+            let target = try await resolveReady(fixture)
+
+            let before = await AgentSessionActor.run {
+                AgentSessionLinkRuntimeBridge.shared.captureWaitInput(for: endpoint)
+            }
+            let afterTurnID = UUID()
+            let reply = await fixture.service.handle(.request(
+                .submit(id: afterTurnID, target: target, text: "Queued politely after turn", when: .afterTurn),
+                bearerToken: token
+            ))
+            guard case .receipt(afterTurnID, .queued, true, false, false, nil, target, nil) = reply else {
+                return XCTFail("Expected queued receipt for when=after_turn, got \(reply)")
+            }
+            let after = await AgentSessionActor.run {
+                AgentSessionLinkRuntimeBridge.shared.captureWaitInput(for: endpoint)
+            }
+            XCTAssertEqual(after, before)
         }
 
         func testWindowToolsDisabledFixForMinimizedNeverFocusedWindowAndBackgroundTab() async throws {

@@ -10,7 +10,7 @@ usage() {
         'Preview by default. Omit the path to use .rollback-<previous build>.noindex/Minibrain Agent.app beside this script.' \
         'Quit the app and helpers first. Run without sudo. Nothing will be launched.' \
         'Requires completed setup and compatible settings. Build 86 cannot use fresh 87 profiles or schema 16.' \
-        '--apply asks before replacing /Applications/Minibrain Agent.app (release 91 to release 90, release 90 to release 89, release 89 to build 88, 88 to 87 or 87 to 86).' \
+        '--apply asks before replacing /Applications/Minibrain Agent.app (release 92 to release 91, release 91 to release 90, release 90 to release 89, release 89 to build 88, 88 to 87 or 87 to 86).' \
         'Both originals are kept. Existing grants and changes persist.'
 }
 die() { printf 'Rollback stopped: %s\n' "$1" >&2; exit 1; }
@@ -56,7 +56,7 @@ resolve() {
             absent "$dir/$name" && continue
             case $base in
                 ".rollback-$to.noindex") candidate=$dir/$name ;;
-                .rollback-8[678].noindex|.rollback-9[01].noindex)
+                .rollback-8[678].noindex|.rollback-9[012].noindex)
                     local sibling=${base#.rollback-}
                     verify "$dir/$name" "${sibling%.noindex}" >/dev/null || return 1 ;;
                 *) return 1 ;;
@@ -152,11 +152,12 @@ verify() {
     for p in "$bin/MinibrainAgent" "$helper"; do
         [[ -f $p && -x $p && ! -L $p ]] || return 1
     done
-    # Build 90 is always release 89, and build 91 release 90. Only the installed app can have a later build.
+    # Build 90 is always release 89, build 91 release 90 and build 92 release 91. Only the installed app can have a later build.
     case $2 in
         8[678]) ;;
         90) [[ $(field "$info" MakeWorkRelease) == 89 ]] || return 1 ;;
         91) [[ $(field "$info" MakeWorkRelease) == 90 ]] || return 1 ;;
+        92) [[ $(field "$info" MakeWorkRelease) == 91 ]] || return 1 ;;
         *) [[ $(field "$info" MakeWorkRelease) == "$release" ]] || return 1 ;;
     esac
     [[ $(field "$info" CFBundleIdentifier) == "$bundle" && $(field "$info" CFBundleVersion) == "$2" &&
@@ -177,17 +178,18 @@ expected="build $from" release=
 case $from in
     88) to=87 ;;
     87) to=86 ;;
-    *) [[ $from =~ ^[1-9][0-9]{1,3}$ ]] && (( from >= 89 )) || die 'Expected signed Make Work release 91, 90 or 89, or build 88 or 87 installed.'
+    *) [[ $from =~ ^[1-9][0-9]{1,3}$ ]] && (( from >= 89 )) || die 'Expected signed Make Work release 92, 91, 90 or 89, or build 88 or 87 installed.'
        release=89 to=88
        case $(field "$info" MakeWorkRelease) in
            90) (( from > 90 )) && release=90 to=90 ;;
            91) (( from > 91 )) && release=91 to=91 ;;
+           92) (( from > 92 )) && release=92 to=92 ;;
        esac
        expected="release $release (build $from)" ;;
 esac
-# "90" and "91" are both releases and builds, so messages from release 90 on always say which one they mean.
+# "90", "91" and "92" are each a release and a build, so messages from release 90 on always say which one they mean.
 unit=build Unit=Build old=$from new=$to old_label=$from new_label=$to confirmation="ROLLBACK $from TO $to"
-if [[ $release == 9[01] ]]; then
+if [[ $release == 9[012] ]]; then
     unit=release Unit=Release old=$release new=$((release - 1))
     old_label="release $old, build $from" new_label="release $new, build $to"
     confirmation="ROLLBACK RELEASE $old TO RELEASE $new"
@@ -208,6 +210,13 @@ if [[ $release == 90 ]]; then
 fi
 if [[ $release == 91 ]]; then
     printf '%s\n' 'If you saved or changed a Custom API in release 91, release 90 limits its replies to 8192 tokens until you set another limit there.'
+    # Build 92 is 91-alpha.1; later release 91 builds keep the other messages of a shortened turn.
+    if (( from >= 93 )); then
+        printf '%s\n' 'Release 90 keeps only the final message of a shortened turn. Chats saved in release 90 lose the other messages this version kept there, and they do not come back.'
+    fi
+fi
+if [[ $release == 92 ]]; then
+    printf '%s\n' 'Release 91 keeps only the final message of a shortened turn. Chats saved in release 91 lose the other messages release 92 kept there, and they do not come back.'
 fi
 printf '%s\n' 'Both originals are kept. Existing grants (including Full Access) and changes persist.' \
     'Keep the app and helpers closed. Nothing will be launched.'

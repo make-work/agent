@@ -515,7 +515,8 @@ extension AgentSessionLinkExecutionRuntime {
         var result: [DomainAgentSessionLinkReference: DomainAgentSessionLinkEndpointIdentity] = [:]
         for item in context.inventory.items {
             guard let reference = item.reference, let lane = lanes[reference],
-                  lane.targetEndpoint.sessionID == item.targetSessionID else { continue }
+                  lane.targetEndpoint.sessionID == item.targetSessionID,
+                  !AgentSessionLinkRuntimeBridge.shared.turnBudget.isKnownHeld(sessionA: endpoint.sessionID, sessionB: item.targetSessionID) else { continue }
             result[reference] = lane.targetEndpoint
         }
         return result

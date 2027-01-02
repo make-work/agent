@@ -238,6 +238,17 @@ extension AgentSessionLinkExecutionRuntime {
         }
     }
 
+    /// A waiting provider pick goes first. The update stays unread and is checked again later.
+    func agentSessionLinkYieldParkedWake(_ session: TabSession) {
+        guard let attempt = session.oversight.pendingAutoWake, !attempt.isManual,
+              !attempt.isPeriodic || attempt.isOracleFinished,
+              agentSessionLinkAutoWakeAttemptCanScheduleReevaluation(attempt) else { return }
+        // Cancelling would replay an owed update now, and could book a new wake in front of the pick.
+        session.oversight.autoWakeReevaluationOwed = false
+        cancelAgentSessionLinkAutoWake(for: attempt.observerEndpoint, reason: .localUserWon)
+        session.oversight.autoWakeReevaluationOwed = true
+    }
+
     /// Called only by the exact preparing producer. Never turn an acquired write into a no-call.
     func linkedWakeStartIsCurrent(_ session: TabSession, wakeID: UUID) -> Bool {
         guard let attempt = session.oversight.pendingAutoWake, attempt.wakeID == wakeID,
@@ -293,6 +304,10 @@ extension AgentSessionLinkExecutionRuntime {
         // of the coordinator's own pre-dispatch decisions, which provably retracts nothing.
         guard attempt.phase != .dispatching || reason.definitivelyNoPhysicalCall else { return }
         if attempt.phase == .cancelledBeforeDispatch, !reason.definitivelyNoPhysicalCall { return }
+        returnOracleResultsIfNotReady(
+            of: attempt, session: session,
+            yields: reason == .settingDisabled || reason == .localUserWon
+        )
         if attempt.phase == .preparingDispatch, !reason.definitivelyNoPhysicalCall {
             // Preparation owns the only finalizer that can prove the transport was never called.
             // Mark cancellation intent, but do not cancel that finalizer out from under the attempt.
@@ -308,6 +323,9 @@ extension AgentSessionLinkExecutionRuntime {
         }
         attempt.task?.cancel()
         session.oversight.pendingAutoWake = nil
+        if attempt.isOracleFinished, attempt.phase == .scheduled, !Self.agentSessionLinkPeriodicWakeSessionIsIdle(session) {
+            restoreOracleResults(of: attempt, session: session)
+        }
         // The dashboard renders "a wake is already pending" from this slot, so its disappearance has
         // to reach the pill in the same step the slot is cleared.
         requestUIRefresh(tabID: endpoint.tabID)
@@ -317,6 +335,26 @@ extension AgentSessionLinkExecutionRuntime {
         if attempt.isPeriodic || attempt.isManual {
             agentSessionLinkDrainAutoWakeReevaluationIfOwed(session: session)
         }
+        // Whoever held the slot gives it up, and a finished Oracle may have waited for it. His own
+        // message needs no wake: it carries the news.
+        if reason != .localUserWon { agentSessionLinkReconcileOracleWake(session) }
+    }
+
+    /// A wake that something stopped gives its results back when the chat's own check waits for that
+    /// same thing, so it cannot come back at once. A wake refused by a ready chat keeps them, so a
+    /// provider that cannot start is tried once.
+    private func returnOracleResultsIfNotReady(
+        of attempt: AgentSessionLinkAutoWakeAttempt, session: TabSession, yields: Bool = false
+    ) {
+        guard attempt.isOracleFinished,
+              yields || !agentSessionLinkPeriodicWakeIsEligible(session, endpoint: attempt.observerEndpoint)
+        else { return }
+        restoreOracleResults(of: attempt, session: session)
+    }
+
+    private func restoreOracleResults(of attempt: AgentSessionLinkAutoWakeAttempt, session: TabSession) {
+        guard let owner = session.oracleBackgroundOwner else { return }
+        OracleBackgroundInvocationRegistry.shared.restoreOwed(owner, wakeID: attempt.wakeID)
     }
 
     /// Retracts this session's current wake without acknowledging its reducer content.
@@ -390,6 +428,10 @@ extension AgentSessionLinkExecutionRuntime {
                   let attempt = session.oversight.pendingAutoWake,
                   attempt.wakeID == wakeID
             else {
+                // A chat that moved to another endpoint must not keep a slot nobody settles.
+                if sessions[endpoint.tabID]?.oversight.pendingAutoWake?.wakeID == wakeID {
+                    cancelAgentSessionLinkAutoWake(for: endpoint, reason: .eligibilityLost)
+                }
                 return
             }
             guard agentSessionLinkAutoWakeAttemptIsStillEligible(attempt, session: session) else {
@@ -402,6 +444,10 @@ extension AgentSessionLinkExecutionRuntime {
                 switch await agentSessionLinkPrepareClaudeWake(attempt, session: session) {
                 case .unchanged: await agentSessionLinkRunPeriodicAttempt(attempt, session: session)
                 case .recheckAfterCompaction: continue
+                // Maintenance runs once per conversation, so the next pass goes straight to the start.
+                case .withholdWake where attempt.isOracleFinished
+                    && session.claudeWakeCompactionSpentConversation.map { $0 == session.providerSessionID } == true:
+                    continue
                 case .withholdWake: cancelWakeAfterClaudeMaintenance(wakeID: wakeID, endpoint: endpoint, session: session)
                 }
                 return
@@ -1341,6 +1387,7 @@ extension AgentSessionLinkExecutionRuntime {
             return
         }
         if attempt.isPeriodic, attempt.periodicProducerDispatchID != dispatchID { return }
+        returnOracleResultsIfNotReady(of: attempt, session: session)
         attempt.task?.cancel()
         session.oversight.pendingAutoWake = nil
         session.monitorObservationSignal.send(())
@@ -1351,6 +1398,7 @@ extension AgentSessionLinkExecutionRuntime {
             "settled.notAttempted"
         )
         agentSessionLinkDrainAutoWakeReevaluationIfOwed(session: session)
+        agentSessionLinkReconcileOracleWake(session)
     }
 
     /// An exact acquired provider-switch dispatch was refused before its transport write.
@@ -1424,10 +1472,13 @@ extension AgentSessionLinkExecutionRuntime {
                     await attempt.periodicProducerTask?.value
                     guard session.oversight.pendingAutoWake?.wakeID == wakeID,
                           agentSessionLinkPeriodicProducerHasSettled(session) else { continue }
+                    returnOracleResultsIfNotReady(of: attempt, session: session)
                     attempt.task?.cancel()
                     session.oversight.pendingAutoWake = nil
                     session.noteMonitorObservationInputsChanged()
                     agentSessionLinkDrainAutoWakeReevaluationIfOwed(session: session)
+                    // The chat can have moved meanwhile, and a result given back must not wait unseen.
+                    agentSessionLinkReconcileOracleWake(session)
                     return
                 }
                 for await _ in session.monitorReadinessChangePublisher.values {

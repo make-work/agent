@@ -22,7 +22,7 @@ public enum WorkflowPromptCatalog {
     public static let descriptors: [WorkflowPromptDescriptor] = [
         WorkflowPromptDescriptor(
             id: .build,
-            description: "Build with RepoPrompt MCP context_builder plan → implement. A structured workflow for implementing features using deep codebase context.",
+            description: "Plan, implement and verify a change using the project’s code and conventions.",
             arguments: [
                 WorkflowPromptArgument(
                     name: "task",
@@ -33,7 +33,7 @@ public enum WorkflowPromptCatalog {
         ),
         WorkflowPromptDescriptor(
             id: .investigate,
-            description: "Deep investigation with RepoPrompt MCP tools. The agent gathers concrete evidence with tools, while chat/oracle synthesizes the selected context into hypotheses and architectural insight.",
+            description: "Investigate a question or failure, test competing explanations and report the evidence.",
             arguments: [
                 WorkflowPromptArgument(
                     name: "issue",
@@ -44,7 +44,7 @@ public enum WorkflowPromptCatalog {
         ),
         WorkflowPromptDescriptor(
             id: .deepPlan,
-            description: "Deep planning workflow that ends at a polished `docs/plans/<topic>-<YYYY-MM-DD>.md` document (no implementation). First action asks the user how involved they want to be (up front / mid-flow / hands-off). Explore agents map seams and optional external research; context_builder produces a complete implementation-ready specification as the preservation baseline; the orchestrator preserves supported implementation-bearing detail while allowing evidence-backed correction and lossless consolidation; a design agent performs a bounded completeness and correctness critique; and a final fidelity check confirms coverage before cleanup.",
+            description: "Write a reviewed implementation plan at the user’s chosen level of autonomy. Stop before implementation.",
             arguments: [
                 WorkflowPromptArgument(
                     name: "topic",
@@ -55,12 +55,12 @@ public enum WorkflowPromptCatalog {
         ),
         WorkflowPromptDescriptor(
             id: .reminder,
-            description: "Token-efficient reminder to use RepoPrompt MCP tools (file_search, read_file, apply_edits, file_actions) instead of built-in alternatives.",
+            description: "Prefer RepoPrompt tools for workspace files, context and authorized delegation.",
             arguments: []
         ),
         WorkflowPromptDescriptor(
             id: .oracleExport,
-            description: "Export a ChatGPT-ready prompt file. Determines whether the task is a Question, Plan, or Review (confirming only when needed), uses a fast path for simple tasks, reviews the selection/prompt, and writes a unique export file.",
+            description: "Export a local ChatGPT prompt with the relevant code and context for a question, plan or diff review.",
             arguments: [
                 WorkflowPromptArgument(
                     name: "problem",
@@ -71,7 +71,7 @@ public enum WorkflowPromptCatalog {
         ),
         WorkflowPromptDescriptor(
             id: .review,
-            description: "Code review workflow using the git tool and context_builder. Assesses change scope, gathers context, and provides structured review feedback for PRs, commits, or uncommitted changes.",
+            description: "Review a change for material regressions and risks. Report verified findings and gaps in coverage.",
             arguments: [
                 WorkflowPromptArgument(
                     name: "scope",
@@ -82,7 +82,7 @@ public enum WorkflowPromptCatalog {
         ),
         WorkflowPromptDescriptor(
             id: .refactor,
-            description: "Refactoring assistant that analyzes code structure to identify duplication, complexity, and consolidation opportunities. Proposes safe, incremental improvements without changing core logic.",
+            description: "Simplify code through focused, delegated changes and verify that behavior stays the same.",
             arguments: [
                 WorkflowPromptArgument(
                     name: "target",
@@ -93,7 +93,7 @@ public enum WorkflowPromptCatalog {
         ),
         WorkflowPromptDescriptor(
             id: .orchestrate,
-            description: "Plan, decompose, and delegate complex tasks across multiple agents. Coordinates planning, work breakdown, dispatch, monitoring, and final rollup.",
+            description: "Delegate work to one or more agents, coordinate dependencies and verify the combined result.",
             arguments: [
                 WorkflowPromptArgument(
                     name: "task",
@@ -104,7 +104,7 @@ public enum WorkflowPromptCatalog {
         ),
         WorkflowPromptDescriptor(
             id: .optimize,
-            description: "Iterative performance optimization loop run as a delegation-first orchestration. Phase 1 fans out parallel explore agents to scout bottleneck candidates around the named target (callers, inputs, adjacent operations, shared infrastructure) plus surface mapping (target & call graph, prior perf work, conventions, scope). Phase 2 routes setup design (metric, instrumentation, first-pass candidates grounded in the bottleneck scouting) through context_builder in plan mode. Phase 3 dispatches a pair to land instrumentation and capture a multi-sample baseline. Phase 4 loops plan → dispatch pair for one optimize+harden cycle → re-measure → ask oracle for next plan until the oracle signals satisfaction, the target metric is met, or the iteration cap is reached.",
+            description: "Measure a bottleneck, delegate focused experiments and retain verified improvements within budget.",
             arguments: [
                 WorkflowPromptArgument(
                     name: "target",

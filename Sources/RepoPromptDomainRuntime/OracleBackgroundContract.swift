@@ -4,9 +4,9 @@ import RepoPromptShared
 
 /// Approved opt-in vocabulary. Default send/read behavior and legacy errors remain separate.
 package enum OracleBackgroundContract {
-    package static let startDescription = "background=true starts Oracle work across turns. Stop cancels it. Collect with oracle_chat_log op=\"collect\". No background export."
+    package static let startDescription = "background=true returns a handle at once. Start several to run Oracles side by side, then end your turn: finished Oracles wake you. Collect with oracle_chat_log op=\"collect\". A blocking call returns the same handle if the user writes first. Use a blocking call when another agent is waiting for your result. Stop cancels."
     package static let cancelDescription = "op=\"cancel\" needs oracle_turn_id and oracle_group_id (group) or full chat_id UUID (single)."
-    package static let collectDescription = "op=\"collect\" is nonblocking: no IDs lists this process; use saved IDs after restart. Single calls need full chat_id UUID and oracle_turn_id; grouped selectors are unchanged. Optional `page`: pass `{}` to discover recoverable sources, or `{id, offset, max_bytes?}` (4–6144 bytes, default 6144) to replay an exact UTF-8 byte slice locally; `op=\"read\"` supports paging in app-backed Agent Mode (current run) and direct headless, while `op=\"collect\"` paging requires app-backed handles."
+    package static let collectDescription = "op=\"collect\" never blocks: without IDs it lists this process's calls; after restart use saved IDs. A single call needs full chat_id UUID and oracle_turn_id; a group needs both Oracle IDs. `page`: `{}` lists recoverable sources; `{id, offset, max_bytes?}` (4–6144, default 6144) replays an exact UTF-8 slice. Collect paging needs app-backed handles; read paging also works in direct headless."
     package static let recoveryGuidance = "Collect without IDs after compaction; after restart use saved IDs."
     package static let promptQualification = "Background calls belong to this Agent session; collect or cancel them across turns."
 
@@ -44,7 +44,7 @@ package enum OracleBackgroundContract {
         case unsupported, busy, notFound = "not_found", interrupted, notRunning = "not_running", cancelling, limit, unavailable, empty
         package var message: String {
             switch self {
-            case .unsupported: "Use app-backed Agent Mode with export_response=false, or use a blocking call."
+            case .unsupported: "Use app-backed Agent Mode or a blocking call."
             case .busy: "Oracle work is busy or stopping. Collect the returned handle, or wait and retry."
             case .notFound: "Oracle call not found for this session. Collect without IDs to list this process's calls."
             case .interrupted: "This Oracle call was interrupted. It cannot resume; start a new chat."

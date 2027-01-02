@@ -7,6 +7,7 @@ import RepoPromptSecureStorage
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
+import RepoPromptShared
 import RepoPromptWorkspaceContext
 import XCTest
 
@@ -260,6 +261,18 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
         let fixture = try await makeFixture()
         let workflow = await stageComposerState(fixture)
         await makeRunning(fixture)
+        let session = fixture.session
+        // The send starts on its own as soon as the steer is accepted. A tool call still running holds
+        // it, so the queued entry can be read before the provider has it.
+        let toolID = UUID()
+        let tools = try await AgentSessionActor.run {
+            let tools = fixture.viewModel.test_runtimeHost.route.toolExecutionRuntime
+            try tools.registerToolExecution(
+                executionID: toolID, runID: XCTUnwrap(session.runID), connectionID: nil, toolName: "read_file", cancel: {}
+            )
+            return tools
+        }
+        defer { tools.unregisterToolExecution(executionID: toolID, countAsEnded: false) }
 
         let outcome = await steer(fixture)
 
@@ -276,8 +289,117 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
             let row = try XCTUnwrap(fixture.session.items.first { $0.id == delivery.targetItemID })
             XCTAssertEqual(row.text, Self.message)
             XCTAssertEqual(row.crossSessionAttribution?.sourceSessionID, Self.observerEndpoint.sessionID)
+            XCTAssertEqual(row.crossSessionAttribution?.sourceName, "Overseer")
+            XCTAssertTrue(fixture.providerLog.messages.isEmpty)
+        }
+        tools.unregisterToolExecution(executionID: toolID, countAsEnded: false)
+        try await AsyncTestWait.waitUntil("queued steer reaches provider", timeout: 10) {
+            await AgentSessionActor.run {
+                !fixture.providerLog.messages.isEmpty && session.claudeSteeringFlushTask == nil
+            }
+        }
+        await AgentSessionActor.run {
+            let sent = fixture.providerLog.messages
+            XCTAssertEqual(sent.count, 1)
+            XCTAssertTrue(sent.allSatisfy { $0.contains(Self.managedDelegation) })
+            XCTAssertTrue(sent.allSatisfy { $0.contains(AgentSessionLinkMessageEnvelope.escaped(Self.message)) })
+            XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
+            XCTAssertEqual(session.items.count(where: { $0.id == delivery.targetItemID }), 1)
+            XCTAssertFalse(session.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" })
         }
         await assertComposerUntouched(fixture, workflow: workflow)
+    }
+
+    func testSteerStaysQueuedWhileChildWaitsAreSlowToEnd() async throws {
+        for stop in [false, true] {
+            let fixture = try await makeFixture()
+            await makeRunning(fixture)
+            let session = fixture.session
+            let host = await AgentSessionActor.run { fixture.viewModel.test_runtimeHost }
+            let calls = OSAllocatedUnfairLock(initialState: 0)
+            let registration = try await AgentSessionActor.run {
+                let runID = try XCTUnwrap(session.runID)
+                return host.route.toolExecutionRuntime.beginAgentRunWaitScope(
+                    parentRunID: runID,
+                    metadata: .init(connectionID: nil, clientName: nil, windowID: host.routeID),
+                    sessionIDs: [UUID(), UUID()],
+                    timeoutSeconds: 60,
+                    exactPublication: { _ in
+                        calls.withLock { $0 += 1 }
+                        return nil
+                    }
+                )
+            }
+            guard case let .delivered(delivery) = await steer(fixture) else {
+                return XCTFail("Expected a delivered steer, stop: \(stop)")
+            }
+            let providerText = AgentSessionLinkMessageEnvelope.escaped(Self.message)
+            XCTAssertEqual(delivery.deliveryState, .queuedInterrupt)
+            try await AsyncTestWait.waitUntil("child waits woken twice", timeout: 10) {
+                calls.withLock { $0 } >= 4
+            }
+            await AgentSessionActor.run {
+                XCTAssertEqual(session.pendingClaudeSteeringInstructions.count, 1)
+                XCTAssertTrue(session.items.contains { $0.id == delivery.targetItemID })
+            }
+            if stop {
+                await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID)
+                try await AsyncTestWait.waitUntil("Stop withdraws the waiting steer", timeout: 10) {
+                    await AgentSessionActor.run {
+                        !session.runState.isActive && session.pendingClaudeSteeringInstructions.isEmpty
+                    }
+                }
+                await AgentSessionActor.run {
+                    XCTAssertFalse(fixture.providerLog.messages.contains { $0.contains(providerText) })
+                    XCTAssertTrue(session.items.contains {
+                        $0.kind == .system && $0.recoveryDiagnostic?.outcome == "notDispatched"
+                            && $0.text.contains("was not delivered")
+                    })
+                }
+            } else {
+                await AgentSessionActor.run {
+                    host.route.toolExecutionRuntime.endAgentRunWaitScope(registration.token, completion: .init(
+                        reason: .cancelled, result: "cancelled", winnerSessionID: nil, pendingSessionIDs: [], errorDescription: nil
+                    ))
+                }
+                try await AsyncTestWait.waitUntil("queued steer reaches provider", timeout: 10) {
+                    fixture.providerLog.messages.contains { $0.contains(providerText) }
+                }
+                XCTAssertEqual(fixture.providerLog.messages.count(where: { $0.contains(providerText) }), 1)
+            }
+            await AgentSessionActor.run {
+                host.route.toolExecutionRuntime.endAgentRunWaitScope(registration.token, completion: .init(
+                    reason: .cancelled, result: "cancelled", winnerSessionID: nil, pendingSessionIDs: [], errorDescription: nil
+                ))
+            }
+        }
+    }
+
+    /// Nothing can wake a wait whose child publication is gone, so the message must not stay behind it.
+    func testSteerIsSentWhenNoChildWaitCanBeWoken() async throws {
+        let fixture = try await makeFixture()
+        await makeRunning(fixture)
+        let session = fixture.session
+        let host = await AgentSessionActor.run { fixture.viewModel.test_runtimeHost }
+        let registration = try await AgentSessionActor.run {
+            try host.route.toolExecutionRuntime.beginAgentRunWaitScope(
+                parentRunID: XCTUnwrap(session.runID),
+                metadata: .init(connectionID: nil, clientName: nil, windowID: host.routeID),
+                sessionIDs: [UUID()], timeoutSeconds: 600, exactPublication: { _ in nil }
+            )
+        }
+        addTeardownBlock { @AgentSessionActor in
+            host.route.toolExecutionRuntime.endAgentRunWaitScope(registration.token, completion: .init(
+                reason: .cancelled, result: "cancelled", winnerSessionID: nil, pendingSessionIDs: [], errorDescription: nil
+            ))
+        }
+        guard case .delivered = await steer(fixture) else { return XCTFail("Expected a delivered steer") }
+        let providerText = AgentSessionLinkMessageEnvelope.escaped(Self.message)
+
+        try await AsyncTestWait.waitUntil("queued steer reaches provider", timeout: 10) {
+            fixture.providerLog.messages.contains { $0.contains(providerText) }
+        }
+        XCTAssertEqual(fixture.providerLog.messages.count(where: { $0.contains(providerText) }), 1)
     }
 
     func testWithdrawnClaudeInterruptsLeaveOneNoticePerSenderAfterQueueReceipts() async throws {
@@ -999,14 +1121,18 @@ private actor SteerRecordingNativeController: NativeAgentRuntimeControlling {
     private var configuration = SessionLinkNativeConfigurationFixture()
     private let log: SteerProviderMessageLog
     private let stream: AsyncStream<NativeAgentRuntimeEvent>
+    private let streamContinuation: AsyncStream<NativeAgentRuntimeEvent>.Continuation
+    private var activeSession = false
 
     init(log: SteerProviderMessageLog) {
         self.log = log
-        stream = AsyncStream { $0.finish() }
+        let pair = AsyncStream<NativeAgentRuntimeEvent>.makeStream()
+        stream = pair.stream
+        streamContinuation = pair.continuation
     }
 
     var hasActiveSession: Bool {
-        false
+        activeSession
     }
 
     var hasTurnInFlight: Bool {
@@ -1027,6 +1153,7 @@ private actor SteerRecordingNativeController: NativeAgentRuntimeControlling {
         systemPromptOverride _: String?
     ) async throws -> NativeAgentRuntimeSessionRef {
         configuration.replaceProcess()
+        activeSession = true
         return NativeAgentRuntimeSessionRef(sessionID: "managed-steer-stub")
     }
 
@@ -1058,6 +1185,7 @@ private actor SteerRecordingNativeController: NativeAgentRuntimeControlling {
     }
 
     func shutdown() {
+        activeSession = false
         configuration.replaceProcess()
     }
 

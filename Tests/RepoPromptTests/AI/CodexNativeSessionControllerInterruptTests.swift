@@ -78,6 +78,47 @@ final class CodexNativeSessionControllerInterruptTests: XCTestCase {
             "fresh-turn"
         )
     }
+
+    func testItemStartedForContextCompactionIsReported() async {
+        for itemType in ["contextCompaction", "context_compaction"] {
+            let controller = CodexNativeSessionController(
+                client: CodexAppServerClient(), runID: UUID(), tabID: UUID(), windowID: 1,
+                workspacePaths: .uniform(NSTemporaryDirectory()), options: .agentModeDefault(),
+                requestExecutor: { _, _, _ in [:] }
+            )
+            await controller.test_installThreadState(threadID: "thread", authoritativeTurnID: "turn", routingTurnID: "turn")
+            let stream = controller.events
+            let item: CodexJSONValue = .object(["id": .string("compact-1"), "type": .string(itemType)])
+            let params: [String: CodexJSONValue] = [
+                "threadId": .string("thread"),
+                "turnId": .string("turn"),
+                "item": item
+            ]
+            await controller.test_handleNotification(method: "item/started", params: params)
+            await controller.test_handleNotification(method: "item/completed", params: params)
+            await controller.shutdown()
+
+            var started = false
+            var compacted = false
+            for await event in stream {
+                switch event {
+                case let .contextCompactionStarted(turnID):
+                    XCTAssertEqual(turnID, "turn", itemType)
+                    XCTAssertFalse(started, itemType)
+                    started = true
+                case let .contextCompacted(turnID):
+                    XCTAssertEqual(turnID, "turn", itemType)
+                    XCTAssertTrue(started, "\(itemType) completion must follow started")
+                    XCTAssertFalse(compacted, itemType)
+                    compacted = true
+                default:
+                    break
+                }
+            }
+            XCTAssertTrue(started, itemType)
+            XCTAssertTrue(compacted, "\(itemType) item/started must not drop item/completed")
+        }
+    }
 }
 
 final class CodexMCPDiscoveryPolicyTests: XCTestCase {

@@ -34,6 +34,7 @@ extension AgentModeViewModel {
             currentTabID: tabID,
             runState: runState,
             runningStatusText: runningStatusText,
+            oracleRunsWhileIdle: !runState.isActive && composerOracleBackgroundCancelTarget(tabID: tabID) != nil,
             activeAgentRunStartedAt: activeAgentRunStartedAt,
             waitingPrompt: waitingPrompt,
             pendingAskUser: live.map(\.pendingAskUser) ?? pendingAskUser(for: tabID),

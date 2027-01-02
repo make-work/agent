@@ -227,6 +227,7 @@ extension AgentTranscriptProjectionBuilder {
     }
 
     static func compactTierCount(for turn: AgentTranscriptTurn, countingRows: Bool) -> Int {
+        let turn = turn.withoutKeptMessages
         var count = turn.request == nil ? 0 : 1
         count += recoveryDiagnosticBlocks(for: turn, archived: false).count
         var emittedConclusionActivityIDs = Set<UUID>()
@@ -256,6 +257,7 @@ extension AgentTranscriptProjectionBuilder {
     }
 
     static func compactedRows(for turn: AgentTranscriptTurn) -> [AgentChatItem] {
+        let turn = turn.withoutKeptMessages
         var rows: [AgentChatItem] = []
         if let request = turn.request?.toItem() {
             rows.append(request)
@@ -343,7 +345,7 @@ extension AgentTranscriptProjectionBuilder {
     ) -> Int {
         let turn = excludingQuiet ? AgentTranscriptIO.quietLocalProjectionTurn(turn) : turn
         var count = turn.request == nil ? 0 : 1
-        let info = replyPresentation ? replyPresentationInfo(in: turn, excludingQuiet: excludingQuiet, detailedToolTailLimit: detailedToolTailLimit) : nil
+        let info = replyPresentation ? replyPresentationInfo(in: turn, excludingQuiet: excludingQuiet) : nil
         let replies = info?.ids ?? [:]
         var emittedConclusionActivityIDs = Set<UUID>()
         for span in turn.responseSpans {
