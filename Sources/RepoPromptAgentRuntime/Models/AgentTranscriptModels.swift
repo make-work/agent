@@ -1400,7 +1400,6 @@ package struct AgentArchivedTranscriptSnapshot: Equatable {
     package let rows: [AgentChatItem]
     package let rowAnchorIndex: [UUID: AgentTranscriptAnchor]
     package let anchorBlockIndex: [AgentTranscriptAnchor: String]
-    package let compressedItems: [CompressedTranscriptItem]
     package let presentedRowCount: Int
     package let blockCount: Int
 
@@ -1409,7 +1408,6 @@ package struct AgentArchivedTranscriptSnapshot: Equatable {
         rows: [AgentChatItem] = [],
         rowAnchorIndex: [UUID: AgentTranscriptAnchor] = [:],
         anchorBlockIndex: [AgentTranscriptAnchor: String] = [:],
-        compressedItems: [CompressedTranscriptItem] = [],
         presentedRowCount: Int = 0,
         blockCount: Int = 0
     ) {
@@ -1417,7 +1415,6 @@ package struct AgentArchivedTranscriptSnapshot: Equatable {
         self.rows = rows
         self.rowAnchorIndex = rowAnchorIndex
         self.anchorBlockIndex = anchorBlockIndex
-        self.compressedItems = compressedItems
         self.presentedRowCount = max(0, presentedRowCount)
         self.blockCount = max(0, blockCount)
     }

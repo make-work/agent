@@ -1158,7 +1158,6 @@ package enum AgentTranscriptProjectionBuilder {
                 fullProjection.anchorBlockIndex,
                 retaining: archivedBlockIDs
             ),
-            compressedItems: fullProjection.archivedRows.map { .single($0) },
             presentedRowCount: presentedItemCount(for: fullProjection.archivedBlocks),
             blockCount: fullProjection.archivedBlocks.count
         )

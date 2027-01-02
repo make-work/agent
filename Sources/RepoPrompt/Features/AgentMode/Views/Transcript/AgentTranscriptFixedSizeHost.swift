@@ -20,9 +20,28 @@ enum AgentTranscriptFixedSizeHostSizing {
     }
 }
 
+#if DEBUG
+    @MainActor
+    protocol AgentTranscriptHostingViewDebugInspecting: AnyObject {
+        var isPresentationVisible: Bool { get }
+        var hasPendingHiddenLayout: Bool { get }
+        var forwardedNeedsLayoutCount: Int { get }
+        var layoutPassCount: Int { get }
+        func setPresentationVisible(_ visible: Bool)
+    }
+#endif
+
 /// Child `NSHostingView` configured as a hard sizing barrier (`sizingOptions = []`,
 /// no intrinsic content size, no ancestor constraint invalidation).
 final class AgentTranscriptHostingView<Content: View>: NSHostingView<Content> {
+    private(set) var isPresentationVisible = true
+    private(set) var hasPendingHiddenLayout = false
+
+    #if DEBUG
+        private(set) var forwardedNeedsLayoutCount = 0
+        private(set) var layoutPassCount = 0
+    #endif
+
     override var intrinsicContentSize: NSSize {
         NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
     }
@@ -40,7 +59,75 @@ final class AgentTranscriptHostingView<Content: View>: NSHostingView<Content> {
             // to schedule an outer `NSHostingView` layout pass on macOS 26+.
         }
     }
+
+    override var needsLayout: Bool {
+        get { super.needsLayout }
+        set {
+            if !newValue {
+                super.needsLayout = false
+                return
+            }
+            guard !isPresentationVisible, window != nil else {
+                #if DEBUG
+                    forwardedNeedsLayoutCount += 1
+                #endif
+                super.needsLayout = true
+                return
+            }
+            hasPendingHiddenLayout = true
+        }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        let sizeChanged = newSize != frame.size
+        super.setFrameSize(newSize)
+        if sizeChanged, !isPresentationVisible, window != nil {
+            hasPendingHiddenLayout = true
+        }
+    }
+
+    override func setBoundsSize(_ newSize: NSSize) {
+        let sizeChanged = newSize != bounds.size
+        super.setBoundsSize(newSize)
+        if sizeChanged, !isPresentationVisible, window != nil {
+            hasPendingHiddenLayout = true
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            hasPendingHiddenLayout = false
+        }
+    }
+
+    #if DEBUG
+        override func layout() {
+            layoutPassCount += 1
+            super.layout()
+        }
+    #endif
+
+    func setPresentationVisible(_ visible: Bool) {
+        guard isPresentationVisible != visible else { return }
+        isPresentationVisible = visible
+        guard visible, hasPendingHiddenLayout else { return }
+        hasPendingHiddenLayout = false
+        guard window != nil else { return }
+        #if DEBUG
+            forwardedNeedsLayoutCount += 1
+        #endif
+        super.needsLayout = true
+    }
+
+    func resetPendingHiddenLayout() {
+        hasPendingHiddenLayout = false
+    }
 }
+
+#if DEBUG
+    extension AgentTranscriptHostingView: AgentTranscriptHostingViewDebugInspecting {}
+#endif
 
 /// Explicit value bridge for SwiftUI environment entries needed inside the hosted transcript.
 /// Avoids copying `EnvironmentValues` wholesale across `NSHostingView` boundaries, which would
@@ -151,6 +238,7 @@ private struct AgentTranscriptFixedSizeRepresentable<Inputs: Equatable, Content:
         let hostingView = AgentTranscriptHostingView(rootView: content(environment))
         hostingView.sizingOptions = []
         hostingView.sceneBridgingOptions = []
+        hostingView.setPresentationVisible(environment.windowIsPresentationVisible)
         return hostingView
     }
 
@@ -161,11 +249,24 @@ private struct AgentTranscriptFixedSizeRepresentable<Inputs: Equatable, Content:
            lastInputs == inputs,
            lastEnvironment.matches(environment)
         {
+            nsView.setPresentationVisible(environment.windowIsPresentationVisible)
+            return
+        }
+        if !nsView.isPresentationVisible, !environment.windowIsPresentationVisible {
+            // Already hidden: coalesce without churning the hosted ViewGraph until reveal.
+            nsView.needsLayout = true
             return
         }
         context.coordinator.lastInputs = inputs
         context.coordinator.lastEnvironment = environment
         nsView.rootView = content(environment)
+        nsView.setPresentationVisible(environment.windowIsPresentationVisible)
+    }
+
+    static func dismantleNSView(_ nsView: AgentTranscriptHostingView<Content>, coordinator: Coordinator) {
+        nsView.resetPendingHiddenLayout()
+        coordinator.lastInputs = nil
+        coordinator.lastEnvironment = nil
     }
 
     func sizeThatFits(

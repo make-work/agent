@@ -26,6 +26,7 @@ final class AgentTranscriptFixedSizeHostTests: XCTestCase {
     private final class OuterShellModel: ObservableObject {
         @Published var composerInset: CGFloat = 0
         @Published var presentationVisible = true
+        @Published var isTranscriptMounted = true
         @Published var unrelatedTick = 0
     }
 
@@ -400,5 +401,306 @@ final class AgentTranscriptFixedSizeHostTests: XCTestCase {
         XCTAssertEqual(recorder.lastInset, 48)
         XCTAssertFalse(recorder.lastPresentationVisible)
         XCTAssertEqual(recorder.preservedTokens.count, 1)
+    }
+
+    func testHiddenTranscriptHostCoalescesLayoutRequestsForMixedHeight120And121EntryStacks() throws {
+        struct MixedHeightRow: Identifiable {
+            let id: Int
+            let height: CGFloat
+        }
+
+        @MainActor
+        final class MixedHeightStore: ObservableObject {
+            @Published var rows: [MixedHeightRow]
+
+            init(count: Int) {
+                rows = (0 ..< count).map { index in
+                    MixedHeightRow(id: index, height: index.isMultiple(of: 5) ? 420 : 54)
+                }
+            }
+
+            func appendRow() {
+                let nextID = rows.count
+                rows.append(MixedHeightRow(id: nextID, height: nextID.isMultiple(of: 5) ? 420 : 54))
+            }
+        }
+
+        struct SelectableTextWitness: NSViewRepresentable {
+            let textView: NSTextView
+
+            func makeNSView(context _: Context) -> NSTextView {
+                textView
+            }
+
+            func updateNSView(_: NSTextView, context _: Context) {}
+        }
+
+        struct MixedHeightTranscriptContent: View {
+            @ObservedObject var store: MixedHeightStore
+            let inset: CGFloat
+            let recorder: ProbeRecorder
+            let selectionWitness: NSTextView
+            @Environment(\.windowIsPresentationVisible) private var presentationVisible
+            @State private var preservedToken = UUID()
+
+            var body: some View {
+                let _ = {
+                    recorder.innerBodyCount += 1
+                    recorder.lastRowCount = store.rows.count
+                    recorder.lastInset = inset
+                    recorder.lastPresentationVisible = presentationVisible
+                    if recorder.preservedTokens.last != preservedToken {
+                        recorder.preservedTokens.append(preservedToken)
+                    }
+                }()
+                ScrollView {
+                    TranscriptRowStack(rows: store.rows, spacing: 8) { row in
+                        if row.id == 2 {
+                            SelectableTextWitness(textView: selectionWitness)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: row.height)
+                                .accessibilityIdentifier("mixed-row-\(row.id)")
+                        } else {
+                            Color.clear
+                                .frame(maxWidth: .infinity)
+                                .frame(height: row.height)
+                                .accessibilityIdentifier("mixed-row-\(row.id)")
+                        }
+                    }
+                }
+            }
+        }
+
+        struct MixedHeightOuterHarness: View {
+            @ObservedObject var outer: OuterShellModel
+            let store: MixedHeightStore
+            let recorder: ProbeRecorder
+            let selectionWitness: NSTextView
+            let composerHeight: CGFloat
+
+            var body: some View {
+                let _ = (recorder.outerBodyCount += 1)
+                VStack(spacing: 0) {
+                    if outer.isTranscriptMounted {
+                        AgentTranscriptFixedSizeHost(inputs: outer.composerInset) { environment in
+                            MixedHeightTranscriptContent(
+                                store: store,
+                                inset: outer.composerInset,
+                                recorder: recorder,
+                                selectionWitness: selectionWitness
+                            )
+                            .applyingTranscriptHostEnvironment(environment)
+                        }
+                    } else {
+                        Color.clear
+                    }
+                    Color.clear
+                        .frame(height: composerHeight)
+                }
+                .environment(\.windowIsPresentationVisible, outer.presentationVisible)
+            }
+        }
+
+        func findScrollView(in root: NSView) -> NSScrollView? {
+            if let scrollView = root as? NSScrollView {
+                return scrollView
+            }
+            for subview in root.subviews {
+                if let found = findScrollView(in: subview) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        _ = NSApplication.shared
+        for initialCount in [120, 121] {
+            let outer = OuterShellModel()
+            let store = MixedHeightStore(count: initialCount)
+            let recorder = ProbeRecorder()
+            let selectionWitness = NSTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 54))
+            selectionWitness.string = "Preserved transcript selection witness"
+            let composerHeight: CGFloat = 60
+
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 640, height: 500),
+                styleMask: [.titled, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            defer {
+                window.contentView = nil
+                window.close()
+            }
+
+            let outerHost = CountingOuterHostingView(
+                rootView: MixedHeightOuterHarness(
+                    outer: outer,
+                    store: store,
+                    recorder: recorder,
+                    selectionWitness: selectionWitness,
+                    composerHeight: composerHeight
+                )
+            )
+            outerHost.frame = window.contentLayoutRect
+            outerHost.autoresizingMask = [.width, .height]
+            window.contentView = outerHost
+            outerHost.layoutSubtreeIfNeeded()
+            pumpRunLoop()
+
+            let innerHost = try XCTUnwrap(findInnerTranscriptHostingView(in: outerHost))
+            let inspectable = try XCTUnwrap(innerHost as? any AgentTranscriptHostingViewDebugInspecting)
+            let scrollView = try XCTUnwrap(findScrollView(in: innerHost))
+            let anchorOffset = NSPoint(x: 0, y: 180)
+            scrollView.contentView.scroll(to: anchorOffset)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+            let expectedSelection = NSRange(location: 10, length: 10)
+            selectionWitness.setSelectedRange(expectedSelection)
+            pumpRunLoop()
+            let settledOrigin = scrollView.contentView.bounds.origin
+
+            // Hide while attached and settle the visibility transition.
+            outer.presentationVisible = false
+            outerHost.layoutSubtreeIfNeeded()
+            innerHost.layoutSubtreeIfNeeded()
+            pumpRunLoop()
+            XCTAssertFalse(recorder.lastPresentationVisible, "count=\(initialCount) should receive hide transition")
+            XCTAssertFalse(inspectable.isPresentationVisible)
+            XCTAssertFalse(innerHost.needsLayout, "count=\(initialCount) should settle clean before hidden burst")
+
+            let innerBodyBeforeHiddenBurst = recorder.innerBodyCount
+            let forwardedBeforeHiddenBurst = inspectable.forwardedNeedsLayoutCount
+            let layoutPassesBeforeHiddenBurst = inspectable.layoutPassCount
+
+            // Inject 100 hidden layout requests, an outer input update, and a resize while hidden.
+            var forwardedHiddenNeedsLayoutCount = 0
+            for _ in 0 ..< 100 {
+                innerHost.needsLayout = true
+                if innerHost.needsLayout {
+                    forwardedHiddenNeedsLayoutCount += 1
+                    innerHost.needsLayout = false
+                }
+            }
+            outer.composerInset = 36
+            window.setContentSize(NSSize(width: 820, height: 660))
+            outerHost.frame = window.contentLayoutRect
+            outerHost.layoutSubtreeIfNeeded()
+            pumpRunLoop()
+
+            XCTAssertEqual(
+                forwardedHiddenNeedsLayoutCount,
+                0,
+                "count=\(initialCount) must coalesce hidden needsLayout=true requests without forwarding to AppKit"
+            )
+            XCTAssertEqual(
+                inspectable.forwardedNeedsLayoutCount,
+                forwardedBeforeHiddenBurst,
+                "count=\(initialCount) must forward 0 needsLayout=true calls while hidden"
+            )
+            XCTAssertEqual(
+                inspectable.layoutPassCount,
+                layoutPassesBeforeHiddenBurst,
+                "count=\(initialCount) must run 0 AppKit layout passes while hidden"
+            )
+            XCTAssertEqual(
+                recorder.innerBodyCount,
+                innerBodyBeforeHiddenBurst,
+                "count=\(initialCount) must not churn hosted rootView while already hidden"
+            )
+
+            // Also mutate the hosted transcript store while hidden: AppKit layout must still stay coalesced.
+            store.appendRow()
+            pumpRunLoop()
+
+            XCTAssertEqual(
+                inspectable.forwardedNeedsLayoutCount,
+                forwardedBeforeHiddenBurst,
+                "count=\(initialCount) must forward 0 needsLayout=true calls after hidden store mutation"
+            )
+            XCTAssertEqual(
+                inspectable.layoutPassCount,
+                layoutPassesBeforeHiddenBurst,
+                "count=\(initialCount) must run 0 AppKit layout passes after hidden store mutation"
+            )
+            XCTAssertTrue(
+                inspectable.hasPendingHiddenLayout,
+                "count=\(initialCount) must record pending hidden layout for reveal catch-up"
+            )
+            XCTAssertFalse(
+                innerHost.needsLayout,
+                "count=\(initialCount) must not leave AppKit needsLayout dirty while hidden"
+            )
+
+            // Reveal: must replay one coalesced catch-up layout with latest state, frame size, anchor, and @State.
+            outer.presentationVisible = true
+            outerHost.layoutSubtreeIfNeeded()
+            XCTAssertTrue(inspectable.isPresentationVisible)
+            XCTAssertFalse(inspectable.hasPendingHiddenLayout)
+            XCTAssertEqual(
+                inspectable.forwardedNeedsLayoutCount,
+                forwardedBeforeHiddenBurst + 1,
+                "count=\(initialCount) reveal must replay super.needsLayout = true exactly once"
+            )
+            innerHost.layoutSubtreeIfNeeded()
+            pumpRunLoop()
+
+            XCTAssertEqual(
+                inspectable.layoutPassCount,
+                layoutPassesBeforeHiddenBurst + 1,
+                "count=\(initialCount) reveal must perform one coalesced catch-up layout pass"
+            )
+            XCTAssertTrue(recorder.lastPresentationVisible)
+            XCTAssertEqual(recorder.lastRowCount, initialCount + 1)
+            XCTAssertEqual(recorder.lastInset, 36)
+            XCTAssertEqual(innerHost.frame.width, 820, accuracy: 0.5)
+            XCTAssertEqual(innerHost.frame.height, 600, accuracy: 0.5)
+            XCTAssertEqual(recorder.preservedTokens.count, 1, "count=\(initialCount) must preserve inner @State")
+            XCTAssertEqual(
+                selectionWitness.selectedRange(),
+                expectedSelection,
+                "count=\(initialCount) must preserve text selection across hide/reveal"
+            )
+            XCTAssertEqual(
+                scrollView.contentView.bounds.origin.y,
+                settledOrigin.y,
+                accuracy: 2.0,
+                "count=\(initialCount) must preserve scroll anchor across hide/reveal"
+            )
+
+            // Detach while hidden with a pending layout via dismantle + window removal:
+            // must clear pending state with zero late replays after detach.
+            outer.presentationVisible = false
+            outerHost.layoutSubtreeIfNeeded()
+            innerHost.layoutSubtreeIfNeeded()
+            pumpRunLoop()
+            innerHost.needsLayout = true
+            XCTAssertTrue(inspectable.hasPendingHiddenLayout)
+            XCTAssertFalse(innerHost.needsLayout)
+
+            outer.isTranscriptMounted = false
+            outerHost.layoutSubtreeIfNeeded()
+            pumpRunLoop()
+            XCTAssertNil(innerHost.window)
+            XCTAssertFalse(inspectable.hasPendingHiddenLayout, "count=\(initialCount) detach must clear pending hidden layout")
+
+            let needsLayoutAfterDetach = innerHost.needsLayout
+            let innerBodyAfterDetach = recorder.innerBodyCount
+            let forwardedAfterDetach = inspectable.forwardedNeedsLayoutCount
+            let layoutPassesAfterDetach = inspectable.layoutPassCount
+            inspectable.setPresentationVisible(true)
+            outer.presentationVisible = true
+            outerHost.layoutSubtreeIfNeeded()
+            pumpRunLoop()
+            XCTAssertEqual(
+                innerHost.needsLayout,
+                needsLayoutAfterDetach,
+                "count=\(initialCount) must not replay pending hidden layout after detach"
+            )
+            XCTAssertFalse(inspectable.hasPendingHiddenLayout)
+            XCTAssertEqual(inspectable.forwardedNeedsLayoutCount, forwardedAfterDetach)
+            XCTAssertEqual(inspectable.layoutPassCount, layoutPassesAfterDetach)
+            XCTAssertEqual(recorder.innerBodyCount, innerBodyAfterDetach)
+        }
     }
 }

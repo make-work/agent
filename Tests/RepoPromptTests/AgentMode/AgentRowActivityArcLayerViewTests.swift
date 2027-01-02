@@ -297,3 +297,143 @@ final class AgentReservedIndicatorSlotTests: XCTestCase {
         (view is NSProgressIndicator ? 1 : 0) + view.subviews.reduce(0) { $0 + progressIndicatorCount(in: $1) }
     }
 }
+
+@MainActor
+final class CancelSpinnerVisibilityTests: XCTestCase {
+    @MainActor
+    private final class SpinnerHostModel: ObservableObject {
+        @Published var isPresentationVisible = true
+        @Published var isShowingCancel = true
+        @Published var redundantTick = 0
+    }
+
+    private struct EquatableFirewall: View, @MainActor Equatable {
+        let isShowingCancel: Bool
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.isShowingCancel == rhs.isShowingCancel
+        }
+
+        var body: some View {
+            if isShowingCancel {
+                CancelButton(source: .agentInput) {}
+            } else {
+                Color.clear.frame(width: 40, height: 40)
+            }
+        }
+    }
+
+    private struct CancelButtonHarness: View {
+        @ObservedObject var model: SpinnerHostModel
+
+        var body: some View {
+            let _ = model.redundantTick
+            EquatableFirewall(isShowingCancel: model.isShowingCancel)
+                .equatable()
+                .environment(\.windowIsPresentationVisible, model.isPresentationVisible)
+        }
+    }
+
+    func testHostedCancelButtonSpinnerGatesRotationOnPresentationVisibilityAndDismantle() {
+        _ = NSApplication.shared
+        let model = SpinnerHostModel()
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 120, height: 120),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+
+        let host = NSHostingView(rootView: CancelButtonHarness(model: model))
+        host.frame = window.contentLayoutRect
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        pumpRunLoop()
+
+        // Visible while attached: 1 keyed rotation.
+        XCTAssertEqual(cancelSpinnerRotationCount(in: host), 1, "visible Stop button must install one rotation")
+
+        // Hidden while still attached (even across redundant updates): 0 rotations.
+        model.isPresentationVisible = false
+        host.layoutSubtreeIfNeeded()
+        pumpRunLoop()
+        XCTAssertEqual(cancelSpinnerRotationCount(in: host), 0, "hidden Stop button must remove its rotation")
+
+        model.redundantTick += 1
+        host.layoutSubtreeIfNeeded()
+        pumpRunLoop()
+        XCTAssertEqual(cancelSpinnerRotationCount(in: host), 0, "redundant updates while hidden must not restart rotation")
+
+        // Revealed while still running: 1 keyed rotation resumes.
+        model.isPresentationVisible = true
+        host.layoutSubtreeIfNeeded()
+        pumpRunLoop()
+        XCTAssertEqual(cancelSpinnerRotationCount(in: host), 1, "revealed Stop button must resume its rotation")
+
+        // Stopped while hidden, then revealed: 0 rotations.
+        model.isPresentationVisible = false
+        host.layoutSubtreeIfNeeded()
+        pumpRunLoop()
+        XCTAssertEqual(cancelSpinnerRotationCount(in: host), 0)
+
+        model.isShowingCancel = false
+        host.layoutSubtreeIfNeeded()
+        pumpRunLoop()
+        XCTAssertEqual(cancelSpinnerRotationCount(in: host), 0)
+
+        model.isPresentationVisible = true
+        host.layoutSubtreeIfNeeded()
+        pumpRunLoop()
+        XCTAssertEqual(cancelSpinnerRotationCount(in: host), 0, "dismantled Stop button must stay stopped after reveal")
+    }
+
+    func testCancelSpinnerLayerViewGatesOnAttachmentAndPresentationVisibility() throws {
+        let spinner = CancelSpinnerLayerView(frame: NSRect(x: 0, y: 0, width: 24, height: 24))
+        spinner.updateAnimation(isAttachedToWindow: false)
+        XCTAssertNil(spinner.arcLayer.animation(forKey: CancelSpinnerLayerView.animationKey))
+
+        spinner.updateAnimation(isAttachedToWindow: true)
+        let installed = try XCTUnwrap(spinner.arcLayer.animation(forKey: CancelSpinnerLayerView.animationKey))
+        spinner.updateAnimation(isAttachedToWindow: true)
+        XCTAssertTrue(
+            spinner.arcLayer.animation(forKey: CancelSpinnerLayerView.animationKey) === installed,
+            "redundant visible updates keep the existing rotation"
+        )
+
+        spinner.isPresentationVisible = false
+        spinner.updateAnimation(isAttachedToWindow: true)
+        XCTAssertNil(spinner.arcLayer.animation(forKey: CancelSpinnerLayerView.animationKey))
+
+        spinner.isPresentationVisible = true
+        spinner.updateAnimation(isAttachedToWindow: false)
+        XCTAssertNil(spinner.arcLayer.animation(forKey: CancelSpinnerLayerView.animationKey))
+
+        spinner.updateAnimation(isAttachedToWindow: true)
+        XCTAssertNotNil(spinner.arcLayer.animation(forKey: CancelSpinnerLayerView.animationKey))
+
+        spinner.updateAnimation(isAttachedToWindow: false)
+        XCTAssertNil(spinner.arcLayer.animation(forKey: CancelSpinnerLayerView.animationKey))
+    }
+
+    private func cancelSpinnerRotationCount(in view: NSView) -> Int {
+        spinnerViews(in: view).reduce(0) { count, spinner in
+            count + (spinner.arcLayer.animation(forKey: CancelSpinnerLayerView.animationKey) != nil ? 1 : 0)
+        }
+    }
+
+    private func spinnerViews(in view: NSView) -> [CancelSpinnerLayerView] {
+        let own: [CancelSpinnerLayerView] = (view as? CancelSpinnerLayerView).map { [$0] } ?? []
+        return own + view.subviews.flatMap { spinnerViews(in: $0) }
+    }
+
+    private func pumpRunLoop(turns: Int = 6) {
+        for _ in 0 ..< turns {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+    }
+}

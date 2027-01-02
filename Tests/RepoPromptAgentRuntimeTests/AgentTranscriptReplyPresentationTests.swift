@@ -1175,4 +1175,88 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
             }
         }
     }
+
+    func testLargeArchivedTranscriptPreservesRowsOrderingAndAnchorsWithoutCompressedItems() throws {
+        let archivedTurnCount = 500
+        let workingTurnCount = 4
+        var items: [AgentChatItem] = []
+        items.reserveCapacity((archivedTurnCount + workingTurnCount) * 4)
+        for turnIndex in 0 ..< (archivedTurnCount + workingTurnCount) {
+            items.append(.user("Request \(turnIndex)", sequenceIndex: items.count))
+            let toolID = UUID()
+            items.append(.toolCall(name: "read_file", invocationID: toolID, argsJSON: "{}", sequenceIndex: items.count))
+            items.append(.toolResult(name: "read_file", invocationID: toolID, resultJSON: "{}", isError: false, sequenceIndex: items.count))
+            items.append(.assistant("Answer \(turnIndex)", sequenceIndex: items.count))
+        }
+
+        var transcript = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed, compact: false)
+        XCTAssertEqual(transcript.turns.count, archivedTurnCount + workingTurnCount)
+        for index in 0 ..< archivedTurnCount {
+            transcript.turns[index].retentionTier = .archived
+        }
+        let compacted = AgentTranscriptCompactor.compact(transcript)
+
+        func build(
+            revealed: Bool,
+            previous: AgentBuiltTranscriptPresentation? = nil,
+            isColdLoad: Bool
+        ) -> AgentBuiltTranscriptPresentation {
+            AgentSessionTranscriptBuilder.buildTranscriptPresentation(
+                from: compacted,
+                sourceItems: [],
+                selectedAgent: .claudeCode,
+                previousPerformanceSnapshot: previous?.performanceSnapshot ?? .empty,
+                previousSanitizedTranscript: previous?.transcript,
+                previousBaseProjection: previous?.baseProjection,
+                previousWorkingProjection: previous?.workingProjection,
+                previousArchivedSnapshot: previous?.archivedSnapshot,
+                previousTurnProjectionCaches: previous?.turnProjectionCaches ?? [:],
+                isCompressedHistoryRevealed: revealed,
+                isColdLoad: isColdLoad
+            )
+        }
+
+        let initialHidden = build(revealed: false, isColdLoad: true)
+        let revealed = build(revealed: true, previous: initialHidden, isColdLoad: false)
+        let reloaded = build(revealed: true, previous: nil, isColdLoad: true)
+        let rehidden = build(revealed: false, previous: reloaded, isColdLoad: false)
+
+        let baseline = initialHidden.archivedSnapshot
+        XCTAssertEqual(baseline.rows.count, archivedTurnCount * 3)
+        XCTAssertGreaterThan(baseline.blocks.count, 0)
+        XCTAssertEqual(baseline.blockCount, baseline.blocks.count)
+        let snapshotLabels = Mirror(reflecting: baseline).children.compactMap(\.label)
+        XCTAssertFalse(
+            snapshotLabels.contains("compressedItems"),
+            "AgentArchivedTranscriptSnapshot must not retain an unused duplicate compressedItems archive array"
+        )
+        XCTAssertEqual(
+            snapshotLabels,
+            ["blocks", "rows", "rowAnchorIndex", "anchorBlockIndex", "presentedRowCount", "blockCount"]
+        )
+
+        let expectedRowIDs = baseline.rows.map(\.id)
+        for candidate in [revealed.archivedSnapshot, reloaded.archivedSnapshot, rehidden.archivedSnapshot] {
+            XCTAssertEqual(candidate, baseline)
+            XCTAssertEqual(candidate.rows.map(\.id), expectedRowIDs)
+            XCTAssertEqual(candidate.rowAnchorIndex, baseline.rowAnchorIndex)
+            XCTAssertEqual(candidate.anchorBlockIndex, baseline.anchorBlockIndex)
+            XCTAssertEqual(candidate.presentedRowCount, baseline.presentedRowCount)
+            XCTAssertEqual(candidate.blockCount, baseline.blockCount)
+        }
+
+        // Verify jump anchors resolve cleanly for every archived row across reveal, reload, and hide.
+        let archivedBlockIDs = Set(baseline.blocks.map(\.id))
+        for row in baseline.rows {
+            let anchor = try XCTUnwrap(baseline.rowAnchorIndex[row.id])
+            let blockID = try XCTUnwrap(baseline.anchorBlockIndex[anchor])
+            XCTAssertTrue(archivedBlockIDs.contains(blockID))
+        }
+        XCTAssertEqual(revealed.projection.archivedBlocks, baseline.blocks)
+        XCTAssertEqual(revealed.projection.archivedRows.map(\.id), expectedRowIDs)
+        XCTAssertEqual(reloaded.projection.archivedBlocks, baseline.blocks)
+        XCTAssertEqual(reloaded.projection.archivedRows.map(\.id), expectedRowIDs)
+        XCTAssertTrue(rehidden.projection.archivedBlocks.isEmpty)
+        XCTAssertTrue(rehidden.projection.archivedRows.isEmpty)
+    }
 }

@@ -47,15 +47,19 @@ struct LoadingIndicatorWithStop: View {
     }
 }
 
-private struct LayerBackedCancelSpinner: NSViewRepresentable {
+struct LayerBackedCancelSpinner: NSViewRepresentable {
+    @Environment(\.windowIsPresentationVisible) private var isWindowPresentationVisible
+
     func makeNSView(context _: Context) -> CancelSpinnerLayerView {
         let view = CancelSpinnerLayerView()
         view.strokeColor = NSColor.controlAccentColor.cgColor
+        view.isPresentationVisible = isWindowPresentationVisible
         return view
     }
 
     func updateNSView(_ nsView: CancelSpinnerLayerView, context _: Context) {
         nsView.strokeColor = NSColor.controlAccentColor.cgColor
+        nsView.isPresentationVisible = isWindowPresentationVisible
         nsView.startAnimatingIfNeeded()
     }
 
@@ -72,11 +76,16 @@ private struct LayerBackedCancelSpinner: NSViewRepresentable {
     }
 }
 
-private final class CancelSpinnerLayerView: NSView {
-    private let arcLayer = CAShapeLayer()
-    private let animationKey = "cancelSpinner.rotation"
+final class CancelSpinnerLayerView: NSView {
+    static let animationKey = "cancelSpinner.rotation"
+
+    let arcLayer = CAShapeLayer()
     private let arcFraction: CGFloat = 0.7
     private let spinnerLineWidth: CGFloat = 2
+
+    var isPresentationVisible: Bool = true {
+        didSet { startAnimatingIfNeeded() }
+    }
 
     var strokeColor: CGColor = NSColor.controlAccentColor.cgColor {
         didSet {
@@ -113,6 +122,7 @@ private final class CancelSpinnerLayerView: NSView {
         if window == nil {
             stopAnimating()
         } else {
+            updateContentsScale()
             startAnimatingIfNeeded()
         }
     }
@@ -123,9 +133,16 @@ private final class CancelSpinnerLayerView: NSView {
     }
 
     func startAnimatingIfNeeded() {
-        guard window != nil else { return }
+        updateAnimation(isAttachedToWindow: window != nil)
+    }
+
+    func updateAnimation(isAttachedToWindow: Bool) {
+        guard isAttachedToWindow, isPresentationVisible else {
+            stopAnimating()
+            return
+        }
         ensureArcLayerInstalled()
-        if arcLayer.animation(forKey: animationKey) != nil { return }
+        if arcLayer.animation(forKey: Self.animationKey) != nil { return }
 
         let rotation = CABasicAnimation(keyPath: "transform.rotation.z")
         rotation.fromValue = -CGFloat.pi / 2
@@ -134,11 +151,11 @@ private final class CancelSpinnerLayerView: NSView {
         rotation.repeatCount = .infinity
         rotation.timingFunction = CAMediaTimingFunction(name: .linear)
         rotation.isRemovedOnCompletion = false
-        arcLayer.add(rotation, forKey: animationKey)
+        arcLayer.add(rotation, forKey: Self.animationKey)
     }
 
     func stopAnimating() {
-        arcLayer.removeAnimation(forKey: animationKey)
+        arcLayer.removeAnimation(forKey: Self.animationKey)
     }
 
     private func configureLayerTree() {
